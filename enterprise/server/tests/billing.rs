@@ -23,6 +23,7 @@ use aidash_enterprise_server::billing::service::{Billing, Consented, Party};
 use aidash_enterprise_server::billing::settings::{Settings, sandbox_defaults};
 use aidash_enterprise_server::billing::store;
 use aidash_server::config::OidcConfig;
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -241,15 +242,20 @@ impl Cloud {
 	}
 
 	async fn subscribe(&self, account: Uuid, tier: &str, status: Status) {
-		store::record_subscription(
-			self.control(),
-			account,
-			&Subscription {
-				tier: tier.into(),
-				status,
-				grace_ends_at: (status == Status::PastDue).then(|| Utc::now() + Duration::days(14)),
-			},
-		)
+		test_root(async |outside| {
+			store::record_subscription(
+				outside,
+				self.control(),
+				account,
+				&Subscription {
+					tier: tier.into(),
+					status,
+					grace_ends_at: (status == Status::PastDue)
+						.then(|| Utc::now() + Duration::days(14)),
+				},
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -533,15 +539,27 @@ async fn pod_time_is_metered_once_and_stops_when_a_tenant_deletion_is_recorded(
 		started_at: from,
 		ended_at: to,
 	};
-	meter
-		.pod_time(event(operation, start, start + Duration::seconds(90)))
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				event(operation, start, start + Duration::seconds(90)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// The runner's report arrives again after a retry: the same Pod.
-	meter
-		.pod_time(event(operation, start, start + Duration::seconds(90)))
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				event(operation, start, start + Duration::seconds(90)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let metered: i64 = d
 		.scalar("SELECT COALESCE(sum(millis), 0)::bigint FROM billing_pod_usage")
 		.await;
@@ -562,22 +580,34 @@ async fn pod_time_is_metered_once_and_stops_when_a_tenant_deletion_is_recorded(
 	.await
 	.unwrap();
 	let across = Uuid::new_v4();
-	meter
-		.pod_time(event(
-			across,
-			deleted_at - Duration::seconds(60),
-			deleted_at + Duration::seconds(600),
-		))
-		.await
-		.unwrap();
-	meter
-		.pod_time(event(
-			Uuid::new_v4(),
-			deleted_at + Duration::seconds(10),
-			deleted_at + Duration::seconds(20),
-		))
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				event(
+					across,
+					deleted_at - Duration::seconds(60),
+					deleted_at + Duration::seconds(600),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				event(
+					Uuid::new_v4(),
+					deleted_at + Duration::seconds(10),
+					deleted_at + Duration::seconds(20),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let across_millis: i64 =
 		sqlx::query_scalar("SELECT millis FROM billing_pod_usage WHERE allocation = $1")
 			.bind(across)
@@ -671,10 +701,16 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.execute(d.federation.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let samples =
-		aidash_server::apps::execution::services::storage_usage::samples(&d.federation.store, now)
-			.await
-			.unwrap();
+	let samples = test_root(async |outside| {
+		aidash_server::apps::execution::services::storage_usage::samples(
+			outside,
+			&d.federation.store,
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let bytes: Vec<_> = samples
 		.iter()
 		.map(|sample| (sample.tenant.clone(), sample.bytes))
@@ -684,20 +720,26 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 	let meter = Meter {
 		pool: d.control().clone(),
 	};
-	meter.storage_sampled(samples.clone()).await.unwrap();
-	// A second replica's pass the same day records nothing new.
-	meter
-		.storage_sampled(
-			samples
-				.iter()
-				.map(|sample| StorageSample {
-					bytes: 1,
-					..sample.clone()
-				})
-				.collect(),
-		)
+	test_root(async |outside| meter.storage_sampled(outside, samples.clone()).await)
 		.await
 		.unwrap();
+	// A second replica's pass the same day records nothing new.
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				samples
+					.iter()
+					.map(|sample| StorageSample {
+						bytes: 1,
+						..sample.clone()
+					})
+					.collect(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let stored: Vec<(String, i64)> = sqlx::query_as(
 		"SELECT tenant, bytes FROM billing_storage_samples WHERE tenant IN ($1, $2) AND status <> 'exempt'",
 	)
@@ -717,10 +759,16 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.execute(pool)
 		.await
 		.unwrap();
-	let retained =
-		aidash_server::apps::execution::services::storage_usage::samples(&d.federation.store, now)
-			.await
-			.unwrap();
+	let retained = test_root(async |outside| {
+		aidash_server::apps::execution::services::storage_usage::samples(
+			outside,
+			&d.federation.store,
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		retained
 			.iter()
@@ -737,17 +785,21 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.await
 		.unwrap();
 	let tomorrow = now + Duration::days(1);
-	meter
-		.storage_sampled(
-			aidash_server::apps::execution::services::storage_usage::samples(
-				&d.federation.store,
-				tomorrow,
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				aidash_server::apps::execution::services::storage_usage::samples(
+					&d.federation.store,
+					tomorrow,
+				)
+				.await
+				.unwrap(),
 			)
 			.await
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		store::latest_storage_bytes(d.control(), &kept)
 			.await
@@ -777,17 +829,21 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 		.execute(pool)
 		.await
 		.unwrap();
-	meter
-		.storage_sampled(
-			aidash_server::apps::execution::services::storage_usage::samples(
-				&d.federation.store,
-				after_purge,
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				aidash_server::apps::execution::services::storage_usage::samples(
+					&d.federation.store,
+					after_purge,
+				)
+				.await
+				.unwrap(),
 			)
 			.await
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		store::latest_storage_bytes(d.control(), &kept)
 			.await
@@ -839,26 +895,38 @@ async fn records_older_than_the_retention_period_are_swept_and_the_rest_survive(
 	let old = cutoff(now, 7) - Duration::days(1);
 	let recent = cutoff(now, 7) + Duration::days(1);
 	for (operation, ended) in [(Uuid::new_v4(), old), (Uuid::new_v4(), recent)] {
-		meter
-			.pod_time(PodTime {
-				allocation: operation,
-				receipt_digest: format!("{:x}", Sha256::digest(operation.as_bytes())),
-				tenant: tenant.clone(),
-				started_at: ended - Duration::seconds(5),
-				ended_at: ended,
-			})
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			meter
+				.pod_time(
+					outside,
+					PodTime {
+						allocation: operation,
+						receipt_digest: format!("{:x}", Sha256::digest(operation.as_bytes())),
+						tenant: tenant.clone(),
+						started_at: ended - Duration::seconds(5),
+						ended_at: ended,
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	for sampled_at in [old, recent] {
-		meter
-			.storage_sampled(vec![StorageSample {
-				tenant: tenant.clone(),
-				sampled_at,
-				bytes: 5,
-			}])
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			meter
+				.storage_sampled(
+					outside,
+					vec![StorageSample {
+						tenant: tenant.clone(),
+						sampled_at,
+						bytes: 5,
+					}],
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	// A Tenant purged before the cutoff takes its attachment with it.
 	let account = d.account(&alice, Some("team")).await;
@@ -882,7 +950,7 @@ async fn records_older_than_the_retention_period_are_swept_and_the_rest_survive(
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	store::sweep(d.control(), cutoff(now, 7), now)
+	test_root(async |outside| store::sweep(outside, d.control(), cutoff(now, 7), now).await)
 		.await
 		.unwrap();
 	let pods: i64 = d.scalar("SELECT count(*) FROM billing_pod_usage").await;
@@ -955,7 +1023,7 @@ async fn accounts_and_subscriptions_past_the_retention_period_are_swept_and_the_
 	.execute(pool)
 	.await
 	.unwrap();
-	store::sweep(d.control(), cutoff(now, 7), now)
+	test_root(async |outside| store::sweep(outside, d.control(), cutoff(now, 7), now).await)
 		.await
 		.unwrap();
 	let mut accounts: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM billing_accounts")
@@ -1095,10 +1163,12 @@ async fn a_tier_change_that_would_exceed_a_limit_is_refused_nodes_included(
 	let (first, _) = d.tenant_of(&alice).await;
 	let (second, _) = d.tenant_of(&alice).await;
 	let (third, _) = d.tenant_of(&alice).await;
-	let account = store::create_account(d.control(), bob.identity, "Payer")
-		.await
-		.unwrap()
-		.id;
+	let account = test_root(async |outside| {
+		store::create_account(outside, d.control(), bob.identity, "Payer").await
+	})
+	.await
+	.unwrap()
+	.id;
 	payments.set(
 		account,
 		Subscription {
@@ -1194,16 +1264,22 @@ async fn new_runs_follow_the_free_tier_a_paid_subscription_and_suspension(
 		pool: d.control().clone(),
 	};
 	let ended = Utc::now();
-	meter
-		.pod_time(PodTime {
-			allocation: Uuid::new_v4(),
-			receipt_digest: "a".repeat(64),
-			tenant: tenant.clone(),
-			started_at: ended - Duration::seconds(3600),
-			ended_at: ended,
-		})
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				PodTime {
+					allocation: Uuid::new_v4(),
+					receipt_digest: "a".repeat(64),
+					tenant: tenant.clone(),
+					started_at: ended - Duration::seconds(3600),
+					ended_at: ended,
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(refusal(d.queue_run(&tenant).await), "free_usage_exhausted");
 	// An attached account with an active paid Subscription covers it.
 	let account = d.account(&bob, Some("team")).await;
@@ -1215,15 +1291,19 @@ async fn new_runs_follow_the_free_tier_a_paid_subscription_and_suspension(
 	d.queue_run(&tenant).await.unwrap();
 	// After the grace period the account is suspended, whether or not the
 	// processor's report has arrived.
-	store::record_subscription(
-		d.control(),
-		account,
-		&Subscription {
-			tier: "team".into(),
-			status: Status::PastDue,
-			grace_ends_at: Some(at(-Duration::hours(1))),
-		},
-	)
+	test_root(async |outside| {
+		store::record_subscription(
+			outside,
+			d.control(),
+			account,
+			&Subscription {
+				tier: "team".into(),
+				status: Status::PastDue,
+				grace_ends_at: Some(at(-Duration::hours(1))),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(refusal(d.queue_run(&tenant).await), "billing_suspended");
@@ -1328,10 +1408,11 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 	}
 	// The Mirror reads Aidash's own rows, which is all admission needs.
 	assert!(
-		Mirror {
+		test_root(async |outside| Mirror {
 			pool: d.control().clone()
 		}
-		.subscription(account)
+		.subscription(outside, account)
+		.await)
 		.await
 		.unwrap()
 		.is_some()
@@ -1415,24 +1496,36 @@ async fn a_deployment_administrator_reads_usage_as_json_and_csv(
 		pool: d.control().clone(),
 	};
 	let ended = Utc::now();
-	meter
-		.pod_time(PodTime {
-			allocation: Uuid::new_v4(),
-			receipt_digest: "a".repeat(64),
-			tenant: tenant.clone(),
-			started_at: ended - Duration::milliseconds(90_500),
-			ended_at: ended,
-		})
-		.await
-		.unwrap();
-	meter
-		.storage_sampled(vec![StorageSample {
-			tenant: tenant.clone(),
-			sampled_at: ended,
-			bytes: 4096,
-		}])
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				PodTime {
+					allocation: Uuid::new_v4(),
+					receipt_digest: "a".repeat(64),
+					tenant: tenant.clone(),
+					started_at: ended - Duration::milliseconds(90_500),
+					ended_at: ended,
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				vec![StorageSample {
+					tenant: tenant.clone(),
+					sampled_at: ended,
+					bytes: 4096,
+				}],
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let today = ended.date_naive();
 	let query = format!("from={today}&to={today}");
 	let (status, report, ..) = d
@@ -1515,15 +1608,19 @@ impl PaymentState for DelayedTier {
 	async fn change_tier(&self, account: Uuid, tier: &str) -> aidash_server::Result<()> {
 		self.entered.notify_one();
 		self.release.notified().await;
-		store::record_subscription(
-			&self.pool,
-			account,
-			&Subscription {
-				tier: tier.into(),
-				status: Status::Active,
-				grace_ends_at: None,
-			},
-		)
+		test_root(async |outside| {
+			store::record_subscription(
+				outside,
+				&self.pool,
+				account,
+				&Subscription {
+					tier: tier.into(),
+					status: Status::Active,
+					grace_ends_at: None,
+				},
+			)
+			.await
+		})
 		.await
 	}
 }
@@ -1870,11 +1967,15 @@ async fn a_sent_tier_change_limits_the_account_until_the_processor_settles_it(
 			)),
 		};
 		let (ended, ()) = tokio::join!(
-			aidash_enterprise_server::billing::meter::maintain(
-				d.federation.store.clone(),
-				service,
-				stopping,
-			),
+			test_root(async |outside| {
+				aidash_enterprise_server::billing::meter::maintain(
+					outside,
+					d.federation.store.clone(),
+					service,
+					stopping,
+				)
+				.await
+			}),
 			async { stop.send(true).unwrap() },
 		);
 		ended.unwrap();
@@ -2313,10 +2414,14 @@ async fn coverage_moves_share_one_half_open_boundary(
 			// its lifetime is not manufactured from the eventual move boundary.
 			let started_at = d.scalar::<DateTime<Utc>>("SELECT clock_timestamp()").await;
 			allocation_started_at = Some(started_at);
-			let samples = aidash_server::apps::execution::services::storage_usage::samples(
-				&d.federation.store,
-				started_at,
-			)
+			let samples = test_root(async |outside| {
+				aidash_server::apps::execution::services::storage_usage::samples(
+					outside,
+					&d.federation.store,
+					started_at,
+				)
+				.await
+			})
 			.await
 			.unwrap();
 			assert_eq!(
@@ -2327,12 +2432,15 @@ async fn coverage_moves_share_one_half_open_boundary(
 					.bytes,
 				13
 			);
-			d.federation
-				.store
-				.usage
-				.storage_sampled(samples)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				d.federation
+					.store
+					.usage
+					.storage_sampled(outside, samples)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 	}
 	let allocation_ended_at: DateTime<Utc> = d.scalar("SELECT clock_timestamp()").await;
@@ -2365,12 +2473,15 @@ async fn coverage_moves_share_one_half_open_boundary(
 	let mut frozen = None;
 	for _ in 0..2 {
 		// Use the installed production sink, including an identical delayed retry.
-		d.federation
-			.store
-			.usage
-			.pod_time(event.clone())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			d.federation
+				.store
+				.usage
+				.pod_time(outside, event.clone())
+				.await
+		})
+		.await
+		.unwrap();
 		let facts = snapshot(&d, &bob, &event, &periods).await;
 		let (raw, segments, samples, reports) = &facts;
 		assert_eq!(
@@ -2472,9 +2583,11 @@ async fn coverage_moves_share_one_half_open_boundary(
 	assert_eq!(deleted["state"], "deleted");
 	let deletion = Uuid::parse_str(deleted["deletion"]["id"].as_str().unwrap()).unwrap();
 	// Request-created Threads include a Task whose cancellation must settle before purge.
-	aidash_server::generation::provision::reconcile(&d.federation)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &d.federation).await
+	})
+	.await
+	.unwrap();
 	let (status, requested, ..) = d
 		.send(
 			"POST",
@@ -2486,7 +2599,10 @@ async fn coverage_moves_share_one_half_open_boundary(
 		.await;
 	assert_eq!(status, 200, "{requested}");
 	assert_eq!(requested["deletion"]["id"], json!(deletion));
-	let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed =
+		test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+			.await
+			.unwrap();
 	assert_eq!(claimed.len(), 1);
 	let claimed = claimed.pop().unwrap();
 	assert_eq!(
@@ -2516,10 +2632,14 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.unwrap();
 	assert!(purged);
 	let sampled_at: DateTime<Utc> = d.scalar("SELECT clock_timestamp()").await;
-	let remaining_bytes = aidash_server::apps::execution::services::storage_usage::samples(
-		&d.federation.store,
-		sampled_at,
-	)
+	let remaining_bytes = test_root(async |outside| {
+		aidash_server::apps::execution::services::storage_usage::samples(
+			outside,
+			&d.federation.store,
+			sampled_at,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -2556,7 +2676,7 @@ async fn coverage_moves_share_one_half_open_boundary(
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 	for (table, key) in [
@@ -2589,12 +2709,15 @@ async fn coverage_moves_share_one_half_open_boundary(
 	// model-neutral runtime reopen, not evidence of a provider/PodUID restart.
 	d = reopened(d).await;
 	assert_retained(&d, &bob, &event, &periods, &frozen).await;
-	d.federation
-		.store
-		.usage
-		.pod_time(event.clone())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		d.federation
+			.store
+			.usage
+			.pod_time(outside, event.clone())
+			.await
+	})
+	.await
+	.unwrap();
 	assert_retained(&d, &bob, &event, &periods, &frozen).await;
 	let (status, nodes) = d
 		.call(
@@ -2801,31 +2924,45 @@ async fn coverage_retention_keeps_referenced_history_and_accounts_after_tenant_p
 	}
 	// This report starts in an expired period but ends within retention. The
 	// raw lifetime still needs that historical account to be attributable.
-	Meter {
-		pool: d.control().clone(),
-	}
-	.pod_time(PodTime {
-		allocation: Uuid::new_v4(),
-		receipt_digest: "a".repeat(64),
-		tenant: tenant.clone(),
-		started_at: boundary - Duration::days(8) + Duration::hours(1),
-		ended_at: boundary + Duration::hours(1),
+	test_root(async |outside| {
+		Meter {
+			pool: d.control().clone(),
+		}
+		.pod_time(
+			outside,
+			PodTime {
+				allocation: Uuid::new_v4(),
+				receipt_digest: "a".repeat(64),
+				tenant: tenant.clone(),
+				started_at: boundary - Duration::days(8) + Duration::hours(1),
+				ended_at: boundary + Duration::hours(1),
+			},
+		)
+		.await
 	})
 	.await
 	.unwrap();
-	Meter {
-		pool: d.control().clone(),
-	}
-	.storage_sampled(vec![StorageSample {
-		tenant: tenant.clone(),
-		sampled_at: boundary + Duration::days(1) + Duration::hours(1),
-		bytes: 5,
-	}])
+	test_root(async |outside| {
+		Meter {
+			pool: d.control().clone(),
+		}
+		.storage_sampled(
+			outside,
+			vec![StorageSample {
+				tenant: tenant.clone(),
+				sampled_at: boundary + Duration::days(1) + Duration::hours(1),
+				bytes: 5,
+			}],
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	sqlx::query("INSERT INTO tenant_deletions (id, tenant, deleted_at, deleted_by_kind, purge_after, purged_at, audit_erased_at, purge_failures) VALUES ($1,$2,$3,'deployment_administrator',$4,$5,$6,0)")
         .bind(Uuid::new_v4()).bind(&tenant).bind(now - Duration::days(400)).bind(now - Duration::days(370)).bind(now - Duration::days(369)).bind(now).execute(pool).await.unwrap();
-	store::sweep(d.control(), boundary, now).await.unwrap();
+	test_root(async |outside| store::sweep(outside, d.control(), boundary, now).await)
+		.await
+		.unwrap();
 	let periods = d.coverage(&tenant).await;
 	assert_eq!(
 		periods.iter().map(|p| p.account_id).collect::<Vec<_>>(),
@@ -2846,9 +2983,11 @@ async fn coverage_retention_keeps_referenced_history_and_accounts_after_tenant_p
 	);
 	// The next cutoff expires the Pod/sample and every closed period. An open
 	// period remains unknown-ended, even after purge; no detach is invented.
-	store::sweep(d.control(), boundary + Duration::days(4), now)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		store::sweep(outside, d.control(), boundary + Duration::days(4), now).await
+	})
+	.await
+	.unwrap();
 	let periods = d.coverage(&tenant).await;
 	assert_eq!(periods.len(), 1);
 	assert_eq!((periods[0].account_id, periods[0].ends_at), (open, None));
@@ -3093,7 +3232,11 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		held.commit().await.unwrap();
 		let (restored, downgraded) = operations.await;
 		let live = counts.nodes(&tenant).await.unwrap();
-		let tier = payments.subscription(smaller).await.unwrap().unwrap().tier;
+		let tier = test_root(async |outside| payments.subscription(outside, smaller).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.tier;
 		match restored.0 {
 			200 => {
 				let error =
@@ -3182,7 +3325,9 @@ async fn attribution_freezes_exact_history_and_clips_authorized_account_periods(
 	let meter = Meter {
 		pool: d.control().clone(),
 	};
-	meter.pod_time(event.clone()).await.unwrap();
+	test_root(async |outside| meter.pod_time(outside, event.clone()).await)
+		.await
+		.unwrap();
 	let pool = d.federation.store.pool.fixture_driver();
 	let raw: (i64, i64, String) = sqlx::query_as(
 		"SELECT started_ns,ended_ns,receipt_digest FROM billing_pod_usage WHERE allocation=$1",
@@ -3287,7 +3432,9 @@ async fn attribution_freezes_exact_history_and_clips_authorized_account_periods(
 		b + Duration::microseconds(600) + Duration::nanoseconds(1),
 		b + Duration::microseconds(600) + Duration::nanoseconds(2),
 	);
-	meter.pod_time(exempt.clone()).await.unwrap();
+	test_root(async |outside| meter.pod_time(outside, exempt.clone()).await)
+		.await
+		.unwrap();
 	let exempt_ns: i64 = sqlx::query_scalar(
 		"SELECT ends_ns-starts_ns FROM billing_usage_segments WHERE allocation=$1 AND status='exempt'",
 	)
@@ -3304,7 +3451,9 @@ async fn attribution_freezes_exact_history_and_clips_authorized_account_periods(
 		Some(b + Duration::seconds(3)),
 	)
 	.await;
-	meter.pod_time(event.clone()).await.unwrap();
+	test_root(async |outside| meter.pod_time(outside, event.clone()).await)
+		.await
+		.unwrap();
 	let replayed:Value = sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(s) ORDER BY starts_ns) FROM billing_usage_segments s WHERE allocation=$1").bind(event.allocation).fetch_one(pool).await.unwrap();
 	assert_eq!(replayed, frozen);
 	for changed in [
@@ -3321,7 +3470,11 @@ async fn attribution_freezes_exact_history_and_clips_authorized_account_periods(
 			..event.clone()
 		},
 	] {
-		assert!(meter.pod_time(changed).await.is_err());
+		assert!(
+			test_root(async |outside| meter.pod_time(outside, changed).await)
+				.await
+				.is_err()
+		);
 	}
 	d.finish().await;
 }
@@ -3355,7 +3508,11 @@ async fn attribution_rejects_invalid_or_contradictory_evidence_without_partial_f
 			..receipt(&tenant, b, b + Duration::seconds(1))
 		},
 	] {
-		assert!(meter.pod_time(event).await.is_err());
+		assert!(
+			test_root(async |outside| meter.pod_time(outside, event).await)
+				.await
+				.is_err()
+		);
 	}
 	assert_eq!(
 		d.scalar::<i64>("SELECT count(*) FROM billing_pod_usage")
@@ -3380,10 +3537,11 @@ async fn attribution_rejects_invalid_or_contradictory_evidence_without_partial_f
 	)
 	.await;
 	assert!(
-		meter
-			.pod_time(receipt(&tenant, b, b + Duration::seconds(4)))
-			.await
-			.is_err()
+		test_root(async |outside| meter
+			.pod_time(outside, receipt(&tenant, b, b + Duration::seconds(4)))
+			.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		d.scalar::<i64>("SELECT count(*) FROM billing_pod_usage")
@@ -3428,19 +3586,25 @@ async fn attribution_samples_freeze_successor_zero_and_exempt_facts_across_repli
 		bytes: 0,
 	}];
 	let (a, z) = tokio::join!(
-		meter.storage_sampled(samples.clone()),
-		meter.storage_sampled(samples)
+		test_root(async |outside| meter.storage_sampled(outside, samples.clone()).await),
+		test_root(async |outside| meter.storage_sampled(outside, samples).await)
 	);
 	a.unwrap();
 	z.unwrap();
-	meter
-		.storage_sampled(vec![StorageSample {
-			tenant: tenant.clone(),
-			sampled_at: b + Duration::hours(1),
-			bytes: 999,
-		}])
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				vec![StorageSample {
+					tenant: tenant.clone(),
+					sampled_at: b + Duration::hours(1),
+					bytes: 999,
+				}],
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let row: (i64, Uuid, Uuid, String) = sqlx::query_as(
 		"SELECT bytes,coverage_id,account_id,status FROM billing_storage_samples WHERE tenant=$1",
 	)
@@ -3451,14 +3615,20 @@ async fn attribution_samples_freeze_successor_zero_and_exempt_facts_across_repli
 	assert_eq!(row, (0, successor, second, "covered".into()));
 	d.historical_deletion(&tenant, b + Duration::days(1), None)
 		.await;
-	meter
-		.storage_sampled(vec![StorageSample {
-			tenant: tenant.clone(),
-			sampled_at: b + Duration::days(1) + Duration::nanoseconds(1),
-			bytes: 55,
-		}])
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				vec![StorageSample {
+					tenant: tenant.clone(),
+					sampled_at: b + Duration::days(1) + Duration::nanoseconds(1),
+					bytes: 55,
+				}],
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let precise: i64 =
 		sqlx::query_scalar("SELECT sampled_ns FROM billing_storage_samples WHERE status='exempt'")
 			.fetch_one(d.federation.store.pool.fixture_driver())
@@ -3508,18 +3678,27 @@ async fn attribution_accepts_a_late_receipt_after_actual_completed_tenant_purge(
 	let meter = Meter {
 		pool: d.control().clone(),
 	};
-	meter
-		.pod_time(receipt(&tenant, b, b + Duration::seconds(1)))
-		.await
-		.unwrap();
-	meter
-		.storage_sampled(vec![StorageSample {
-			tenant: tenant.clone(),
-			sampled_at: b,
-			bytes: 7,
-		}])
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		meter
+			.pod_time(outside, receipt(&tenant, b, b + Duration::seconds(1)))
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		meter
+			.storage_sampled(
+				outside,
+				vec![StorageSample {
+					tenant: tenant.clone(),
+					sampled_at: b,
+					bytes: 7,
+				}],
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, result, ..) = d
 		.send(
 			"POST",
@@ -3542,10 +3721,14 @@ async fn attribution_accepts_a_late_receipt_after_actual_completed_tenant_purge(
 		.await
 		.unwrap()
 	{
-		aidash_server::authorization::services::tenant_purge::purge_tenant(
-			&d.federation.store,
-			deletion,
-		)
+		test_root(async |outside| {
+			aidash_server::authorization::services::tenant_purge::purge_tenant(
+				outside,
+				&d.federation.store,
+				deletion,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -3578,14 +3761,16 @@ async fn attribution_accepts_a_late_receipt_after_actual_completed_tenant_purge(
 			.await,
 		1
 	);
-	Meter {
-		pool: d.control().clone(),
-	}
-	.pod_time(receipt(
-		&tenant,
-		b + Duration::seconds(1),
-		b + Duration::seconds(3),
-	))
+	test_root(async |outside| {
+		Meter {
+			pool: d.control().clone(),
+		}
+		.pod_time(
+			outside,
+			receipt(&tenant, b + Duration::seconds(1), b + Duration::seconds(3)),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let attributed: Uuid =
@@ -3633,7 +3818,9 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		pool: d.control().clone(),
 	};
 	let retained = receipt(&tenant, b, b + Duration::seconds(10));
-	meter.pod_time(retained.clone()).await.unwrap();
+	test_root(async |outside| meter.pod_time(outside, retained.clone()).await)
+		.await
+		.unwrap();
 	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 		.await
@@ -3643,11 +3830,14 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		.await
 		.unwrap();
 	{
-		let intake = meter.pod_time(receipt(
-			&tenant,
-			b + Duration::seconds(6),
-			b + Duration::seconds(7),
-		));
+		let intake = test_root(async |outside| {
+			meter
+				.pod_time(
+					outside,
+					receipt(&tenant, b + Duration::seconds(6), b + Duration::seconds(7)),
+				)
+				.await
+		});
 		tokio::pin!(intake);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,1)=>{},
@@ -3655,7 +3845,9 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		}
 		// Intake already holds the real retention SHARE lock while waiting for
 		// capacity. Actual sweep must now queue behind it, not prune its history.
-		let sweep = store::sweep(d.control(), b + Duration::seconds(5), Utc::now());
+		let sweep = test_root(async |outside| {
+			store::sweep(outside, d.control(), b + Duration::seconds(5), Utc::now()).await
+		});
 		tokio::pin!(sweep);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,2)=>{},
@@ -3672,24 +3864,30 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		2,
 		"retained raw receipt still references old account coverage"
 	);
-	meter.pod_time(retained.clone()).await.unwrap();
-	let rejected = meter
-		.pod_time(receipt(
-			&tenant,
-			b + Duration::seconds(4),
-			b + Duration::seconds(6),
-		))
+	test_root(async |outside| meter.pod_time(outside, retained.clone()).await)
 		.await
-		.unwrap_err();
+		.unwrap();
+	let rejected = test_root(async |outside| {
+		meter
+			.pod_time(
+				outside,
+				receipt(&tenant, b + Duration::seconds(4), b + Duration::seconds(6)),
+			)
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(rejected.to_string().contains("history"), "{rejected}");
 	assert_eq!(
 		d.scalar::<i64>("SELECT count(*) FROM billing_pod_usage")
 			.await,
 		2
 	);
-	store::sweep(d.control(), b + Duration::seconds(11), Utc::now())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		store::sweep(outside, d.control(), b + Duration::seconds(11), Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		d.scalar::<i64>("SELECT count(*) FROM billing_pod_usage")
 			.await,
@@ -3712,7 +3910,9 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		1
 	);
 	assert!(
-		meter.pod_time(retained).await.is_err(),
+		test_root(async |outside| meter.pod_time(outside, retained).await)
+			.await
+			.is_err(),
 		"expired identity must not be reconstructed from unknown old history"
 	);
 	d.finish().await;
@@ -3743,11 +3943,18 @@ async fn attribution_intake_waits_for_the_actual_tenant_policy_lifecycle_lock(
 		pool: d.control().clone(),
 	};
 	{
-		let intake = meter.pod_time(receipt(
-			&tenant,
-			history_start(),
-			history_start() + Duration::nanoseconds(1),
-		));
+		let intake = test_root(async |outside| {
+			meter
+				.pod_time(
+					outside,
+					receipt(
+						&tenant,
+						history_start(),
+						history_start() + Duration::nanoseconds(1),
+					),
+				)
+				.await
+		});
 		tokio::pin!(intake);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,1)=>{},

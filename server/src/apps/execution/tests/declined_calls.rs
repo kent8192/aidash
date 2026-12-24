@@ -100,7 +100,11 @@ impl World {
 		}
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
+		crate::database::test_root(async |outside| {
+			self.store.run(outside, &TEST_FIXTURE, self.id).await
+		})
+		.await
+		.unwrap()
 	}
 	/// Journal the call as `status` says: nothing, refused, started or completed.
 	async fn journal(&self, status: &str) {

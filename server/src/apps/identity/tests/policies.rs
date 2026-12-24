@@ -4,6 +4,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::identity::models::{
 	AuthorizationCredential, AuthorizationDecision, AuthorizationRevision,
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{
 		Authorization,
@@ -164,10 +165,13 @@ async fn request(
 /// Revokes a credential through the same service the Tenant route calls: a
 /// Deployment Administrator may not revoke a Tenant's credentials over HTTP (#484).
 async fn revoke_credential(app: &EndpointFixture, tenant: &str, id: &str) {
-	Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.revoke_credential(tenant, Uuid::parse_str(id).unwrap())
+	test_root(async |outside| {
+		Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.revoke_credential(outside, tenant, Uuid::parse_str(id).unwrap())
+		.await
+	})
 	.await
 	.unwrap();
 }
@@ -442,10 +446,13 @@ async fn subject_credentials_enforce_thread_isolation_and_live_revocation(
 	assert!(!refused.to_string().contains(token));
 	assert!(!refused.to_string().contains("token_hash"));
 	let credentials = serde_json::to_value(
-		Authorization {
-			pool: store.pool.clone(),
-		}
-		.credentials("acme")
+		test_root(async |outside| {
+			Authorization {
+				pool: store.pool.clone(),
+			}
+			.credentials(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap(),
 	)
@@ -565,8 +572,7 @@ async fn a_large_scoped_response_retains_every_authorization_decision(
 	let authorization = Authorization {
 		pool: store.pool.clone(),
 	};
-	let cursor = authorization
-		.decisions("acme", 0, 200)
+	let cursor = test_root(async |outside| authorization.decisions(outside, "acme", 0, 200).await)
 		.await
 		.unwrap()
 		.last()
@@ -586,7 +592,10 @@ async fn a_large_scoped_response_retains_every_authorization_decision(
 	// window still checks all 55 Threads, which crosses the audit batch.
 	assert_eq!(state["threads"].as_array().unwrap().len(), 50);
 	assert!(state["next_cursors"]["threads"].is_string(), "{state}");
-	let audit = authorization.decisions("acme", cursor, 200).await.unwrap();
+	let audit =
+		test_root(async |outside| authorization.decisions(outside, "acme", cursor, 200).await)
+			.await
+			.unwrap();
 	assert!(audit.len() > 100, "the response must cross an audit batch");
 	for id in ids {
 		for action in ["thread.read", "thread.events"] {
@@ -621,13 +630,16 @@ async fn subject_receives_the_event_of_a_message_posted_into_a_visible_thread(
 	let (app, store, credential, thread) = subject_fixture(endpoint.await).await;
 	let token = credential["token"].as_str().unwrap();
 	let thread_id = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
-	let cursor = store
-		.events(&TEST_FIXTURE, 0, Some(thread_id), 100)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.sequence;
+	let cursor = test_root(async |outside| {
+		store
+			.events(outside, &TEST_FIXTURE, 0, Some(thread_id), 100)
+			.await
+	})
+	.await
+	.unwrap()
+	.last()
+	.unwrap()
+	.sequence;
 	let stream_path = format!("/api/events/stream?thread_id={thread_id}&after={cursor}");
 	let mut response = stream_response(&app, &stream_path, token).await;
 	assert_eq!(response.status, 200);
@@ -895,13 +907,17 @@ async fn credential_issuance_validates_subjects_lifetime_and_tenant_revocation(
 		let lifetime = body["expires_in_seconds"].as_i64().unwrap_or(3600);
 		let subject = body["subject"].as_str().unwrap();
 		assert!(
-			aidash_server::apps::identity::services::subject_credential_command::issue(
-				&app.runtime.store.pool,
-				"acme",
-				subject,
-				lifetime,
-				"host_access",
-			)
+			test_root(async |outside| {
+				aidash_server::apps::identity::services::subject_credential_command::issue(
+					outside,
+					&app.runtime.store.pool,
+					"acme",
+					subject,
+					lifetime,
+					"host_access",
+				)
+				.await
+			})
 			.await
 			.is_err(),
 			"{body}"
@@ -933,10 +949,11 @@ async fn credential_issuance_validates_subjects_lifetime_and_tenant_revocation(
 		403
 	);
 	assert!(
-		Authorization {
+		test_root(async |outside| Authorization {
 			pool: app.runtime.store.pool.clone(),
 		}
-		.revoke_credential("other", Uuid::parse_str(id).unwrap())
+		.revoke_credential(outside, "other", Uuid::parse_str(id).unwrap())
+		.await)
 		.await
 		.is_err(),
 		"another Tenant's credential is not found"
@@ -961,13 +978,17 @@ async fn credential_issuance_validates_subjects_lifetime_and_tenant_revocation(
 		200
 	);
 	assert!(
-		aidash_server::apps::identity::services::subject_credential_command::issue(
-			&app.runtime.store.pool,
-			"acme",
-			"alice",
-			3600,
-			"host_access",
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::services::subject_credential_command::issue(
+				outside,
+				&app.runtime.store.pool,
+				"acme",
+				"alice",
+				3600,
+				"host_access",
+			)
+			.await
+		})
 		.await
 		.is_err(),
 		"a disabled subject receives no credential"
@@ -1202,7 +1223,9 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 		assert!(!refused.to_string().contains("deployment_administrator"));
 		assert!(refused.get("decision").is_none(), "{refused}");
 	}
-	let history = service.revisions("acme", 1, 1).await.unwrap();
+	let history = test_root(async |outside| service.revisions(outside, "acme", 1, 1).await)
+		.await
+		.unwrap();
 	assert_eq!(history.len(), 1);
 	assert_eq!(history[0]["revision"], 2);
 	let administrator = crate::endpoint::administrator_identity(&app.runtime.store.pool).await;
@@ -1210,7 +1233,9 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 		history[0]["actor"],
 		format!("deployment_administrator:oidc:{administrator}")
 	);
-	let decisions = service.decisions("acme", 0, 1).await.unwrap();
+	let decisions = test_root(async |outside| service.decisions(outside, "acme", 0, 1).await)
+		.await
+		.unwrap();
 	assert_eq!(decisions.len(), 1);
 	assert_eq!(decisions[0]["decision"]["allowed"], true);
 	assert!(decisions[0].get("attributes").is_none());
@@ -1268,7 +1293,9 @@ async fn authorization_transaction_blocks_revocation_and_concurrent_updates_keep
 	let error = one.err().or_else(|| two.err()).unwrap();
 	assert!(matches!(error, aidash_server::Error::Conflict(_)));
 	let snapshot = service.snapshot("acme").await.unwrap();
-	let revisions = service.revisions("acme", 0, 100).await.unwrap();
+	let revisions = test_root(async |outside| service.revisions(outside, "acme", 0, 100).await)
+		.await
+		.unwrap();
 	assert_eq!(snapshot.revision, 2);
 	assert_eq!(revisions.len(), 2);
 	assert_eq!(
@@ -1287,7 +1314,7 @@ async fn authorization_transaction_blocks_revocation_and_concurrent_updates_keep
 			.is_err()
 	);
 	assert!(matches!(
-		service.revisions("other", 0, 100).await,
+		test_root(async |outside| service.revisions(outside, "other", 0, 100).await).await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 }

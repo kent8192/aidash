@@ -1802,9 +1802,14 @@ async fn one_account_asks_for_one_sign_in(
 		start == SignInStart::Busy && !prompt_queued
 	);
 	if let Some(joined) = joined {
-		let next = calls[joined..]
-			.iter()
-			.find(|call| ["begin", "persist"].contains(&call.as_str()));
+		let next = crate::OutsideTx::test_root(async |outside| {
+			calls[joined..]
+				.iter()
+				.find(outside, |call| {
+					["begin", "persist"].contains(&call.as_str())
+				})
+				.await
+		});
 		assert_eq!(next.map(String::as_str), Some("persist"));
 	}
 }

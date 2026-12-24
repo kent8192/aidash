@@ -541,7 +541,9 @@ mod tests {
 		let db = database.await;
 		let _serial = crate::database::disposal::test_lock().await;
 		let pool = db.pool().await;
-		let expected = read(&pool).await.unwrap();
+		let expected = crate::database::test_root(async |outside| read(outside, &pool).await)
+			.await
+			.unwrap();
 		let child = |expected: i64| {
 			let pool = pool.clone();
 			run_owner(run_root(async move |outside| {

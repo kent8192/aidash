@@ -252,9 +252,17 @@ impl GenerationTerminalScope for Terminal {
 async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 	repository: Repository,
 ) {
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.events, vec!["visibility", "reserve", "send", "delivered"]);
 	assert!(w.claimed);
@@ -265,9 +273,17 @@ async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 #[tokio::test]
 async fn previously_claimed_retry_slot_skips_duplicate_rpc(repository: Repository) {
 	repository.0.lock().unwrap().claimed = true;
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.events, vec!["visibility", "reserve"]);
 	assert!(!w.delivered);
@@ -278,7 +294,7 @@ async fn previously_claimed_retry_slot_skips_duplicate_rpc(repository: Repositor
 async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repository) {
 	repository.0.lock().unwrap().acknowledged = false;
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Conflict(message)) if message=="remote generation cancellation was not acknowledged")
+		matches!(crate::OutsideTx::test_root(async |outside| deliver_cancel(outside, &repository,Uuid::from_u128(4),"aidash://executor").await).await,Err(Error::Conflict(message)) if message=="remote generation cancellation was not acknowledged")
 	);
 	let w = repository.0.lock().unwrap();
 	assert!(w.claimed);
@@ -297,7 +313,7 @@ async fn cancellation_failure_preserves_exact_error_and_durable_claim(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(deliver_cancel(&repository,Uuid::from_u128(4),"aidash://executor").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+		matches!(crate::OutsideTx::test_root(async |outside| deliver_cancel(outside, &repository,Uuid::from_u128(4),"aidash://executor").await).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.claimed, claimed);
@@ -311,14 +327,28 @@ async fn cancelled_rpc_retains_its_claim_and_cannot_hot_loop(repository: Reposit
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(20),
-			deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+			crate::OutsideTx::test_root(async |outside| deliver_cancel(
+				outside,
+				&repository,
+				Uuid::from_u128(4),
+				"aidash://executor"
+			)
+			.await)
 		)
 		.await
 		.is_err()
 	);
-	deliver_cancel(&repository, Uuid::from_u128(4), "aidash://executor")
+	crate::OutsideTx::test_root(async |outside| {
+		deliver_cancel(
+			outside,
+			&repository,
+			Uuid::from_u128(4),
+			"aidash://executor",
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.events.iter().filter(|name| **name == "send").count(), 1);
 	assert!(!w.delivered);

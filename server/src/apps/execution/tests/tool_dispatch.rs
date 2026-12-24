@@ -281,10 +281,13 @@ async fn an_unavailable_tenant_secret_fails_the_call_before_any_request(
 	d.secret("deleted", &["127.0.0.1"]).await;
 	let secrets = d.fixture.runtime.store.tenant_secrets.clone().unwrap();
 	let metadata = secrets.get("acme", "deleted").await.unwrap();
-	secrets
-		.delete("acme", "deleted", metadata.revision, "alice")
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		secrets
+			.delete(outside, "acme", "deleted", metadata.revision, "alice")
+			.await
+	})
+	.await
+	.unwrap();
 	let server = MockServiceWorker::new();
 	server.handle(rest::post("/effect").respond(MockResponse::json(json!({"done":true}))));
 	server.start().await;

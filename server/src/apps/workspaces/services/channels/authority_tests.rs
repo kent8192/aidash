@@ -1,6 +1,7 @@
 //! Exercise the same attachment service the HTTP route calls, including
 //! credential checks, policy locks, real PNG decoding and durable publication.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::Authorization,
@@ -109,7 +110,12 @@ impl Upload {
 	}
 
 	async fn attach(&self) -> Result<ChannelAttachment> {
-		self.channels.attach_upload(self.thread, self.input()).await
+		test_root(async |outside| {
+			self.channels
+				.attach_upload(outside, self.thread, self.input())
+				.await
+		})
+		.await
 	}
 
 	async fn pause(&self) -> Paused<'_> {
@@ -210,9 +216,12 @@ async fn png_decode_allows_credential_revocation_without_publishing(
 	let paused = upload.pause().await;
 	let revoked = tokio::time::timeout(
 		WAIT,
-		upload
-			.authorization
-			.revoke_credential("acme", identity.credential_id),
+		test_root(async |outside| {
+			upload
+				.authorization
+				.revoke_credential(outside, "acme", identity.credential_id)
+				.await
+		}),
 	)
 	.await;
 	let result = paused.resume().await;
@@ -260,11 +269,14 @@ async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: Database
 	let result = paused.resume().await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	upload.assert_unpublished(&db).await;
-	let decisions = upload
-		.authorization
-		.decisions("acme", 0, 200)
-		.await
-		.unwrap();
+	let decisions = test_root(async |outside| {
+		upload
+			.authorization
+			.decisions(outside, "acme", 0, 200)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(decisions.iter().any(|row| {
 		row["revision"] == changed.revision
 			&& row["subject"] == "alice"
@@ -457,7 +469,9 @@ async fn concurrent_claim_replays_the_committed_attachment_once(
 	// request runs on a task of its own, as another HTTP request does.
 	let second = {
 		let (channels, thread, input) = (upload.channels.clone(), upload.thread, upload.input());
-		tokio::spawn(async move { channels.attach_upload(thread, input).await })
+		tokio::spawn(async move {
+			test_root(async |outside| channels.attach_upload(outside, thread, input).await).await
+		})
 	};
 	let winner = second.await.unwrap().unwrap();
 	assert_eq!(request.await.unwrap().id, winner.id);

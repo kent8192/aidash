@@ -1401,7 +1401,7 @@ impl ExecutionEnvironment for Bench {
 		let bench = self.clone();
 		Box::pin(async move {
 			bench
-				.wait_for_inference_interruption(run, included_input_seq)
+				.wait_for_inference_interruption(outside, run, included_input_seq)
 				.await
 		})
 	}

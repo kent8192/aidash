@@ -57,7 +57,16 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 		.collect();
 	assert_eq!(actual, expected);
 	assert_eq!(applied.len(), migrations.len());
-	assert_eq!(f.store.threads(&TEST_FIXTURE).await.unwrap().len(), 3);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.threads(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
+		3
+	);
 	common::cleanup(f, &url, &schema).await;
 }
 

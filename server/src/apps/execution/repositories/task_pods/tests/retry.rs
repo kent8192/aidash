@@ -1,6 +1,7 @@
 //! A retry of the same logical Node Task continues the failed attempt's tree (#1374).
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{NewTask, Task, Thread};
 use serde_json::json;
@@ -90,7 +91,9 @@ impl RetryFixture {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		self.store.task(&self.scope, task.id).await.unwrap()
+		test_root(async |outside| self.store.task(outside, &self.scope, task.id).await)
+			.await
+			.unwrap()
 	}
 
 	/// The Run that works on `task`, which its completion is published by.
@@ -204,7 +207,9 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	let retry = f.task(Some(root.id), Some(handoff), "OPEN").await;
 
 	// The failed attempt wrote a tree before it stopped.
-	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let digest = store_blob(&f.store, b"fn main() {}").await;
 	let seeded = store_files(&f.store, space, [("backend/src/main.rs", digest)]).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
@@ -261,7 +266,9 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	tx.commit().await.unwrap();
 
 	// The Topology re-apply creates `retry`; its Layer must carry the tree.
-	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let current = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let (space_ancestor, version, inherited, notice) =
 		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
@@ -318,7 +325,9 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	let failed = f.task(Some(root.id), Some(handoff.clone()), "FAILED").await;
 	let retry = f.task(Some(root.id), Some(handoff), "OPEN").await;
 
-	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let current = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let (_, version, inherited, notice) =
 		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
@@ -353,7 +362,9 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	let item = f.task(None, None, "RUNNING").await;
 	let reader = f.task(Some(item.id), None, "RUNNING").await;
 	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
-	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let initial_digest = store_blob(&f.store, b"initial input").await;
 	let initial = store_files(&f.store, space, [("input.txt", initial_digest)]).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
@@ -452,7 +463,9 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 	let first = f.task(Some(item.id), None, "COMPLETED").await;
 	let second = f.task(Some(item.id), None, "RUNNING").await;
 
-	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let notes_digest = store_blob(&f.store, b"attempt one notes").await;
 	let saved_tree = store_files(&f.store, space, [("notes.txt", notes_digest)]).await;
 	let inherited = store_inherited_layout(&f.store, space).await;
@@ -511,7 +524,9 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 	let reader = f.task(Some(item.id), None, "RUNNING").await;
 	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
 
-	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let page_digest = store_blob(&f.store, b"page 1").await;
 	let feeder_tree = store_files(&f.store, space, [("page1.txt", page_digest)]).await;
 	let inherited = store_inherited_layout(&f.store, space).await;
@@ -579,7 +594,9 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	let added_path = format!("{dir}/added.txt");
 	let removed_path = format!("{dir}/removed.txt");
 
-	bases::ensure(&f.store, "acme", space).await.unwrap();
+	test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let original = store_blob(&f.store, b"line 1\nline 2\n").await;
 	let s0 = fixtures::store_version(
 		&f.store,
@@ -678,7 +695,9 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	let item_text = f.complete(&item).await;
 	assert!(!item_text.contains("Fold conflict"), "{item_text}");
 
-	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let current = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",

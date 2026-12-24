@@ -277,9 +277,11 @@ async fn inbox_commit_precedes_wakeup_and_acknowledgement(
 		id: Some(Uuid::new_v4()),
 		calls: receiver.calls.clone(),
 	}));
-	receive(&receiver, &mut subscription, &receiver)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		receive(outside, &receiver, &mut subscription, &receiver).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*receiver.calls.lock().unwrap(), expected);
 }
 #[rstest]
@@ -294,9 +296,11 @@ async fn malformed_envelopes_are_discarded_without_an_inbox_write() {
 		id: None,
 		calls: receiver.calls.clone(),
 	}));
-	receive(&receiver, &mut subscription, &receiver)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		receive(outside, &receiver, &mut subscription, &receiver).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(*receiver.calls.lock().unwrap(), ["discard"]);
 }
 #[rstest]
@@ -312,7 +316,14 @@ async fn an_uncommitted_inbox_never_wakes_or_acknowledges() {
 		calls: receiver.calls.clone(),
 	}));
 	assert!(matches!(
-		receive(&receiver, &mut subscription, &receiver).await,
+		crate::OutsideTx::test_root(async |outside| receive(
+			outside,
+			&receiver,
+			&mut subscription,
+			&receiver
+		)
+		.await)
+		.await,
 		Err(Error::Internal(_))
 	));
 	assert_eq!(*receiver.calls.lock().unwrap(), ["commit"]);

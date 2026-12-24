@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 use aidash_application::tenancy::TEST_FIXTURE;
 
 #[rstest::rstest]
@@ -38,10 +39,14 @@ async fn independent_database_tiers_converge_after_partial_partition(
             "isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
             "participants":nodes.iter().zip(&threads).map(|(node,thread)|json!({"node_id":node.address,
                 "mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":if abort {0}else{repetition},"title":"Committed"}]})).collect::<Vec<_>>() })).unwrap();
-		coordinator::submit(&nodes[0].f, &manifest).await.unwrap();
+		test_root(async |outside| coordinator::submit(outside, &nodes[0].f, &manifest).await)
+			.await
+			.unwrap();
 		steps(&nodes[0], manifest.id, count * 2).await;
 		if abort {
-			coordinator::abort(&nodes[0].f, manifest.id).await.unwrap();
+			test_root(async |outside| coordinator::abort(outside, &nodes[0].f, manifest.id).await)
+				.await
+				.unwrap();
 		} else {
 			steps(&nodes[0], manifest.id, 1).await;
 		}

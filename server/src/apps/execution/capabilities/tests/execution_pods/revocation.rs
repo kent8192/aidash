@@ -75,9 +75,11 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 		let (f, run) = (p.f.clone(), run.clone());
 		let mut image = tokio::spawn(aidash_server::database::run_owner(
 			aidash_server::database::run_root(async move |outside| {
-				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
-					.await
-					.unwrap();
+				let step = aidash_server::authorization::services::execution::Step::begin(
+					outside, &f, &run,
+				)
+				.await
+				.unwrap();
 				step.scratch_image(outside, &f.store, "chart.png").await
 			}),
 		));

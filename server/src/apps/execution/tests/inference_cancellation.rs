@@ -286,14 +286,14 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 		.unwrap();
 	assert_eq!(leased.id, run.id);
 	// Include the handoff in the request so only cancellation can reject this response.
-	let included_input_seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.expect("handoff input")
-		.seq;
+	let included_input_seq = aidash_server::database::test_root(async |outside| {
+		f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap()
+	.last()
+	.expect("handoff input")
+	.seq;
 	f.store
 		.control(
 			&TEST_FIXTURE,

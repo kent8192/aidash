@@ -616,13 +616,18 @@ async fn deferred_load_results_reshape_the_next_request() {
 	repository.state.get_mut().unwrap().session.scenario =
 		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
 	let repository = Arc::new(repository);
-	let digest = snapshot
-		.bindings
-		.iter()
-		.find(|binding| binding.alias.as_deref() == Some("thread_observe"))
-		.unwrap()
-		.digest
-		.clone();
+	let digest = crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.bindings
+			.iter()
+			.find(outside, |binding| {
+				binding.alias.as_deref() == Some("thread_observe")
+			})
+			.await
+	})
+	.unwrap()
+	.digest
+	.clone();
 	let call = |id: &str, name: &str, arguments: Value| ToolCall {
 		id: id.into(),
 		name: name.into(),

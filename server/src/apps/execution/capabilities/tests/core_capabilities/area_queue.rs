@@ -2,6 +2,7 @@
 use super::*;
 use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::test_root;
 use chrono::{Duration as Span, Utc};
 
 /// The execution of `task`.
@@ -55,7 +56,9 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	.execute(c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let first = pass(&c.f, Utc::now()).await.unwrap();
+	let first = test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	let asleep = execution(&c, first.started[0]).await;
 	let root = c.f.store.run(&TEST_FIXTURE, asleep).await.unwrap();
@@ -81,11 +84,13 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 			.unwrap();
 	assert_eq!(child_run.agent_id, "research");
 	// The procedure reaches the Entry Point as its team notice (#1384).
-	let inputs =
+	let inputs = test_root(async |outside| {
 		c.f.store
-			.run_inputs(&TEST_FIXTURE, child_run.id)
+			.run_inputs(outside, &TEST_FIXTURE, child_run.id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(
 		inputs
 			.iter()
@@ -186,11 +191,13 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	for task in &second_root.recovery.team_tasks {
 		let participant = execution(&c, *task).await;
 		assert!(leased.contains(&participant), "{leased:?}");
-		let inputs =
+		let inputs = test_root(async |outside| {
 			c.f.store
-				.run_inputs(&TEST_FIXTURE, participant)
+				.run_inputs(outside, &TEST_FIXTURE, participant)
 				.await
-				.unwrap();
+		})
+		.await
+		.unwrap();
 		let notices: Vec<_> = inputs
 			.iter()
 			.filter(|input| input.idempotency_key.starts_with("team-notice:"))

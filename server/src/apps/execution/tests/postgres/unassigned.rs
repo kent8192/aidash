@@ -1,6 +1,7 @@
 //! Unassigned Tasks against real rows (#772): what the child summary says,
 //! how a completion or a person abandons them, and what a finishing Run does.
 use super::*;
+use aidash_server::database::test_root;
 use aidash_server::domain::TaskStatus;
 
 async fn thread_with_parent(f: &Federation, agent: &Entry) -> (Uuid, Task) {
@@ -160,10 +161,13 @@ async fn the_summary_names_each_unassigned_child_from_real_rows(
 	let h = run_child(&f, thread, &parent, "F").await;
 	bind_remote(&f, &h, false, false).await;
 
-	let summary = store
-		.child_task_summary(&ACME, thread, parent.id)
-		.await
-		.unwrap();
+	let summary = test_root(async |outside| {
+		store
+			.child_task_summary(outside, &ACME, thread, parent.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(flags(&summary, a.id), Some((true, false)));
 	assert_eq!(flags(&summary, b.id), Some((false, false)));
 	assert_eq!(
@@ -224,7 +228,10 @@ async fn completing_abandons_the_listed_tasks_in_the_same_transaction(
 		store.task(&ACME, child.id).await.unwrap().status,
 		TaskStatus::Abandoned
 	);
-	let events = store.events(&ACME, 0, Some(thread), 1000).await.unwrap();
+	let events =
+		test_root(async |outside| store.events(outside, &ACME, 0, Some(thread), 1000).await)
+			.await
+			.unwrap();
 	let abandoned: Vec<_> = events
 		.iter()
 		.filter(|event| event.kind == "task.abandoned")
@@ -570,10 +577,13 @@ async fn claiming_refuses_a_task_whose_dependency_is_unfinished(
 		.await;
 	assert!(matches!(refused, Err(aidash_server::Error::Conflict(_))));
 	// Left OPEN with no Run, it is an Unassigned Task itself.
-	let summary = store
-		.child_task_summary(&ACME, thread, parent.id)
-		.await
-		.unwrap();
+	let summary = test_root(async |outside| {
+		store
+			.child_task_summary(outside, &ACME, thread, parent.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(flags(&summary, dependent.id), Some((true, false)));
 	cleanup(store, &url, &schema).await;
 }

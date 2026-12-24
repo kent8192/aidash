@@ -6,6 +6,7 @@
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use crate::database::test_root;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, CheckpointState, Command, Outcome as LayerOutcome,
 };
@@ -261,7 +262,9 @@ async fn released_and_stowed_layers_drop_obsolete_snapshot_commands(
 	)
 	.await;
 
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 
 	let paths = seen.lock().unwrap().clone();
 	assert_eq!(paths.len(), 1, "only live_task calls Runner: {paths:?}");
@@ -426,7 +429,9 @@ async fn backdate_retry_and_tick(rig: &Rig, layer: Uuid) {
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	events::tick(&rig.store).await.unwrap();
+	test_root(async |outside| events::tick(outside, &rig.store).await)
+		.await
+		.unwrap();
 }
 
 #[rstest::rstest]
@@ -468,7 +473,9 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 
 	// Unreachable Runner (Transport): never counts toward the 5-failure limit.
 	for _ in 0..6 {
-		outbox::run(&rig.store).await.unwrap();
+		test_root(async |outside| outbox::run(outside, &rig.store).await)
+			.await
+			.unwrap();
 		let rows = rig.rows(layer).await;
 		let cp = rows.checkpoints.last().unwrap();
 		assert_eq!(cp.attempts, 0);
@@ -481,7 +488,9 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 
 	// StaleGeneration refusal: also uncounted.
 	*mode.lock().unwrap() = CheckpointReply::StaleGeneration;
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	{
 		let rows = rig.rows(layer).await;
 		let cp = rows.checkpoints.last().unwrap();
@@ -495,7 +504,9 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 	// with a retry deadline, keeping Saving until the 5th failure moves to Unsaved.
 	*mode.lock().unwrap() = CheckpointReply::Fail500;
 	for attempt in 1..=4 {
-		outbox::run(&rig.store).await.unwrap();
+		test_root(async |outside| outbox::run(outside, &rig.store).await)
+			.await
+			.unwrap();
 		let rows = rig.rows(layer).await;
 		let cp = rows.checkpoints.last().unwrap();
 		assert_eq!(cp.attempts, attempt);
@@ -506,7 +517,9 @@ async fn five_outbox_failures_leave_layer_unsaved_while_uncounted_retries_keep_s
 		backdate_retry_and_tick(&rig, layer).await;
 	}
 
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let final_rows = rig.rows(layer).await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let persisted_cp = LayerCheckpoint::objects()

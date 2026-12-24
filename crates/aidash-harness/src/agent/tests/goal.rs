@@ -50,12 +50,15 @@ async fn goal_must_be_judged_before_a_task_completes() {
 		judge.contains("Verify that the report is readable") && judge.contains("Completed task")
 	);
 	let next = step_state(&requests[2]);
-	let feedback = next["markers"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|marker| marker["kind"] == "goal_feedback")
-		.expect("the next Agent request must carry the judge's feedback");
+	let feedback = aidash_application::OutsideTx::test_root(async |outside| {
+		next["markers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(outside, |marker| marker["kind"] == "goal_feedback")
+			.await
+	})
+	.expect("the next Agent request must carry the judge's feedback");
 	let instruction = feedback["instruction"].as_str().unwrap();
 	assert!(instruction.contains("The Goal judge: Read the report"));
 	assert!(instruction.contains("Continue the remaining work with your tools now."));

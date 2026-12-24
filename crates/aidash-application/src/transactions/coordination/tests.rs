@@ -153,7 +153,7 @@ impl RecoveryScope for Scope {
 		state
 			.votes
 			.iter_mut()
-			.find(|vote| vote.node_id == node)
+			.find(outside, |vote| vote.node_id == node)
 			.unwrap()
 			.phase = phase.into();
 		state.status.last_error = None;
@@ -545,18 +545,19 @@ async fn deployment_administrator_abort_ignores_recovery_contention_and_preserve
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().busy = true;
 	assert_eq!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.coordinator()
-			.abort(manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+			.abort(outside, manifest.id)
+			.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("ABORT")
 	);
 	adapter.state.lock().unwrap().status.decision = Some("COMMIT".into());
 	assert!(
-		matches!(adapter.coordinator().abort(manifest.id).await, Err(Error::Conflict(message)) if message == "commit is irrevocable")
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.coordinator().abort(outside, manifest.id).await).await, Err(Error::Conflict(message)) if message == "commit is irrevocable")
 	);
 	assert!(!adapter.log().contains(&"lease.acquire".into()));
 }
@@ -631,7 +632,11 @@ async fn cancelling_peer_io_drops_connection_before_recovery_lease(manifest: Man
 #[tokio::test]
 async fn recovery_keeps_the_batch_alive_and_continues_after_a_failed_id(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
-	adapter.coordinator().recover_kind(false).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		adapter.coordinator().recover_kind(outside, false).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "RESERVED");
 	let log = adapter.log();
 	assert_eq!(log.first().map(String::as_str), Some("batch:false"));

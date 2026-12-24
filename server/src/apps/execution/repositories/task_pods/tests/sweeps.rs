@@ -3,6 +3,7 @@ use super::{
 	machines::{Rig, observation_runner, observed, started},
 	*,
 };
+use crate::database::test_root;
 use crate::{
 	apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd},
 	database::sweep,
@@ -185,10 +186,13 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 			);
 		}
 	}
-	timeout(Duration::from_secs(5), events::deliver(&rig.store))
-		.await
-		.expect("one required row must not stall the feed")
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::deliver(outside, &rig.store).await),
+	)
+	.await
+	.expect("one required row must not stall the feed")
+	.unwrap();
 	let peer = rig.slot(second).await;
 	assert!(peer.layer.task_ended);
 	assert_eq!(peer.pod.unwrap().state, PodState::Draining);
@@ -200,7 +204,9 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 		after.checkpoints, before.checkpoints,
 		"no false failures, rescheduling or fallback"
 	);
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let retried = rig.slot(first).await;
 	assert!(retried.layer.task_ended);
 	assert_eq!(retried.pod.unwrap().state, PodState::Draining);
@@ -264,15 +270,22 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 		.len(),
 		1
 	);
-	timeout(Duration::from_secs(5), events::deliver(&rig.store))
-		.await
-		.expect("discovery must advance past a blocked page")
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::deliver(outside, &rig.store).await),
+	)
+	.await
+	.expect("discovery must advance past a blocked page")
+	.unwrap();
 	assert!(rig.rows(first).await.checkpoints.is_empty());
 	assert_eq!(rig.rows(second).await.checkpoints[0].stint_id, Some(other));
 	holder.rollback().await.unwrap();
-	events::deliver(&rig.store).await.unwrap();
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let delivered: Vec<_> = rig
 		.rows(first)
 		.await
@@ -350,14 +363,18 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	let holder = lock_busy().await;
 	let waiter = rig.task().await;
 	let drain = || {
-		super::super::wait_release::release_for_capacity(
-			&rig.store,
-			"acme",
-			rig.space,
-			waiter,
-			false,
-			Some(&rig.settings),
-		)
+		test_root(async |outside| {
+			super::super::wait_release::release_for_capacity(
+				outside,
+				&rig.store,
+				"acme",
+				rig.space,
+				waiter,
+				false,
+				Some(&rig.settings),
+			)
+			.await
+		})
 	};
 	let blocked = timeout(Duration::from_secs(5), drain())
 		.await
@@ -548,16 +565,21 @@ async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer
 		.len(),
 		1
 	);
-	timeout(Duration::from_secs(5), events::tick(&rig.store))
-		.await
-		.unwrap()
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::tick(outside, &rig.store).await),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	let peer = rig.rows(second).await.checkpoints;
 	assert_eq!(peer[0].state, "pending");
 	assert!(peer[0].requested);
 	holder.rollback().await.unwrap();
 	assert_eq!(rig.rows(first).await.checkpoints, before);
-	events::tick(&rig.store).await.unwrap();
+	test_root(async |outside| events::tick(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let after = rig.rows(first).await.checkpoints;
 	assert_eq!(after[0], before[0]);
 	assert_eq!(after[1].state, "pending");

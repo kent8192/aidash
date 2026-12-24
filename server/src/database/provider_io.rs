@@ -32,6 +32,13 @@ pub async fn run_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T)
 	OutsideTx::with_root(require_closed, work).await
 }
 
+/// Run one call of a test on the token of its own task. `outside-tx-roots`
+/// refuses it outside tests.
+#[doc(hidden)]
+pub async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	run_owner(run_root(work)).await
+}
+
 /// Run a complete provider exchange, including response consumption.
 pub async fn dispatch<T>(outside: &mut OutsideTx, exchange: impl AsyncFnOnce() -> T) -> T {
 	outside

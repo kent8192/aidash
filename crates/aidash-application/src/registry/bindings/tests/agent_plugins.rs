@@ -16,12 +16,17 @@ fn exposure(policy: &str) -> Option<Value> {
 }
 
 fn origin(snapshot: &BindingSnapshot, operation: &str) -> BindingOrigin {
-	snapshot
-		.bindings
-		.iter()
-		.find(|binding| binding.identity == QualifiedRef::builtin(NODE, operation))
-		.unwrap_or_else(|| panic!("{operation} is not bound"))
-		.origin
+	crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.bindings
+			.iter()
+			.find(outside, |binding| {
+				binding.identity == QualifiedRef::builtin(NODE, operation)
+			})
+			.await
+	})
+	.unwrap_or_else(|| panic!("{operation} is not bound"))
+	.origin
 }
 
 #[rstest]

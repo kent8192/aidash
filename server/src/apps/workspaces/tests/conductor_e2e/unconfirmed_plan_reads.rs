@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::test_root;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
@@ -62,7 +63,9 @@ async fn register_remote_discovery_peer(
 	entry
 		.description
 		.insert("en".into(), "remote-private-metadata".into());
-	b.registry.register(&tenant, entry).await.unwrap();
+	test_root(async |outside| b.registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 	let b_node = common::default_node(&b.store, "acme").await;
 	let a_node = common::default_node(&a.store, "acme").await;
 	let (status, approved) = common::request(
@@ -423,10 +426,12 @@ async fn setup_waiting_plan_scenario(
 		federation: a.clone(),
 	};
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &root)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &a, &root)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -1071,10 +1076,12 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		federation: a.clone(),
 	};
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &root)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &a, &root)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -1284,10 +1291,16 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		Box::pin(tick(&worker)).await;
 	};
 	let outage_run = a.store.run(&TEST_FIXTURE, outage_run_id).await.unwrap();
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &outage_run)
-			.await
-			.unwrap();
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(
+			outside,
+			&a,
+			&outage_run,
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -1367,11 +1380,13 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 	loop {
 		let run = a.store.run(&TEST_FIXTURE, outage_run_id).await.unwrap();
 		if run.control.as_str() == "PAUSED" {
-			let events = a
-				.store
-				.events(&TEST_FIXTURE, 0, Some(outage_thread), 200)
-				.await
-				.unwrap();
+			let events = test_root(async |outside| {
+				a.store
+					.events(outside, &TEST_FIXTURE, 0, Some(outage_thread), 200)
+					.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				events
 					.iter()

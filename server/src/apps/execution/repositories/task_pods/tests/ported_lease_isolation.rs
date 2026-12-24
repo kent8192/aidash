@@ -6,6 +6,7 @@ use super::machines::{
 	Gate, GatedBlobs, Rig, catalogue, observation_runner, observed, started as machine_started,
 };
 use super::*;
+use crate::database::test_root;
 use aidash_domain::scratch::{
 	execution_pod::ExecutionFence,
 	lifecycle::{CheckpointKey, CheckpointState, Command},
@@ -187,15 +188,21 @@ async fn healthy_pod_renews_and_expired_retires_while_copy_verification_is_block
 
 	catalogue(&rig.store, Digest::from_bytes([11; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 
 	// With VerifyCopy blocked in GatedBlobs, maintain still renews
 	// healthy and retires lapsed without waiting on any lock.
-	tokio::time::timeout(std::time::Duration::from_secs(10), maintain(&rig.store))
-		.await
-		.expect("maintain does not wait behind blocked copy verification")
-		.unwrap();
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		test_root(async |outside| maintain(outside, &rig.store).await),
+	)
+	.await
+	.expect("maintain does not wait behind blocked copy verification")
+	.unwrap();
 
 	let healthy_pod = rig.slot(healthy_layer).await.pod.unwrap();
 	assert_eq!(healthy_pod.state, PodState::Running);
@@ -312,10 +319,15 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 
 	catalogue(&rig.store, Digest::from_bytes([12; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 
-	events::tick(&rig.store).await.unwrap();
+	test_root(async |outside| events::tick(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let retired_slot = rig.slot(lapsed_layer).await;
 	assert_eq!(retired_slot.pod.as_ref().unwrap().state, PodState::Lost);
 
@@ -354,7 +366,10 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 	assert_eq!(after.state, PodState::Lost);
 	assert!(after.lease_expires_at.is_none());
 	assert!(matches!(
-		current_deadline(&rig.store, &lapsed_placed, false).await,
+		test_root(
+			async |outside| current_deadline(outside, &rig.store, &lapsed_placed, false).await
+		)
+		.await,
 		Err(Error::Conflict(_))
 	));
 
@@ -434,7 +449,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 	assert!(pod_after_stale.lease_expires_at.is_none());
 	assert_eq!(rig.rows(layer).await.layer.task_id, new_task);
 	assert!(matches!(
-		current_deadline(
+		test_root(async |outside| current_deadline(outside,
 			&rig.store,
 			&TaskPlacement {
 				fence: ExecutionFence {
@@ -447,7 +462,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			},
 			false,
 		)
-		.await,
+		.await).await,
 		Err(Error::Conflict(msg)) if msg == "stale Task Pod generation"
 	));
 
@@ -961,7 +976,10 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 	// The catalogue names a generation whose object is lost.
 	name_generation(stored + 40).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 	if repaired {
 		name_generation(stored).await;
@@ -986,7 +1004,9 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 
 	// The command looks again, at the generation the catalogue names now.
 	gate.release.notify_one();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Stowed);
 	assert_eq!(slot.layer.restore, Some(digest.to_string()));

@@ -1,6 +1,7 @@
 //! Tenant Deletion, restore, leaving and Personal Tenant re-creation (#239,
 //! ADR 0060), over HTTP and PostgreSQL.
 use super::*;
+use aidash_server::database::test_root;
 
 impl Deployment {
 	/// A Tenant `person` creates, and its Tenant Creator's context selector.
@@ -105,17 +106,20 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.await
 		.unwrap();
 	let path = format!("/api/threads/{}", thread.id);
-	let tenant_event = d
-		.federation
-		.store
-		.emit(
-			&scope,
-			None,
-			"tenant.fixture",
-			json!({"content":"Tenant-only event"}),
-		)
-		.await
-		.unwrap();
+	let tenant_event = test_root(async |outside| {
+		d.federation
+			.store
+			.emit(
+				outside,
+				&scope,
+				None,
+				"tenant.fixture",
+				json!({"content":"Tenant-only event"}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, body) = d
 		.as_person(&alice, "GET", &path, Some(&context), Value::Null)
 		.await;
@@ -400,7 +404,9 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
-	d.federation.registry.seed_system().await.unwrap();
+	test_root(async |outside| d.federation.registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(deletion["deleted_by_kind"], "tenant_administrator");
 	let deleted_at: chrono::DateTime<chrono::Utc> =
 		serde_json::from_value(deletion["deleted_at"].clone()).unwrap();
@@ -1355,8 +1361,8 @@ async fn leaving_and_tenant_deletion_stop_schedules_and_a_restore_leaves_them_st
 			id
 		}
 	};
-	let alices = schedule("alice").await;
-	let bobs = schedule("bob").await;
+	let alices = test_root(async |outside| schedule(outside, "alice").await).await;
+	let bobs = test_root(async |outside| schedule(outside, "bob").await).await;
 	let halt = |id: Uuid| {
 		let pool = d.federation.store.pool.fixture_driver().clone();
 		async move {
@@ -1426,11 +1432,14 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		),
 	] {
 		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
-		d.federation
-			.registry
-			.register(&name, entry.clone())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			d.federation
+				.registry
+				.register(outside, &name, entry.clone())
+				.await
+		})
+		.await
+		.unwrap();
 		entries.push(entry);
 	}
 	{
@@ -1523,7 +1532,9 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		.await
 		.unwrap();
 	make_due().await;
-	let fired = pass(&d.federation, chrono::Utc::now()).await.unwrap();
+	let fired = test_root(async |outside| pass(outside, &d.federation, chrono::Utc::now()).await)
+		.await
+		.unwrap();
 	// Assert: it fired as Bob.
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	assert!(fired.stopped.is_empty(), "{fired:?}");

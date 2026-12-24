@@ -4,6 +4,7 @@
 //! The creator here starts from a conversation, and agents hold what a Tenant's
 //! members hold, not the fixture's `*`.
 use super::*;
+use aidash_server::database::test_root;
 
 const MEMBERS: [&str; 3] = ["subnode-leader", "subnode-second", "delegate-target"];
 
@@ -334,11 +335,19 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	}));
 	set_policy(&f, &fixture.application, &policy).await;
 	let seq = seq as u64;
-	let lines = f
-		.store
-		.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq)))
-		.await
-		.unwrap();
+	let lines = test_root(async |outside| {
+		f.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				rig.creator_run,
+				Some((seq, seq)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(lines.len(), 1);
 	assert_eq!(lines[0].seq, seq);
 	let from_tool = rig
@@ -407,16 +416,26 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.unwrap();
 	assert_eq!(child_lines[0].seq, seq);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, rig.creator_run, None)
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, rig.creator_run, None)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq + 1)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				rig.creator_run,
+				Some((seq, seq + 1))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
 		JournalSource::snapshot(
@@ -430,16 +449,26 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, Uuid::new_v4(), Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				Uuid::new_v4(),
+				Some((seq, seq))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, member, None)
-			.await
-			.is_ok()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, member, None)
+			.await)
+		.await
+		.is_ok()
 	);
 	let no_range = rig
 		.call(
@@ -454,16 +483,26 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	let other_task: Uuid = no_range["task_id"].as_str().unwrap().parse().unwrap();
 	let other = rig.run_of_task(other_task).await;
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, other, rig.creator_run, Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				other,
+				rig.creator_run,
+				Some((seq, seq))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, other, Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, other, Some((seq, seq)))
+			.await)
+		.await
+		.is_err()
 	);
 	let uploads_before = requests
 		.lock()

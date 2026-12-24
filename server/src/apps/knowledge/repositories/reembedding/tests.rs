@@ -1,6 +1,7 @@
 //! Real PostgreSQL transactions, the semantic worker and an HTTP embedding endpoint.
 //! Stop between preparation and activation to control the order of competing writes.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		drives::repository::publish_test_file,
@@ -104,9 +105,11 @@ impl Fixture {
 		let source = entries.into_iter().next().unwrap();
 		assert_eq!(source.state, "READY");
 		assert_eq!(provider.count.swap(0, Ordering::SeqCst), 1);
-		let settings = embedding_settings_command::set(&store.pool, TENANT, reference("e"))
-			.await
-			.unwrap();
+		let settings = test_root(async |outside| {
+			embedding_settings_command::set(outside, &store.pool, TENANT, reference("e")).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(settings.pending, Some(reference("e")));
 		Self {
 			store,
@@ -313,10 +316,13 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 			let Actor::Subject(identity) = &f.actor else {
 				panic!("expected a publisher")
 			};
-			Authorization {
-				pool: f.store.pool.clone(),
-			}
-			.revoke_credential(TENANT, identity.credential_id)
+			test_root(async |outside| {
+				Authorization {
+					pool: f.store.pool.clone(),
+				}
+				.revoke_credential(outside, TENANT, identity.credential_id)
+				.await
+			})
 			.await
 			.unwrap();
 		}
@@ -514,9 +520,12 @@ async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 			decision(&f, attempt, paid::Decision::Decline)
 				.await
 				.unwrap();
-			let again = embedding_settings_command::set(&f.store.pool, TENANT, reference("e"))
-				.await
-				.unwrap();
+			let again = test_root(async |outside| {
+				embedding_settings_command::set(outside, &f.store.pool, TENANT, reference("e"))
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(again.active, default_embedding());
 			assert_eq!(again.pending, Some(reference("e")));
 			assert!(again.revision > f.revision);
@@ -628,20 +637,23 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	let replacement = paid::Replacement::claimed(&old, &source.entry, &source.authority, &digest);
 	// Renewal changes only ownership. Neither the model nor the request,
 	// source identity or settings revision can distinguish this stale send.
-	let result = paid::run_index(&f.store, Some(replacement), |dispatch| async {
-		let current = f
-			.store
-			.pool
-			.atomic(&scope, async |tx| old.renew(tx).await)
-			.await
-			.unwrap();
-		f.store
-			.pool
-			.atomic(&scope, async |tx| current.require(tx, false).await)
-			.await
-			.unwrap();
-		dispatch.unwrap().begin(None).await?;
-		panic!("a superseded claim was admitted");
+	let result = test_root(async |outside| {
+		paid::run_index(outside, &f.store, Some(replacement), |dispatch| async {
+			let current = f
+				.store
+				.pool
+				.atomic(&scope, async |tx| old.renew(tx).await)
+				.await
+				.unwrap();
+			f.store
+				.pool
+				.atomic(&scope, async |tx| current.require(tx, false).await)
+				.await
+				.unwrap();
+			dispatch.unwrap().begin(None).await?;
+			panic!("a superseded claim was admitted");
+		})
+		.await
 	})
 	.await;
 	assert!(result.is_err());
@@ -679,10 +691,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
 		.await
 		.unwrap();
-	registry
-		.register(&TenantName::new("other").unwrap(), target)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		registry
+			.register(outside, &TenantName::new("other").unwrap(), target)
+			.await
+	})
+	.await
+	.unwrap();
 	// Reproduce a second due switch whose last indexed document was deleted.
 	// It needs only local activation. Its deadline follows the slow job's.
 	let pending = Query::insert()
@@ -754,10 +769,13 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
 		.await
 		.unwrap();
-	registry
-		.register(&TenantName::new("other").unwrap(), target)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		registry
+			.register(outside, &TenantName::new("other").unwrap(), target)
+			.await
+	})
+	.await
+	.unwrap();
 
 	// The authority for acme may keep one Work connection. A second Tenant
 	// can commit with the remaining one while the provider remains stalled.
@@ -771,9 +789,12 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	let (result, updated) = tokio::time::timeout(Duration::from_secs(10), async {
 		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
 			f.provider.accepted.notified().await;
-			let changed = embedding_settings_command::set(&f.store.pool, "other", reference("e"))
-				.await
-				.unwrap();
+			let changed = test_root(async |outside| {
+				embedding_settings_command::set(outside, &f.store.pool, "other", reference("e"))
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(changed.active, reference("e"));
 			let committed = f
 				.store

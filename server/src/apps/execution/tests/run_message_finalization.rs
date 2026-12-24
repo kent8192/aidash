@@ -1,6 +1,7 @@
 #![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::{Alias, ExprTrait as _, Query};
@@ -40,8 +41,7 @@ async fn root_run(
 		.find(|run| run.task_id == task)
 		.expect("claimed Root Task has a Run");
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -97,16 +97,27 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 	)
 	.await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	let limit = f.run_message_limit(&run).await.unwrap();
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
+		.await
+		.unwrap();
 	assert!(matches!(
-		f.store
-			.accept_run_message(&TEST_FIXTURE, run.id, "human", "correction", &key, limit)
-			.await,
+		test_root(async |outside| f
+			.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction",
+				&key,
+				limit
+			)
+			.await)
+		.await,
 		Err(aidash_server::error::Error::Conflict(_))
 	));
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -115,10 +126,21 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.release_lease(&TEST_FIXTURE, run.id, old_worker)
 		.await
 		.unwrap();
-	f.store
-		.accept_run_message(&TEST_FIXTURE, run.id, "human", "correction", &key, limit)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction",
+				&key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.run(&TEST_FIXTURE, run.id)
@@ -127,8 +149,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			.ledger_worker_ready
 	);
 	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.len(),
@@ -155,7 +176,10 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 	// old-server response by its output key: deploys stop every process and
 	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	let seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	let seq = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap()[0]
+		.seq;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Home::new(f.clone(), leased.clone())
 			.response_message(
@@ -679,7 +703,10 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(body["message"]["id"], replay.1["message"]["id"]);
 	let message_id: Uuid = serde_json::from_value(body["message"]["id"].clone()).unwrap();
-	let inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(inputs.len(), 1);
 	assert_eq!(inputs[0].message_id, Some(message_id));
 	release.notify_one();
@@ -906,18 +933,26 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 		.unwrap()
 	);
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"reference to read",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
-		.await
-		.unwrap();
-	let input_seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"reference to read",
+				&key,
+				f.run_message_limit(&run).await.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let input_seq =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()[0]
+			.seq;
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	assert_eq!(leased.observed_input_seq, 0);
@@ -1051,9 +1086,11 @@ async fn the_commit_fence_persists_the_completion_basis(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		aidash_server::generation::provision::reconcile(&f)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			f.store
 				.task(&TEST_FIXTURE, run.task_id)
@@ -1083,9 +1120,11 @@ async fn the_commit_fence_persists_the_completion_basis(
 		.await
 		.unwrap();
 		for _ in 0..2 {
-			aidash_server::generation::provision::reconcile(&f)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &f).await
+			})
+			.await
+			.unwrap();
 		}
 		let completed = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 		assert_eq!(completed.phase().as_str(), "COMPLETED");
@@ -1277,9 +1316,11 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	.await
 	.unwrap();
 	for _ in 0..3 {
-		aidash_server::generation::provision::reconcile(&f)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		f.store
@@ -1330,10 +1371,13 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		let mut retry = completion.clone();
 		retry.harness_failure = None;
 		let settled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-		let replay = Home::new(f.clone(), settled)
-			.complete(&key, &retry, &[])
-			.await
-			.unwrap();
+		let replay = test_root(async |outside| {
+			Home::new(f.clone(), settled)
+				.complete(outside, &key, &retry, &[])
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(replay.harness_failure, completion.harness_failure);
 	}
 	cleanup(f, &url, &schema).await;
@@ -1427,14 +1471,13 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap()
 		.unwrap();
-	let corrected_seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.seq;
+	let corrected_seq =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.seq;
 	let corrected_output_key = format!("{}:{}:output", run.id, corrected_output_epoch);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Home::new(f.clone(), corrected.clone())
@@ -1618,20 +1661,22 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let run = root_run(&f, &app, &token, "Referenced correction", "Respond").await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"large correction to inspect",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
-		.await
-		.unwrap();
-	let input = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"large correction to inspect",
+				&key,
+				f.run_message_limit(&run).await.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let input = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 		.await
 		.unwrap()
 		.remove(0);
@@ -1725,25 +1770,28 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	let created =
 		common::start_research_handoff(&f, &token, "Effect fence", "Respond", "Respond").await;
 	let run = created.agent_run;
-	let previously_observed = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(0, |input| input.seq);
+	let previously_observed =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.map_or(0, |input| input.seq);
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"correction admitted after the provider response",
-			&key,
-			f.run_message_limit(&run).await.unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"correction admitted after the provider response",
+				&key,
+				f.run_message_limit(&run).await.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let worker = Uuid::new_v4();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(
@@ -1813,14 +1861,13 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 			.iter()
 			.any(|message| message.content == "stale model text")
 	);
-	let included_now = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.seq;
+	let included_now =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.seq;
 	let fresh_output_key = format!("{}:fresh-output", run.id);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::federation::Home::new(f.clone(), run.clone())
@@ -1962,8 +2009,7 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 	.await;
 	assert_eq!(status, 400, "{body}");
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -1999,12 +2045,16 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	let created =
 		common::start_research_handoff(&f, &token, "Summarized budget", "Respond", "Respond").await;
 	let run = created.agent_run;
-	let limit = f.run_message_limit(&run).await.unwrap();
+	let limit = test_root(async |outside| f.run_message_limit(outside, &run).await)
+		.await
+		.unwrap();
 	let path = format!("/api/executions/{}/message", run.id);
 
 	// The conducted handoff already admitted its request. Keep it in the
 	// ledger and allow for its serialized size in the fixture's budget.
-	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	let seed_bytes: usize = seed
 		.iter()
 		.filter(|row| !row.reference_only)
@@ -2029,7 +2079,10 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	let initial_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let initial_inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(initial_inputs.len(), seed.len() + 4);
 	assert!(
 		initial_inputs[seed.len()..]
@@ -2138,17 +2191,21 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			&initial_inputs[seed.len()].sender,
-			&initial_inputs[seed.len()].content,
-			&initial_inputs[seed.len()].idempotency_key,
-			limit,
-		)
-		.await
-		.expect("replaying an already-summarized input key remains idempotent");
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				&initial_inputs[seed.len()].sender,
+				&initial_inputs[seed.len()].content,
+				&initial_inputs[seed.len()].idempotency_key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.expect("replaying an already-summarized input key remains idempotent");
 
 	// Oversized new content is still rejected against the model input limit.
 	let oversized = "z".repeat(limit + 256);
@@ -2167,7 +2224,10 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 	);
 
 	// All prior ledger records and message bindings remain intact.
-	let final_inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let final_inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(final_inputs.len(), initial_inputs.len() + 1);
 	for (before, after) in initial_inputs.iter().zip(final_inputs.iter()) {
 		assert_eq!(after.seq, before.seq);
@@ -2296,8 +2356,7 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 		.await;
 		assert_eq!(status, 409, "{body}");
 		assert!(
-			f.store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.is_empty()
@@ -2360,8 +2419,7 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 			.any(|message| message.content == "while cancelling")
 	);
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()

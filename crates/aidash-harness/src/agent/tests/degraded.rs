@@ -90,15 +90,24 @@ async fn a_thread_success_is_durable_before_memory_failure_reloads_the_run(mut c
 	));
 	// Real worker recovery reloads the stored Run, rather than trusting the
 	// executor's mutated copy. The thread success must already be durable.
-	crate::recovery::recover(
-		&backend,
-		backend.0.token,
-		ExecutionFailure::Semantic(SemanticFailure::Pending),
-		chrono::Utc::now(),
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		crate::recovery::recover(
+			outside,
+			&backend,
+			backend.0.token,
+			ExecutionFailure::Semantic(SemanticFailure::Pending),
+			chrono::Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	canonical.run = backend.leased_run(backend.0.token).await.unwrap().unwrap();
+	canonical.run = aidash_application::OutsideTx::test_root(async |outside| {
+		backend.leased_run(outside, backend.0.token).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(!canonical.run.recovery.degraded.outage);
 	assert_eq!(
 		canonical.run.recovery.degraded.count, 1,
@@ -119,15 +128,24 @@ async fn a_thread_success_is_durable_before_memory_failure_reloads_the_run(mut c
 		[true, false],
 		"a fresh outage gets its bounded retry"
 	);
-	crate::recovery::recover(
-		&backend,
-		backend.0.token,
-		ExecutionFailure::Semantic(SemanticFailure::Unavailable),
-		chrono::Utc::now(),
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		crate::recovery::recover(
+			outside,
+			&backend,
+			backend.0.token,
+			ExecutionFailure::Semantic(SemanticFailure::Unavailable),
+			chrono::Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let stored = backend.leased_run(backend.0.token).await.unwrap().unwrap();
+	let stored = aidash_application::OutsideTx::test_root(async |outside| {
+		backend.leased_run(outside, backend.0.token).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(stored.recovery.retry.as_ref().unwrap().count, 1);
 	assert_eq!(stored.control.as_str(), "ACTIVE");
 }

@@ -4,6 +4,7 @@ use crate::{
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use aidash_server::database::test_root;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 
@@ -1671,12 +1672,14 @@ async fn posting_to_an_open_failed_thread_keeps_the_message_and_the_same_failed_
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(first["message"]["id"], replay["message"]["id"]);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let tasks = app
-		.runtime
-		.store
-		.tasks(&scope, Some(thread.id))
-		.await
-		.unwrap();
+	let tasks = test_root(async |outside| {
+		app.runtime
+			.store
+			.tasks(outside, &scope, Some(thread.id))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(tasks.len(), 1);
 	assert_eq!(tasks[0].id, root.id);
 	assert_eq!(tasks[0].status, aidash_domain::TaskStatus::Failed);
@@ -1771,8 +1774,7 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 	let root = |id| {
 		let scope = scope.clone();
 		async move {
-			store
-				.tasks(&scope, Some(id))
+			test_root(async |outside| store.tasks(outside, &scope, Some(id)).await)
 				.await
 				.unwrap()
 				.into_iter()

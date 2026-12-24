@@ -10,6 +10,7 @@ mod otlp;
 #[path = "sse_delivery/process.rs"]
 mod process;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{domain::Event, federation::Federation, sse};
 use common::*;
 use futures_util::FutureExt;
@@ -84,16 +85,20 @@ impl Fixture {
 		(stop, task)
 	}
 	async fn emit(&self, thread: Uuid, number: usize) -> Event {
-		self.f
-			.store
-			.emit(
-				&TEST_FIXTURE,
-				Some(thread),
-				"thread.updated",
-				json!({"id":thread,"number":number}),
-			)
-			.await
-			.unwrap()
+		test_root(async |outside| {
+			self.f
+				.store
+				.emit(
+					outside,
+					&TEST_FIXTURE,
+					Some(thread),
+					"thread.updated",
+					json!({"id":thread,"number":number}),
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	}
 	async fn finish(&self) {
 		self.service.shutdown();
@@ -175,12 +180,15 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 	hint(&nats, &fixture.f, json!({"specversion":"1.0","id":Uuid::new_v4(),"source":fixture.f.config.deployment,"subject":ws,"sequence":i64::MAX,"data":{"secret":"forged"},"dataref":"http://127.0.0.1:1/must-not-fetch"})).await;
 	// Use a real Thread source and envelope. Only the untrusted hint claims
 	// a sequence. The writer receipt itself is just the pending event ID.
-	let mut pending_hint = fixture
-		.f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(ws), 1)
-		.await
-		.unwrap()[0]
+	let mut pending_hint = test_root(async |outside| {
+		fixture
+			.f
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(ws), 1)
+			.await
+	})
+	.await
+	.unwrap()[0]
 		.cloud_event(fixture.f.config.deployment.as_str());
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let rolled_back = fixture
@@ -291,12 +299,15 @@ async fn bounded_pages_drain_denied_history_and_preserve_cursor_contract(
 		}
 	}
 	tx.commit().await.unwrap();
-	let history = fixture
-		.f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(ws), 1000)
-		.await
-		.unwrap();
+	let history = test_root(async |outside| {
+		fixture
+			.f
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(ws), 1000)
+			.await
+	})
+	.await
+	.unwrap();
 	let created = history[0].sequence;
 	let expected: Vec<_> = history
 		.into_iter()
@@ -398,10 +409,13 @@ async fn unpolled_output_expires_but_idle_streams_and_authority_checks_remain_li
 	);
 	until(|| fixture.service.snapshot().query_causes[0] == 5).await;
 	let before = fixture.service.snapshot();
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.control_pool.clone(),
-	}
-	.revoke_credential("acme", fixture.credential)
+	test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.control_pool.clone(),
+		}
+		.revoke_credential(outside, "acme", fixture.credential)
+		.await
+	})
 	.await
 	.unwrap();
 	until(|| fixture.service.snapshot().registered_scopes == 0).await;
@@ -556,17 +570,21 @@ async fn global_stream_filters_revoked_threads_without_rewinding_on_restore(
 	}
 	// Existing oversized canonical records remain deliverable, without buffering
 	// unbounded numbers of them in the subscriber or serializing a whole page.
-	let large = fixture
-		.f
-		.store
-		.emit(
-			&TEST_FIXTURE,
-			Some(ws),
-			"thread.updated",
-			json!({"id":ws,"text":"x".repeat(300_000)}),
-		)
-		.await
-		.unwrap();
+	let large = test_root(async |outside| {
+		fixture
+			.f
+			.store
+			.emit(
+				outside,
+				&TEST_FIXTURE,
+				Some(ws),
+				"thread.updated",
+				json!({"id":ws,"text":"x".repeat(300_000)}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		frame(&mut all).await,
 		(
@@ -735,7 +753,10 @@ async fn publication_sse_resumes_after_overtaking_commit_without_a_hint(
 	// The browser is disconnected when the earlier writer finally commits.
 	// No subscriber, wakeup, or fallback timer can repair a skipped cursor.
 	slow.commit().await.unwrap();
-	let late = store.committed_event(&TEST_FIXTURE, pending).await.unwrap();
+	let late =
+		test_root(async |outside| store.committed_event(outside, &TEST_FIXTURE, pending).await)
+			.await
+			.unwrap();
 	assert!(late.sequence > cursor);
 	let tail = root.emit(ws, 3).await;
 	let mut resumed = root.stream(0, Some(ws), Some(&cursor.to_string())).await;

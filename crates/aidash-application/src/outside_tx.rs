@@ -406,6 +406,13 @@ impl OutsideTx {
 		}
 	}
 
+	/// Run one call of a test on a token of its own, without a database check.
+	/// `outside-tx-roots` refuses it outside tests.
+	#[doc(hidden)]
+	pub async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut Self) -> T) -> T {
+		Self::with_owner(Self::with_root(|_| {}, work)).await
+	}
+
 	/// Only task execution roots may issue a loan. Supply the backend's
 	/// strict open-transaction check, including at root issuance.
 	pub async fn with_root<T>(

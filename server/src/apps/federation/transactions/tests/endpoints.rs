@@ -393,9 +393,11 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 	let created = thread(&member, "Pending visibility").await;
 	let path = format!("/api/threads/{}", created["id"].as_str().unwrap());
 	let mut db = app.database.lease.handle();
-	let mut visibility = VisibilityEpoch::begin_for(&app.runtime.store, "test")
-		.await
-		.unwrap();
+	let mut visibility = aidash_server::database::test_root(async |outside| {
+		VisibilityEpoch::begin_for(outside, &app.runtime.store, "test").await
+	})
+	.await
+	.unwrap();
 	let participant = AtomicParticipant::build()
 		.coordinator(node(&app).await.as_str())
 		.digest("visibility-fixture")

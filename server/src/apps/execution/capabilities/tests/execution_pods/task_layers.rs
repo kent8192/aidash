@@ -660,9 +660,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		)
 		.await;
 	assert_eq!(status, 200, "{message}");
-	aidash_server::apps::workspaces::services::reopening::sweep(&p.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::workspaces::services::reopening::sweep(outside, &p.f).await
+	})
+	.await
+	.unwrap();
 	// Bound the restart from its own trigger, independently of initial
 	// placement and the first worker's command.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);

@@ -1,5 +1,6 @@
 //! Live previews: status, tickets, limits and the lifecycle stops that need no Pod.
 use super::*;
+use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
 
 async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
@@ -416,10 +417,12 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let (runtime, _runner_tls) = common::runner_stub(profile).await;
 	store.capabilities = runtime;
 	store.preview_domain = Some("preview.example.test".into());
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, &run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, &run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let start = {
 		let (store, run) = (store.clone(), run.clone());
 		tokio::spawn(async move {
@@ -719,10 +722,12 @@ async fn start_live(
 	run: &aidash_server::domain::Run,
 	port: u16,
 ) -> aidash_server::Result<Value> {
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	authority
 		.live_preview_start(store, run, "npm run dev", port)
 		.await

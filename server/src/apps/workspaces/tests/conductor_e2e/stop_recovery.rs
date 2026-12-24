@@ -7,6 +7,7 @@
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
+use aidash_server::database::test_root;
 use std::future::Future;
 
 fn worker(s: &Scenario) -> Harness {
@@ -354,9 +355,10 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 ) {
 	let (scenario, _child) = handed_over(&fixture, vec![]).await;
 	let root = conductor(&scenario).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let plan = source_plan();
 	let refused = authority
 		.task_plan_call(
@@ -418,9 +420,10 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		)
 		.await;
 	assert_eq!(status, 200, "{mode}");
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -548,9 +551,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 	fixture: common::ApplicationFixture,
 ) {
 	let (scenario, root) = parked_conductor(&fixture).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -1656,16 +1660,19 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			"{}host-return:",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX
 		);
-		scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
-			.collect::<Vec<_>>()
+		test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| input.idempotency_key.starts_with(&prefix))
+		.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+		.collect::<Vec<_>>()
 	};
 	if corrected {
 		assert_eq!(

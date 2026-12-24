@@ -496,18 +496,21 @@ async fn a_seat_agent_the_registry_does_not_hold_is_named_not_invented() {
 }
 
 fn dependency<'a>(graph: &'a [Dependency], id: &str) -> &'a Dependency {
-	graph
-		.iter()
-		.find(|dependency| dependency.reference.id == id)
-		.unwrap_or_else(|| {
-			panic!(
-				"{id} is a dependency: {:?}",
-				graph
-					.iter()
-					.map(|dependency| &dependency.reference)
-					.collect::<Vec<_>>()
-			)
-		})
+	crate::OutsideTx::test_root(async |outside| {
+		graph
+			.iter()
+			.find(outside, |dependency| dependency.reference.id == id)
+			.await
+	})
+	.unwrap_or_else(|| {
+		panic!(
+			"{id} is a dependency: {:?}",
+			graph
+				.iter()
+				.map(|dependency| &dependency.reference)
+				.collect::<Vec<_>>()
+		)
+	})
 }
 
 #[tokio::test]
@@ -953,18 +956,24 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 	let result = install(&mut scope, &validation(), &book.key, &command, NODE)
 		.await
 		.unwrap();
-	let installed = scope
-		.revisions
-		.values()
-		.find(|rev| rev.source.source.id == "writer")
-		.unwrap();
-	let copy = |id: &str| {
-		&scope
+	let installed = crate::OutsideTx::test_root(async |outside| {
+		scope
 			.revisions
 			.values()
-			.find(|rev| rev.source.source.id == id)
-			.unwrap()
-			.entry
+			.find(outside, |rev| rev.source.source.id == "writer")
+			.await
+	})
+	.unwrap();
+	let copy = |id: &str| {
+		&crate::OutsideTx::test_root(async |outside| {
+			scope
+				.revisions
+				.values()
+				.find(outside, |rev| rev.source.source.id == id)
+				.await
+		})
+		.unwrap()
+		.entry
 	};
 	assert_eq!(
 		installed.entry.config["bindings"][0]["target"]["id"],

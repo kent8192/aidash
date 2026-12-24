@@ -323,7 +323,7 @@ pub async fn register_fixture_agent(fixture: &EndpointFixture, id: &str) {
 			json!({"model":{"id":model,"version":"1.0.0"},"instructions":"Native Run fixture","bindings":[],"remove_default":[]}),
 		),
 	] {
-		fixture.runtime.registry.register(&tenant, serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Native Run fixture"},"schema":{},"config":config})).unwrap()).await.unwrap();
+		aidash_server::database::test_root(async |outside| fixture.runtime.registry.register(outside, &tenant, serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Native Run fixture"},"schema":{},"config":config})).unwrap()).await).await.unwrap();
 	}
 }
 

@@ -279,7 +279,9 @@ impl DraftRepository for Repository {
 			let entry = self
 				.definitions
 				.iter()
-				.find(|entry| entry.id == reference.id && entry.version == reference.version)
+				.find(outside, |entry| {
+					entry.id == reference.id && entry.version == reference.version
+				})
 				.cloned()
 				.ok_or(Error::Forbidden)?;
 			Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
@@ -1166,12 +1168,14 @@ async fn publication_embeds_all_reference_images_before_writes(
 		.unwrap();
 	let preflight_commit = logs.iter().position(|step| step == "commit").unwrap();
 	assert!(preflight_commit < embedded);
-	if let Some(write_scope) = logs
-		.iter()
-		.enumerate()
-		.skip(embedded + 1)
-		.find(|(_, step)| *step == "begin")
-		.map(|(index, _)| index)
+	if let Some(write_scope) = crate::OutsideTx::test_root(async |outside| {
+		logs.iter()
+			.enumerate()
+			.skip(embedded + 1)
+			.find(outside, |(_, step)| *step == "begin")
+			.await
+	})
+	.map(|(index, _)| index)
 	{
 		assert!(embedded < write_scope);
 	}

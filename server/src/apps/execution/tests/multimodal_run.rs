@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::ExprTrait as _;
@@ -132,7 +133,9 @@ async fn verify_audio_batches(
 	let audio_thread = audio_run.thread_id.to_string();
 	// Both clips are admitted. The provider rejects requests containing
 	// both clips, forcing whole-message intake and then replay eviction.
-	let message_limit = f.run_message_limit(&audio_run).await.unwrap();
+	let message_limit = test_root(async |outside| f.run_message_limit(outside, &audio_run).await)
+		.await
+		.unwrap();
 	let message_text = |index| {
 		if case.with_text {
 			format!("Clip {index}: {}", "a".repeat(message_limit / 3))
@@ -289,8 +292,7 @@ async fn verify_audio_batches(
 }
 
 async fn input_ids(f: &Federation, run: Uuid) -> Vec<(i64, Option<Uuid>, String)> {
-	f.store
-		.run_inputs(&TEST_FIXTURE, run)
+	test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -686,8 +688,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	assert_eq!(rejected["error"], "MEDIA_UNDECODABLE");
 	let path = format!("/api/executions/{}/message", run.id);
 	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -875,12 +876,14 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			base64::engine::general_purpose::STANDARD.encode(&bytes)
 		));
 	}
-	let original_inputs = f
-		.store
-		.run_inputs(&TEST_FIXTURE, member_run.id)
-		.await
-		.unwrap()
-		.len();
+	let original_inputs = test_root(async |outside| {
+		f.store
+			.run_inputs(outside, &TEST_FIXTURE, member_run.id)
+			.await
+	})
+	.await
+	.unwrap()
+	.len();
 	let (status, rejected) = common::post(
 		&app,
 		&member,
@@ -892,11 +895,13 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	.await;
 	assert_eq!(status, 400, "{rejected}");
 	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, member_run.id)
-			.await
-			.unwrap()
-			.len(),
+		test_root(async |outside| f
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, member_run.id)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		original_inputs
 	);
 	for ids in image_ids.chunks(5) {
@@ -1889,9 +1894,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	let response = json!({"text":"","tool_calls":[{"id":call,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
 	// Thread messages reach the Root Task's Run as inputs (#1251); a response
 	// that predates one is discarded, so this one includes them all.
-	let included = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run)
+	let included = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run).await)
 		.await
 		.unwrap()
 		.last()

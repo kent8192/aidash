@@ -14,10 +14,13 @@ struct ScopedPair {
 }
 
 async fn map_subject(source: &Node, target: &Node) {
-	let credential = Authorization {
-		pool: target.f.store.control_pool.clone(),
-	}
-	.credentials("acme")
+	let credential = aidash_server::database::test_root(async |outside| {
+		Authorization {
+			pool: target.f.store.control_pool.clone(),
+		}
+		.credentials(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap()
 	.into_iter()

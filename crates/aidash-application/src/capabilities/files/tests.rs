@@ -133,16 +133,19 @@ impl FileScopePort for Scope {
 			return Err(Error::Forbidden);
 		}
 		let snapshot = self.binding_snapshot()?;
-		let mut current = snapshot
-			.definitions
-			.iter()
-			.find(|saved| {
-				saved.identity.registry_deployment == snapshot.agent.registry_deployment
-					&& saved.identity.local() == *reference
-			})
-			.unwrap()
-			.definition
-			.clone();
+		let mut current = crate::OutsideTx::test_root(async |outside| {
+			snapshot
+				.definitions
+				.iter()
+				.find(outside, |saved| {
+					saved.identity.registry_deployment == snapshot.agent.registry_deployment
+						&& saved.identity.local() == *reference
+				})
+				.await
+		})
+		.unwrap()
+		.definition
+		.clone();
 		if self.changed.as_deref() == Some(reference.id.as_str()) {
 			current.tags.push("changed".into());
 		}
@@ -157,14 +160,16 @@ impl FileScopePort for Scope {
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
 		// Only a page image reads the Run's model; it sees images.
 		assert!(self.rendered.is_some(), "unexpected effective effect");
-		let mut entry = self
-			.binding_snapshot()?
-			.definitions
-			.iter()
-			.find(|saved| saved.identity.local() == *reference)
-			.unwrap()
-			.definition
-			.clone();
+		let mut entry = crate::OutsideTx::test_root(async |outside| {
+			self.binding_snapshot()?
+				.definitions
+				.iter()
+				.find(outside, |saved| saved.identity.local() == *reference)
+				.await
+		})
+		.unwrap()
+		.definition
+		.clone();
 		if entry.kind == "model" {
 			entry.config["modalities"] = json!(["text", "image"]);
 			let now = chrono::Utc::now();

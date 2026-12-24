@@ -224,7 +224,13 @@ impl SemanticMemoryReadSession for Scope {
 	}
 	async fn entry(&mut self, id: Uuid) -> Result<Option<Entry>> {
 		self.touch("entry")?;
-		Ok(self.entries.iter().find(|entry| entry.id == id).cloned())
+		Ok(crate::OutsideTx::test_root(async |outside| {
+			self.entries
+				.iter()
+				.find(outside, |entry| entry.id == id)
+				.await
+		})
+		.cloned())
 	}
 	async fn point_digest(&mut self, _: Uuid) -> Result<Option<String>> {
 		self.touch("digest")?;

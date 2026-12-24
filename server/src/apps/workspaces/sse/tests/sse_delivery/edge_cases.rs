@@ -268,10 +268,13 @@ async fn duplicate_flood_preserves_fallback_and_idle_revocation(
 	// After revocation, a reader may detect denial and close the stream before
 	// the next monitor tick, so that tick is not a condition of safe closure.
 	until(|| fixture.service.snapshot().authority_checks > before.authority_checks).await;
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.control_pool.clone(),
-	}
-	.revoke_credential("acme", fixture.credential)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.control_pool.clone(),
+		}
+		.revoke_credential(outside, "acme", fixture.credential)
+		.await
+	})
 	.await
 	.unwrap();
 	// Neither body is polled while notifications continue. Revocation must

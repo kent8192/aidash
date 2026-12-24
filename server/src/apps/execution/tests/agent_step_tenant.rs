@@ -1,6 +1,7 @@
 //! Which Tenant a step's inference names when it reads the Run's Provider
 //! Credential pin (#521).
 use super::step_tenant;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
@@ -73,9 +74,17 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 	.await
 	.unwrap();
 	let secrets = Arc::new(
-		PostgresStore::new(store.control_pool.clone(), "12".repeat(32).into(), vec![])
+		test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				store.control_pool.clone(),
+				"12".repeat(32).into(),
+				vec![],
+			)
 			.await
-			.unwrap(),
+		})
+		.await
+		.unwrap(),
 	);
 	let service = Arc::new(Service {
 		repository: Arc::new(NativeRepository {
@@ -226,15 +235,18 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 	))
 	.await;
 
-	let delivery_pin =
+	let delivery_pin = test_root(async |outside| {
 		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			outside,
 			&access.store,
 			&context.tenant,
 			run,
 		)
 		.await
-		.ok()
-		.flatten();
+	})
+	.await
+	.ok()
+	.flatten();
 	assert_eq!(
 		delivery_pin,
 		refused

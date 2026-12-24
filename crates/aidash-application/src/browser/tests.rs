@@ -800,14 +800,24 @@ fn every_browser_tool_is_declared_once_with_an_object_schema() {
 	assert!(handover.1.contains("30 minutes"));
 	assert_eq!(handover.2["required"], json!(["reason"]));
 	// The screenshot's `scale` has a default, so a model need not send it.
-	let screenshot = specifications
-		.iter()
-		.find(|(name, _, _)| name == "browser_take_screenshot")
-		.unwrap();
+	let screenshot = crate::OutsideTx::test_root(async |outside| {
+		specifications
+			.iter()
+			.find(outside, |(name, _, _)| name == "browser_take_screenshot")
+			.await
+	})
+	.unwrap();
 	assert!(screenshot.2.get("required").is_none());
 	// Where a model starts, it is told what to do with keys and when to hand over.
 	for name in ["browser_navigate", "browser_snapshot"] {
-		let text = &specifications.iter().find(|(n, _, _)| n == name).unwrap().1;
+		let text = &crate::OutsideTx::test_root(async |outside| {
+			specifications
+				.iter()
+				.find(outside, |(n, _, _)| n == name)
+				.await
+		})
+		.unwrap()
+		.1;
 		assert!(
 			text.contains("Tenant Secret") && text.contains("browser_handover"),
 			"{name}"
@@ -818,10 +828,13 @@ fn every_browser_tool_is_declared_once_with_an_object_schema() {
 
 #[test]
 fn the_sandboxed_group_offers_exactly_the_browser_tools() {
-	let (_, operations) = crate::registry::system::packages::SANDBOXED_GROUPS
-		.iter()
-		.find(|(name, _)| *name == browser::GROUP)
-		.expect("the browser group");
+	let (_, operations) = crate::OutsideTx::test_root(async |outside| {
+		crate::registry::system::packages::SANDBOXED_GROUPS
+			.iter()
+			.find(outside, |(name, _)| *name == browser::GROUP)
+			.await
+	})
+	.expect("the browser group");
 	let expected: Vec<_> = browser::FORWARDED_TOOLS
 		.iter()
 		.copied()

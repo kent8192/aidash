@@ -324,7 +324,10 @@ async fn reconcile(
 	repository: &dyn GenerationProvisioning,
 	validation: &DefinitionValidation,
 ) -> Result<usize> {
-	let remote = super::reconcile_remote(repository).await;
+	let remote = crate::OutsideTx::test_root(async |outside| {
+		super::reconcile_remote(outside, repository).await
+	})
+	.await;
 	let jobs = match remote {
 		Ok(()) => {
 			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(

@@ -310,14 +310,24 @@ async fn a_failed_save_leaves_only_the_values_that_are_pinned(
 	// Arrange
 	let (service, memory) = service();
 	let old = state(vec![cookie("a", "example.com", "old")]);
-	service.save("t", "alice", None, &old).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &old).await
+	})
+	.await
+	.unwrap();
 	let new = state(vec![
 		cookie("a", "example.com", "new"),
 		cookie("b", "other.org", "new"),
 	]);
 	*memory.failing.lock().unwrap() = Some(failing);
 	// Act
-	assert!(service.save("t", "alice", None, &new).await.is_err());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| service
+			.save(outside, "t", "alice", None, &new)
+			.await)
+		.await
+		.is_err()
+	);
 	// Assert
 	let rows = memory.rows.lock().unwrap().len();
 	let values = memory.values.lock().unwrap().clone();
@@ -333,12 +343,20 @@ async fn a_cleanup_whose_claim_expired_keeps_the_newer_value() {
 	// Arrange
 	let (service, memory) = service();
 	let first = state(vec![cookie("a", "example.com", "first")]);
-	service.save("t", "alice", None, &first).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &first).await
+	})
+	.await
+	.unwrap();
 	let newer = state(vec![cookie("a", "example.com", "newer")]);
 	*memory.overtaking.lock().unwrap() = Some(newer.to_string());
 	// Act
 	let second = state(vec![cookie("a", "example.com", "second")]);
-	service.save("t", "alice", None, &second).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &second).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert!(memory.overtaking.lock().unwrap().is_none());
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
@@ -355,21 +373,33 @@ async fn a_failed_save_keeps_the_site_it_was_going_to_remove() {
 		cookie("a", "example.com", "old"),
 		cookie("b", "other.org", "old"),
 	]);
-	service.save("t", "alice", None, &old).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &old).await
+	})
+	.await
+	.unwrap();
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
 	let new = state(vec![cookie("b", "other.org", "new")]);
 	*memory.failing.lock().unwrap() = Some(Failing::RolledBack);
 	// Act
-	let failed = service.save("t", "alice", Some(&loaded), &new).await;
+	let failed = crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(outside, "t", "alice", Some(&loaded), &new)
+			.await
+	})
+	.await;
 	// Assert
 	assert!(failed.is_err());
 	let kept = service.load("t", "alice").await.unwrap().unwrap();
 	assert_eq!(names(&kept), ["a=old", "b=old"]);
 	// Act
-	service
-		.save("t", "alice", Some(&loaded), &new)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(outside, "t", "alice", Some(&loaded), &new)
+			.await
+	})
+	.await
+	.unwrap();
 	// Assert
 	let kept = service.load("t", "alice").await.unwrap().unwrap();
 	assert_eq!(names(&kept), ["b=new"]);
@@ -390,10 +420,17 @@ async fn a_failed_deletion_destroys_only_what_it_recorded(
 	// Arrange
 	let (service, memory) = service();
 	let example = state(vec![cookie("a", "example.com", "1")]);
-	service.save("t", "alice", None, &example).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &example).await
+	})
+	.await
+	.unwrap();
 	*memory.failing.lock().unwrap() = Some(failing);
 	// Act
-	let failed = service.delete_person("t", "alice").await;
+	let failed = crate::OutsideTx::test_root(async |outside| {
+		service.delete_person(outside, "t", "alice").await
+	})
+	.await;
 	// Assert
 	assert!(failed.is_err());
 	assert_eq!(service.list("t", "alice").await.unwrap().len(), listed);
@@ -404,7 +441,11 @@ async fn a_failed_deletion_destroys_only_what_it_recorded(
 	assert_eq!(memory.values.lock().unwrap().len(), 1);
 	// Act
 	let other = state(vec![cookie("b", "other.org", "2")]);
-	service.save("t", "alice", None, &other).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &other).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(memory.rows.lock().unwrap().len(), listed + 1);
 	assert_eq!(memory.values.lock().unwrap().len(), listed + 1);
@@ -419,7 +460,11 @@ async fn a_saved_state_loads_for_that_person_only() {
 		cookie("b", "other.org", "2"),
 	]);
 	// Act
-	service.save("t", "alice", None, &current).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &current).await
+	})
+	.await
+	.unwrap();
 	let alice = service.load("t", "alice").await.unwrap().unwrap();
 	// Assert
 	assert_eq!(names(&alice), ["a=1", "b=2"]);
@@ -437,15 +482,19 @@ async fn a_saved_state_loads_for_that_person_only() {
 async fn list_names_domains_and_never_values() {
 	// Arrange
 	let (service, _) = service();
-	service
-		.save(
-			"t",
-			"alice",
-			None,
-			&state(vec![cookie("a", ".login.example.com", "SECRET")]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![cookie("a", ".login.example.com", "SECRET")]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// Act
 	let listed = service.list("t", "alice").await.unwrap();
 	// Assert
@@ -462,32 +511,44 @@ async fn saving_merges_with_what_another_run_saved_and_drops_removed_cookies() {
 		cookie("a", "example.com", "1"),
 		cookie("gone", "example.com", "x"),
 	]);
-	service.save("t", "alice", None, &first).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &first).await
+	})
+	.await
+	.unwrap();
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
 	// another Run saves a new cookie meanwhile
-	service
-		.save(
-			"t",
-			"alice",
-			Some(&loaded),
-			&state(vec![
-				cookie("a", "example.com", "1"),
-				cookie("gone", "example.com", "x"),
-				cookie("other-run", "example.com", "y"),
-			]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				Some(&loaded),
+				&state(vec![
+					cookie("a", "example.com", "1"),
+					cookie("gone", "example.com", "x"),
+					cookie("other-run", "example.com", "y"),
+				]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// Act: this Run's browser lost `gone` and renewed `a`
-	service
-		.save(
-			"t",
-			"alice",
-			Some(&loaded),
-			&state(vec![cookie("a", "example.com", "2")]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				Some(&loaded),
+				&state(vec![cookie("a", "example.com", "2")]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let merged = service.load("t", "alice").await.unwrap().unwrap();
 	// Assert
 	assert_eq!(names(&merged), ["a=2", "other-run=y"]);
@@ -499,15 +560,19 @@ async fn a_save_keeps_one_version_per_site() {
 	let (service, memory) = service();
 	// Act
 	for value in ["1", "2", "3"] {
-		service
-			.save(
-				"t",
-				"alice",
-				None,
-				&state(vec![cookie("a", "example.com", value)]),
-			)
-			.await
-			.unwrap();
+		crate::OutsideTx::test_root(async |outside| {
+			service
+				.save(
+					outside,
+					"t",
+					"alice",
+					None,
+					&state(vec![cookie("a", "example.com", value)]),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	// Assert
 	let values = memory.values.lock().unwrap();
@@ -521,14 +586,18 @@ async fn a_state_over_the_cap_is_refused_and_changes_nothing() {
 	let (service, memory) = service();
 	let big = "x".repeat(model::MAX_STATE_BYTES);
 	// Act
-	let refused = service
-		.save(
-			"t",
-			"alice",
-			None,
-			&state(vec![cookie("a", "example.com", &big)]),
-		)
-		.await;
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![cookie("a", "example.com", &big)]),
+			)
+			.await
+	})
+	.await;
 	// Assert
 	assert!(matches!(refused, Err(Error::Invalid(_))));
 	assert!(memory.rows.lock().unwrap().is_empty());
@@ -539,10 +608,13 @@ async fn a_value_that_is_not_a_storage_state_is_refused_without_echoing_it() {
 	// Arrange
 	let (service, _) = service();
 	// Act
-	let refused = service
-		.save("t", "alice", None, &json!({"cookies":"SECRET"}))
-		.await
-		.unwrap_err();
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(outside, "t", "alice", None, &json!({"cookies":"SECRET"}))
+			.await
+	})
+	.await
+	.unwrap_err();
 	// Assert
 	assert!(!refused.to_string().contains("SECRET"));
 }
@@ -551,23 +623,30 @@ async fn a_value_that_is_not_a_storage_state_is_refused_without_echoing_it() {
 async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
 	// Arrange
 	let (service, memory) = service();
-	service
-		.save(
-			"t",
-			"alice",
-			None,
-			&state(vec![
-				cookie("a", "example.com", "1"),
-				cookie("b", "other.org", "2"),
-			]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![
+					cookie("a", "example.com", "1"),
+					cookie("b", "other.org", "2"),
+				]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// A deletion whose authority ended destroys nothing.
 	memory
 		.refused
 		.store(true, std::sync::atomic::Ordering::SeqCst);
-	let refused = service.delete_person("t", "alice").await;
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		service.delete_person(outside, "t", "alice").await
+	})
+	.await;
 	assert!(matches!(refused, Err(Error::Forbidden)));
 	assert_eq!(memory.values.lock().unwrap().len(), 2);
 	assert_eq!(service.list("t", "alice").await.unwrap().len(), 2);
@@ -575,10 +654,13 @@ async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
 		.refused
 		.store(false, std::sync::atomic::Ordering::SeqCst);
 	// Act
-	let deleted = service
-		.delete_domain("t", "alice", "Login.Example.com")
-		.await
-		.unwrap();
+	let deleted = crate::OutsideTx::test_root(async |outside| {
+		service
+			.delete_domain(outside, "t", "alice", "Login.Example.com")
+			.await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(deleted.deleted, 1);
 	assert_eq!(memory.values.lock().unwrap().len(), 1);
@@ -594,26 +676,37 @@ async fn a_site_deleted_while_a_run_ran_is_not_saved_back_at_its_end() {
 		cookie("a", "example.com", "1"),
 		cookie("b", "other.org", "2"),
 	]);
-	service.save("t", "alice", None, &first).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service.save(outside, "t", "alice", None, &first).await
+	})
+	.await
+	.unwrap();
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
-	service
-		.delete_domain("t", "alice", "example.com")
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.delete_domain(outside, "t", "alice", "example.com")
+			.await
+	})
+	.await
+	.unwrap();
 	// Act: the Run ends with the browser still holding both, plus a new site.
-	service
-		.save(
-			"t",
-			"alice",
-			Some(&loaded),
-			&state(vec![
-				cookie("a", "example.com", "1"),
-				cookie("b", "other.org", "3"),
-				cookie("c", "new.net", "4"),
-			]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				Some(&loaded),
+				&state(vec![
+					cookie("a", "example.com", "1"),
+					cookie("b", "other.org", "3"),
+					cookie("c", "new.net", "4"),
+				]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// Assert
 	let kept = service.load("t", "alice").await.unwrap().unwrap();
 	assert_eq!(names(&kept), ["b=3", "c=4"]);
@@ -624,27 +717,39 @@ async fn deleting_a_person_or_a_tenant_removes_every_value() {
 	// Arrange
 	let (service, memory) = service();
 	for person in ["alice", "bob"] {
+		crate::OutsideTx::test_root(async |outside| {
+			service
+				.save(
+					outside,
+					"t",
+					person,
+					None,
+					&state(vec![cookie("a", "example.com", "1")]),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+	}
+	crate::OutsideTx::test_root(async |outside| {
 		service
 			.save(
-				"t",
-				person,
+				outside,
+				"u",
+				"alice",
 				None,
 				&state(vec![cookie("a", "example.com", "1")]),
 			)
 			.await
-			.unwrap();
-	}
-	service
-		.save(
-			"u",
-			"alice",
-			None,
-			&state(vec![cookie("a", "example.com", "1")]),
-		)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	// Act
-	let person = service.delete_person("t", "alice").await.unwrap();
+	let person = crate::OutsideTx::test_root(async |outside| {
+		service.delete_person(outside, "t", "alice").await
+	})
+	.await
+	.unwrap();
 	let tenant = service.delete_tenant("t").await.unwrap();
 	// Assert
 	assert_eq!((person.deleted, tenant.deleted), (1, 1));
@@ -659,15 +764,19 @@ async fn without_a_reader_nothing_is_loaded_or_saved() {
 	let (mut service, memory) = service();
 	service.reader = None;
 	// Act
-	service
-		.save(
-			"t",
-			"alice",
-			None,
-			&state(vec![cookie("a", "example.com", "1")]),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"t",
+				"alice",
+				None,
+				&state(vec![cookie("a", "example.com", "1")]),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert!(service.load("t", "alice").await.unwrap().is_none());
 	assert!(memory.rows.lock().unwrap().is_empty());

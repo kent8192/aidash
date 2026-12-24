@@ -8,6 +8,7 @@ use aidash_application::plan_connections::{
 use aidash_domain::plan_connections::{PlanConnection, State};
 use aidash_integrations::chatgpt::{ChatgptAuthorization, ISSUER};
 use aidash_server::apps::identity::repositories::secret_store::PostgresStore;
+use aidash_server::database::test_root;
 use chrono::Duration;
 use openidconnect::{
 	JsonWebKeyId, PrivateSigningKey,
@@ -161,11 +162,15 @@ async fn postgres_service(
 	oidc: &OidcFixture,
 ) -> (Service, Arc<NativeRepository>, Arc<PostgresStore>) {
 	let store = Arc::new(
-		PostgresStore::new(
-			f.store.control_pool.clone(),
-			MASTER_KEY.repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				MASTER_KEY.repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -211,22 +216,26 @@ async fn connect_and_expire(
 		&request.redirect_uri,
 	)
 	.unwrap();
-	service
-		.complete(
-			&owner(),
-			identity_of(&fixture.f, "plan-connection-alice").await,
-			Pending {
-				state: request.state.expose_secret(),
-				verifier: &request.verifier,
-				nonce: request.nonce.expose_secret(),
-				redirect_uri: &request.redirect_uri,
-				saved_client: None,
-			},
-			&callback,
-			"fixture",
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.complete(
+				outside,
+				&owner(),
+				identity_of(&fixture.f, "plan-connection-alice").await,
+				Pending {
+					state: request.state.expose_secret(),
+					verifier: &request.verifier,
+					nonce: request.nonce.expose_secret(),
+					redirect_uri: &request.redirect_uri,
+					saved_client: None,
+				},
+				&callback,
+				"fixture",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut row = service
 		.repository
 		.read_snapshot(&owner())
@@ -295,12 +304,14 @@ async fn competing_instances_elect_exactly_one_refresh_owner_without_duplicate_r
 	let row = connect_and_expire(&fixture, &oidc, &service_a).await;
 	let pin = row.pin();
 
-	let first = tokio::spawn(async move { service_a.bearer(pin).await });
+	let first = tokio::spawn(async move {
+		test_root(async |outside| service_a.bearer(outside, pin).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(15), gate.entered.notified())
 		.await
 		.unwrap();
 
-	let second = service_b.bearer(pin).await;
+	let second = test_root(async |outside| service_b.bearer(outside, pin).await).await;
 	assert!(
 		matches!(second, Err(Error::Upstream(_))),
 		"competing refresh must be refused as busy: {second:?}"
@@ -342,7 +353,7 @@ impl Store for CrashBeforeRotatedStore {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
-		self.inner.create(tenant, id).await
+		self.inner.create(outside, tenant, id).await
 	}
 	async fn create_plan(
 		&self,
@@ -350,7 +361,7 @@ impl Store for CrashBeforeRotatedStore {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
-		self.inner.create_plan(tenant, id).await
+		self.inner.create_plan(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,
@@ -363,7 +374,9 @@ impl Store for CrashBeforeRotatedStore {
 			self.reached.notify_one();
 			std::future::pending::<()>().await;
 		}
-		self.inner.add_version(tenant, resource, value).await
+		self.inner
+			.add_version(outside, tenant, resource, value)
+			.await
 	}
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
@@ -374,7 +387,7 @@ impl Store for CrashBeforeRotatedStore {
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {
-		self.inner.disable(tenant, version).await
+		self.inner.disable(outside, tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
 		self.inner.destroy(tenant, version).await
@@ -385,7 +398,7 @@ impl Store for CrashBeforeRotatedStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		self.inner.delete(tenant, resource).await
+		self.inner.delete(outside, tenant, resource).await
 	}
 }
 
@@ -413,7 +426,9 @@ async fn expired_dispatched_claim_after_provider_success_never_silently_refreshe
 		reached: Default::default(),
 	});
 	crashing.store = crash.clone();
-	let task = tokio::spawn(async move { crashing.bearer(pin).await });
+	let task = tokio::spawn(async move {
+		test_root(async |outside| crashing.bearer(outside, pin).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(15), crash.reached.notified())
 		.await
 		.unwrap();
@@ -430,7 +445,7 @@ async fn expired_dispatched_claim_after_provider_success_never_silently_refreshe
 	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let (restarted, _, _) = postgres_service(&fixture.f, &oidc).await;
 	for _ in 0..2 {
-		let outcome = restarted.bearer(pin).await;
+		let outcome = test_root(async |outside| restarted.bearer(outside, pin).await).await;
 		assert!(
 			matches!(outcome, Err(Error::Plan(Failure::NeedsReconnection))),
 			"expired dispatched claim must require explicit reconnection: {outcome:?}"

@@ -1,6 +1,7 @@
 //! #1847, ADR 0222: the Card Writer settles a Settle Request that a previous
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
+use crate::database::test_root;
 // The execution store tests load the same fixtures privately.
 #[allow(clippy::duplicate_mod)]
 #[path = "run_fixtures.rs"]
@@ -49,7 +50,9 @@ async fn running(store: &Store, scope: &TenancyScope, thread: Uuid, parent: Opti
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	store.task(scope, task.id).await.unwrap()
+	test_root(async |outside| store.task(outside, scope, task.id).await)
+		.await
+		.unwrap()
 }
 
 struct Waiting {
@@ -161,7 +164,10 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 	let waiting = Waiting::new(database).await;
 	// A new Store stands for the restarted process; it never saw the worker.
 	let restarted = store(&waiting._database).await;
-	let threads = settle::drain(&restarted, &waiting.scope, waiting.thread.id).await;
+	let threads = test_root(async |outside| {
+		settle::drain(outside, &restarted, &waiting.scope, waiting.thread.id).await
+	})
+	.await;
 	assert_eq!(threads, [waiting.thread.id]);
 	let task = waiting
 		.store
@@ -230,7 +236,7 @@ async fn a_deleted_cards_broken_stop_effect_is_given_up(#[future(awt)] database:
 		.await
 		.unwrap();
 
-	settle::drain(&store, &scope, card).await;
+	test_root(async |outside| settle::drain(outside, &store, &scope, card).await).await;
 
 	let (failures, given_up): (i32, bool) =
 		sqlx::query_as("SELECT failures, failed_at IS NOT NULL FROM card_effects WHERE id = $1")
@@ -302,7 +308,10 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 		Some(waiting.task.id),
 	)
 	.await;
-	settle::drain(&waiting.store, &waiting.scope, waiting.thread.id).await;
+	test_root(async |outside| {
+		settle::drain(outside, &waiting.store, &waiting.scope, waiting.thread.id).await
+	})
+	.await;
 	assert_eq!(
 		waiting
 			.scalar::<i32>("SELECT failures FROM settle_requests WHERE run_id = $1")
@@ -330,7 +339,7 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 	);
 	// The kept request no longer counts as waiting for the sweep.
 	assert!(
-		!settle::waiting(&waiting.store)
+		!test_root(async |outside| settle::waiting(outside, &waiting.store).await)
 			.await
 			.unwrap()
 			.iter()
@@ -460,7 +469,10 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	let restarted = store(&database).await;
 	let drain = tokio::spawn({
 		let scope = scope.clone();
-		async move { settle::drain(&restarted, &scope, thread.id).await }
+		async move {
+			test_root(async |outside| settle::drain(outside, &restarted, &scope, thread.id).await)
+				.await
+		}
 	});
 	tokio::time::sleep(std::time::Duration::from_millis(800)).await;
 	assert!(!drain.is_finished(), "the writer waits for the held Run");
@@ -640,7 +652,7 @@ async fn context_pause_wakes_waiting_conductor_once(#[future(awt)] database: Dat
 		.await
 		.unwrap();
 	let restarted = store(&rig.database).await;
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(
 		notices.len(),
@@ -677,7 +689,7 @@ async fn context_pause_wakes_waiting_conductor_once(#[future(awt)] database: Dat
 			.get("detail")
 			.is_none()
 	);
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await, notices);
 }
 
@@ -687,10 +699,12 @@ impl Readers {
 		let auth = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let issued = auth
-			.issue_credential("acme", "alice", 3600, "fixture")
-			.await
-			.unwrap();
+		let issued = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let identity = SubjectIdentity {
 			tenant: "acme".into(),
 			subject: "alice".into(),
@@ -789,7 +803,7 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 			aidash_domain::intervention::Resolver::Conductor
 		]
 	);
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
@@ -903,7 +917,7 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(due.len(), 1);
-	profiles::tick(&rig.store, "acme", due[0].1, later)
+	test_root(async |outside| profiles::tick(outside, &rig.store, "acme", due[0].1, later).await)
 		.await
 		.unwrap();
 	assert_eq!(released().await, Some(true));
@@ -913,10 +927,11 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 	let store = rig.store.for_run(rig.scope.clone());
 	for _ in 0..2 {
 		assert_eq!(
-			store
-				.external_agent_allowance_end(run, operation)
-				.await
-				.unwrap(),
+			test_root(async |outside| store
+				.external_agent_allowance_end(outside, run, operation)
+				.await)
+			.await
+			.unwrap(),
 			Some(ExternalAgentSeatHoldState::Released)
 		);
 		assert_eq!(released().await, Some(true));
@@ -997,13 +1012,13 @@ async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
 	assert!(rig.notices().await.is_empty());
 	let restarted = store(&rig.database).await;
 	assert!(
-		settle::waiting(&restarted)
+		test_root(async |outside| settle::waiting(outside, &restarted).await)
 			.await
 			.unwrap()
 			.contains(&("acme".to_string(), rig.card))
 	);
 	holder.rollback().await.unwrap();
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].matches("context_unreducible").count(), 50);
@@ -1054,7 +1069,7 @@ async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
 		]
 	);
 	holder.rollback().await.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("safety_stop"));
@@ -1067,7 +1082,7 @@ async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
 	.execute(pool)
 	.await
 	.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await, notices);
 }
 
@@ -1108,7 +1123,7 @@ async fn intervention_admission_retries_then_hands_over_once(
 	}
 	tokio::time::timeout(
 		std::time::Duration::from_secs(10),
-		settle::drain(&rig.store, &rig.scope, rig.card),
+		test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await),
 	)
 	.await
 	.expect("the recipient lock must not block Card turns");
@@ -1116,10 +1131,10 @@ async fn intervention_admission_retries_then_hands_over_once(
 	let pending:i64=sqlx::query_scalar("SELECT count(*) FROM card_intervention_requests WHERE card_id=$1 AND delivered_to IS NULL AND NOT obsolete").bind(rig.card).fetch_one(pool).await.unwrap();
 	assert_eq!(pending, 2);
 	claim.rollback().await.unwrap();
-	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 	assert!(
-		!settle::waiting(&rig.store)
+		!test_root(async |outside| settle::waiting(outside, &rig.store).await)
 			.await
 			.unwrap()
 			.contains(&("acme".into(), rig.card))
@@ -1148,13 +1163,14 @@ async fn intervention_admission_retries_then_hands_over_once(
 	rig.conductor = next.id;
 	let restarted = store(&rig.database).await;
 	assert!(
-		settle::waiting(&restarted)
+		test_root(async |outside| settle::waiting(outside, &restarted).await)
 			.await
 			.unwrap()
 			.contains(&("acme".into(), rig.card))
 	);
 	for _ in 0..2 {
-		settle::drain(&restarted, &rig.scope, rig.card).await;
+		test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await)
+			.await;
 	}
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
@@ -1431,7 +1447,8 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 		.execute(&pool)
 		.await
 		.unwrap();
-	let threads = settle::drain(&first, &scope, card.id).await;
+	let threads =
+		test_root(async |outside| settle::drain(outside, &first, &scope, card.id).await).await;
 	assert_eq!(threads, [card.id]);
 	let restored = first.run(&scope, record.id).await.unwrap();
 	assert_eq!(restored.phase(), aidash_domain::RunPhase::Thinking);
@@ -1659,7 +1676,7 @@ async fn save_run_enforces_atomic_wait_resolver_backing_rows(
 		.await
 		.expect("ExternalAgentAllowance(None) opens its Intervention atomically");
 	let restarted = store(&rig.database).await;
-	settle::drain(&restarted, &rig.scope, rig.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("external_agent_allowance"));
@@ -1707,7 +1724,10 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	holder.rollback().await.unwrap();
 
 	let peer = store(&waiting._database).await;
-	assert_eq!(settle::drain(&peer, scope, card).await, [card]);
+	assert_eq!(
+		test_root(async |outside| settle::drain(outside, &peer, scope, card).await).await,
+		[card]
+	);
 	let task = running(first, scope, card, None).await;
 	let completion = Completion::new(task.id, "next", "next reader".into(), None);
 	let next = leave_request(
@@ -1720,16 +1740,26 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	.await;
 	for transient in [true, false] {
 		assert!(
-			!settle::failed(first, scope, card, attempt, &error, transient)
-				.await
-				.unwrap()
+			!test_root(async |outside| settle::failed(
+				outside, first, scope, card, attempt, &error, transient
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 	}
 	let untouched: bool = sqlx::query_scalar("SELECT attempts = 0 AND failures = 0 AND failed_at IS NULL AND last_error IS NULL FROM settle_requests WHERE run_id = $1")
 		.bind(next).fetch_one(pool).await.unwrap();
 	assert!(untouched);
-	assert_eq!(settle::drain(first, scope, card).await, [card]);
-	assert!(settle::drain(&peer, scope, card).await.is_empty());
+	assert_eq!(
+		test_root(async |outside| settle::drain(outside, first, scope, card).await).await,
+		[card]
+	);
+	assert!(
+		test_root(async |outside| settle::drain(outside, &peer, scope, card).await)
+			.await
+			.is_empty()
+	);
 	let count: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM events WHERE data->>'run_id' = $1::text AND kind = 'execution.completed'",
 	)
@@ -1834,7 +1864,9 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 			.unwrap()
 	);
 	for _ in 0..2 {
-		let pass = crate::database::sweep::bounded(settle::drain(store, scope, busy));
+		let pass = crate::database::sweep::bounded(test_root(async |outside| {
+			settle::drain(outside, store, scope, busy).await
+		}));
 		assert!(
 			tokio::time::timeout(std::time::Duration::from_secs(5), pass)
 				.await
@@ -1844,12 +1876,20 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 	}
 	assert!(waiting.scalar::<bool>("SELECT attempts = 0 AND failures = 0 AND last_error IS NULL FROM settle_requests WHERE run_id = $1").await);
 	assert_eq!(
-		crate::database::sweep::bounded(settle::drain(store, scope, other.id)).await,
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, other.id
+		)
+		.await))
+		.await,
 		[other.id]
 	);
 	holder.rollback().await.unwrap();
 	assert_eq!(
-		crate::database::sweep::bounded(settle::drain(store, scope, busy)).await,
+		crate::database::sweep::bounded(test_root(async |outside| settle::drain(
+			outside, store, scope, busy
+		)
+		.await))
+		.await,
 		[busy]
 	);
 }
@@ -2004,7 +2044,8 @@ async fn the_card_writer_stores_the_final_reply_once(
 		.await
 		.unwrap();
 	}
-	settle::drain(&restarted, &held.scope, held.card).await;
+	test_root(async |outside| settle::drain(outside, &restarted, &held.scope, held.card).await)
+		.await;
 
 	let ended = restarted.run(&held.scope, held.run).await.unwrap();
 	assert_eq!(
@@ -2127,7 +2168,8 @@ async fn a_seat_that_a_person_ended_settles_from_its_wait(
 		.await
 		.unwrap();
 	}
-	settle::drain(&held.store, &held.scope, held.card).await;
+	test_root(async |outside| settle::drain(outside, &held.store, &held.scope, held.card).await)
+		.await;
 
 	let run = held.store.run(&held.scope, held.run).await.unwrap();
 	let task = held.store.task(&held.scope, held.task.id).await.unwrap();

@@ -175,19 +175,21 @@ impl ForeignSourceAuthority for Source<'_> {
 		assert_eq!(action, "registry.read");
 		self.scope.calls.push("current-definition".into());
 		if reference.id != self.scope.entry.id {
-			return Ok(self
-				.scope
-				.record
-				.as_ref()
-				.unwrap()
-				.description
-				.inspection
-				.definitions
-				.iter()
-				.find(|definition| &definition.entry == reference)
-				.unwrap()
-				.metadata
-				.clone());
+			return Ok(crate::OutsideTx::test_root(async |outside| {
+				self.scope
+					.record
+					.as_ref()
+					.unwrap()
+					.description
+					.inspection
+					.definitions
+					.iter()
+					.find(outside, |definition| &definition.entry == reference)
+					.await
+			})
+			.unwrap()
+			.metadata
+			.clone());
 		}
 		match self.scope.entry_fault {
 			Some(fault) => Err(fault.error()),

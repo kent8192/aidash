@@ -244,8 +244,12 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	.await;
 	assert_eq!(status, 200, "{result}");
 	assert!(
-		work_once(&c.f.store, async |claimed| extract(&c.f.store, claimed)
-			.await)
+		aidash_server::database::test_root(async |outside| work_once(
+			outside,
+			&c.f.store,
+			async |claimed| extract(&c.f.store, claimed).await
+		)
+		.await)
 		.await
 		.unwrap()
 	);

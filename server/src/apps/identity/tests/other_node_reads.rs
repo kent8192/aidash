@@ -7,6 +7,7 @@
 //! without asking the second Node: its silence or its deletion hides nothing.
 //! Delegation and admission still reach that Node.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::{
@@ -333,7 +334,9 @@ async fn world(provider: Provider) -> World {
 	entry.id = "sibling-agent".into();
 	entry.capabilities = vec!["sibling.discovery".into()];
 	entry.binding_normalization = None;
-	f.registry.register(&tenant, entry.clone()).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
+		.await
+		.unwrap();
 	approve_agent_on(&f, "acme", &entry, &sibling).await;
 	World {
 		f,
@@ -408,27 +411,33 @@ impl World {
 	/// Every Task the coordinator created.
 	async fn all_handed_over(&self) -> Vec<Task> {
 		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
-		self.f
-			.store
-			.tasks(&TEST_FIXTURE, Some(thread.thread_id))
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|task| task.title == "Hand over")
-			.collect()
+		test_root(async |outside| {
+			self.f
+				.store
+				.tasks(outside, &TEST_FIXTURE, Some(thread.thread_id))
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|task| task.title == "Hand over")
+		.collect()
 	}
 
 	/// The Task the coordinator created.
 	async fn handed_over(&self) -> Task {
 		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
-		self.f
-			.store
-			.tasks(&TEST_FIXTURE, Some(thread.thread_id))
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|task| task.title == "Hand over")
-			.expect("the coordinator created a Task")
+		test_root(async |outside| {
+			self.f
+				.store
+				.tasks(outside, &TEST_FIXTURE, Some(thread.thread_id))
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|task| task.title == "Hand over")
+		.expect("the coordinator created a Task")
 	}
 
 	/// The Run on the second Node, once the worker has finished it.
@@ -1634,9 +1643,11 @@ async fn a_queued_generation_request_activates_while_a_node_is_silent(
 	let carol = subject_credential(&world.f.store, "acme", "carol").await;
 
 	let original = limit_pool(&mut world, 1).await;
-	aidash_server::generation::provision::reconcile(&world.f)
-		.await
-		.expect("a silent Node does not abandon the tick");
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &world.f).await
+	})
+	.await
+	.expect("a silent Node does not abandon the tick");
 	assert_eq!(generation_status(&world, job).await, "ACTIVE");
 	restore_pool(&mut world, original).await;
 
@@ -1679,9 +1690,11 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	aidash_server::generation::provision::reconcile(&world.f)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &world.f).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(generation_status(&world, job).await, "FAILED");
 	world.close().await;
 }

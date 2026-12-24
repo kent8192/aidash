@@ -227,7 +227,11 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		assert!(
-			!attempt(&store, None, &mut None).await.unwrap(),
+			!crate::database::test_root(
+				async |outside| attempt(outside, &store, None, &mut None).await
+			)
+			.await
+			.unwrap(),
 			"uncommitted audience became visible"
 		);
 		tx.commit().await.unwrap();
@@ -248,33 +252,77 @@ mod tests {
 		.unwrap();
 		tx.commit().await.unwrap();
 		assert!(
-			!deliver(&store, &followup).await.unwrap(),
+			!crate::database::test_root(async |outside| deliver(outside, &store, &followup).await)
+				.await
+				.unwrap(),
 			"revision 2 bypassed revision 1"
 		);
 		let mut holder = db.begin_fixture().await;
 		crate::apps::execution::models::event_records::hold_sequence(&mut *holder).await;
-		let failure =
-			tokio::time::timeout(std::time::Duration::from_secs(3), deliver(&store, &ticket))
-				.await
-				.expect("delivery must yield")
-				.unwrap_err();
+		let failure = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			crate::database::test_root(async |outside| deliver(outside, &store, &ticket).await),
+		)
+		.await
+		.expect("delivery must yield")
+		.unwrap_err();
 		assert!(failure.has_database_code("55P03"), "{failure:?}");
 		for scope in [&a, &b] {
-			assert!(store.events(scope, 0, None, 10).await.unwrap().is_empty());
+			assert!(
+				crate::database::test_root(async |outside| store
+					.events(outside, scope, 0, None, 10)
+					.await)
+				.await
+				.unwrap()
+				.is_empty()
+			);
 		}
 		holder.rollback().await.unwrap();
 		// Two continuations can race on one revision. A restarted service
 		// must then find the remaining request without an HTTP ticket.
 		let mut restarted = store.clone();
 		restarted.pool = db.pool().await;
-		let (one, two) = tokio::join!(deliver(&restarted, &ticket), deliver(&store, &ticket));
+		let (one, two) = tokio::join!(
+			crate::database::test_root(async |outside| deliver(outside, &restarted, &ticket).await),
+			crate::database::test_root(async |outside| deliver(outside, &store, &ticket).await)
+		);
 		assert_ne!(one.unwrap(), two.unwrap());
-		assert!(attempt(&restarted, None, &mut None).await.unwrap());
-		assert!(!attempt(&restarted, None, &mut None).await.unwrap());
-		assert!(!deliver(&store, &followup).await.unwrap());
-		assert!(!deliver(&store, &ticket).await.unwrap());
-		let alpha = store.events(&a, 0, None, 10).await.unwrap();
-		let beta = store.events(&b, 0, None, 10).await.unwrap();
+		assert!(
+			crate::database::test_root(async |outside| attempt(
+				outside, &restarted, None, &mut None
+			)
+			.await)
+			.await
+			.unwrap()
+		);
+		assert!(
+			!crate::database::test_root(async |outside| attempt(
+				outside, &restarted, None, &mut None
+			)
+			.await)
+			.await
+			.unwrap()
+		);
+		assert!(
+			!crate::database::test_root(async |outside| deliver(outside, &store, &followup).await)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!crate::database::test_root(async |outside| deliver(outside, &store, &ticket).await)
+				.await
+				.unwrap()
+		);
+		let alpha = crate::database::test_root(async |outside| {
+			store.events(outside, &a, 0, None, 10).await
+		})
+		.await
+		.unwrap();
+		let beta = crate::database::test_root(async |outside| {
+			store.events(outside, &b, 0, None, 10).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(alpha.len(), 2);
 		assert_eq!(beta.len(), 3);
 		assert_eq!(beta[2].kind, DISTRIBUTION_CHANGED);
@@ -290,10 +338,19 @@ mod tests {
 					.all(|row| row.node.is_none() && row.thread_id.is_none())
 			);
 		}
-		let all = store
-			.events(&aidash_application::tenancy::TEST_FIXTURE, 0, None, 10)
-			.await
-			.unwrap();
+		let all = crate::database::test_root(async |outside| {
+			store
+				.events(
+					outside,
+					&aidash_application::tenancy::TEST_FIXTURE,
+					0,
+					None,
+					10,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			all.iter().map(|e| e.id).collect::<Vec<_>>(),
 			[alpha[0].id, beta[0].id, alpha[1].id, beta[1].id, beta[2].id]
@@ -339,17 +396,37 @@ mod tests {
 		submit("alpha", 2).await;
 		submit("beta", 2).await;
 		let mut cursor = None;
-		assert!(attempt(&store, None, &mut cursor).await.unwrap());
+		assert!(
+			crate::database::test_root(
+				async |outside| attempt(outside, &store, None, &mut cursor).await
+			)
+			.await
+			.unwrap()
+		);
 		submit("alpha", 3).await;
 		// A fresh revision sorting before beta must wait for the next pass.
-		assert!(attempt(&store, None, &mut cursor).await.unwrap());
-		let rows = store.events(&reader, 0, None, 10).await.unwrap();
+		assert!(
+			crate::database::test_root(
+				async |outside| attempt(outside, &store, None, &mut cursor).await
+			)
+			.await
+			.unwrap()
+		);
+		let rows = crate::database::test_root(async |outside| {
+			store.events(outside, &reader, 0, None, 10).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(rows.len(), 2);
 		assert_eq!(rows[0].data["key"], "alpha");
 		assert_eq!(rows[1].data["key"], "beta");
 		let mut holder = db.begin_fixture().await;
 		crate::apps::execution::models::event_records::hold_sequence(&mut *holder).await;
-		let error = attempt(&store, None, &mut None).await.unwrap_err();
+		let error = crate::database::test_root(async |outside| {
+			attempt(outside, &store, None, &mut None).await
+		})
+		.await
+		.unwrap_err();
 		assert!(crate::apps::execution::models::event_records::yielded(
 			&error
 		));
@@ -362,7 +439,11 @@ mod tests {
 		let (stop, stopping) = tokio::sync::watch::channel(false);
 		let wait = async {
 			loop {
-				let rows = store.events(&reader, 0, None, 10).await.unwrap();
+				let rows = crate::database::test_root(async |outside| {
+					store.events(outside, &reader, 0, None, 10).await
+				})
+				.await
+				.unwrap();
 				if rows.len() > 2 {
 					assert_eq!(rows.len(), 3);
 					assert_eq!(rows[2].data["key"], "alpha");
@@ -375,12 +456,24 @@ mod tests {
 			}
 		};
 		tokio::time::timeout(Duration::from_secs(5), async {
-			let (result, ()) = tokio::join!(resume_deliveries(fresh, stopping), wait);
+			let (result, ()) = tokio::join!(
+				crate::database::test_root(async |outside| resume_deliveries(
+					outside, fresh, stopping
+				)
+				.await),
+				wait
+			);
 			result.unwrap();
 		})
 		.await
 		.expect("recovery made no progress");
-		assert!(!attempt(&store, None, &mut None).await.unwrap());
+		assert!(
+			!crate::database::test_root(
+				async |outside| attempt(outside, &store, None, &mut None).await
+			)
+			.await
+			.unwrap()
+		);
 	}
 
 	#[rstest]

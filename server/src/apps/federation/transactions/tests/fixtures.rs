@@ -309,9 +309,11 @@ impl Node {
 	/// A Deployment Administrator has no HTTP route to submit one (#484); the
 	/// Subject routes are covered by the scoped suites.
 	pub async fn submit(&self, manifest: &Manifest) {
-		let status = aidash_server::transactions::coordinator::submit(&self.f, manifest)
-			.await
-			.unwrap();
+		let status = aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::submit(outside, &self.f, manifest).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(status.id, manifest.id);
 	}
 

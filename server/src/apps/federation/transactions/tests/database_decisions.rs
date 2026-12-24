@@ -4,6 +4,7 @@ use aidash_server::apps::federation::transactions::models::{
 	AtomicCoordinator, AtomicHistory, coordinator_records, states::AtomicCoordinatorDecision,
 };
 use aidash_server::apps::federation::transactions::services::decisions::CoordinatorTransition;
+use aidash_server::database::test_root;
 use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};
 use serde_json::json;
@@ -35,18 +36,22 @@ async fn racing_decisions_are_immutable_and_audited_once(
 		.await
 		.unwrap();
 	let (commit, abort) = tokio::join!(
-		coordinator_records::transition(
+		test_root(async |outside| coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Commit),
 			""
-		),
-		coordinator_records::transition(
+		)
+		.await),
+		test_root(async |outside| coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
 			"cancel"
-		),
+		)
+		.await),
 	);
 	assert_ne!(commit.unwrap(), abort.unwrap());
 	let selected = AtomicCoordinator::objects()
@@ -60,12 +65,14 @@ async fn racing_decisions_are_immutable_and_audited_once(
 		AtomicCoordinatorDecision::Commit
 	};
 	assert!(
-		!coordinator_records::transition(
+		!test_root(async |outside| coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Decide(opposite),
 			"retry"
 		)
+		.await)
 		.await
 		.unwrap()
 	);
@@ -103,70 +110,102 @@ async fn visibility_and_completion_are_monotonic(
 		.create_with_conn(&mut connection, &coordinator)
 		.await
 		.unwrap();
-	let premature =
-		coordinator_records::transition(&pool, original.id, CoordinatorTransition::Complete, "")
-			.await;
-	assert!(matches!(premature, Err(Error::Conflict(_))));
-	coordinator_records::transition(
-		&pool,
-		original.id,
-		CoordinatorTransition::Decide(decision.clone()),
-		"",
-	)
-	.await
-	.unwrap();
-	if decision == AtomicCoordinatorDecision::Commit {
-		let premature = coordinator_records::transition(
+	let premature = test_root(async |outside| {
+		coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Complete,
 			"",
 		)
+		.await
+	})
+	.await;
+	assert!(matches!(premature, Err(Error::Conflict(_))));
+	test_root(async |outside| {
+		coordinator_records::transition(
+			outside,
+			&pool,
+			original.id,
+			CoordinatorTransition::Decide(decision.clone()),
+			"",
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	if decision == AtomicCoordinatorDecision::Commit {
+		let premature = test_root(async |outside| {
+			coordinator_records::transition(
+				outside,
+				&pool,
+				original.id,
+				CoordinatorTransition::Complete,
+				"",
+			)
+			.await
+		})
 		.await;
 		assert!(matches!(premature, Err(Error::Conflict(_))));
 		assert!(
-			coordinator_records::transition(
+			test_root(async |outside| coordinator_records::transition(
+				outside,
 				&pool,
 				original.id,
 				CoordinatorTransition::Publish,
 				"applied"
 			)
+			.await)
 			.await
 			.unwrap()
 		);
 		assert!(
-			!coordinator_records::transition(
+			!test_root(async |outside| coordinator_records::transition(
+				outside,
 				&pool,
 				original.id,
 				CoordinatorTransition::Publish,
 				"retry"
 			)
+			.await)
 			.await
 			.unwrap()
 		);
 	} else {
-		let publish =
-			coordinator_records::transition(&pool, original.id, CoordinatorTransition::Publish, "")
-				.await;
+		let publish = test_root(async |outside| {
+			coordinator_records::transition(
+				outside,
+				&pool,
+				original.id,
+				CoordinatorTransition::Publish,
+				"",
+			)
+			.await
+		})
+		.await;
 		assert!(matches!(publish, Err(Error::Conflict(_))));
 	}
 	assert!(
-		coordinator_records::transition(
+		test_root(async |outside| coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Complete,
 			"finalized"
 		)
+		.await)
 		.await
 		.unwrap()
 	);
 	assert!(
-		!coordinator_records::transition(
+		!test_root(async |outside| coordinator_records::transition(
+			outside,
 			&pool,
 			original.id,
 			CoordinatorTransition::Complete,
 			"retry"
 		)
+		.await)
 		.await
 		.unwrap()
 	);
@@ -199,12 +238,16 @@ async fn audit_detail_preserves_quotes_and_placeholder_text(
 		.await
 		.unwrap();
 	let detail = "provider said '$1 $2 $3 $4' literally";
-	coordinator_records::transition(
-		&pool,
-		original.id,
-		CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
-		detail,
-	)
+	test_root(async |outside| {
+		coordinator_records::transition(
+			outside,
+			&pool,
+			original.id,
+			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
+			detail,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let history = AtomicHistory::objects()

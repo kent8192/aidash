@@ -1618,9 +1618,12 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	.await
 	.unwrap();
 	recalled.store(true, Ordering::SeqCst);
-	aidash_server::apps::registry::services::marketplace_recalls::synchronize(&runtime)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::registry::services::marketplace_recalls::synchronize(outside, &runtime)
+			.await
+	})
+	.await
+	.unwrap();
 	runtime.config.marketplace.connections.clear();
 	drop(remote);
 	let second = runtime

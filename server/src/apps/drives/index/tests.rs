@@ -1,5 +1,6 @@
 //! Exercise the real publication, policy, provider and PostgreSQL commit boundaries.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database, identity::services::embedding_settings_command,
@@ -117,17 +118,23 @@ impl Fixture {
 				"config":{"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),
 					"model":"fixture","model_version":model_version,"dimensions":3,"inputs":["text"]}
 			});
-			registry
-				.register(
-					&TenantName::new(tenant).unwrap(),
-					serde_json::from_value(definition).unwrap(),
-				)
-				.await
-				.unwrap();
-		}
-		let settings = embedding_settings_command::set(&store.pool, tenant, reference("1.0.0"))
+			test_root(async |outside| {
+				registry
+					.register(
+						outside,
+						&TenantName::new(tenant).unwrap(),
+						serde_json::from_value(definition).unwrap(),
+					)
+					.await
+			})
 			.await
 			.unwrap();
+		}
+		let settings = test_root(async |outside| {
+			embedding_settings_command::set(outside, &store.pool, tenant, reference("1.0.0")).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(embedding_key(&settings.active), TARGET);
 	}
 
@@ -571,13 +578,17 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	let owner = f.claim(&request).await.claim.owner;
 	let build = paid::Build::Drive(request.id);
 	// A refusal in provider preflight precedes any possible charge.
-	let refused = paid::run(
-		&f.store,
-		TENANT,
-		build,
-		part(&entry, &owner, 0),
-		|_| async { Err(aidash_application::Error::Forbidden) },
-	)
+	let refused = test_root(async |outside| {
+		paid::run(
+			outside,
+			&f.store,
+			TENANT,
+			build,
+			part(&entry, &owner, 0),
+			|_| async { Err(aidash_application::Error::Forbidden) },
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
 	assert!(f.records("embedding_attempts").await.is_empty());
@@ -586,11 +597,11 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	// running its error path. A second process sees the committed intent.
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
-		result=paid::run(&f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
+		result=test_root(async |outside| paid::run(outside, &f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
 			dispatch.begin(None).await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
-		}) => panic!("unexpected completion: {result:?}"),
+		}).await) => panic!("unexpected completion: {result:?}"),
 		late=receipt=>late.unwrap(),
 	};
 	let records = f.records("embedding_attempts").await;
@@ -625,13 +636,15 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	assert_eq!(f.prompts("alice").await[0].retry.attempt, id);
 	// Time alone must not let the remaining passages proceed.
 	assert!(
-		paid::run(
+		test_root(async |outside| paid::run(
+			outside,
 			&f.store,
 			TENANT,
 			build,
 			part(&entry, &owner, 1),
 			|_| async { panic!("started another paid operation while paused") }
 		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -648,13 +661,17 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			.await,
 		Err(Error::Conflict(_))
 	));
-	let reused = paid::run(
-		&f.store,
-		TENANT,
-		build,
-		part(&entry, &owner, 0),
-		|_| async { panic!("late result must be reused") },
-	)
+	let reused = test_root(async |outside| {
+		paid::run(
+			outside,
+			&f.store,
+			TENANT,
+			build,
+			part(&entry, &owner, 0),
+			|_| async { panic!("late result must be reused") },
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(reused, expected);
@@ -677,45 +694,49 @@ async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
 	let entry = f.entry(&request).await;
 	let owner = f.claim(&request).await.claim.owner;
 	let pool = &admin;
-	let result = paid::run(
-		&f.store,
-		TENANT,
-		paid::Build::Drive(request.id),
-		part(&entry, &owner, 0),
-		|dispatch| async move {
-			crate::database::run_owner(crate::database::run_root(async |outside| {
-				dispatch.begin(Some(&mut *outside)).await?;
-				let mut held = pool.begin().await.unwrap();
-				sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
-					.execute(&mut *held)
-					.await
-					.unwrap();
-				let sever = async {
-					loop {
-						let severed: Vec<bool> = sqlx::query_scalar(
-							"SELECT pg_terminate_backend(pid) FROM pg_locks \
-							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
-						)
-						.fetch_all(pool)
+	let result = test_root(async |outside| {
+		paid::run(
+			outside,
+			&f.store,
+			TENANT,
+			paid::Build::Drive(request.id),
+			part(&entry, &owner, 0),
+			|dispatch| async move {
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					dispatch.begin(Some(&mut *outside)).await?;
+					let mut held = pool.begin().await.unwrap();
+					sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
+						.execute(&mut *held)
 						.await
 						.unwrap();
-						if !severed.is_empty() {
-							break;
+					let sever = async {
+						loop {
+							let severed: Vec<bool> = sqlx::query_scalar(
+								"SELECT pg_terminate_backend(pid) FROM pg_locks \
+							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
+							)
+							.fetch_all(pool)
+							.await
+							.unwrap();
+							if !severed.is_empty() {
+								break;
+							}
+							tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 						}
-						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-					}
-				};
-				let vector = [0.0, 1.0, 0.0];
-				let (received, ()) =
-					tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
-				held.rollback().await.unwrap();
-				assert!(received.is_err());
-				assert!(!outside.is_usable());
-				received.map(|()| Vec::new())
-			}))
-			.await
-		},
-	)
+					};
+					let vector = [0.0, 1.0, 0.0];
+					let (received, ()) =
+						tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
+					held.rollback().await.unwrap();
+					assert!(received.is_err());
+					assert!(!outside.is_usable());
+					received.map(|()| Vec::new())
+				}))
+				.await
+			},
+		)
+		.await
+	})
 	.await;
 	assert!(result.is_err());
 	let records = f.records("embedding_attempts").await;
@@ -746,8 +767,24 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let race = || async {
 		// Both preflights have passed when the barrier opens.
 		let (left, right) = tokio::join!(
-			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke),
-			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke)
+			test_root(async |outside| paid::run(
+				outside,
+				&f.store,
+				TENANT,
+				build,
+				part(&entry, &owner, 0),
+				invoke
+			)
+			.await),
+			test_root(async |outside| paid::run(
+				outside,
+				&f.store,
+				TENANT,
+				build,
+				part(&entry, &owner, 0),
+				invoke
+			)
+			.await)
 		);
 		assert!(left.is_err() && right.is_err());
 	};
@@ -774,17 +811,21 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 		.await
 		.unwrap();
 	let before = f.records("embedding_attempts").await;
-	let refused = paid::run(
-		&f.store,
-		TENANT,
-		build,
-		part(&entry, &owner, 0),
-		|dispatch| async move {
-			dispatch.begin(None).await?;
-			dispatch.withdraw(None).await?;
-			Err(aidash_application::Error::Forbidden)
-		},
-	)
+	let refused = test_root(async |outside| {
+		paid::run(
+			outside,
+			&f.store,
+			TENANT,
+			build,
+			part(&entry, &owner, 0),
+			|dispatch| async move {
+				dispatch.begin(None).await?;
+				dispatch.withdraw(None).await?;
+				Err(aidash_application::Error::Forbidden)
+			},
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
 	let after = f.records("embedding_attempts").await;
@@ -964,7 +1005,12 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	let target = reference("2.0.0");
-	let select = || embedding_settings_command::set(&f.store.pool, TENANT, reference("2.0.0"));
+	let select = || {
+		test_root(async |outside| {
+			embedding_settings_command::set(outside, &f.store.pool, TENANT, reference("2.0.0"))
+				.await
+		})
+	};
 	let first = select().await.unwrap();
 	assert_eq!(first.pending.as_ref(), Some(&target));
 	tick(&f.store).await.unwrap();
@@ -1001,9 +1047,12 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		portion: paid::Portion::thread(&embedding_key(&target), &thread_entry, "cars"),
 	};
 	assert!(
-		paid::run_index(&f.store, Some(thread), |_| async {
-			panic!("Thread work crossed the Drive pause")
-		})
+		test_root(
+			async |outside| paid::run_index(outside, &f.store, Some(thread), |_| async {
+				panic!("Thread work crossed the Drive pause")
+			})
+			.await
+		)
 		.await
 		.is_err()
 	);
@@ -1011,11 +1060,20 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	// Host confirmation is still allowed as an idempotent model choice.
 	assert_eq!(select().await.unwrap().revision, first.revision);
 	assert!(matches!(
-		embedding_settings_command::set(&f.store.pool, TENANT, reference("1.0.0")).await,
+		test_root(async |outside| embedding_settings_command::set(
+			outside,
+			&f.store.pool,
+			TENANT,
+			reference("1.0.0")
+		)
+		.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	tick(&f.store).await.unwrap();
-	reembedding::sweep(&f.store).await.unwrap();
+	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.records("drive_passages").await.len(), 1);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	switch_answer(&f, first.revision, attempt, paid::Decision::Decline)
@@ -1072,7 +1130,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		.await
 		.unwrap();
 	tick(&f.store).await.unwrap();
-	reembedding::sweep(&f.store).await.unwrap();
+	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let current = &f.records("tenant_embedding_settings").await[0];
 	assert!(current["pending"].is_null());
 	assert_eq!(current["active"]["version"], "2.0.0");
@@ -1103,9 +1163,11 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	let target = reference("2.0.0");
-	let settings = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
-		.await
-		.unwrap();
+	let settings = test_root(async |outside| {
+		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(settings.pending.as_ref(), Some(&target));
 
 	// A switch processes at most 16 files a tick. Even an old reader that
@@ -1124,7 +1186,9 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"1.0.0"
 	);
-	reembedding::sweep(&f.store).await.unwrap();
+	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"2.0.0"

@@ -149,12 +149,16 @@ impl Harness {
 	}
 
 	async fn page(&self, run: &Run, after: i64) -> WaitEvents {
-		ExecutionStore::wait_events(
-			&self.store.for_run(TEST_FIXTURE),
-			run,
-			after,
-			&WaitFilter::from_recovery(&run.recovery),
-		)
+		crate::database::test_root(async |outside| {
+			ExecutionStore::wait_events(
+				&self.store.for_run(TEST_FIXTURE),
+				outside,
+				run,
+				after,
+				&WaitFilter::from_recovery(&run.recovery),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 	}

@@ -423,20 +423,24 @@ async fn deployment_administrator_vectors_record_the_thread_tenant_and_remain_th
 		.await
 		.unwrap();
 	for (scope, expected) in [(thread.id, 1), (Uuid::now_v7(), 0)] {
-		let found = transport
-			.query(
-				&spec.vector,
-				"deployment-administrator-fixture",
-				&values,
-				VectorFilter {
-					allowed: &[point],
-					thread: scope,
-					tenant: "acme",
-				},
-				1,
-			)
-			.await
-			.unwrap();
+		let found = aidash_server::database::test_root(async |outside| {
+			transport
+				.query(
+					outside,
+					&spec.vector,
+					"deployment-administrator-fixture",
+					&values,
+					VectorFilter {
+						allowed: &[point],
+						thread: scope,
+						tenant: "acme",
+					},
+					1,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(found.len(), expected);
 	}
 }

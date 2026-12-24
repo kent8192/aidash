@@ -18,12 +18,15 @@ fn declared(kind: &str, refresh: Option<Value>, query: Option<Value>) -> Entry {
 	let config = match kind {
 		"source" => json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
 		_ => {
-			aidash_domain::registry::bindings::memory_defaults::definitions()
-				.unwrap()
-				.into_iter()
-				.find(|entry| entry.kind == kind)
-				.unwrap()
-				.config
+			crate::OutsideTx::test_root(async |outside| {
+				aidash_domain::registry::bindings::memory_defaults::definitions()
+					.unwrap()
+					.into_iter()
+					.find(outside, |entry| entry.kind == kind)
+					.await
+			})
+			.unwrap()
+			.config
 		}
 	};
 	let mut entry = definition("source", kind, config);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::{Authorization, identity::SubjectIdentity},
@@ -72,14 +73,18 @@ impl TestEnv {
 		)
 		.await
 		.unwrap();
-		let alice_cred = auth
-			.issue_credential("acme", "alice", 3600, "fixture")
-			.await
-			.unwrap();
-		let bob_cred = auth
-			.issue_credential("acme", "bob", 3600, "fixture")
-			.await
-			.unwrap();
+		let alice_cred = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
+		let bob_cred = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let alice = SubjectIdentity {
 			http_session: None,
 			tenant: "acme".into(),
@@ -195,7 +200,9 @@ impl TestEnv {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		self.store.run(&self.scope, run_id).await.unwrap()
+		test_root(async |outside| self.store.run(outside, &self.scope, run_id).await)
+			.await
+			.unwrap()
 	}
 
 	async fn create_area(&self, run: &Run, owner: &str) -> Uuid {

@@ -5,6 +5,7 @@
 //! in `execution/capabilities/tests/core_capabilities/duties.rs`.
 #![allow(unused_imports)]
 use super::*;
+use aidash_server::database::test_root;
 
 // ---------------------------------------------------------------------------
 // Node seats
@@ -273,7 +274,9 @@ async fn a_router_on_a_node_only_team_runs_here_and_hands_its_work_to_the_node(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let settled = pass(&team.runtime, Utc::now()).await.unwrap();
+	let settled = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(settled.scripts_settled, 1, "{settled:?}");
 
 	let sent = handoffs().await;
@@ -788,7 +791,9 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	.await;
 	assert_eq!(status, 200, "{trigger}");
 	team.make_due(duty).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let conductor = team.run_of(started.started[0]).await;
 	let member = team
@@ -896,7 +901,9 @@ async fn a_revoked_saved_topology_stops_the_duty_at_its_next_tick(
 	assert_eq!(status, 200, "{revoked}");
 	team.make_due(duty).await;
 
-	let report = pass(&team.runtime, Utc::now()).await.unwrap();
+	let report = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	assert!(report.started.is_empty(), "{report:?}");
 	let (status, read) = common::get(&team.app, &team.token, &format!("/api/duties/{duty}")).await;
@@ -959,7 +966,9 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 	assert_eq!(status, 200, "{updated}");
 	team.make_due(duty).await;
 
-	let report = pass(&team.runtime, Utc::now()).await.unwrap();
+	let report = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	assert_eq!(report.started.len(), usize::from(starts), "{report:?}");
 	if !starts {

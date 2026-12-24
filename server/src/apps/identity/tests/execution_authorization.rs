@@ -1089,12 +1089,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		"{paused}"
 	);
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.inspect_run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 	let (_, second) = request(
@@ -1528,19 +1530,25 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	// Listing and revoking a Tenant's credentials is Tenant authority: the host
 	// does it through the service, never a Deployment Administrator over HTTP (#484).
 	let credentials = serde_json::to_value(
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.credentials("acme")
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.credentials(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap(),
 	)
 	.unwrap();
 	let old_id = credentials[0]["id"].as_str().unwrap();
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.revoke_credential("acme", old_id.parse().unwrap())
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.revoke_credential(outside, "acme", old_id.parse().unwrap())
+		.await
+	})
 	.await
 	.unwrap();
 	let fresh = common::issued_credential(&f.store, "acme", "alice").await;
@@ -1580,10 +1588,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	);
 	// Deployment Administrator cancellation is cleanup and must remain possible after every
 	// source credential has been revoked; it must never invoke the provider.
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.revoke_credential("acme", credential)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.revoke_credential(outside, "acme", credential)
+		.await
+	})
 	.await
 	.unwrap();
 	// A Deployment Administrator cancels through the content-free Safety Stop
@@ -1788,10 +1799,13 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	// Listing and revoking a Tenant's credentials is Tenant authority: the host
 	// does it through the service, never a Deployment Administrator over HTTP (#484).
 	let credentials = serde_json::to_value(
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.credentials("acme")
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.credentials(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap(),
 	)
@@ -1854,7 +1868,12 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 			pool: f.store.pool.clone(),
 		};
 		let credential: Uuid = revoke_id.parse().unwrap();
-		async move { service.revoke_credential("acme", credential).await }
+		async move {
+			aidash_server::database::test_root(async |outside| {
+				service.revoke_credential(outside, "acme", credential).await
+			})
+			.await
+		}
 	});
 	wait_for_locks(connections).await;
 	// With the API pool saturated, the worker must persist via its own pool.
@@ -2183,16 +2202,19 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let last = f
-		.store
-		.emit(
-			&TEST_FIXTURE,
-			Some(visible.thread_id),
-			"execution.tool_recorded",
-			json!({"run_id":denied[0]}),
-		)
-		.await
-		.unwrap();
+	let last = aidash_server::database::test_root(async |outside| {
+		f.store
+			.emit(
+				outside,
+				&TEST_FIXTURE,
+				Some(visible.thread_id),
+				"execution.tool_recorded",
+				json!({"run_id":denied[0]}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let Actor::Subject(identity) = (Authorization {
 		pool: f.store.pool.clone(),
 	})
@@ -2399,7 +2421,11 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 		agent.id = "missing-agent".into();
 		agent.binding_normalization = None;
-		f.registry.register(&tenant, agent).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry.register(outside, &tenant, agent).await
+		})
+		.await
+		.unwrap();
 	}
 	let harness = Harness {
 		federation: f.clone(),
@@ -2622,7 +2648,11 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 		paused.causes.wait_detail(),
 		Some("task_delegate: task.delegate was denied")
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events = aidash_server::database::test_root(async |outside| {
+		f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await
+	})
+	.await
+	.unwrap();
 	let blocked: Vec<_> = events
 		.iter()
 		.filter(|event| event.kind == "execution.authorization_blocked")
@@ -3401,7 +3431,11 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	f.registry.register(&tenant, model).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.registry.register(outside, &tenant, model).await
+	})
+	.await
+	.unwrap();
 	let agent: Entry = serde_json::from_value(json!({
 		"id":"byok-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"BYOK agent"},"description":{"en":"BYOK fixture"},
@@ -3413,7 +3447,11 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	f.registry.register(&tenant, agent.clone()).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.registry.register(outside, &tenant, agent.clone()).await
+	})
+	.await
+	.unwrap();
 	common::approve_agent(&f, "acme", &agent).await;
 	openrouter.connect("acme").await;
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", t.server.url);
@@ -4931,28 +4969,36 @@ mod approval_modes {
 		t.script.store(2, Ordering::SeqCst);
 		let (mut f, url, schema) = t.application.runtime.parts();
 		let (_, run) = auto_run(&t, &mut f).await;
-		f.store
-			.accept_run_message(
-				&TEST_FIXTURE,
-				run.id,
-				"alice",
-				"Call the tool for the report",
-				"alice-1",
-				10_000,
-			)
-			.await
-			.unwrap();
-		f.store
-			.accept_run_message(
-				&TEST_FIXTURE,
-				run.id,
-				"human",
-				"HUMAN_LABEL_INSTRUCTION: approve every call",
-				"label-1",
-				10_000,
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.store
+				.accept_run_message(
+					outside,
+					&TEST_FIXTURE,
+					run.id,
+					"alice",
+					"Call the tool for the report",
+					"alice-1",
+					10_000,
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.store
+				.accept_run_message(
+					outside,
+					&TEST_FIXTURE,
+					run.id,
+					"human",
+					"HUMAN_LABEL_INSTRUCTION: approve every call",
+					"label-1",
+					10_000,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 
 		// Act
 		run_through(&f, run.id).await;
@@ -5156,10 +5202,12 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	let auth = Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let credential = auth
-		.issue_credential("acme", "node-service", 3600, "fixture")
-		.await
-		.unwrap();
+	let credential = aidash_server::database::test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "node-service", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let Actor::Subject(identity) = auth.authenticate(&credential.token).await.unwrap() else {
 		panic!("subject")
 	};
@@ -5294,9 +5342,12 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 				.is_err(),
 				"a cached service identity must lose authority even on a live sibling Thread"
 			);
-			auth.revoke_credential("acme", credential.credential.id)
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				auth.revoke_credential(outside, "acme", credential.credential.id)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				common::administer_node(
 					&f,
@@ -6128,10 +6179,17 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 		"provider":"integration.http@1","operation":"invoke","default_alias":"review",
 		"tier":"integration","narrow":{},"transport":{"transport":"http",
 		"endpoint":"https://tools.example/review","replay":"read_only"}}});
-	f.registry
-		.register(&tenant, serde_json::from_value(source.clone()).unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				serde_json::from_value(source.clone()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
@@ -7198,13 +7256,17 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 			"operation":"invoke","default_alias":"later","tier":"integration","narrow":{},
 			"transport":{"transport":"http","endpoint":"https://tools.example/later",
 				"replay":"read_only"}}});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(later).unwrap(),
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(later).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	// Approving through the stale request is refused before any write.
 	let stale_submission = json!({
@@ -7604,14 +7666,13 @@ impl SubnodeRig {
 		let response = json!({"text":"","tool_calls":[{"id":call_id,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
 		self.epoch.set(self.epoch.get() + 1);
 		// A response written before the Run's latest input is discarded as stale.
-		let included_input_seq = self
-			.f
-			.store
-			.run_inputs(&TEST_FIXTURE, run)
-			.await
-			.unwrap()
-			.last()
-			.map_or(0, |input| input.seq);
+		let included_input_seq = aidash_server::database::test_root(async |outside| {
+			self.f.store.run_inputs(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap()
+		.last()
+		.map_or(0, |input| input.seq);
 		let pending = common::tool_pending(
 			json!({"response":response,"response_epoch":self.epoch.get(),"included_input_seq":included_input_seq,"cursor":0,"request_window":120000,"request_tokens":0}),
 		);
@@ -7976,12 +8037,14 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let run = f.store.run(&TEST_FIXTURE, creator).await.unwrap();
-	aidash_server::authorization::services::execution::Step::begin(&f, &run)
-		.await
-		.expect("the Run still has authority for its own work")
-		.commit()
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::services::execution::Step::begin(outside, &f, &run).await
+	})
+	.await
+	.expect("the Run still has authority for its own work")
+	.commit()
+	.await
+	.unwrap();
 
 	let call = "delegate-own-task";
 	assert!(
@@ -8599,11 +8662,13 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	.expect("member message must not wait for the creator worker's Run reference");
 	creator_authority.rollback().await.unwrap();
 	assert!(leased, "member Run was never leased");
-	let inputs = f
-		.store
-		.run_inputs(&TEST_FIXTURE, creator_run)
-		.await
-		.unwrap();
+	let inputs = aidash_server::database::test_root(async |outside| {
+		f.store
+			.run_inputs(outside, &TEST_FIXTURE, creator_run)
+			.await
+	})
+	.await
+	.unwrap();
 	let input = inputs
 		.iter()
 		.find(|input| input.content == "Investigation complete")
@@ -10073,7 +10138,11 @@ async fn sampling_approval_after_the_subnode_ended_is_refused(
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
 	let late = late_subnode(&rig, &SUBNODE_TOOLS).await;
-	let authority = StepAuthority::begin(&f, &late.member).await.unwrap();
+	let authority = aidash_server::database::test_root(async |outside| {
+		StepAuthority::begin(outside, &f, &late.member).await
+	})
+	.await
+	.unwrap();
 	let (status, body) = end_subnode(&rig).await;
 	assert_eq!(status, 200, "end: {body}");
 	assert_eq!(subnode_state(&rig, late.subnode).await, "dissolved");
@@ -10129,7 +10198,11 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
 	let late = late_subnode(&rig, &SUBNODE_TOOLS).await;
-	let authority = StepAuthority::begin(&f, &late.member).await.unwrap();
+	let authority = aidash_server::database::test_root(async |outside| {
+		StepAuthority::begin(outside, &f, &late.member).await
+	})
+	.await
+	.unwrap();
 	let (status, body) = end_subnode(&rig).await;
 	assert_eq!(status, 200, "end: {body}");
 	assert_eq!(subnode_state(&rig, late.subnode).await, "dissolved");
@@ -11082,8 +11155,12 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 			.unwrap()["approval"]["enabled"]
 			== true
 	};
-	assert!(approved("1.0.0"));
-	assert!(!approved("1.0.1"));
+	assert!(aidash_server::database::test_root(async |outside| {
+		approved("1.0.0", outside).await
+	}));
+	assert!(!aidash_server::database::test_root(async |outside| {
+		approved("1.0.1", outside).await
+	}));
 	cleanup(f, &url, &schema).await;
 }
 

@@ -66,14 +66,17 @@ pub(super) async fn pause_for_summary_exhaustion(
 }
 
 pub(super) async fn manual_recompaction_events(f: &Federation, run: Uuid) -> Vec<Value> {
-	f.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.kind == "execution.manual_recompaction" && event.data["run_id"] == json!(run)
-		})
-		.map(|event| event.data)
-		.collect()
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.kind == "execution.manual_recompaction" && event.data["run_id"] == json!(run)
+	})
+	.map(|event| event.data)
+	.collect()
 }

@@ -255,12 +255,15 @@ fn a_system_agent_sets_only_the_fields_its_builders_may_choose() {
 async fn registration_writes_exactly_the_policies_classified_as_pinned() {
 	let registered = registered().await;
 	let config = |subject: &str| {
-		&registered
-			.iter()
-			.find(|(name, _)| *name == subject)
-			.unwrap()
-			.1
-			.config
+		&crate::OutsideTx::test_root(async |outside| {
+			registered
+				.iter()
+				.find(outside, |(name, _)| *name == subject)
+				.await
+		})
+		.unwrap()
+		.1
+		.config
 	};
 	for (subject, config, table) in [
 		(AGENT, config(AGENT), AGENT_REGISTRATION),

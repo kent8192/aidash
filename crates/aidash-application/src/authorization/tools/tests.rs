@@ -336,20 +336,23 @@ async fn authorize(
 	call: &ToolCall,
 ) -> Result<()> {
 	let contract = aidash_domain::tool::builtin_contract(&call.name).or_else(|| {
-		config
-			.tools
-			.iter()
-			.enumerate()
-			.find(|(index, _)| call.name == format!("plugin_{index}"))
-			.map(|(_, reference)| {
-				ToolContract::registry(
-					reference.clone(),
-					&ToolConfig::Native {
-						operation: "echo".into(),
-						allowed_hosts: vec![],
-					},
-				)
-			})
+		crate::OutsideTx::test_root(async |outside| {
+			config
+				.tools
+				.iter()
+				.enumerate()
+				.find(outside, |(index, _)| call.name == format!("plugin_{index}"))
+				.await
+		})
+		.map(|(_, reference)| {
+			ToolContract::registry(
+				reference.clone(),
+				&ToolConfig::Native {
+					operation: "echo".into(),
+					allowed_hosts: vec![],
+				},
+			)
+		})
 	});
 	let Some(contract) = contract else {
 		refresh(repository).await?;
@@ -1543,12 +1546,14 @@ async fn only_task_delegate_names_another_task_and_its_own_task_keeps_its_contex
 	// No other tool asks the Home about a named Task.
 	let contract = aidash_domain::tool::builtin_contract("task_create").unwrap();
 	assert!(
-		delegated_output(
+		crate::OutsideTx::test_root(async |outside| delegated_output(
+			outside,
 			&repository,
 			&run,
 			&call("task_create", json!({"task_id":id(9)})),
 			&contract
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()

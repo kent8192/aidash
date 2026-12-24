@@ -325,7 +325,10 @@ async fn a_duty_starts_several_playbook_tasks_without_calling_the_conductor(
 	let duty = team.duty(json!({"approval_mode":"dont_ask"})).await;
 	team.make_due(duty).await;
 
-	let fired = pass(&team.runtime, Utc::now()).await.unwrap();
+	let fired =
+		crate::database::test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	let run = team.run_of(fired.started[0]).await;
 	assert_eq!(run.step, 0);

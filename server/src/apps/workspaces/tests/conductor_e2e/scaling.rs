@@ -8,6 +8,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use aidash_server::database::test_root;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use std::collections::BTreeMap;
 
@@ -520,7 +521,10 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 	let store = &scenario.runtime.store;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let inputs = loop {
-		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, scenario.run).await)
+				.await
+				.unwrap();
 		let result = inputs.iter().any(|i| {
 			if pass_to_participant {
 				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
@@ -1376,7 +1380,10 @@ async fn resume_as_person(s: &Scenario) -> (u16, Value) {
 async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &s.runtime, &root).await)
+			.await
+			.unwrap();
 	let result = authority
 		.team_call(
 			&s.runtime,
@@ -2133,7 +2140,9 @@ async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
 	.await;
 	let run = s.until(RunPhase::Waiting).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &run).await)
+		.await
+		.unwrap();
 	authority
 		.team_call(
 			f,
@@ -2288,7 +2297,9 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	let (s, feeder) = open_reader_queue(&fixture, false).await;
 	let f = &s.runtime;
 	let store = &f.store;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let wave = |id: &str, last: bool| json!({"queue":QUEUE,"wave":"same name","final":last,"items":[{"item_id":id,"instruction":format!("Read {id}")}]});
 	let first = authority
 		.team_call(f, &feeder, "queue_enqueue", wave("p1", false), "first")
@@ -2332,8 +2343,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	assert!(rolled_back.state.items["p1"].awaiting_correction);
 	for id in [left, right] {
 		assert!(
-			!store
-				.run_inputs(&TEST_FIXTURE, id)
+			!test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, id).await)
 				.await
 				.unwrap()
 				.iter()
@@ -2375,8 +2385,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	for (reader, id) in [("left", left), ("right", right)] {
 		let expected = format!("Correct p1 for {reader}");
 		assert_eq!(
-			store
-				.run_inputs(&TEST_FIXTURE, id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, id).await)
 				.await
 				.unwrap()
 				.iter()
@@ -2415,7 +2424,9 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 	};
 	let (s, feeder) = open_reader_queue(&fixture, true).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let wave = |ids: &[&str]| {
 		let items = ids
 			.iter()
@@ -2517,7 +2528,10 @@ async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_st
 		for recipient in ["left", "right"] {
 			let run = initial.executions[id].participants[recipient].run.unwrap();
 			let notice = format!("Correct {id} for {recipient}");
-			let inputs = f.store.run_inputs(&TEST_FIXTURE, run).await.unwrap();
+			let inputs =
+				test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run).await)
+					.await
+					.unwrap();
 			assert_eq!(
 				inputs
 					.iter()
@@ -2570,7 +2584,9 @@ async fn an_interrupted_handoff_recovers_both_source_queues_until_team_stop(
 	.await;
 	let run = s.until(RunPhase::Waiting).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &run).await)
+		.await
+		.unwrap();
 	authority
 		.team_call(
 			f,
@@ -2690,7 +2706,9 @@ async fn enqueue_rechecks_live_capacity_without_reclaiming_an_existing_slot(
 	use aidash_server::authorization::services::execution::StepAuthority;
 	let (s, feeder) = open_reader_queue(&fixture, false).await;
 	let f = &s.runtime;
-	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, f, &feeder).await)
+		.await
+		.unwrap();
 	let page = |id: &str| json!({"queue":QUEUE, "items":[{"item_id":id,"instruction":format!("Read {id}")}]});
 	authority
 		.team_call(f, &feeder, "queue_enqueue", page("p1"), "one")
@@ -2774,9 +2792,10 @@ async fn first_plan_read_fetches_the_journals_once(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let operations: Vec<_> = (0..entries)
 		.map(|i| {
 			let count = items / entries + usize::from(i < items % entries);
@@ -3242,9 +3261,10 @@ async fn setup_plan_scenario(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let plan = json!({
 		"revision": 0,
 		"operations": [{
@@ -4087,9 +4107,10 @@ async fn plan_reads_distinguish_timeout_from_empty_plan(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 
 	// 1) Normal reads on an empty plan succeed on both entry points.
 	let (status, ok_api) = common::get(

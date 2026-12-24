@@ -10,6 +10,7 @@ use aidash_application::tenant_secrets::readiness::{Fact, Kind, Repair, Status};
 use aidash_domain::registry::Entry;
 use aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository;
 use aidash_server::authorization::{Authorization, policy::PolicyBundle};
+use aidash_server::database::test_root;
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::rstest;
@@ -116,11 +117,15 @@ async fn postgres_store(
 	current: &str,
 ) -> Arc<aidash_server::apps::identity::repositories::secret_store::PostgresStore> {
 	Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.runtime.store.control_pool.clone(),
-			current.into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.runtime.store.control_pool.clone(),
+				current.into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	)
@@ -174,10 +179,13 @@ async fn set_policy(f: &EndpointFixture, bundle: Value) {
 }
 
 async fn token(f: &EndpointFixture) -> String {
-	Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.issue_credential("alpha", "viewer", 3600, "deployment_administrator")
+	test_root(async |outside| {
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.issue_credential(outside, "alpha", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.expect("the Subject Credential is issued")
 	.token
@@ -234,14 +242,18 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 			]),
 		),
 	] {
-		f.runtime
-			.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
-				entry,
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.runtime
+				.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
+					entry,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	// Replacing hosts and deleting a Secret after registration is what makes
 	// the two repairable statuses observable.
@@ -258,10 +270,13 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 		)
 		.await
 		.unwrap();
-	service
-		.delete("alpha", "missing-key", missing, "actor")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.delete(outside, "alpha", "missing-key", missing, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	set_policy(&f, bundle(true)).await;
 	let managing = token(&f).await;
 	// A Tenant Secret write holds this lock. The facts are read in the request's
@@ -350,14 +365,17 @@ async fn a_personal_only_tool_registers_without_a_shared_row_and_has_no_readines
 	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
 	// A shared definition still needs a row that exists and records its host.
 	assert!(
-		f.runtime
+		test_root(async |outside| f
+			.runtime
 			.registry
 			.register(
+				outside,
 				&tenant,
 				tool(&node, "orphan", "api.example.test", Some("no-row"))
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	// A personal-only definition needs neither: no `personal-key` row exists, and
 	// `shared-key` records a different host than `elsewhere`.
@@ -367,18 +385,23 @@ async fn a_personal_only_tool_registers_without_a_shared_row_and_has_no_readines
 		personal_tool(&node, "elsewhere", "other.example.test", "shared-key"),
 		tool(&node, "shared", "api.example.test", Some("shared-key")),
 	] {
-		f.runtime.registry.register(&tenant, entry).await.unwrap();
+		test_root(async |outside| f.runtime.registry.register(outside, &tenant, entry).await)
+			.await
+			.unwrap();
 	}
 	// A personal-only definition still validates the secret name.
 	assert!(
-		f.runtime
+		test_root(async |outside| f
+			.runtime
 			.registry
 			.register(
+				outside,
 				&tenant,
 				personal_tool(&node, "badname", "api.example.test", "Not A Name"),
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	service
 		.put(
@@ -393,22 +416,26 @@ async fn a_personal_only_tool_registers_without_a_shared_row_and_has_no_readines
 		)
 		.await
 		.unwrap();
-	f.runtime
-		.registry
-		.register(
-			&tenant,
-			agent(
-				&node,
-				"research",
-				json!([
-					binding(&node, "tool", "mine"),
-					binding(&node, "tool", "elsewhere"),
-					binding(&node, "tool", "shared")
-				]),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.runtime
+			.registry
+			.register(
+				outside,
+				&tenant,
+				agent(
+					&node,
+					"research",
+					json!([
+						binding(&node, "tool", "mine"),
+						binding(&node, "tool", "elsewhere"),
+						binding(&node, "tool", "shared")
+					]),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	set_policy(&f, bundle(true)).await;
 	let managing = token(&f).await;
 	let facts = read_facts(&f, &managing, "research").await;
@@ -439,20 +466,27 @@ async fn agent_readiness_never_reads_another_tenants_secret(#[future] endpoint: 
 		tool(&node, "crm", "api.example.test", Some("tenant-only-key")),
 		agent(&node, "research", json!([binding(&node, "tool", "crm")])),
 	] {
-		f.runtime
-			.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
-				entry,
-			)
-			.await
-			.unwrap();
-	}
-	// Only the other Tenant keeps this name and its recorded host.
-	service
-		.delete("alpha", "tenant-only-key", alpha, "actor")
+		test_root(async |outside| {
+			f.runtime
+				.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
+					entry,
+				)
+				.await
+		})
 		.await
 		.unwrap();
+	}
+	// Only the other Tenant keeps this name and its recorded host.
+	test_root(async |outside| {
+		service
+			.delete(outside, "alpha", "tenant-only-key", alpha, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	set_policy(&f, bundle(true)).await;
 	let token = token(&f).await;
 	let facts = read_facts(&f, &token, "research").await;

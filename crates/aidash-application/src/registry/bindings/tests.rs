@@ -321,13 +321,14 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 	.await
 	.unwrap();
 	assert_eq!(
-		resolved
+		crate::OutsideTx::test_root(async |outside| resolved
 			.definitions
 			.iter()
-			.find(|definition| definition.identity == resolved.agent)
-			.unwrap()
-			.definition
-			.binding_normalization,
+			.find(outside, |definition| definition.identity == resolved.agent)
+			.await)
+		.unwrap()
+		.definition
+		.binding_normalization,
 		original
 	);
 	assert!(
@@ -402,11 +403,14 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 	.await
 	.unwrap();
 	resolved.validate().unwrap();
-	let root = resolved
-		.definitions
-		.iter()
-		.find(|definition| definition.identity == resolved.agent)
-		.unwrap();
+	let root = crate::OutsideTx::test_root(async |outside| {
+		resolved
+			.definitions
+			.iter()
+			.find(outside, |definition| definition.identity == resolved.agent)
+			.await
+	})
+	.unwrap();
 	assert_eq!(root.definition.binding_normalization, original);
 	assert!(
 		resolved
@@ -731,11 +735,14 @@ async fn remote_defaults_have_durable_exclusion_reasons_and_explicit_inputs_fail
 	)
 	.await
 	.unwrap();
-	let files = saved
-		.bindings
-		.iter()
-		.find(|binding| binding.identity.id == "aidash.duty_list")
-		.unwrap();
+	let files = crate::OutsideTx::test_root(async |outside| {
+		saved
+			.bindings
+			.iter()
+			.find(outside, |binding| binding.identity.id == "aidash.duty_list")
+			.await
+	})
+	.unwrap();
 	assert!(files.excluded_reason.is_some());
 	assert!(files.provider_implementation.is_none());
 	assert!(
@@ -785,11 +792,16 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 
 	for mutation in 0..6 {
 		let mut altered = saved.clone();
-		let memory = altered
-			.bindings
-			.iter_mut()
-			.find(|binding| binding.alias.as_deref() == Some("duty_list"))
-			.unwrap();
+		let memory = crate::OutsideTx::test_root(async |outside| {
+			altered
+				.bindings
+				.iter_mut()
+				.find(outside, |binding| {
+					binding.alias.as_deref() == Some("duty_list")
+				})
+				.await
+		})
+		.unwrap();
 		match mutation {
 			0 => {
 				memory.excluded_reason = None;
@@ -800,11 +812,16 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 			3 => memory.provider_contract_digest = Some("changed-contract".into()),
 			4 => altered.remote = false,
 			5 => {
-				let read = altered
-					.bindings
-					.iter_mut()
-					.find(|binding| binding.alias.as_deref() == Some("thread_read"))
-					.unwrap();
+				let read = crate::OutsideTx::test_root(async |outside| {
+					altered
+						.bindings
+						.iter_mut()
+						.find(outside, |binding| {
+							binding.alias.as_deref() == Some("thread_read")
+						})
+						.await
+				})
+				.unwrap();
 				read.provider_implementation = None;
 			}
 			_ => unreachable!(),
@@ -826,11 +843,16 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 		.await
 		.unwrap();
 	assert!(!local.remote);
-	let memory = local
-		.bindings
-		.iter_mut()
-		.find(|binding| binding.alias.as_deref() == Some("duty_list"))
-		.unwrap();
+	let memory = crate::OutsideTx::test_root(async |outside| {
+		local
+			.bindings
+			.iter_mut()
+			.find(outside, |binding| {
+				binding.alias.as_deref() == Some("duty_list")
+			})
+			.await
+	})
+	.unwrap();
 	memory.excluded_reason = Some("provider contract is ineligible for remote execution".into());
 	memory.provider_implementation = None;
 	assert!(local.validate().is_err());
@@ -1157,11 +1179,16 @@ async fn a_bundle_published_with_the_digest_skill_loader_resolves_to_the_loader_
 	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
 	saved.validate().unwrap();
 	let bound = |operation: &str| {
-		saved
-			.bindings
-			.iter()
-			.find(|binding| binding.alias.as_deref() == Some(operation))
-			.map(|binding| binding.identity.clone())
+		crate::OutsideTx::test_root(async |outside| {
+			saved
+				.bindings
+				.iter()
+				.find(outside, |binding| {
+					binding.alias.as_deref() == Some(operation)
+				})
+				.await
+		})
+		.map(|binding| binding.identity.clone())
 	};
 	for operation in ["skill_list", "skill_load"] {
 		assert_eq!(
@@ -1199,11 +1226,16 @@ async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
 	let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
 	sources.validate().unwrap();
 	let origin = |operation: &str| {
-		sources
-			.bindings
-			.iter()
-			.find(|b| b.identity == QualifiedRef::builtin(NODE, operation))
-			.map(|b| (b.origin, b.alias.clone()))
+		crate::OutsideTx::test_root(async |outside| {
+			sources
+				.bindings
+				.iter()
+				.find(outside, |b| {
+					b.identity == QualifiedRef::builtin(NODE, operation)
+				})
+				.await
+		})
+		.map(|b| (b.origin, b.alias.clone()))
 	};
 	for operation in EXPOSURE_TOOLS {
 		assert_eq!(
@@ -1260,19 +1292,34 @@ async fn policy_rejection(
 		without.bindings.retain(|binding| binding.target != target);
 		let mut saved = snapshot(&mut catalog, &without, false).await.unwrap();
 		saved.validate().unwrap();
-		let root = saved
-			.definitions
-			.iter_mut()
-			.find(|definition| definition.identity == saved.agent)
-			.unwrap();
+		let root = crate::OutsideTx::test_root(async |outside| {
+			saved
+				.definitions
+				.iter_mut()
+				.find(outside, |definition| definition.identity == saved.agent)
+				.await
+		})
+		.unwrap();
 		root.definition.config = serde_json::to_value(&config).unwrap();
 		root.definition.normalize_agent(NODE).unwrap();
 		root.digest = aidash_domain::registry::rules::digest(
 			&serde_json::to_value(&root.definition).unwrap(),
 		);
 		let (binding, definition) = (
-			bound.bindings.iter().find(|b| b.identity == target),
-			bound.definitions.iter().find(|d| d.identity == target),
+			crate::OutsideTx::test_root(async |outside| {
+				bound
+					.bindings
+					.iter()
+					.find(outside, |b| b.identity == target)
+					.await
+			}),
+			crate::OutsideTx::test_root(async |outside| {
+				bound
+					.definitions
+					.iter()
+					.find(outside, |d| d.identity == target)
+					.await
+			}),
 		);
 		let mut binding = binding.unwrap().clone();
 		binding.origin = BindingOrigin::Explicit;
@@ -1374,22 +1421,30 @@ async fn skill_sources_require_canonical_support_aliases_at_admission_and_recove
 	} else {
 		// A restored closure must reject the same alias even when its Agent
 		// normalization and all definition digests are internally consistent.
-		let root = saved
-			.definitions
-			.iter_mut()
-			.find(|definition| definition.identity == saved.agent)
-			.unwrap();
+		let root = crate::OutsideTx::test_root(async |outside| {
+			saved
+				.definitions
+				.iter_mut()
+				.find(outside, |definition| definition.identity == saved.agent)
+				.await
+		})
+		.unwrap();
 		root.definition.config = serde_json::to_value(&config).unwrap();
 		root.definition.normalize_agent(NODE).unwrap();
 		root.digest = aidash_domain::registry::rules::digest(
 			&serde_json::to_value(&root.definition).unwrap(),
 		);
-		saved
-			.bindings
-			.iter_mut()
-			.find(|binding| binding.identity == QualifiedRef::builtin(NODE, operation))
-			.unwrap()
-			.alias = Some("renamed_skill_support".into());
+		crate::OutsideTx::test_root(async |outside| {
+			saved
+				.bindings
+				.iter_mut()
+				.find(outside, |binding| {
+					binding.identity == QualifiedRef::builtin(NODE, operation)
+				})
+				.await
+		})
+		.unwrap()
+		.alias = Some("renamed_skill_support".into());
 		saved.validate().map_err(|error| error.to_string())
 	};
 	let error = result.expect_err("renamed Skill support must be rejected");
@@ -1483,10 +1538,13 @@ async fn explicit_member_exposure_overrides_an_eager_bundle_member() {
 		.collect();
 	let capabilities = aidash_domain::exposure::catalog(&saved, &specs, &[], None).unwrap();
 	let exposure = |alias: &str| {
-		capabilities
-			.iter()
-			.find(|capability| capability.alias == alias)
-			.map(|capability| (capability.eager, capability.bundle.clone()))
+		crate::OutsideTx::test_root(async |outside| {
+			capabilities
+				.iter()
+				.find(outside, |capability| capability.alias == alias)
+				.await
+		})
+		.map(|capability| (capability.eager, capability.bundle.clone()))
 	};
 	assert_eq!(
 		exposure("apply_patch"),
@@ -1770,10 +1828,14 @@ async fn pinned_workspace_tool_validates_its_declared_arguments(
 		version: version.into(),
 		..QualifiedRef::builtin(NODE, operation)
 	};
-	let mut declaration = seed
-		.into_iter()
-		.find(|entry| entry.id == identity.id && entry.version == identity.version)
-		.unwrap();
+	let mut declaration = crate::OutsideTx::test_root(async |outside| {
+		seed.into_iter()
+			.find(outside, |entry| {
+				entry.id == identity.id && entry.version == identity.version
+			})
+			.await
+	})
+	.unwrap();
 	declaration.config["registry_deployment"] = json!(NODE);
 	let mut catalog = Catalog::new();
 	catalog.insert(declaration);
@@ -1999,11 +2061,16 @@ async fn recovered_snapshots_must_match_the_agent_binding_closure_before_run_adm
 	}
 	for field in ["alias", "origin", "narrow"] {
 		let mut changed = recovered.clone();
-		let get = changed
-			.bindings
-			.iter_mut()
-			.find(|binding| binding.identity.id == "aidash.outbound_get")
-			.unwrap();
+		let get = crate::OutsideTx::test_root(async |outside| {
+			changed
+				.bindings
+				.iter_mut()
+				.find(outside, |binding| {
+					binding.identity.id == "aidash.outbound_get"
+				})
+				.await
+		})
+		.unwrap();
 		match field {
 			"alias" => get.alias = Some("different".into()),
 			"origin" => get.origin = BindingOrigin::Default,
@@ -2025,21 +2092,27 @@ async fn recovered_snapshots_must_match_the_agent_binding_closure_before_run_adm
 	for identity in [shell, QualifiedRef::builtin(NODE, "apply_patch")] {
 		let mut added = recovered.clone();
 		added.bindings.push(
-			expanded
-				.bindings
-				.iter()
-				.find(|b| b.identity == identity)
-				.unwrap()
-				.clone(),
+			crate::OutsideTx::test_root(async move |outside| {
+				expanded
+					.bindings
+					.iter()
+					.find(outside, |b| b.identity == identity)
+					.await
+			})
+			.unwrap()
+			.clone(),
 		);
 		if !added.definitions.iter().any(|d| d.identity == identity) {
 			added.definitions.push(
-				expanded
-					.definitions
-					.iter()
-					.find(|d| d.identity == identity)
-					.unwrap()
-					.clone(),
+				crate::OutsideTx::test_root(async move |outside| {
+					expanded
+						.definitions
+						.iter()
+						.find(outside, |d| d.identity == identity)
+						.await
+				})
+				.unwrap()
+				.clone(),
 			);
 		}
 		altered.push(added);
@@ -2384,11 +2457,16 @@ fn snapshot_run(saved: BindingSnapshot) -> Run {
 	run
 }
 fn file_read_binding(snapshot: &mut BindingSnapshot) -> &mut ResolvedBinding {
-	snapshot
-		.bindings
-		.iter_mut()
-		.find(|binding| binding.alias.as_deref() == Some("file_read"))
-		.unwrap()
+	crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.bindings
+			.iter_mut()
+			.find(outside, |binding| {
+				binding.alias.as_deref() == Some("file_read")
+			})
+			.await
+	})
+	.unwrap()
 }
 /// The digest a Run admitted before Concurrency existed pinned for `binding`.
 fn sequential_digest(binding: &ResolvedBinding) -> String {
@@ -2813,19 +2891,24 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 			.is_empty()
 	);
 	// A retained snapshot must reject tampering with the Binding parameters.
-	context
-		.binding_snapshot
-		.as_mut()
-		.unwrap()
-		.bindings
-		.iter_mut()
-		.find(|b| b.identity.id == "provider.openrouter.web_search")
-		.unwrap()
-		.narrow
-		.provider_tool
-		.as_mut()
-		.unwrap()
-		.max_tool_calls = 8;
+	crate::OutsideTx::test_root(async |outside| {
+		context
+			.binding_snapshot
+			.as_mut()
+			.unwrap()
+			.bindings
+			.iter_mut()
+			.find(outside, |b| {
+				b.identity.id == "provider.openrouter.web_search"
+			})
+			.await
+	})
+	.unwrap()
+	.narrow
+	.provider_tool
+	.as_mut()
+	.unwrap()
+	.max_tool_calls = 8;
 	assert!(context.binding_snapshot.unwrap().validate().is_err());
 	for field in ["provider_credential", "provider"] {
 		let mut denied = model.clone();
@@ -2923,13 +3006,14 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 			.any(|d| d.identity == reference("model"))
 	);
 	assert!(
-		restored
+		crate::OutsideTx::test_root(async |outside| restored
 			.definitions
 			.iter()
-			.find(|d| d.identity == reference("agent"))
-			.unwrap()
-			.definition
-			.config["model"]
+			.find(outside, |d| d.identity == reference("agent"))
+			.await)
+		.unwrap()
+		.definition
+		.config["model"]
 			.is_null()
 	);
 	let other = aidash_domain::TaskModel {
@@ -2951,11 +3035,14 @@ async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
 		reference("model").local()
 	);
 	assert!(fixed.task_model.is_none());
-	let model = fixed
-		.definitions
-		.iter_mut()
-		.find(|d| d.identity == reference("model"))
-		.unwrap();
+	let model = crate::OutsideTx::test_root(async |outside| {
+		fixed
+			.definitions
+			.iter_mut()
+			.find(outside, |d| d.identity == reference("model"))
+			.await
+	})
+	.unwrap();
 	model.definition.config["reasoning_effort"] = json!("minimal");
 	assert!(fixed.inherited_model().is_err());
 	let override_effort = Some(aidash_domain::model::ReasoningEffort::High);
@@ -3014,11 +3101,14 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
 	);
 	for op in ["memory_list", "memory_read", "memory_grep"] {
-		let lookup = snapshot
-			.bindings
-			.iter()
-			.find(|binding| binding.alias.as_deref() == Some(op))
-			.unwrap();
+		let lookup = crate::OutsideTx::test_root(async |outside| {
+			snapshot
+				.bindings
+				.iter()
+				.find(outside, |binding| binding.alias.as_deref() == Some(op))
+				.await
+		})
+		.unwrap();
 		assert!(
 			lookup
 				.narrow

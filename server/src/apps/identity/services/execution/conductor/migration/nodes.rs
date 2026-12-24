@@ -2633,7 +2633,9 @@ mod tests {
 
 		// Exercises reconcile (OutsideTx root) -> reread_from_coordinator -> Wire::local
 		// -> local::call -> try_isolated_task -> local::dispatch -> handle_reread.
-		reconcile(&fed, &scope).await.unwrap();
+		crate::database::test_root(async |outside| reconcile(outside, &fed, &scope).await)
+			.await
+			.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let (_, state) = load_journal_state(&mut *tx, part_thread.id).await.unwrap();

@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::test_root;
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -72,12 +73,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					tenant,
 					serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -455,8 +456,7 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.causes);
 	let blocked = || async {
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -830,15 +830,15 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
-	let other = f
+	let other = test_root(async |outside| f
 		.registry
-		.register(
+		.register(outside,
 			&tenant,
 			serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
 				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Read","bindings":[],"remove_default":["file_search","file_read"]}}))
 			.unwrap(),
 		)
-		.await
+		.await).await
 		.unwrap();
 	let first = f.store.task(&TEST_FIXTURE, first).await.unwrap();
 	let thread = first.thread_id;
@@ -880,7 +880,10 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	for _ in 0..8 {
 		let _ = harness.worker_once().await;
 	}
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap();
 	let blocked = |run: Uuid| {
 		events
 			.iter()

@@ -183,10 +183,16 @@ impl ApprovalScope for Fake {
 	}
 	async fn create_rule(&mut self, owner: &str, rule: ApprovalRule) -> Result<Uuid> {
 		if let Some(settings) = &mut self.settings {
-			if let Some(existing) = settings.rules.iter().find(|existing| {
-				existing.kind == rule.kind
-					&& existing.effect == rule.effect
-					&& existing.target == rule.target
+			if let Some(existing) = crate::OutsideTx::test_root(async |outside| {
+				settings
+					.rules
+					.iter()
+					.find(outside, |existing| {
+						existing.kind == rule.kind
+							&& existing.effect == rule.effect
+							&& existing.target == rule.target
+					})
+					.await
 			}) {
 				return Ok(existing.id);
 			}

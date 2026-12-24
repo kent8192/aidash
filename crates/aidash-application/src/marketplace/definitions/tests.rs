@@ -111,17 +111,23 @@ fn graph() -> Fixture {
 			("model".into(), entry("model", "model", json!({}))),
 			(
 				"aidash.workspace_read".into(),
-				crate::test_support::builtin_entries("aidash://local")
-					.into_iter()
-					.find(|e| e.id == "aidash.workspace_read")
-					.unwrap(),
+				crate::OutsideTx::test_root(async |outside| {
+					crate::test_support::builtin_entries("aidash://local")
+						.into_iter()
+						.find(outside, |e| e.id == "aidash.workspace_read")
+						.await
+				})
+				.unwrap(),
 			),
 			(
 				"aidash.human_request".into(),
-				crate::test_support::builtin_entries("aidash://local")
-					.into_iter()
-					.find(|e| e.id == "aidash.human_request")
-					.unwrap(),
+				crate::OutsideTx::test_root(async |outside| {
+					crate::test_support::builtin_entries("aidash://local")
+						.into_iter()
+						.find(outside, |e| e.id == "aidash.human_request")
+						.await
+				})
+				.unwrap(),
 			),
 		]),
 		..Default::default()
@@ -401,11 +407,14 @@ async fn native_source_publication_freezes_the_complete_typed_provider_closure()
 		json!({}),
 	));
 	// A model-backed reranker adds its own exact model edge.
-	entries
-		.iter_mut()
-		.find(|e| e.kind == "reranker")
-		.unwrap()
-		.config = json!({"provider":"model","model":r("rerank-model")});
+	crate::OutsideTx::test_root(async |outside| {
+		entries
+			.iter_mut()
+			.find(outside, |e| e.kind == "reranker")
+			.await
+	})
+	.unwrap()
+	.config = json!({"provider":"model","model":r("rerank-model")});
 	let mut rerank_model = crate::test_support::entry("fixture-model", "model", json!({}));
 	rerank_model.id = "rerank-model".into();
 	entries.push(rerank_model);
@@ -572,10 +581,13 @@ async fn an_installer_cannot_swap_the_files_a_source_binds_through_configuration
 
 #[rstest]
 fn native_provider_dependency_substitution_rewrites_every_role() {
-	let mut provider = crate::test_support::native_memory_entries()
-		.into_iter()
-		.find(|e| e.kind == "memory")
-		.unwrap();
+	let mut provider = crate::OutsideTx::test_root(async |outside| {
+		crate::test_support::native_memory_entries()
+			.into_iter()
+			.find(outside, |e| e.kind == "memory")
+			.await
+	})
+	.unwrap();
 	let dependencies = refs(&provider, "aidash://publisher").unwrap();
 	let bindings = dependencies
 		.into_iter()

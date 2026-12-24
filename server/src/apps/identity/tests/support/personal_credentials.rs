@@ -4,6 +4,7 @@ use aidash_application::{
 	provider_credentials::Store,
 	tenant_secrets::{Ownership, Put as SecretPut},
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	database::{run_owner, run_root},
 	federation::Federation,
@@ -18,9 +19,12 @@ pub async fn configure(f: &mut Federation) -> Arc<dyn Store> {
 	std::fs::write(&master, "66".repeat(32)).unwrap();
 	std::fs::write(&fingerprint, "personal-secret-fixture-fingerprint-key").unwrap();
 	let settings = serde_json::from_value(json!({"fingerprint_key":{"file":fingerprint}, "store":{"kind":"postgres", "master_key":{"file":master}}})).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(&mut f.store, &settings)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::bootstrap::configure_provider_credentials(outside, &mut f.store, &settings)
+			.await
+	})
+	.await
+	.unwrap();
 	aidash_server::bootstrap::configure_tenant_secrets(
 		&mut f.store,
 		&settings,
@@ -49,20 +53,24 @@ pub struct Contents {
 }
 pub async fn seed(f: &Federation, tenant: &str, subject: &str) -> Contents {
 	let secrets = f.store.tenant_secrets.as_ref().unwrap();
-	let secret = secrets
-		.put_owned(
-			tenant,
-			Some(subject),
-			"personal-api",
-			SecretPut {
-				expected_revision: 0,
-				value: Some("personal-lifecycle-canary".into()),
-				hosts: Some(vec!["api.example.test".into()]),
-			},
-			subject,
-		)
-		.await
-		.unwrap();
+	let secret = test_root(async |outside| {
+		secrets
+			.put_owned(
+				outside,
+				tenant,
+				Some(subject),
+				"personal-api",
+				SecretPut {
+					expected_revision: 0,
+					value: Some("personal-lifecycle-canary".into()),
+					hosts: Some(vec!["api.example.test".into()]),
+				},
+				subject,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let service = clients(f);
 	let client = run_owner(run_root(async |outside| {
 		service

@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
@@ -842,7 +843,7 @@ async fn restoring_the_node_fences_the_previous_worker_and_closes_its_question(
 			.await
 			.unwrap()
 	);
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 
@@ -896,7 +897,7 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 		let (status, body) = common::administer_node(&c.f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&c.f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &c.f).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -919,9 +920,11 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 			.unwrap(),
 		3
 	);
-	aidash_server::generation::provision::reconcile(&c.f.clone())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &c.f.clone()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		requests.lock().unwrap().len(),
 		35,

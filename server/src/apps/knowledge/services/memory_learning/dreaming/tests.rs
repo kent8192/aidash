@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::test_database as native_database;
 use crate::authorization::{Authorization, identity::SubjectIdentity};
+use crate::database::test_root;
 use aidash_application::{
 	plan_connections::{self as plans, ExchangeRequest, Issued, RefreshFailure},
 	provider_access::KeyMaterialReader,
@@ -153,10 +154,13 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		.replace("acme", 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity_id = Uuid::new_v4();
 	let mapping_id = Uuid::new_v4();
 	let plan_id = Uuid::new_v4();
@@ -291,7 +295,9 @@ async fn initial_selects_approved_chatgpt_agent_using_entry_id(
 		agent("beta-agent", "1.0.0"),
 	];
 	for entry in &entries {
-		registry.register(&tenant, entry.clone()).await.unwrap();
+		test_root(async |outside| registry.register(outside, &tenant, entry.clone()).await)
+			.await
+			.unwrap();
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			authorization
 				.set_catalog(

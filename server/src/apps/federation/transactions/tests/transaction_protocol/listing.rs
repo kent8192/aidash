@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[rstest::rstest]
@@ -18,8 +19,7 @@ async fn listing_checks_peers_concurrently_and_preserves_order_and_denials(
 	let auth = Authorization {
 		pool: b.f.store.control_pool.clone(),
 	};
-	let credential = auth
-		.credentials("acme")
+	let credential = test_root(async |outside| auth.credentials(outside, "acme").await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -98,7 +98,9 @@ async fn listing_checks_peers_concurrently_and_preserves_order_and_denials(
 		.collect();
 	assert_eq!(actual, expected);
 	let concurrency = peak.load(Ordering::SeqCst);
-	auth.revoke_credential("acme", credential.id).await.unwrap();
+	test_root(async |outside| auth.revoke_credential(outside, "acme", credential.id).await)
+		.await
+		.unwrap();
 	let (status, rows) =
 		common::request(&app_a, &token, "GET", "/api/transactions", Value::Null).await;
 	assert_eq!(status, 200, "{rows}");

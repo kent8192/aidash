@@ -105,29 +105,41 @@ mod tests {
 		let run = Uuid::new_v4();
 		let scope = &TenancyScope::tenant("acme").unwrap();
 		let ordinary = line(1, json!({"text":"retained"}));
-		let original = Source(vec![ordinary.clone()])
-			.snapshot(scope, run, run, Some((2, 2)))
-			.await
-			.unwrap();
-		let appended = Source(vec![ordinary, line(2, json!({"text":"new"}))])
-			.snapshot(scope, run, run, Some((2, 2)))
-			.await
-			.unwrap();
+		let original = crate::OutsideTx::test_root(async |outside| {
+			Source(vec![ordinary.clone()])
+				.snapshot(outside, scope, run, run, Some((2, 2)))
+				.await
+		})
+		.await
+		.unwrap();
+		let appended = crate::OutsideTx::test_root(async |outside| {
+			Source(vec![ordinary, line(2, json!({"text":"new"}))])
+				.snapshot(outside, scope, run, run, Some((2, 2)))
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(original.generation, appended.generation);
 		assert_eq!(appended.lines.len(), 1);
-		let expired = Source(vec![
-			line(1, ContextEvent::expired_result("call-1")),
-			line(2, json!({"text":"new"})),
-		])
-		.snapshot(scope, run, run, Some((2, 2)))
+		let expired = crate::OutsideTx::test_root(async |outside| {
+			Source(vec![
+				line(1, ContextEvent::expired_result("call-1")),
+				line(2, json!({"text":"new"})),
+			])
+			.snapshot(outside, scope, run, run, Some((2, 2)))
+			.await
+		})
 		.await
 		.unwrap();
 		assert_ne!(appended.generation, expired.generation);
-		let revoked = Source(vec![
-			line(1, ContextEvent::revoked_result("call-1")),
-			line(2, json!({"text":"new"})),
-		])
-		.snapshot(scope, run, run, Some((2, 2)))
+		let revoked = crate::OutsideTx::test_root(async |outside| {
+			Source(vec![
+				line(1, ContextEvent::revoked_result("call-1")),
+				line(2, json!({"text":"new"})),
+			])
+			.snapshot(outside, scope, run, run, Some((2, 2)))
+			.await
+		})
 		.await
 		.unwrap();
 		assert_ne!(expired.generation, revoked.generation);

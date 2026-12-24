@@ -1022,11 +1022,13 @@ mod tests {
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Child Run credential (parent_id IS NOT NULL) is forbidden even for alice.
-		let child_cred = env
-			.authorization
-			.issue_credential(&env.tenant, "alice", 3600, "fixture")
-			.await
-			.unwrap();
+		let child_cred = crate::database::test_root(async |outside| {
+			env.authorization
+				.issue_credential(outside, &env.tenant, "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		env.with_tx(async |tx| {
 			native::query(
 				&Query::update()

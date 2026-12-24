@@ -29,6 +29,7 @@ use aidash_server::apps::identity::repositories::{
 	secret_store::PostgresStore, tenant_secrets::NativeRepository,
 };
 use aidash_server::authorization::Authorization;
+use aidash_server::database::test_root;
 use aidash_server::registry::EntityRef;
 use aidash_server::store::Store;
 use endpoint_fixtures::{EndpointFixture, endpoint, subject_credential, tenant_root};
@@ -268,9 +269,17 @@ fn space_settings(daily_received_bytes: Option<u64>) -> ScratchSettings {
 
 async fn secret_service(store: &Store) -> Arc<SecretService> {
 	let encrypted = Arc::new(
-		PostgresStore::new(store.control_pool.clone(), "44".repeat(32).into(), vec![])
+		test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				store.control_pool.clone(),
+				"44".repeat(32).into(),
+				vec![],
+			)
 			.await
-			.unwrap(),
+		})
+		.await
+		.unwrap(),
 	);
 	Arc::new(SecretService {
 		repository: Arc::new(NativeRepository {
@@ -332,12 +341,12 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	let node = aidash_domain::nodes::NodeName::derived(TENANT);
 	for service in &settings.external_services {
 		let secret = (service == SERVICE).then_some(SECRET_NAME);
-		f.runtime.registry.register(&tenant, serde_json::from_value(json!({
+		test_root(async |outside| f.runtime.registry.register(outside, &tenant, serde_json::from_value(json!({
             "id":service, "version":"1.0.0","kind":"external_service",
             "name":{"en":"Maps"},"description":{"en":"Egress fixture service"},
             "config":{"base_url":format!("https://{SERVICE_HOST}/v1/"),"methods":["GET","POST"],
                 "secret":secret,"authentication":{"type":"bearer"},"limits":aidash_domain::egress::Limits::default()}
-        })).unwrap()).await.unwrap();
+        })).unwrap()).await).await.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			Authorization {
 				pool: f.runtime.store.pool.clone(),
@@ -374,10 +383,13 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 
 	let policy = f.runtime.config.scratch_policy.clone();
 	let run = endpoint_fixtures::egress_run(&f.runtime.store, TENANT).await;
-	let credential = ScratchAuthority::new(f.runtime.store.clone(), policy.clone())
-		.credential(TENANT, space, run)
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		ScratchAuthority::new(f.runtime.store.clone(), policy.clone())
+			.credential(outside, TENANT, space, run)
+			.await
+	})
+	.await
+	.unwrap();
 	let pool = sqlx::PgPool::connect(&native_database::with_login(
 		&f.database.url,
 		"aidash_egress",
@@ -1214,20 +1226,24 @@ async fn attachment_keeps_the_admitted_service_or_refuses(
 		.unwrap();
 	let runtime = &rig._fixture.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
-	runtime
-		.registry
-		.register(
-			&tenant,
-			serde_json::from_value(json!({
-				"id":SERVICE, "version":"2.0.0", "kind":"external_service",
-				"name":{"en":"Maps"}, "description":{"en":"Different target and allowance"},
-				"config":{"base_url":format!("https://{SERVICE_HOST}/v2/"),"methods":["GET","POST"],
-					"secret":SECRET_NAME,"authentication":{"type":"bearer"},"limits":{"sent_bytes":1}}
-			}))
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		runtime
+			.registry
+			.register(
+				outside,
+				&tenant,
+				serde_json::from_value(json!({
+					"id":SERVICE, "version":"2.0.0", "kind":"external_service",
+					"name":{"en":"Maps"}, "description":{"en":"Different target and allowance"},
+					"config":{"base_url":format!("https://{SERVICE_HOST}/v2/"),"methods":["GET","POST"],
+						"secret":SECRET_NAME,"authentication":{"type":"bearer"},"limits":{"sent_bytes":1}}
+				}))
+				.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let auth = Authorization {
 		pool: runtime.store.pool.clone(),
 	};
@@ -1419,12 +1435,15 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 		.await
 		.unwrap();
 	let pin = EntityRef::from(&entry);
-	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
-		.unwrap()
-		.with_tenant_secrets(true)
-		.register(&tenant, entry)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+			.unwrap()
+			.with_tenant_secrets(true)
+			.register(outside, &tenant, entry)
+			.await
+	})
+	.await
+	.unwrap();
 	let home_auth = Authorization {
 		pool: store.pool.clone(),
 	};
@@ -1562,10 +1581,13 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 	set_approval(denied.revision, true).await;
 	renew().await;
 	let (_, second) = attachment_post(&rig, port, "tiles").await;
-	secrets
-		.delete(TENANT, SECRET_NAME, metadata.revision, "alice")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		secrets
+			.delete(outside, TENANT, SECRET_NAME, metadata.revision, "alice")
+			.await
+	})
+	.await
+	.unwrap();
 	renew().await;
 	assert_eq!(second.send().await.unwrap().status(), 424);
 	assert_eq!(upstream.requests().len(), 1);

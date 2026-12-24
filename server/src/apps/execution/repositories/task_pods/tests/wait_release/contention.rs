@@ -381,12 +381,16 @@ async fn file_settlement_reads_the_same_fence_while_dispatch_waits_for_the_tool(
 			assert_eq!(queue.sibling_status().await, TaskStatus::Running);
 			// Settlement (allocate=false) must not request placement or
 			// depend on the Space writer that is waiting for our shared row.
-			let pod = pods::settle_file_context(
-				&queue.rig.store,
-				&mut tool,
-				&queue.reader,
-				pods::space_refused,
-			)
+			let pod = crate::database::test_root(async |outside| {
+				pods::settle_file_context(
+					outside,
+					&queue.rig.store,
+					&mut tool,
+					&queue.reader,
+					pods::space_refused,
+				)
+				.await
+			})
 			.await
 			.unwrap()
 			.unwrap();

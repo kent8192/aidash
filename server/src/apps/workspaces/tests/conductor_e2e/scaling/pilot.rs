@@ -81,14 +81,17 @@ async fn events(s: &Scenario, kind: &str) -> i64 {
 }
 
 async fn told_conductor(s: &Scenario, about: &str) -> usize {
-	s.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, s.run)
-		.await
-		.unwrap()
-		.iter()
-		.filter(|input| input.content.contains(about))
-		.count()
+	crate::database::test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, s.run)
+			.await
+	})
+	.await
+	.unwrap()
+	.iter()
+	.filter(|input| input.content.contains(about))
+	.count()
 }
 
 /// Eleven items, one at a time. The first is the sample. Its success starts

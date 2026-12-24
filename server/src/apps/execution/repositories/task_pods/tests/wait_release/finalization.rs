@@ -1,6 +1,7 @@
 //! Contention at the Task, trigger and Runner boundaries, on separate connections.
 use super::*;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::database::test_root;
 use aidash_domain::{RunControlAction, TaskStatus};
 use tokio::time::{Duration, timeout};
 
@@ -186,7 +187,12 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 	rig.start_pod(&placed).await;
 	let waiter = Uuid::new_v4();
 	let release = || {
-		super::super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter)
+		test_root(async |outside| {
+			super::super::super::wait_release::reclaim_storage(
+				outside, &rig.store, "acme", rig.space, waiter,
+			)
+			.await
+		})
 	};
 	let other = hold(&rig, "tasks", task.id, LockMode::Update).await;
 	let busy = timeout(LIMIT, release()).await.unwrap().unwrap_err();
@@ -216,7 +222,7 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
 	let first = Uuid::new_v4();
-	stint::start_task(&rig.store, task.id, "acme", first)
+	test_root(async |outside| stint::start_task(outside, &rig.store, task.id, "acme", first).await)
 		.await
 		.unwrap();
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -232,7 +238,11 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 		.await
 		.unwrap();
 	let next = Uuid::new_v4();
-	let start = || stint::start_task(&rig.store, task.id, "acme", next);
+	let start = || {
+		test_root(async |outside| {
+			stint::start_task(outside, &rig.store, task.id, "acme", next).await
+		})
+	};
 	let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
 	assert!(busy.has_database_code("55P03"), "{busy:?}");
 	ending.commit().await.unwrap();
@@ -321,9 +331,11 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 	assert!(layer.has_volume);
 	assert!(rig.runner.lock().unwrap().calls.is_empty());
 	for _ in 0..3 {
-		outbox::run_layer_now(&rig.store, binding.layer_id)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			outbox::run_layer_now(outside, &rig.store, binding.layer_id).await
+		})
+		.await
+		.unwrap();
 	}
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert!(
@@ -489,7 +501,9 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 	let rig = Rig::new(&db).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
-	let mount = || stint::mounted(&rig.store, "acme", &binding, None);
+	let mount = || {
+		test_root(async |outside| stint::mounted(outside, &rig.store, "acme", &binding, None).await)
+	};
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	rig.store
 		.transition_in(

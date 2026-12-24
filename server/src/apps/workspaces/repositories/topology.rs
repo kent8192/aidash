@@ -1115,11 +1115,13 @@ mod tests {
 			})
 			.await;
 
-		let first = env
-			.store
-			.committed_event(&env.tenancy, first)
-			.await
-			.unwrap();
+		let first = crate::database::test_root(async |outside| {
+			env.store
+				.committed_event(outside, &env.tenancy, first)
+				.await
+		})
+		.await
+		.unwrap();
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
 			.await

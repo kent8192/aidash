@@ -2546,12 +2546,14 @@ OUTSIDE_TX_REEXPORTS = {
 OUTSIDE_TX_WITH_ROOT_SITES = {
     ("crates/aidash-application/src/task_group.rs", "lend_root"): 1,
     ("server/src/database/provider_io.rs", "run_root"): 1,
+    ("crates/aidash-application/src/outside_tx.rs", "test_root"): 1,
     ("enterprise/crates/aidash-broker/src/lib.rs", "broker_root"): 1,
 }
 OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/database/provider_io.rs", "test_root"): 1,
     ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
@@ -2960,6 +2962,7 @@ OUTSIDE_TX_HINT_TOKENS = (
 )
 OUTSIDE_TX_WITH_ROOT = re.compile(r"(?:\br#)?\bwith_root\b")
 OUTSIDE_TX_RUN_ROOT = re.compile(r"(?:\br#)?\brun_root\b")
+OUTSIDE_TX_TEST_ROOT = re.compile(r"\b(?:database|provider_io|OutsideTx)\s*::\s*test_root\b")
 OUTSIDE_TX_PUB_USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]+);")
 OUTSIDE_TX_REEXPORT_TOKEN = re.compile(r"\b(?:OutsideTx|outside_tx)\b")
 OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN = re.compile(r"\b(?:run_root|provider_io)\b")
@@ -3097,6 +3100,12 @@ def check_outside_tx_roots(
                         f"{rel}:{line}: unauthorized run_root/provider_io re-export; only approved "
                         "module roots may re-export run_root (ADR 0234)"
                     )
+
+        for match in OUTSIDE_TX_TEST_ROOT.finditer(clean):
+            line = clean.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: test_root is for tests; take the caller's OutsideTx (ADR 0234)"
+            )
 
         for match in OUTSIDE_TX_WITH_ROOT.finditer(clean):
             line = clean.count("\n", 0, match.start()) + 1

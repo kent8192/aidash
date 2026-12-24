@@ -80,7 +80,11 @@ async fn a_background_exit_reaches_the_waiting_run_as_an_input(#[future] pod: Po
 	// Assert: the notice is committed with the operation and wakes the Run.
 	assert_eq!(result["background_exit"]["exit_code"], 3, "{result}");
 	assert_eq!(result["background_exit"]["output_tail"], "bye\n");
-	let inputs = p.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let inputs = aidash_server::database::test_root(async |outside| {
+		p.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(inputs.len(), 1, "{inputs:?}");
 	assert!(inputs[0].is_data);
 	let notice: Value = serde_json::from_str(&inputs[0].content).unwrap();

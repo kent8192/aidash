@@ -3,6 +3,7 @@
 //! request it receives is recorded for inspection.
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunControl, RunPhase},
 	harness::Harness,
@@ -838,14 +839,18 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
-	d.c.f
-		.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("globex").unwrap(),
-			serde_json::from_value(zebra("zebra-foreign")).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		d.c.f
+			.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("globex").unwrap(),
+				serde_json::from_value(zebra("zebra-foreign")).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: d.c.f.store.pool.clone(),
@@ -1221,20 +1226,31 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		Reply::Text("The user sent two corrections about the release.")
 	});
 	let run = d.delegate(d.c.task, DEFERRED).await;
-	let limit = d.c.f.run_message_limit(&run).await.unwrap();
+	let limit = test_root(async |outside| d.c.f.run_message_limit(outside, &run).await)
+		.await
+		.unwrap();
 	for content in [
 		"Please include the rollback steps.",
 		"担当者も教えてください。Also name the release owner.",
 	] {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-		d.c.f
-			.admit_run_message(&run, "human", content, &key, limit)
+		test_root(async |outside| {
+			d.c.f
+				.admit_run_message(outside, &run, "human", content, &key, limit)
+				.await
+		})
+		.await
+		.unwrap();
+		test_root(async |outside| d.c.f.deliver_run_messages(outside, &run).await)
 			.await
 			.unwrap();
-		d.c.f.deliver_run_messages(&run).await.unwrap();
 	}
 	// An earlier summary turns every later run message into catch-up.
-	let summarized = d.c.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	let summarized =
+		test_root(async |outside| d.c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()[0]
+			.seq;
 	let worker = Uuid::new_v4();
 	let mut leased = d.c.f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
@@ -1742,12 +1758,14 @@ async fn a_hard_budget_limit_fences_the_next_model_request(
 	);
 	if policy == "stop" {
 		assert_eq!(stopped.control, RunControl::Paused);
-		let events =
+		let events = test_root(async |outside| {
 			d.c.f
 				.store
-				.events(&TEST_FIXTURE, 0, Some(run.thread_id), 100)
+				.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 100)
 				.await
-				.unwrap();
+		})
+		.await
+		.unwrap();
 		assert!(
 			events
 				.iter()

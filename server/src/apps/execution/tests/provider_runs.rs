@@ -4,6 +4,7 @@
 //! retry; other transient failures keep the Run's bounded local retry.
 use crate::common;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunPhase, RunState, WaitingState},
 	federation::Federation,
@@ -541,10 +542,13 @@ async fn start_agent(
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let model_id = model["id"].clone();
-	f.registry
-		.register(&tenant, serde_json::from_value(model).unwrap())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant, serde_json::from_value(model).unwrap())
+			.await
+	})
+	.await
+	.unwrap();
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":agent,"version":"1.0.0","kind":"agent",
 		"name":{"en":agent},"description":{"en":"provider fixture"},
@@ -555,7 +559,9 @@ async fn start_agent(
 	}))
 	.unwrap();
 	if f.registry.get(&tenant, agent, "1.0.0").await.is_err() {
-		f.registry.register(&tenant, entry.clone()).await.unwrap();
+		test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
+			.await
+			.unwrap();
 		common::approve_agent(f, "acme", &entry).await;
 	}
 	new_run(app, token, agent).await;
@@ -832,11 +838,13 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 		config["provider_max_output_tokens"] = json!(4096);
 		config["modalities"] = json!(["text"]);
 		config["cost"] = json!({});
-		let model = f
-			.registry
-			.register(&tenant, entry(id, "model", config))
-			.await
-			.unwrap();
+		let model = test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, entry(id, "model", config))
+				.await
+		})
+		.await
+		.unwrap();
 		// An Agent without a model does not carry its approval to one.
 		let reference = aidash_domain::registry::EntityRef {
 			id: model.id,
@@ -867,22 +875,26 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 		entry(id, "agent", config)
 	};
 	for (id, prompt_cache) in [("cached", None), ("opted-out", Some("off"))] {
-		let stored = f
-			.registry
-			.register(&tenant, agent(id, prompt_cache))
-			.await
-			.unwrap();
+		let stored = test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, agent(id, prompt_cache))
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			stored.config.get("prompt_cache"),
 			prompt_cache.map(|value| json!(value)).as_ref()
 		);
 		common::approve_agent(&f, "acme", &stored).await;
 	}
-	let refused = f
-		.registry
-		.register(&tenant, agent("explicit", Some("explicit")))
-		.await
-		.unwrap_err();
+	let refused = test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant, agent("explicit", Some("explicit")))
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		refused.to_string().contains("omit prompt_cache"),
 		"{refused}"
@@ -1324,11 +1336,13 @@ async fn open_provider_outage_skips_usage_and_attempts_during_main_inference(
 		"blocked Run B must record 0 inference_attempts rows"
 	);
 
-	let events = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap();
 	let inference_events: Vec<_> = events
 		.iter()
 		.filter(|e| {

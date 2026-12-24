@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::sync::{
@@ -396,8 +397,7 @@ async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
 	);
 	// The Root Task and the hidden child; both probes were refused.
 	assert_eq!(
-		f.store
-			.tasks(&TEST_FIXTURE, Some(thread))
+		test_root(async |outside| f.store.tasks(outside, &TEST_FIXTURE, Some(thread)).await)
 			.await
 			.unwrap()
 			.len(),
@@ -701,20 +701,21 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 		403
 	);
 	assert_eq!(
-		f.store
-			.tasks(&TEST_FIXTURE, Some(thread))
+		test_root(async |outside| f.store.tasks(outside, &TEST_FIXTURE, Some(thread)).await)
 			.await
 			.unwrap()
 			.len(),
 		1
 	);
 	assert!(
-		!f.store
-			.events(&TEST_FIXTURE, 0, Some(thread), 100)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.data.to_string().contains("Blocked new task"))
+		!test_root(async |outside| f
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(thread), 100)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.data.to_string().contains("Blocked new task"))
 	);
 	let denied: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
@@ -844,15 +845,19 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 		.await
 		.unwrap();
 	for index in 0..100 {
-		f.store
-			.emit(
-				&TEST_FIXTURE,
-				Some(thread),
-				"execution.updated",
-				json!({"run_id":runs[index % 2].id}),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.store
+				.emit(
+					outside,
+					&TEST_FIXTURE,
+					Some(thread),
+					"execution.updated",
+					json!({"run_id":runs[index % 2].id}),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	for _ in 0..3 {
 		let started = std::time::Instant::now();
@@ -1150,13 +1155,17 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	entry
 		.description
 		.insert("en".into(), "discovered-private-metadata".into());
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			entry,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				entry,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"discovered-only","version":"1.0.0"},"expected_revision":0,"enabled":true,"scope":"node"}))
 		.await

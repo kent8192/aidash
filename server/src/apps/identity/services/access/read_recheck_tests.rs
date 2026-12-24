@@ -3,6 +3,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::authorization::Authorization;
+use crate::database::test_root;
 use crate::egress_tests::statements::recorded;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::identity::execution::ExecutionGrant;
@@ -864,10 +865,13 @@ async fn the_decision_page_names_the_run(#[future] database: DatabaseFixture) {
 	fixture.recheck().await.unwrap();
 
 	// Act
-	let page = Authorization {
-		pool: fixture.store.pool.clone(),
-	}
-	.decisions("acme", 0, 5)
+	let page = test_root(async |outside| {
+		Authorization {
+			pool: fixture.store.pool.clone(),
+		}
+		.decisions(outside, "acme", 0, 5)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -1282,9 +1286,11 @@ async fn remote_preview_recheck_without_admission_is_withheld_then_stops_at_the_
 	let mut schedule = Schedule::default();
 	let now = std::time::Instant::now();
 	for count in 0..6 {
-		read_recheck::pass(&repository, &mut schedule, now + PERIOD * count)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			read_recheck::pass(outside, &repository, &mut schedule, now + PERIOD * count).await
+		})
+		.await
+		.unwrap();
 	}
 	let (state, unconfirmed): (String, Option<chrono::DateTime<chrono::Utc>>) =
 		sqlx::query_as("SELECT state, unconfirmed_since FROM core_live_previews WHERE id=$1")
@@ -1302,9 +1308,11 @@ async fn remote_preview_recheck_without_admission_is_withheld_then_stops_at_the_
 	.execute(fixture.driver())
 	.await
 	.unwrap();
-	read_recheck::pass(&repository, &mut schedule, now + PERIOD * 7)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		read_recheck::pass(outside, &repository, &mut schedule, now + PERIOD * 7).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		preview_stop(&fixture, preview).await,
 		("stopped".into(), Some("node_unreachable".into()))
@@ -1480,8 +1488,16 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		tenant_id: Some("acme".to_string()),
 	};
 	tx.commit().await.unwrap();
-	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space)
-		.await;
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(
+			outside,
+			&fixture.store,
+			"acme",
+			space,
+		)
+		.await
+	})
+	.await;
 	let mut tx = fixture
 		.store
 		.control_pool
@@ -1559,7 +1575,9 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 	);
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 	assert!(runner.all_calls().is_empty());
-	repository.maintain_read_recheck_targets().await.unwrap();
+	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
+		.await
+		.unwrap();
 	assert!(repository.targets().await.unwrap().contains(&target));
 	runner.verify();
 	runner.reset_handlers();
@@ -1568,7 +1586,9 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 			.expect(1)
 			.respond(MockResponse::json(json!({"ended":true}))),
 	);
-	repository.maintain_read_recheck_targets().await.unwrap();
+	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
+		.await
+		.unwrap();
 	assert!(!repository.targets().await.unwrap().contains(&target));
 	assert_eq!(
 		operation_state(&fixture, operation).await.1["left_running"],
@@ -1789,7 +1809,9 @@ async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 	};
 	let target = Target::Operation(operation);
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
-	repository.maintain_read_recheck_targets().await.unwrap();
+	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
+		.await
+		.unwrap();
 	let (state, result) = operation_state(&fixture, operation).await;
 	assert_eq!(state, "prepared");
 	assert_eq!(result, json!({}));
@@ -1845,8 +1867,16 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		tenant_id: Some("acme".to_string()),
 	};
 	tx.commit().await.unwrap();
-	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space_id)
-		.await;
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(
+			outside,
+			&fixture.store,
+			"acme",
+			space_id,
+		)
+		.await
+	})
+	.await;
 	let mut tx = fixture
 		.store
 		.control_pool
@@ -1933,7 +1963,9 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	);
 	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
 	assert!(runner.all_calls().is_empty());
-	repository.maintain_read_recheck_targets().await.unwrap();
+	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
+		.await
+		.unwrap();
 	runner.verify();
 	runner.reset_handlers();
 	let restarted = crate::apps::execution::repositories::operations::reconciliation::Repository {
@@ -1945,7 +1977,9 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 			.expect(1)
 			.respond(MockResponse::json(json!({"stopped":[]}))),
 	);
-	restarted.maintain_read_recheck_targets().await.unwrap();
+	test_root(async |outside| restarted.maintain_read_recheck_targets(outside).await)
+		.await
+		.unwrap();
 	assert!(!restarted.targets().await.unwrap().contains(&target));
 }
 
@@ -2143,17 +2177,26 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	};
 	let pool = &fixture.store.pool;
 	let registered = tokio::time::timeout(Duration::from_secs(5), async {
-		let registered = DashboardIdentity::register(pool, &sign_in).await?;
-		DashboardIdentity::record_valid(pool, registered.id, now, Some(now)).await?;
-		DashboardSession::start(
-			pool,
-			registered.id,
-			(vec![1; 32], vec![2; 32]),
-			None,
-			now,
-			3_600,
-			None,
-		)
+		let registered =
+			test_root(async |outside| DashboardIdentity::register(outside, pool, &sign_in).await)
+				.await?;
+		test_root(async |outside| {
+			DashboardIdentity::record_valid(outside, pool, registered.id, now, Some(now)).await
+		})
+		.await?;
+		test_root(async |outside| {
+			DashboardSession::start(
+				outside,
+				pool,
+				registered.id,
+				(vec![1; 32], vec![2; 32]),
+				None,
+				now,
+				3_600,
+				None,
+			)
+			.await
+		})
 		.await?;
 		Ok::<_, crate::Error>(registered)
 	})
@@ -2192,9 +2235,12 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	disabling.rollback().await.unwrap();
 	access.finish(Ok(())).await.unwrap();
 	assert!(
-		DashboardIdentity::disable_if_current(pool, identity, None)
-			.await
-			.unwrap()
+		test_root(async |outside| DashboardIdentity::disable_if_current(
+			outside, pool, identity, None
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	let revoked: bool = sqlx::query_scalar(
 		"SELECT revoked_at IS NOT NULL FROM dashboard_sessions WHERE identity_id = $1",
@@ -2222,27 +2268,35 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 	let fixture = fixture(database.await, 1).await;
 	let now = chrono::Utc::now();
 	let pool = &fixture.store.pool;
-	let registered = DashboardIdentity::register(
-		pool,
-		&aidash_domain::identity::dashboard::SignIn {
-			issuer: "https://upstream.example.test".into(),
-			subject: "reader".into(),
-			auth_time: now,
-			verified_email: None,
-			display_name: None,
-		},
-	)
+	let registered = test_root(async |outside| {
+		DashboardIdentity::register(
+			outside,
+			pool,
+			&aidash_domain::identity::dashboard::SignIn {
+				issuer: "https://upstream.example.test".into(),
+				subject: "reader".into(),
+				auth_time: now,
+				verified_email: None,
+				display_name: None,
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	DashboardSession::start(
-		pool,
-		registered.id,
-		(vec![1; 32], vec![2; 32]),
-		None,
-		now,
-		3_600,
-		None,
-	)
+	test_root(async |outside| {
+		DashboardSession::start(
+			outside,
+			pool,
+			registered.id,
+			(vec![1; 32], vec![2; 32]),
+			None,
+			now,
+			3_600,
+			None,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let session: Uuid =
@@ -2573,8 +2627,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 
 		let mut next_pass = repository.recovery().await.unwrap();
 		assert!(
-			next_pass
-				.waiting(source)
+			test_root(async |outside| next_pass.waiting(outside, source).await)
 				.await
 				.unwrap()
 				.contains(&fixture.run)
@@ -3197,10 +3250,13 @@ async fn a_grant_producers_silence_counts_only_for_a_viewer_who_can_discover_the
 
 	let fixture = fixture(database.await, 1).await;
 	fixture.set_policy(1, deny).await;
-	let viewer = Authorization {
-		pool: fixture.store.pool.clone(),
-	}
-	.issue_credential("acme", "viewer", 3600, "fixture")
+	let viewer = test_root(async |outside| {
+		Authorization {
+			pool: fixture.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "viewer", 3600, "fixture")
+		.await
+	})
 	.await
 	.unwrap();
 	let identity = SubjectIdentity {
@@ -3749,9 +3805,17 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 
 	// The old in-memory schedule has been lost; the durable row is still picked up.
 	let mut restarted = Schedule::default();
-	read_recheck::pass(&repository, &mut restarted, std::time::Instant::now())
+	test_root(async |outside| {
+		read_recheck::pass(
+			outside,
+			&repository,
+			&mut restarted,
+			std::time::Instant::now(),
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(repository.targets().await.unwrap().contains(&pending));
 	let server = MockServiceWorker::new();
 	let calls = Arc::new(AtomicUsize::new(0));
@@ -5207,10 +5271,13 @@ async fn auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect(
 	assert_eq!(updates[2]["counts"]["total_reuses"], 718);
 	assert_eq!(updates[2]["counts"]["reuses"], 0);
 	assert_eq!(updates[2]["counts"]["total_evaluations"], 2);
-	let legacy = Authorization {
-		pool: fixture.store.pool.clone(),
-	}
-	.decisions("acme", 0, 200)
+	let legacy = test_root(async |outside| {
+		Authorization {
+			pool: fixture.store.pool.clone(),
+		}
+		.decisions(outside, "acme", 0, 200)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(

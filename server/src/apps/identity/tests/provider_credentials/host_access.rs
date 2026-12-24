@@ -12,13 +12,17 @@ async fn host_key_rotation_preserves_the_active_binding(#[future(awt)] endpoint:
 	let mut service = real_service(&f, store.clone());
 	service.supplied_keys = true;
 	let write = async |target, key: &str| {
-		store_key_for_test(
-			&service,
-			"alpha",
-			Provider::Openrouter,
-			target,
-			key.to_owned().into(),
-		)
+		aidash_server::database::test_root(async |outside| {
+			store_key_for_test(
+				outside,
+				&service,
+				"alpha",
+				Provider::Openrouter,
+				target,
+				key.to_owned().into(),
+			)
+			.await
+		})
 		.await
 	};
 	let first = Uuid::now_v7();

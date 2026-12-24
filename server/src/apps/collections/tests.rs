@@ -13,6 +13,7 @@ use crate::authorization::{
 };
 use crate::config::{Config, OidcConfig, settings::ProjectSettings};
 use crate::database::classification::node::{Ownership, ownership};
+use crate::database::test_root;
 use crate::federation::Federation;
 use crate::registry::Registry;
 use crate::store::Store;
@@ -111,7 +112,9 @@ async fn build_server(
 		aidash_integrations::blob_store::LocalBlobStore::new(blob_dir).unwrap(),
 	));
 	let registry = Registry::new(pool.fixture_driver().clone(), &deployment).unwrap();
-	registry.seed_system().await.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	let federation = Federation {
 		sandbox: Default::default(),
 		store,
@@ -258,10 +261,12 @@ impl TestEnv {
 		tenant: &str,
 		subject: &str,
 	) -> BrowserPerson {
-		let issued = auth
-			.issue_credential(tenant, subject, 3600, "fixture")
-			.await
-			.unwrap();
+		let issued = test_root(async |outside| {
+			auth.issue_credential(outside, tenant, subject, 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let secret = format!("{tenant}-{subject}-{}", Uuid::new_v4().simple());
 		let identity_id = Uuid::new_v4();
 		let mapping_id = Uuid::new_v4();
@@ -312,7 +317,9 @@ impl TestEnv {
 	}
 
 	pub(super) async fn replace_policy(&self, auth: &Authorization, tenant: &str, bundle: Value) {
-		let current = auth.snapshot(tenant).await.unwrap();
+		let current = test_root(async |outside| auth.snapshot(outside, tenant).await)
+			.await
+			.unwrap();
 		auth.replace(
 			tenant,
 			current.revision,
@@ -656,109 +663,145 @@ async fn v1_tool_writes_survive_store_restart_and_support_sort_aggregate_and_ref
 	assert_eq!(status, 400);
 
 	// Create two unrelated Collections and attach rules via Agent tools.
-	let inv_col = tools::execute(
-		&env.federation,
-		&run,
-		"k1",
-		"collection_create",
-		json!({ "node": node, "name": "invoices", "retention_days": 30 }),
-	)
+	let inv_col = test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k1",
+			"collection_create",
+			json!({ "node": node, "name": "invoices", "retention_days": 30 }),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let ci_col = tools::execute(
-		&env.federation,
-		&run,
-		"k2",
-		"collection_create",
-		json!({ "node": node, "name": "ci_runs" }),
-	)
+	let ci_col = test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k2",
+			"collection_create",
+			json!({ "node": node, "name": "ci_runs" }),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_ne!(inv_col["id"], ci_col["id"]);
 
-	tools::execute(
-		&env.federation,
-		&run,
-		"k3",
-		"collection_rule_set",
-		json!({
-			"node": node, "collection": "invoices", "action": "add",
-			"field_path": "code", "rule_kind": "unique"
-		}),
-	)
+	test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k3",
+			"collection_rule_set",
+			json!({
+				"node": node, "collection": "invoices", "action": "add",
+				"field_path": "code", "rule_kind": "unique"
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	tools::execute(
-		&env.federation,
-		&run,
-		"k4",
-		"collection_rule_set",
-		json!({
-			"node": node, "collection": "invoices", "action": "add",
-			"field_path": "amount", "rule_kind": "type", "value_type": "integer"
-		}),
-	)
+	test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k4",
+			"collection_rule_set",
+			json!({
+				"node": node, "collection": "invoices", "action": "add",
+				"field_path": "amount", "rule_kind": "type", "value_type": "integer"
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	tools::execute(
-		&env.federation,
-		&run,
-		"k5",
-		"collection_rule_set",
-		json!({
-			"node": node, "collection": "ci_runs", "action": "add",
-			"field_path": "invoice_id", "rule_kind": "reference", "target_collection": "invoices"
-		}),
-	)
+	test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k5",
+			"collection_rule_set",
+			json!({
+				"node": node, "collection": "ci_runs", "action": "add",
+				"field_path": "invoice_id", "rule_kind": "reference", "target_collection": "invoices"
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
-	let inv1 = tools::execute(
-		&env.federation,
-		&run,
-		"k6",
-		"record_write",
-		json!({
-			"op": "insert", "node": node, "collection": "invoices",
-			"data": { "code": "INV-1", "group": "a", "amount": 100, "priority": 2 }
-		}),
-	)
+	let inv1 = test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k6",
+			"record_write",
+			json!({
+				"op": "insert", "node": node, "collection": "invoices",
+				"data": { "code": "INV-1", "group": "a", "amount": 100, "priority": 2 }
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	tools::execute(
-		&env.federation,
-		&run,
-		"k7",
-		"record_write",
-		json!({
-			"op": "insert", "node": node, "collection": "invoices",
-			"data": { "code": "INV-2", "group": "a", "priority": 2, "note": "missing amount" }
-		}),
-	)
+	test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k7",
+			"record_write",
+			json!({
+				"op": "insert", "node": node, "collection": "invoices",
+				"data": { "code": "INV-2", "group": "a", "priority": 2, "note": "missing amount" }
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	tools::execute(
-		&env.federation,
-		&run,
-		"k8",
-		"record_write",
-		json!({
-			"op": "insert", "node": node, "collection": "invoices",
-			"data": { "code": "INV-3", "group": "a", "amount": 50, "priority": 1 }
-		}),
-	)
+	test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k8",
+			"record_write",
+			json!({
+				"op": "insert", "node": node, "collection": "invoices",
+				"data": { "code": "INV-3", "group": "a", "amount": 50, "priority": 1 }
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let ci1 = tools::execute(
-		&env.federation,
-		&run,
-		"k9",
-		"record_write",
-		json!({
-			"op": "insert", "node": node, "collection": "ci_runs",
-			"data": { "status": "ok", "invoice_id": inv1["id"] }
-		}),
-	)
+	let ci1 = test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"k9",
+			"record_write",
+			json!({
+				"op": "insert", "node": node, "collection": "ci_runs",
+				"data": { "status": "ok", "invoice_id": inv1["id"] }
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -852,57 +895,91 @@ async fn v2_concurrency_conflicts_unique_keys_references_and_atomic_batch_rollba
 	let alice = env.browser_person(&auth, "acme", "alice").await;
 	let (thread_id, _) = env.seed_run("acme", &node, &alice).await;
 
-	let invoices =
-		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
-			.await
-			.unwrap();
-	let orders =
-		service::create_collection(&env.federation, &alice.identity, &node, "orders", None)
-			.await
-			.unwrap();
-	service::set_rule(
-		&env.federation,
-		&alice.identity,
-		&node,
-		invoices.id,
-		"code",
-		&super::repository::CollectionRuleSpec::Unique,
-	)
+	let invoices = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"invoices",
+			None,
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::set_rule(
-		&env.federation,
-		&alice.identity,
-		&node,
-		invoices.id,
-		"code",
-		&super::repository::CollectionRuleSpec::Required,
-	)
+	let orders = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"orders",
+			None,
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::set_rule(
-		&env.federation,
-		&alice.identity,
-		&node,
-		orders.id,
-		"invoice_id",
-		&super::repository::CollectionRuleSpec::Reference {
-			target_collection: super::repository::CollectionRef::Id(invoices.id),
-		},
-	)
+	test_root(async |outside| {
+		service::set_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			invoices.id,
+			"code",
+			&super::repository::CollectionRuleSpec::Unique,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		service::set_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			invoices.id,
+			"code",
+			&super::repository::CollectionRuleSpec::Required,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		service::set_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			orders.id,
+			"invoice_id",
+			&super::repository::CollectionRuleSpec::Reference {
+				target_collection: super::repository::CollectionRef::Id(invoices.id),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
-	let inserted = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		&node,
-		invoices.id,
-		None,
-		&json!({ "code": "A-1", "amount": 10 }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let inserted = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			invoices.id,
+			None,
+			&json!({ "code": "A-1", "amount": 10 }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -1056,23 +1133,37 @@ async fn v3_versions_evidence_node_read_revocation_and_tenant_isolation(
 	let carol = env.browser_person(&auth_b, "beta", "carol").await;
 	let (_, run) = env.seed_run("acme", &node_a, &alice).await;
 
-	let col = service::create_collection(&env.federation, &alice.identity, &node_a, "claims", None)
+	let col = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node_a,
+			"claims",
+			None,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let evidence_url = "https://example.com/receipt/1";
-	let rec = tools::execute(
-		&env.federation,
-		&run,
-		"ev1",
-		"record_write",
-		json!({
-			"op": "insert",
-			"node": node_a,
-			"collection": "claims",
-			"data": { "status": "open", "amount": 42 },
-			"evidence": [{ "kind": "url", "url": evidence_url }]
-		}),
-	)
+	let rec = test_root(async |outside| {
+		tools::execute(
+			outside,
+			&env.federation,
+			&run,
+			"ev1",
+			"record_write",
+			json!({
+				"op": "insert",
+				"node": node_a,
+				"collection": "claims",
+				"data": { "status": "open", "amount": 42 },
+				"evidence": [{ "kind": "url", "url": evidence_url }]
+			}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let record_id = rec["id"].as_str().unwrap();
@@ -1143,12 +1234,14 @@ async fn v3_versions_evidence_node_read_revocation_and_tenant_isolation(
 		.await;
 	assert!(cross_tenant.get("errors").is_some(), "{cross_tenant}");
 	assert!(
-		service::get_collection(
+		test_root(async |outside| service::get_collection(
+			outside,
 			&env.federation,
 			&carol.identity,
 			&node_b,
 			&super::repository::CollectionRef::Id(col.id),
 		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -1224,20 +1317,33 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 	.await
 	.unwrap();
 
-	let invoices =
-		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
-			.await
-			.unwrap();
-	let rec = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		&node,
-		invoices.id,
-		None,
-		&json!({ "status": "draft", "secret_memo": "confidential-value" }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let invoices = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"invoices",
+			None,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let rec = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			invoices.id,
+			None,
+			&json!({ "status": "draft", "secret_memo": "confidential-value" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -1280,17 +1386,21 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 	// Revoke Bob's node.read and trigger a matching update -> delivery re-check refuses.
 	env.replace_policy(&auth, "acme", duty_watcher_policy("acme", false))
 		.await;
-	service::update_record(
-		&env.federation,
-		&alice.identity,
-		&node,
-		invoices.id,
-		rec.id,
-		1,
-		&json!({ "status": "paid" }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	test_root(async |outside| {
+		service::update_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			invoices.id,
+			rec.id,
+			1,
+			&json!({ "status": "paid" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let after_revoke: Vec<(Value, String, bool)> = sqlx::query_as(
@@ -1350,38 +1460,50 @@ async fn lifecycle_and_retention_phase(
 	}
 
 	// Collection delete / includeDeleted / restore / retention_days pruning.
-	let col = service::create_collection(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		"docs",
-		Some(7),
-	)
+	let col = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			"docs",
+			Some(7),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let rec = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		col.id,
-		None,
-		&json!({ "title": "v1" }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let rec = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col.id,
+			None,
+			&json!({ "title": "v1" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::update_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		col.id,
-		rec.id,
-		1,
-		&json!({ "title": "v2" }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	test_root(async |outside| {
+		service::update_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col.id,
+			rec.id,
+			1,
+			&json!({ "title": "v2" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Backdate version 1 beyond retention_days (7) and verify version 2 stays.
@@ -1393,9 +1515,11 @@ async fn lifecycle_and_retention_phase(
 	.execute(env.driver())
 	.await
 	.unwrap();
-	maintenance::sweep_at(&env.federation.store, Utc::now())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		maintenance::sweep_at(outside, &env.federation.store, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		env.count(&format!(
 			"SELECT count(*) FROM collection_record_versions WHERE tenant = 'acme' AND record_id = '{}'",
@@ -1406,49 +1530,65 @@ async fn lifecycle_and_retention_phase(
 	);
 
 	// Soft-delete record -> reference shows deleted: true; restore -> deleted: false; purge sweep.
-	let child_col = service::create_collection(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		"links",
-		None,
-	)
+	let child_col = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			"links",
+			None,
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::set_rule(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		child_col.id,
-		"doc_id",
-		&super::repository::CollectionRuleSpec::Reference {
-			target_collection: super::repository::CollectionRef::Id(col.id),
-		},
-	)
+	test_root(async |outside| {
+		service::set_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			child_col.id,
+			"doc_id",
+			&super::repository::CollectionRuleSpec::Reference {
+				target_collection: super::repository::CollectionRef::Id(col.id),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let link = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		child_col.id,
-		None,
-		&json!({ "doc_id": rec.id.to_string() }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let link = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			child_col.id,
+			None,
+			&json!({ "doc_id": rec.id.to_string() }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let del_rec = service::delete_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		col.id,
-		rec.id,
-		2,
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let del_rec = test_root(async |outside| {
+		service::delete_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col.id,
+			rec.id,
+			2,
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(del_rec.deleted_at.is_some());
@@ -1463,36 +1603,51 @@ async fn lifecycle_and_retention_phase(
 		ref_deleted["data"]["records"]["references"][link.id.to_string()]["doc_id"]["deleted"],
 		true
 	);
-	let restored_rec = service::restore_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		col.id,
-		rec.id,
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let restored_rec = test_root(async |outside| {
+		service::restore_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col.id,
+			rec.id,
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(restored_rec.deleted_at.is_none());
 
 	// Delete record and sweep past 90 days.
-	let del_rec2 = service::delete_record(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		col.id,
-		rec.id,
-		restored_rec.version,
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	let del_rec2 = test_root(async |outside| {
+		service::delete_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col.id,
+			rec.id,
+			restored_rec.version,
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(del_rec2.purge_after.is_some());
-	maintenance::sweep_at(&env.federation.store, Utc::now() + Duration::days(91))
+	test_root(async |outside| {
+		maintenance::sweep_at(
+			outside,
+			&env.federation.store,
+			Utc::now() + Duration::days(91),
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		env.count(&format!(
 			"SELECT count(*) FROM collection_records WHERE tenant = 'acme' AND id = '{}'",
@@ -1513,10 +1668,18 @@ async fn delete_restore_and_purge_phase(
 	child_col_id: Uuid,
 ) {
 	// Soft-delete collection -> hidden by default, visible with includeDeleted (rules = []), restore, then sweep past 30 days.
-	let deleted_col =
-		service::delete_collection(&env.federation, &alice.identity, default_node, col_id)
-			.await
-			.unwrap();
+	let deleted_col = test_root(async |outside| {
+		service::delete_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col_id,
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	assert!(deleted_col.deleted_at.is_some());
 	let hidden = env
 		.graphql(
@@ -1540,29 +1703,66 @@ async fn delete_restore_and_purge_phase(
 		)
 		.await;
 	assert!(shown.get("errors").is_none(), "{shown}");
-	service::restore_collection(&env.federation, &alice.identity, default_node, col_id)
+	test_root(async |outside| {
+		service::restore_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col_id,
+		)
 		.await
-		.unwrap();
-	// Remove referencing rule on child_col so sweep_at purges `col` cleanly.
-	let child_rules =
-		service::list_rules(&env.federation, &alice.identity, default_node, child_col_id)
-			.await
-			.unwrap();
-	service::remove_rule(
-		&env.federation,
-		&alice.identity,
-		default_node,
-		child_col_id,
-		child_rules[0].id,
-	)
+	})
 	.await
 	.unwrap();
-	service::delete_collection(&env.federation, &alice.identity, default_node, col_id)
+	// Remove referencing rule on child_col so sweep_at purges `col` cleanly.
+	let child_rules = test_root(async |outside| {
+		service::list_rules(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			child_col_id,
+		)
 		.await
-		.unwrap();
-	maintenance::sweep_at(&env.federation.store, Utc::now() + Duration::days(31))
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		service::remove_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			child_col_id,
+			child_rules[0].id,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		service::delete_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			default_node,
+			col_id,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		maintenance::sweep_at(
+			outside,
+			&env.federation.store,
+			Utc::now() + Duration::days(31),
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		env.count(&format!(
 			"SELECT count(*) FROM collections WHERE tenant = 'acme' AND id = '{col_id}'"
@@ -1604,35 +1804,47 @@ async fn delete_restore_and_purge_phase(
 		.execute(env.driver())
 		.await
 		.unwrap();
-	let temp_col = service::create_collection(
-		&env.federation,
-		&alice.identity,
-		purge_node_name,
-		"ephemeral",
-		None,
-	)
+	let temp_col = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			purge_node_name,
+			"ephemeral",
+			None,
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::set_rule(
-		&env.federation,
-		&alice.identity,
-		purge_node_name,
-		temp_col.id,
-		"k",
-		&super::repository::CollectionRuleSpec::Unique,
-	)
+	test_root(async |outside| {
+		service::set_rule(
+			outside,
+			&env.federation,
+			&alice.identity,
+			purge_node_name,
+			temp_col.id,
+			"k",
+			&super::repository::CollectionRuleSpec::Unique,
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	service::insert_record(
-		&env.federation,
-		&alice.identity,
-		purge_node_name,
-		temp_col.id,
-		None,
-		&json!({ "k": "v" }),
-		Vec::new(),
-		&service::CallContext::default(),
-	)
+	test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			purge_node_name,
+			temp_col.id,
+			None,
+			&json!({ "k": "v" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	sqlx::query(
@@ -1645,7 +1857,11 @@ async fn delete_restore_and_purge_phase(
 	.execute(env.driver())
 	.await
 	.unwrap();
-	for deletion in node_purge::claim(&env.federation.store).await.unwrap() {
+	for deletion in
+		test_root(async |outside| node_purge::claim(outside, &env.federation.store).await)
+			.await
+			.unwrap()
+	{
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			node_purge::purge_node(outside, &env.federation.store, deletion).await
 		}))
@@ -1680,20 +1896,33 @@ async fn records_scoped_reads_include_mutation_projections(
 		.await;
 	let alice = env.browser_person(&auth, "acme", "alice").await;
 	let (_, run) = env.seed_run("acme", &node, &alice).await;
-	let collection =
-		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
-			.await
-			.unwrap();
-	let invoice = service::insert_record(
-		&env.federation,
-		&alice.identity,
-		&node,
-		collection.id,
-		None,
-		&json!({"amount":42}),
-		vec![],
-		&service::CallContext::default(),
-	)
+	let collection = test_root(async |outside| {
+		service::create_collection(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			"invoices",
+			None,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let invoice = test_root(async |outside| {
+		service::insert_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			&node,
+			collection.id,
+			None,
+			&json!({"amount":42}),
+			vec![],
+			&service::CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let request = async |effect, query: &str| {

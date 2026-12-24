@@ -1,6 +1,7 @@
 //! Runs the actual server executable with deterministic before/after SQL cuts.
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use reinhardt::test::fixtures::temp_dir;
 #[cfg(unix)]
 use std::os::{fd::AsRawFd, unix::process::CommandExt};
@@ -367,7 +368,9 @@ async fn real_server_sigkill_at_durable_cut(
 		point,
 		participant,
 	} = fixture;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	let marker = directory
 		.path()
 		.join(format!("{}.{point}.reached", manifest.id));
@@ -440,7 +443,9 @@ async fn real_server_sigkill_at_durable_cut(
 	}
 	let restored = Instant::now();
 	// Resubmitting the same manifest is idempotent.
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	tokio::time::timeout(WallDuration::from_secs(180), async {
 		loop {
 			if coordinator::status(&a.f, manifest.id)

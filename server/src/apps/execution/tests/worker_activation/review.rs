@@ -1,6 +1,7 @@
 use super::upstream_fixtures;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
@@ -478,9 +479,7 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	std::fs::remove_file(pause).unwrap();
 	complete(&f, healthy).await;
 	tokio::time::timeout(Duration::from_secs(10), async {
-		while f
-			.store
-			.inspect_run(&TEST_FIXTURE, invalid)
+		while test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
 			.await
 			.unwrap()
 			.phase != aidash_server::domain::RunPhase::Failed
@@ -490,7 +489,10 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	})
 	.await
 	.unwrap();
-	let inspected = f.store.inspect_run(&TEST_FIXTURE, invalid).await.unwrap();
+	let inspected =
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
+			.await
+			.unwrap();
 	assert!(inspected.state_error.is_some());
 	assert_eq!(
 		f.store.task(&TEST_FIXTURE, task).await.unwrap().status,
@@ -505,7 +507,10 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 		)
 		.await > 0
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 500).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 500).await)
+			.await
+			.unwrap();
 	assert!(
 		events
 			.iter()
@@ -613,8 +618,7 @@ async fn notification_deferral_waits_for_its_authoritative_unblock(
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 0);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.lease_owner
@@ -779,8 +783,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.is_none()
 	);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.state
@@ -813,8 +816,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	};
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
@@ -844,8 +846,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 		"{refused}"
 	);
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
@@ -880,14 +881,21 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	)
 	.await;
 	assert_eq!(status, 200, "{resumed}");
-	let inspected =
-		serde_json::to_value(f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap()).unwrap();
+	let inspected = serde_json::to_value(
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap(),
+	)
+	.unwrap();
 	assert_eq!(inspected["state"]["data"]["reason"], "failure_delivery");
 	assert!(inspected["context"].is_null());
 	assert!(inspected["state_error"].is_string());
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap().phase,
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap()
+			.phase,
 		aidash_server::domain::RunPhase::Failed
 	);
 	assert_eq!(

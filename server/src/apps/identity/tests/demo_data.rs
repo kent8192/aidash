@@ -553,7 +553,11 @@ async fn a_purged_demo_tenant_is_not_recreated_by_a_changed_load(
 
 	// Act: purge the Tenant's rows. The Store shares the fixture's pool, so it
 	// stays open for the reload below.
-	tenant_purge::sweep(&store, 365).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		tenant_purge::sweep(outside, &store, 365).await
+	})
+	.await
+	.unwrap();
 
 	// Assert: the key-to-tombstone mapping survived the purge.
 	let mapping = f

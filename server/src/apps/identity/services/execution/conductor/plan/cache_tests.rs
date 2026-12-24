@@ -14,6 +14,7 @@ use crate::cache::{
 	JournalCache, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION, binding_snapshot_key,
 	journal_latest_key, journal_versioned_key,
 };
+use crate::database::test_root;
 use aidash_application::ports::authorization::guard::UseRecheckScope;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::registry::bindings::BindingSnapshot;
@@ -265,14 +266,18 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 	auth.replace("acme", 0, full_bundle, "fixture")
 		.await
 		.unwrap();
-	let alice_cred = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = auth
-		.issue_credential("acme", "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),

@@ -4,6 +4,7 @@ pub(crate) mod settings;
 #[path = "../../tests/support/statements.rs"]
 pub(crate) mod statements;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
 use crate::tenant_roots;
 
 use crate::apps::execution::capabilities::models::egress::{RequestRecord, RunRevocation};
@@ -67,18 +68,22 @@ async fn register_config(
 	config: serde_json::Value,
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	f.registry
-		.register(
-			&tenant,
-			serde_json::from_value(json!({
-				"id": id, "version": version, "kind": "external_service",
-				"name": {"en": id}, "description": {"en": "Fixture service"},
-				"config": config,
-			}))
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				serde_json::from_value(json!({
+					"id": id, "version": version, "kind": "external_service",
+					"name": {"en": id}, "description": {"en": "Fixture service"},
+					"config": config,
+				}))
+				.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 }
 
 pub(crate) async fn set_approval(
@@ -302,11 +307,15 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.unwrap();
 	tenant_roots::tenant_scope(&f.store, "acme").await;
 	let encrypted = Arc::new(
-		crate::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			crate::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -670,11 +679,15 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	f.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
 
 	let encrypted = Arc::new(
-		crate::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			crate::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -695,20 +708,24 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		)
 		.await
 		.unwrap();
-	let personal = secrets
-		.put_owned(
-			"acme",
-			Some("alice"),
-			CLAUDE_API_KEY_SECRET,
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("sk-ant-personal-alice".into()),
-				hosts: Some(vec!["api.anthropic.com".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	let personal = test_root(async |outside| {
+		secrets
+			.put_owned(
+				outside,
+				"acme",
+				Some("alice"),
+				CLAUDE_API_KEY_SECRET,
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("sk-ant-personal-alice".into()),
+					hosts: Some(vec!["api.anthropic.com".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.store.tenant_secrets = Some(secrets);
 
 	let op_id = Uuid::new_v4();

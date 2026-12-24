@@ -303,7 +303,11 @@ mod postgres {
 				.await
 				.unwrap();
 			tx.commit().await.unwrap();
-			let page = reader.wait_events(&run, cursor, &filter).await.unwrap();
+			let page = crate::database::test_root(async |outside| {
+				reader.wait_events(outside, &run, cursor, &filter).await
+			})
+			.await
+			.unwrap();
 			if next.is_none() {
 				assert!(page.events.is_empty());
 				break;
@@ -311,7 +315,11 @@ mod postgres {
 			assert!(!page.events.is_empty() && page.next_cursor > cursor);
 			sizes.push(page.events.len());
 			if !page.has_more {
-				let terminal = reader.wait_events(&run, cursor, &team).await.unwrap();
+				let terminal = crate::database::test_root(async |outside| {
+					reader.wait_events(outside, &run, cursor, &team).await
+				})
+				.await
+				.unwrap();
 				assert_eq!(terminal.events.len(), 1);
 				assert_eq!(terminal.events[0].task_id, task);
 				assert_eq!(terminal.events[0].status, "COMPLETED");

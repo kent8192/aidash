@@ -3,6 +3,7 @@
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::repositories::reclamation;
+use crate::database::test_root;
 use aidash_application::ports::capabilities::reclamation::ReclamationRepository as _;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, CheckpointState, Command, Outcome as LayerOutcome,
@@ -125,7 +126,9 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	rig.step(layer, Event::StintEnded { stint_id: stint }, now)
 		.await;
 	// Save the Stint copy through the outbox so core_blobs and provenance exist.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let stint_cp = rig
 		.slot(layer)
 		.await
@@ -157,7 +160,9 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Saving);
 
 	// Pass 1: TakeSnapshot hits 409 layer_gone -> Recovering + VerifyCopy.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Recovering);
 	assert!(
 		rig.commands(layer)
@@ -167,7 +172,9 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	);
 
 	// Pass 2: VerifyCopy sees saved_digest present -> Released(Saved) + ReturnReservation.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Released);
 	assert_eq!(slot.layer.outcome, Some(LayerOutcome::Saved));
@@ -250,7 +257,9 @@ async fn runner_unavailability_on_snapshot_keeps_reservation_and_saved_checkpoin
 	let stint = rig.stint(task).await;
 	rig.step(layer, Event::StintEnded { stint_id: stint }, now)
 		.await;
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let saved_digest = rig
 		.slot(layer)
 		.await
@@ -281,7 +290,9 @@ async fn runner_unavailability_on_snapshot_keeps_reservation_and_saved_checkpoin
 	)
 	.await;
 
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert_eq!(slot.layer.state, LayerState::Saving);
 	assert!(slot.layer.has_volume);
@@ -507,7 +518,9 @@ async fn delete_volume_returning_layer_gone_completes_release(#[future] database
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Saving);
 
 	// Pass 1: Final TakeSnapshot succeeds -> Releasing with DeleteVolume.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
 	assert!(
 		rig.commands(layer)
@@ -517,7 +530,9 @@ async fn delete_volume_returning_layer_gone_completes_release(#[future] database
 	);
 
 	// Pass 2: DeleteVolume hits 409 layer_gone -> Released(Saved), reservation freed.
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let released = rig.slot(layer).await;
 	assert_eq!(released.layer.state, LayerState::Released);
 	assert_eq!(released.layer.outcome, Some(LayerOutcome::Saved));

@@ -79,10 +79,13 @@ mod controlled_context_composition {
 			// the explicit Outage Wait policy.
 			let on_unavailable = if degrade { "degrade" } else { "pause" };
 			let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Explicit native context"},"config":{"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":on_unavailable}}});
-			f.registry
-				.register(&acme, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				f.registry
+					.register(outside, &acme, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}))
 				.await
@@ -92,7 +95,11 @@ mod controlled_context_composition {
 			bindings.push(json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
 		}
 		agent.config["bindings"] = json!(bindings);
-		f.registry.register(&acme, agent).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry.register(outside, &acme, agent).await
+		})
+		.await
+		.unwrap();
 		let owner = qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 			"research",
@@ -840,12 +847,15 @@ async fn an_opted_in_local_thread_outage_degrades_after_the_bounded_retry(
 			serde_json::to_value(&run.recovery.degraded.recent).unwrap(),
 			json!([{"step":0,"cause":"embedding_provider"}])
 		);
-		let events = fixture
-			.f
-			.store
-			.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-			.await
-			.unwrap();
+		let events = aidash_server::database::test_root(async |outside| {
+			fixture
+				.f
+				.store
+				.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+				.await
+		})
+		.await
+		.unwrap();
 		let degraded = events
 			.iter()
 			.find(|event| event.kind == "execution.semantic_degraded")
@@ -1235,10 +1245,13 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			"name":{"en":"Switch model"}, "description":{"en":"Local embedding fixture"},
 			"config":embedding,
 		});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let mut admin = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let path = "/api/tenants/acme/embedding-settings";
@@ -1675,15 +1688,19 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	semantic::worker::sweep(&f.store).await.unwrap();
 	use aidash_application::ports::VectorIndex;
 	assert!(
-		!aidash_server::bootstrap::semantic_transport(&f.store)
-			.present(
-				&config.vector,
-				second["collection"].as_str().unwrap(),
-				second["tenant"].as_str().unwrap(),
-				&[serde_json::from_value(current_point.clone()).unwrap()]
-			)
-			.await
-			.unwrap()
+		!aidash_server::database::test_root(async |outside| {
+			aidash_server::bootstrap::semantic_transport(&f.store)
+				.present(
+					outside,
+					&config.vector,
+					second["collection"].as_str().unwrap(),
+					second["tenant"].as_str().unwrap(),
+					&[serde_json::from_value(current_point.clone()).unwrap()],
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	);
 	// The private-network permission is not a hosted-model declaration. A
 	// Tenant that forbids Keyless endpoints stops query embeddings from their next send.
@@ -1770,14 +1787,18 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	let auth = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let credential = auth
-		.credentials("acme")
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|c| c.subject == "alice")
-		.unwrap();
-	auth.revoke_credential("acme", credential.id).await.unwrap();
+	let credential =
+		aidash_server::database::test_root(async |outside| auth.credentials(outside, "acme").await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|c| c.subject == "alice")
+			.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		auth.revoke_credential(outside, "acme", credential.id).await
+	})
+	.await
+	.unwrap();
 	{
 		let query_bind_1 = Uuid::parse_str(cars["id"].as_str().unwrap()).unwrap();
 		sqlx::query(
@@ -2291,14 +2312,18 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 		"source and acknowledged vector survive the same PostgreSQL restart"
 	);
 	let transport = aidash_server::bootstrap::semantic_transport(&f.store);
-	transport
-		.delete_point(
-			&config.vector,
-			index["collection"].as_str().unwrap(),
-			Uuid::parse_str(entry["point_id"].as_str().unwrap()).unwrap(),
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		transport
+			.delete_point(
+				outside,
+				&config.vector,
+				index["collection"].as_str().unwrap(),
+				Uuid::parse_str(entry["point_id"].as_str().unwrap()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		search(&app, &token, thread).await.0,
 		503,

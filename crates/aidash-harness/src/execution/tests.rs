@@ -628,7 +628,11 @@ async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
 		Ok(RunControl::Cancelled),
 	]);
 	let started = Instant::now();
-	wait_for_cancellation(&leases, leases.run).await.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		wait_for_cancellation(outside, &leases, leases.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(started.elapsed(), Duration::from_millis(750));
 	assert_eq!(
 		*leases.trace.lock().unwrap(),

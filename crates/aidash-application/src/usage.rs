@@ -150,16 +150,24 @@ mod tests {
 	#[tokio::test]
 	async fn the_default_sink_accepts_every_event() {
 		let now = Utc::now();
-		NoUsage
-			.pod_time(PodTime {
-				allocation: Uuid::nil(),
-				receipt_digest: "a".repeat(64),
-				tenant: "acme".into(),
-				started_at: now,
-				ended_at: now,
-			})
+		crate::OutsideTx::test_root(async |outside| {
+			NoUsage
+				.pod_time(
+					outside,
+					PodTime {
+						allocation: Uuid::nil(),
+						receipt_digest: "a".repeat(64),
+						tenant: "acme".into(),
+						started_at: now,
+						ended_at: now,
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		crate::OutsideTx::test_root(async |outside| NoUsage.storage_sampled(outside, vec![]).await)
 			.await
 			.unwrap();
-		NoUsage.storage_sampled(vec![]).await.unwrap();
 	}
 }

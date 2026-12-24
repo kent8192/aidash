@@ -397,11 +397,14 @@ async fn existing_reservation_survives_live_grant_revocation(manifest: Manifest)
 	let adapter = Adapter::new(&manifest);
 	adapter.existing(&manifest, "RESERVED");
 	adapter.0.lock().unwrap().deny_admission = true;
-	let result = adapter
-		.participant()
-		.reserve(&manifest.coordinator, &share(&manifest))
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.participant()
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(result.phase, "RESERVED");
 	assert_eq!(adapter.log(), ["begin", "lock", "commit"]);
 }
@@ -412,10 +415,11 @@ async fn new_reservation_requires_live_admission_after_rolling_back_its_probe(ma
 	let adapter = Adapter::new(&manifest);
 	adapter.0.lock().unwrap().deny_admission = true;
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await,
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -436,10 +440,11 @@ async fn new_reservation_rejects_expired_or_overlong_deadlines(
 	manifest.deadline = deadline.parse().unwrap();
 	let adapter = Adapter::new(&manifest);
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await,
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await,
 		Err(Error::Invalid(_))
 	));
 	let state = adapter.0.lock().unwrap();
@@ -453,10 +458,11 @@ async fn new_reservation_rechecks_its_deadline_after_waiting_for_the_gate(manife
 	let adapter = Adapter::new(&manifest);
 	adapter.0.lock().unwrap().gate_wait = TimeDelta::hours(2);
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await,
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await,
 		Err(Error::Invalid(_))
 	));
 	let state = adapter.0.lock().unwrap();
@@ -493,14 +499,20 @@ async fn abandoned_reserved_participant_releases_gate_and_keeps_abort_tombstone(
 	let adapter = Adapter::new(&manifest);
 	adapter.existing(&manifest, "RESERVED");
 	let participant = adapter.participant();
-	assert_eq!(participant.recover_once().await.unwrap(), 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| participant.recover_once(outside).await)
+			.await
+			.unwrap(),
+		1
+	);
 	assert_eq!(adapter.0.lock().unwrap().persisted.gate, None);
 	assert_eq!(
-		participant
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await
-			.unwrap()
-			.phase,
+		crate::OutsideTx::test_root(async |outside| participant
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await
+		.unwrap()
+		.phase,
 		"ABORTED"
 	);
 }
@@ -511,7 +523,15 @@ async fn expired_prepared_participant_retains_its_durable_obligation(mut manifes
 	manifest.deadline = "2029-12-31T23:59:59Z".parse().unwrap();
 	let adapter = Adapter::new(&manifest);
 	adapter.existing(&manifest, "PREPARED");
-	assert_eq!(adapter.participant().recover_once().await.unwrap(), 0);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| adapter
+			.participant()
+			.recover_once(outside)
+			.await)
+		.await
+		.unwrap(),
+		0
+	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.gate, Some(manifest.id));
 	assert_eq!(state.persisted.row.as_ref().unwrap().phase, "PREPARED");
@@ -532,7 +552,7 @@ async fn failed_reservation_never_publishes_a_barrier_or_row(
 		state.failure = Some("participant.reserve.before".into());
 	}
 	assert!(
-		matches!(adapter.participant().reserve(&manifest.coordinator, &share(&manifest)).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
+		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().reserve(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.row, None);
@@ -555,10 +575,11 @@ async fn admitted_failure_retains_authority_settlement_before_rollback(
 		state.persisted.gate = Some(Uuid::from_u128(99));
 	}
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await,
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await,
 		Err(Error::TransactionPending)
 	));
 	let log = adapter.log();
@@ -656,11 +677,12 @@ async fn abort_tombstone_prevents_a_delayed_reservation(manifest: Manifest) {
 	);
 	adapter.0.lock().unwrap().deny_admission = true;
 	assert_eq!(
-		participant
-			.reserve(&manifest.coordinator, &share(&manifest))
-			.await
-			.unwrap()
-			.phase,
+		crate::OutsideTx::test_root(async |outside| participant
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await)
+		.await
+		.unwrap()
+		.phase,
 		"ABORTED"
 	);
 	assert_eq!(adapter.0.lock().unwrap().persisted.gate, None);
@@ -757,10 +779,15 @@ async fn sender_must_be_the_named_coordinator_before_any_persistence(
 	let mut adapter = Adapter::new(&manifest);
 	adapter.1 = receiver;
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve("aidash://other/airy-hawk-2lu4as22", &share(&manifest))
-			.await,
+			.reserve(
+				outside,
+				"aidash://other/airy-hawk-2lu4as22",
+				&share(&manifest)
+			)
+			.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
@@ -772,7 +799,15 @@ async fn recovery_rechecks_the_durable_decision_before_finalization(manifest: Ma
 	let adapter = Adapter::new(&manifest);
 	adapter.existing(&manifest, "PREPARED");
 	adapter.0.lock().unwrap().proof.decision = Some("COMMIT".into());
-	assert_eq!(adapter.participant().recover_once().await.unwrap(), 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| adapter
+			.participant()
+			.recover_once(outside)
+			.await)
+		.await
+		.unwrap(),
+		1
+	);
 	let log = adapter.log();
 	assert_eq!(log.iter().filter(|event| *event == "proof").count(), 2);
 	assert_eq!(log.last().map(String::as_str), Some("pending.drop"));
@@ -813,7 +848,10 @@ async fn a_share_whose_part_is_for_another_node_is_refused(
 	let other = manifest.share(SEED, PEER).unwrap();
 	let participant = adapter.participant();
 	assert!(matches!(
-		participant.reserve(&manifest.coordinator, &other).await,
+		crate::OutsideTx::test_root(async |outside| participant
+			.reserve(outside, &manifest.coordinator, &other)
+			.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert!(matches!(
@@ -839,10 +877,11 @@ async fn a_part_that_does_not_match_its_seal_is_refused(manifest: Manifest) {
 		title: "Other".into(),
 	}];
 	assert!(matches!(
-		adapter
+		crate::OutsideTx::test_root(async |outside| adapter
 			.participant()
-			.reserve(&manifest.coordinator, &forged)
-			.await,
+			.reserve(outside, &manifest.coordinator, &forged)
+			.await)
+		.await,
 		Err(Error::Domain(aidash_domain::Error::Conflict(_)))
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
@@ -853,11 +892,14 @@ async fn a_part_that_does_not_match_its_seal_is_refused(manifest: Manifest) {
 #[tokio::test]
 async fn a_reservation_stores_the_share(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
-	let stored = adapter
-		.participant()
-		.reserve(&manifest.coordinator, &share(&manifest))
-		.await
-		.unwrap();
+	let stored = crate::OutsideTx::test_root(async |outside| {
+		adapter
+			.participant()
+			.reserve(outside, &manifest.coordinator, &share(&manifest))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stored.manifest, json!(share(&manifest)));
 	assert_eq!(stored.digest, manifest.sealed_digest(SEED).unwrap());
 }

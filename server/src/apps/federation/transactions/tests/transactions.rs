@@ -595,7 +595,11 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			.0,
 		503
 	);
-	coordinator::abort(&f, manifest.id).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		coordinator::abort(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	for _ in 0..8 {
 		if coordinator::advance(&f, manifest.id)
 			.await

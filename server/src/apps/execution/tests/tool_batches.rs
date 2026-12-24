@@ -6,6 +6,7 @@
 mod common;
 use aidash_application::ports::execution::ToolSlots;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
 	capabilities::{Profile, Runtime},
@@ -605,21 +606,24 @@ fn tool_events(run: &Run) -> Vec<(String, String, Value)> {
 
 /// Journal events of one Run, in commit order.
 async fn tool_journal(f: &Federation, run: Uuid) -> Vec<(String, String)> {
-	f.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.kind.starts_with("tool.") && event.data["run_id"] == json!(run.to_string())
-		})
-		.map(|event| {
-			(
-				event.kind,
-				event.data["idempotency_key"].as_str().unwrap().to_owned(),
-			)
-		})
-		.collect()
+	test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.kind.starts_with("tool.") && event.data["run_id"] == json!(run.to_string())
+	})
+	.map(|event| {
+		(
+			event.kind,
+			event.data["idempotency_key"].as_str().unwrap().to_owned(),
+		)
+	})
+	.collect()
 }
 
 /// One raw invocation journal row of a Run.
@@ -2962,7 +2966,10 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		.unwrap()
 		.push_back(answer(&[], None, "Nothing to keep."));
 	sweep_again(&b).await;
-	let scope = jobs(probe).await[0].1["episode"]["origin"]["scope"].clone();
+	let scope = test_root(async |outside| jobs(probe, outside).await)
+		.await[0]
+		.1["episode"]["origin"]["scope"]
+		.clone();
 	let hinted = list_topic(&pool, &scope, "project-osprey", "Project Osprey").await;
 
 	let (one, two) = (
@@ -2988,7 +2995,7 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	};
 	tokio::time::timeout(Duration::from_secs(60), async {
 		b.gate.entered.notified().await;
-		while jobs(source).await[0].0 != "complete" {
+		while test_root(async |outside| jobs(source, outside).await).await[0].0 != "complete" {
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
 	})
@@ -3000,7 +3007,10 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	let states = |jobs: Vec<(String, Value)>| -> Vec<String> {
 		jobs.into_iter().map(|(state, _)| state).collect()
 	};
-	assert_eq!(states(jobs(source).await), ["complete", "pending"]);
+	assert_eq!(
+		states(test_root(async |outside| jobs(source, outside).await).await),
+		["complete", "pending"]
+	);
 	assert!(
 		episode_facts(&pool).await.is_empty(),
 		"no answer is authorized yet"
@@ -3012,13 +3022,19 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		.unwrap()
 		.push_back(answer(&[two], None, two));
 	sweep_again(&b).await;
-	assert_eq!(states(jobs(source).await), ["pending", "complete"]);
+	assert_eq!(
+		states(test_root(async |outside| jobs(source, outside).await).await),
+		["pending", "complete"]
+	);
 	b.responses
 		.lock()
 		.unwrap()
 		.push_back(answer(&[reworded], None, one));
 	sweep_again(&b).await;
-	assert_eq!(states(jobs(source).await), ["complete", "complete"]);
+	assert_eq!(
+		states(test_root(async |outside| jobs(source, outside).await).await),
+		["complete", "complete"]
+	);
 	assert_eq!(episode_facts(&pool).await, [reworded, two]);
 	let published: Vec<(String, Value)> = sqlx::query_as(
 		"SELECT d.body, d.metadata FROM memory_documents d \

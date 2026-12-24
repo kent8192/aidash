@@ -755,14 +755,14 @@ async fn private_registration_emits_only_after_private_content_is_saved(
 			)]
 		);
 		assert_eq!(
-			scope
+			crate::OutsideTx::test_root(async |outside| scope
 				.entries
 				.values()
-				.find(
-					|e| e.kind == "source" && e.config["source"]["adapter"] == "private_references"
-				)
-				.unwrap()
-				.config["source"]["digest"],
+				.find(outside, |e| e.kind == "source"
+					&& e.config["source"]["adapter"] == "private_references")
+				.await)
+			.unwrap()
+			.config["source"]["digest"],
 			aidash_domain::registry::knowledge::digest(scope.documents.as_ref().unwrap())
 		);
 	}

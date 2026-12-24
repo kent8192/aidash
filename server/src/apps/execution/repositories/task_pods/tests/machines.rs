@@ -7,6 +7,7 @@ use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand, repositories::operations::pods::RunAuthority,
 };
 use crate::authorization::{Authorization, access::Access, identity::SubjectIdentity};
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, Command, Observation, ObservationKind, Outcome, PodEndReason, Slot,
@@ -60,12 +61,15 @@ pub(in super::super) async fn grant(
 			.await
 			.unwrap();
 	}
-	let credential = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap()
-		.credential
-		.id;
+	let credential = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
 	let chain = vec!["alice".to_owned(), agent];
 	sqlx::query(
 		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain)
@@ -269,7 +273,9 @@ impl Rig {
 	/// the slot locked goes back uncharged for a later pass.
 	pub(in super::super) async fn settle_outbox(&self, layer: Uuid) {
 		for _ in 0..16 {
-			outbox::run(&self.store).await.unwrap();
+			test_root(async |outside| outbox::run(outside, &self.store).await)
+				.await
+				.unwrap();
 			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 			let untried = TaskLayerCommand::objects()
 				.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
@@ -700,7 +706,9 @@ async fn an_ended_task_with_a_missing_claim_releases_and_returns_its_reservation
 		.await;
 	assert!(occupied(&rig.pods().await).storage_bytes > 0);
 	rig.end_task(task).await;
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let slot = rig.slot(layer).await;
 	assert!(slot.layer.task_ended, "the Task end feed reached the Layer");
 	assert_eq!(slot.pod.as_ref().unwrap().state, PodState::Draining);
@@ -1111,7 +1119,10 @@ async fn a_placement_in_the_space_proceeds_while_a_copy_is_verified(
 	.await;
 	catalogue(&rig.store, Digest::from_bytes([5; 32])).await;
 	let store = rig.store.clone();
-	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	let verifying =
+		tokio::spawn(
+			async move { test_root(async |outside| outbox::run(outside, &store).await).await },
+		);
 	gate.entered.notified().await;
 	// The copy is being checked now. Another Task of the Space is placed.
 	let other = rig.task().await;
@@ -1308,10 +1319,12 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 		deleted: false,
 	};
 	let wipe = async || {
-		wipe_thread(&rig.store, &request, Some(&rig.settings))
-			.await
-			.expect_err("the wipe must not complete")
-			.to_string()
+		test_root(async |outside| {
+			wipe_thread(outside, &rig.store, &request, Some(&rig.settings)).await
+		})
+		.await
+		.expect_err("the wipe must not complete")
+		.to_string()
 	};
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
@@ -1440,16 +1453,20 @@ async fn place_leased(
 	space: &aidash_domain::scratch::ScratchSpace,
 	task: Uuid,
 ) -> Result<TaskPlacement> {
-	crate::apps::execution::repositories::operations::pods::place(
-		&rig.store,
-		leased.claim.authority(),
-		&Default::default(),
-		space,
-		"acme",
-		task,
-		&rig.settings.image,
-		&mut rig.settings.clone(),
-	)
+	test_root(async |outside| {
+		crate::apps::execution::repositories::operations::pods::place(
+			outside,
+			&rig.store,
+			leased.claim.authority(),
+			&Default::default(),
+			space,
+			"acme",
+			task,
+			&rig.settings.image,
+			&mut rig.settings.clone(),
+		)
+		.await
+	})
 	.await
 }
 
@@ -1487,7 +1504,10 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 	rig.lose(&mount, lost).await;
 	rig.lose(&placer, lost).await;
 
-	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	let mounted = test_root(async |outside| {
+		stint::mounted(outside, &rig.store, "acme", &staged, Some(&mount.claim)).await
+	})
+	.await;
 	assert!(
 		matches!(&mounted, Err(error) if error.is_forbidden()),
 		"{mounted:?}"
@@ -1531,7 +1551,10 @@ async fn a_worker_that_lost_its_run_neither_places_nor_mounts(
 		assert_eq!(changed.rows_affected(), 1);
 	}
 
-	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
+	let mounted = test_root(async |outside| {
+		stint::mounted(outside, &rig.store, "acme", &staged, Some(&mount.claim)).await
+	})
+	.await;
 	let placed = place_leased(&rig, &placer, &space, placing).await;
 
 	for refused in [mounted, placed.map(drop)] {

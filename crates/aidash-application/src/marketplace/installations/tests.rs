@@ -106,11 +106,16 @@ impl DefinitionScope for Fixture {
 		if self.hidden.contains(&reference.id) {
 			return Err(Error::NotFound(reference.id.clone()));
 		}
-		self.entries
-			.values()
-			.find(|entry| entry.id == reference.id && entry.version == reference.version)
-			.cloned()
-			.ok_or(Error::Forbidden)
+		crate::OutsideTx::test_root(async |outside| {
+			self.entries
+				.values()
+				.find(outside, |entry| {
+					entry.id == reference.id && entry.version == reference.version
+				})
+				.await
+		})
+		.cloned()
+		.ok_or(Error::Forbidden)
 	}
 	async fn require_export(&mut self, _: &Entry) -> Result<()> {
 		self.record("registry.export")
@@ -122,16 +127,18 @@ impl DefinitionScope for Fixture {
 	) -> Result<Option<Version>> {
 		// A locally published exact dependency supplies a disclosure path, as
 		// the port promises: owner, source reference and content must all agree.
-		Ok(self
-			.versions
-			.values()
-			.find(|version| {
-				version.owner_tenant == self.tenant()
-					&& version.source == *reference
-					&& manifest(version)
-						.is_ok_and(|package| content(&package.entity) == source_content)
-			})
-			.cloned())
+		Ok(crate::OutsideTx::test_root(async |outside| {
+			self.versions
+				.values()
+				.find(outside, |version| {
+					version.owner_tenant == self.tenant()
+						&& version.source == *reference
+						&& manifest(version)
+							.is_ok_and(|package| content(&package.entity) == source_content)
+				})
+				.await
+		})
+		.cloned())
 	}
 	async fn newest_version(&mut self, id: &str, kind: &str) -> Result<Option<String>> {
 		Ok(self

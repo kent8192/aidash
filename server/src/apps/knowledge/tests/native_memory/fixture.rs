@@ -2,6 +2,7 @@
 use super::DatabaseFixture;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{memory::*, registry::EntityRef};
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::{execution::serializers::cache_salt::CacheSaltSettings, identity::models::Tenant},
 	registry::{Entry, Registry},
@@ -220,17 +221,20 @@ async fn setup_endpoint_policy_with_window(
 	// The model and embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
-	let tenant = Tenant::build()
-		.conductor_model(None)
-		.goal_judge_model(None)
-		.name("acme".to_owned())
-		.label(Some("acme".to_owned()))
-		.personal(false)
-		.created_at(chrono::Utc::now())
-		.created_by_kind("deployment_administrator".to_owned())
-		.credential_max_seconds(None)
-		.default_time_zone(None)
-		.finish();
+	let tenant = test_root(async |outside| {
+		Tenant::build()
+			.conductor_model(None)
+			.goal_judge_model(outside, None)
+			.await
+	})
+	.name("acme".to_owned())
+	.label(Some("acme".to_owned()))
+	.personal(false)
+	.created_at(chrono::Utc::now())
+	.created_by_kind("deployment_administrator".to_owned())
+	.credential_max_seconds(None)
+	.default_time_zone(None)
+	.finish();
 	store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {
@@ -245,7 +249,9 @@ async fn setup_endpoint_policy_with_window(
 		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
 		.await
 		.unwrap();
-	registry.seed_system().await.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	// A Bank's home is a Node address, which lengthens every recalled Unit. The
 	// window leaves the Run's memory budget room for the two Units the
 	// provenance-bound cases read. The Agent binds no memory: every Agent uses
@@ -267,13 +273,17 @@ async fn setup_endpoint_policy_with_window(
 			json!({"model":reference("m"),"instructions":"Use current evidence"}),
 		),
 	] {
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry(kind, id, config),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					entry(kind, id, config),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
@@ -380,10 +390,13 @@ pub(super) async fn subject_actor(
 		))
 		.await;
 	}
-	let issued = authorization
-		.issue_credential("acme", subject, 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", subject, 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	authorization.authenticate(&issued.token).await.unwrap()
 }
 

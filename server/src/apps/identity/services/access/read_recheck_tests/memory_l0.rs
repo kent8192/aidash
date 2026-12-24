@@ -11,6 +11,7 @@ use crate::apps::knowledge::{
 		local,
 	},
 };
+use crate::database::test_root;
 use aidash_domain::{
 	Task, TaskStatus,
 	memory::{
@@ -373,10 +374,12 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 
 	// Default fixture policy grants helper/viewer thread.read -> collaborative (NO Personal L0).
 	let collab_run = run_with_snapshot(&f, "agent-a", vec![]).await;
-	let collab = start_l0(&f.store, &collab_run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let collab = test_root(async |outside| {
+		start_l0(outside, &f.store, &collab_run, &task_for(&f, false)).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	let collab_scopes: Vec<_> = collab.content["indexes"]
 		.as_array()
 		.unwrap()
@@ -390,27 +393,37 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	// still gets the shared scopes.
 	set_private_thread_policy(&f, 2).await;
 	let conductor_run = run_with_snapshot(&f, conductor::ID, vec![]).await;
-	let cond = start_l0(&f.store, &conductor_run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let cond = test_root(async |outside| {
+		start_l0(outside, &f.store, &conductor_run, &task_for(&f, false)).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	let cond = cond.content.to_string();
 	assert!(cond.contains("tenant-entry") && cond.contains("node-entry"));
 	assert!(!cond.contains("personal-secret"));
 	let without_lookup = run_with_snapshot(&f, conductor::ID, vec!["memory_lookup"]).await;
 	assert!(
-		start_l0(&f.store, &without_lookup, &task_for(&f, false))
-			.await
-			.unwrap()
-			.is_none()
+		test_root(async |outside| start_l0(
+			outside,
+			&f.store,
+			&without_lookup,
+			&task_for(&f, false)
+		)
+		.await)
+		.await
+		.unwrap()
+		.is_none()
 	);
 
 	// Share-intended mode omits Personal L0 even on a single-user Thread.
 	let private_run = run_with_snapshot(&f, "agent-b", vec![]).await;
-	let shared = start_l0(&f.store, &private_run, &task_for(&f, true))
-		.await
-		.unwrap()
-		.unwrap();
+	let shared = test_root(async |outside| {
+		start_l0(outside, &f.store, &private_run, &task_for(&f, true)).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(!shared.content.to_string().contains("personal-secret"));
 
 	// node_readable Thread omits Personal L0 even when policy lists only reader.
@@ -440,10 +453,12 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let node_shared = start_l0(&f.store, &private_run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let node_shared = test_root(async |outside| {
+		start_l0(outside, &f.store, &private_run, &task_for(&f, false)).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(!node_shared.content.to_string().contains("personal-secret"));
 	{
 		let mut tx = f
@@ -473,10 +488,13 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	}
 
 	// Before Personal L0 is delivered, viewer passes Read Recheck on L0 reads.
-	let viewer_cred = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("acme", "viewer", 3600, "deployment_administrator")
+	let viewer_cred = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap();
 	let viewer_actor = Authorization {
@@ -500,10 +518,12 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	assert!(allowed_before);
 
 	// Individual Run across a different Agent receives Tenant -> Node -> Personal.
-	let individual = start_l0(&f.store, &private_run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let individual = test_root(async |outside| {
+		start_l0(outside, &f.store, &private_run, &task_for(&f, false)).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	let scopes: Vec<_> = individual.content["indexes"]
 		.as_array()
 		.unwrap()
@@ -604,10 +624,11 @@ async fn l0_duty_uses_duty_thread_generation_and_rotates_on_replacement(
 	.await;
 
 	let run = run_with_snapshot(&f, "agent-d", vec![]).await;
-	let l0 = start_l0(&f.store, &run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let l0 =
+		test_root(async |outside| start_l0(outside, &f.store, &run, &task_for(&f, false)).await)
+			.await
+			.unwrap()
+			.unwrap();
 	let text = l0.content.to_string();
 	assert!(text.contains("duty-gen-1"));
 	assert!(text.contains("node-shared"));
@@ -644,10 +665,11 @@ async fn l0_tracks_per_delivered_entry_provenance_and_unions_later_reads(
 	attach_entry_source(&f, doc, 1, "beta", source_b).await;
 
 	let run = run_with_snapshot(&f, "agent-a", vec![]).await;
-	let l0 = start_l0(&f.store, &run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let l0 =
+		test_root(async |outside| start_l0(outside, &f.store, &run, &task_for(&f, false)).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(l0.content["truncated"], json!(true));
 	assert!(l0.content["truncation_note"].is_string());
 	assert!(l0.content["bytes"].as_u64().unwrap() as usize <= IndexAllocation::MAX_BYTES);
@@ -747,10 +769,11 @@ async fn withdrawing_an_undelivered_entry_keeps_the_delivered_ones(
 	attach_entry_source(&f, doc, 1, "alpha", delivered).await;
 	attach_entry_source(&f, doc, 1, "beta", omitted).await;
 	let run = run_with_snapshot(&f, "agent-a", vec![]).await;
-	let l0 = start_l0(&f.store, &run, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let l0 =
+		test_root(async |outside| start_l0(outside, &f.store, &run, &task_for(&f, false)).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(l0.documents[0].entry_indices, vec![0]);
 
 	// The withdrawal retires the whole index revision and builds a new one.
@@ -764,7 +787,9 @@ async fn withdrawing_an_undelivered_entry_keeps_the_delivered_ones(
 	f.recheck().await.unwrap();
 	let mut asked = l0.documents.clone();
 	asked[0].entry_indices.push(1);
-	let hydrated = hydrate_l0(&f.store, &run, &asked).await.unwrap();
+	let hydrated = test_root(async |outside| hydrate_l0(outside, &f.store, &run, &asked).await)
+		.await
+		.unwrap();
 	assert_eq!(hydrated["status"], "ready");
 	let hydrated = hydrated.to_string();
 	assert!(hydrated.contains("- alpha: ") && !hydrated.contains("- beta: "));
@@ -987,18 +1012,21 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 	// Agent exclusion stops L0 without touching Tenant settings.
 	let excluded = run_with_snapshot(&f, "agent-a", vec!["memory_lookup"]).await;
 	assert!(
-		start_l0(&f.store, &excluded, &task_for(&f, false))
-			.await
-			.unwrap()
-			.is_none()
+		test_root(
+			async |outside| start_l0(outside, &f.store, &excluded, &task_for(&f, false)).await
+		)
+		.await
+		.unwrap()
+		.is_none()
 	);
 
 	// Enabled Run gets L0 initially.
 	let active = run_with_snapshot(&f, "agent-a", vec![]).await;
-	let l0 = start_l0(&f.store, &active, &task_for(&f, false))
-		.await
-		.unwrap()
-		.unwrap();
+	let l0 =
+		test_root(async |outside| start_l0(outside, &f.store, &active, &task_for(&f, false)).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(l0.content["status"], "ready");
 
 	// Disabling Memory Lookup at Tenant level stops both new L0 and live hydration.
@@ -1009,7 +1037,7 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 	.await
 	.unwrap();
 	assert!(
-		start_l0(&f.store, &active, &task_for(&f, false))
+		test_root(async |outside| start_l0(outside, &f.store, &active, &task_for(&f, false)).await)
 			.await
 			.unwrap()
 			.is_none()
@@ -1031,7 +1059,9 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 		));
 	}
 	assert_eq!(
-		hydrate_l0(&f.store, &active, &l0.documents).await.unwrap()["status"],
+		test_root(async |outside| hydrate_l0(outside, &f.store, &active, &l0.documents).await)
+			.await
+			.unwrap()["status"],
 		"disabled"
 	);
 }

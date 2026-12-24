@@ -2,6 +2,7 @@
 //! trigger-maintained activations and the ordinary invocation journal.
 use super::*;
 use crate::apps::execution::repositories::placement::monitor::Observer;
+use crate::database::test_root;
 use crate::{
 	apps::execution::{
 		models::Run as RunRecord,
@@ -88,10 +89,10 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
-	waits::defer(&rig.store, older, first, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, older, first, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, younger, second, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, second, rig.space).await)
 		.await
 		.unwrap();
 	let original = parked(&rig, older, 55, -3).await;
@@ -100,9 +101,18 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	assert!(claim(&rig, older, &[]).await.is_none());
 	assert!(claim(&rig, younger, supported).await.is_none());
 	let (independent, independent_token) = admitted(&rig).await;
-	waits::defer(&rig.store, independent, independent_token, Uuid::new_v4())
+	test_root(async |outside| {
+		waits::defer(
+			outside,
+			&rig.store,
+			independent,
+			independent_token,
+			Uuid::new_v4(),
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	parked(&rig, independent, 3, -1).await;
 	assert!(claim(&rig, independent, supported).await.is_some());
 	rig.store
@@ -111,7 +121,7 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 		.unwrap();
 	let active = claim(&rig, younger, supported).await.unwrap();
 	let token = active.lease_owner.unwrap();
-	waits::defer(&rig.store, younger, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, token, rig.space).await)
 		.await
 		.unwrap();
 	let fresh = current(&rig, younger).await.recovery.placement.unwrap();
@@ -119,9 +129,11 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	assert_eq!(fresh.collisions, 4);
 	// Replaying either the original or the last completion must be a no-op.
 	for stale in [second, token] {
-		waits::defer(&rig.store, younger, stale, rig.space)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			waits::defer(outside, &rig.store, younger, stale, rig.space).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			current(&rig, younger).await.recovery.placement.as_ref(),
 			Some(&fresh)
@@ -145,10 +157,10 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	let rig = Rig::new(&db).await;
 	let (live, token) = admitted(&rig).await;
 	let (cancel, other) = admitted(&rig).await;
-	waits::defer(&rig.store, live, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, live, token, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, cancel, other, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, cancel, other, rig.space).await)
 		.await
 		.unwrap();
 	parked(&rig, live, 65, 30).await;
@@ -229,9 +241,18 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.await
 			.is_none()
 	);
-	waits::defer(&rig.store, live, active.lease_owner.unwrap(), rig.space)
+	test_root(async |outside| {
+		waits::defer(
+			outside,
+			&rig.store,
+			live,
+			active.lease_owner.unwrap(),
+			rig.space,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let latest = current(&rig, live).await.recovery.placement.unwrap();
 	assert_eq!(latest.collisions, 4);
 	assert!(latest.released_at.is_none());
@@ -249,7 +270,7 @@ async fn placement_keeps_the_queue_slot_without_capacity_or_worker_delay(
 	let db = database.await;
 	let rig = Rig::new(&db).await;
 	let (id, token) = admitted(&rig).await;
-	waits::defer(&rig.store, id, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, id, token, rig.space).await)
 		.await
 		.unwrap();
 	parked(&rig, id, 70, -1).await;
@@ -358,11 +379,13 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 		.invocation_finish(&rig.scope, &run, token, &recorded, &receipt)
 		.await
 		.unwrap();
-	waits::unsent(&rig.store, &rig.scope, id, token, &key)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		waits::unsent(outside, &rig.store, &rig.scope, id, token, &key).await
+	})
+	.await
+	.unwrap();
 	if after {
-		waits::defer(&rig.store, id, token, rig.space)
+		test_root(async |outside| waits::defer(outside, &rig.store, id, token, rig.space).await)
 			.await
 			.unwrap();
 		parked(&rig, id, 12, -1).await;
@@ -388,9 +411,12 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 	let owner = resumed.lease_owner.unwrap();
 	assert_ne!(owner, token);
 	assert!(
-		waits::unsent(&rig.store, &rig.scope, id, token, &shipped)
-			.await
-			.is_err()
+		test_root(async |outside| waits::unsent(
+			outside, &rig.store, &rig.scope, id, token, &shipped
+		)
+		.await)
+		.await
+		.is_err()
 	);
 	for (k, status) in [
 		(&shipped, "UNCERTAIN"),
@@ -505,11 +531,13 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let op = repository.load(id).await.unwrap();
 	let mut stale = op.clone();
 	stale.generation += 1;
-	repository.defer_placement(&stale, rig.space).await.unwrap();
+	test_root(async |outside| repository.defer_placement(outside, &stale, rig.space).await)
+		.await
+		.unwrap();
 	assert_eq!(repository.load(id).await.unwrap(), op);
 	let (left, right) = tokio::join!(
-		repository.defer_placement(&op, rig.space),
-		repository.defer_placement(&op, rig.space)
+		test_root(async |outside| repository.defer_placement(outside, &op, rig.space).await),
+		test_root(async |outside| repository.defer_placement(outside, &op, rig.space).await)
 	);
 	left.unwrap();
 	right.unwrap();
@@ -531,10 +559,13 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		.await
 		.unwrap()
 	);
-	repository
-		.defer_placement(&current, rig.space)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		repository
+			.defer_placement(outside, &current, rig.space)
+			.await
+	})
+	.await
+	.unwrap();
 	let cancelled = repository.load(id).await.unwrap();
 	assert_eq!(cancelled.state, "cancelled");
 	assert!(cancelled.result.get("placement_wait").is_none());
@@ -669,10 +700,10 @@ async fn skip_a_locked_older_owner_without_losing_its_age(#[future] database: Da
 	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
-	waits::defer(&rig.store, older, first, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, older, first, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, younger, second, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, second, rig.space).await)
 		.await
 		.unwrap();
 	let original = parked(&rig, older, 50, -2).await;
@@ -727,7 +758,11 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 		.await
 		.unwrap();
 	let stint_id = Uuid::new_v4();
-	let start = || stint::start_task(&rig.store, task.id, "acme", stint_id);
+	let start = || {
+		test_root(async |outside| {
+			stint::start_task(outside, &rig.store, task.id, "acme", stint_id).await
+		})
+	};
 	for waits in 1..=3 {
 		let busy = tokio::time::timeout(std::time::Duration::from_secs(5), start())
 			.await
@@ -740,9 +775,12 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 		// Schedule in the past so each real claim can run without sleeping.
 		let now = Utc::now() - Duration::minutes(1);
 		assert!(
-			aidash_harness::recovery::recover(&recovery, token, failure, now)
-				.await
-				.unwrap()
+			test_root(async |outside| aidash_harness::recovery::recover(
+				outside, &recovery, token, failure, now
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 		let saved = current(&rig, run).await;
 		let retry = saved.recovery.retry.unwrap();

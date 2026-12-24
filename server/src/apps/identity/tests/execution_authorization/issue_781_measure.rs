@@ -5,6 +5,7 @@
 //! authority while the Run is active, cancels it through the real endpoint, and
 //! then makes the write the call would make.
 use super::*;
+use aidash_server::database::test_root;
 
 fn note(case: &str, what: &str, value: impl std::fmt::Debug) {
 	eprintln!("#781 {case} | {what} | {value:?}");
@@ -199,7 +200,7 @@ async fn m2_a_question_written_after_the_cancel(
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let app = &t.application.application;
-	let authority = StepAuthority::begin(&f, &run).await;
+	let authority = test_root(async |outside| StepAuthority::begin(outside, &f, &run).await).await;
 	note(case, "authority begun while active", authority.is_ok());
 	let (status, body) = cancel(app, &token, run.id).await;
 	assert_eq!(status, 200, "cancel: {body}");
@@ -257,7 +258,9 @@ async fn m3_a_sampling_approval_opened_after_the_cancel(
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let app = &t.application.application;
-	let authority = StepAuthority::begin(&f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, &f, &run).await)
+		.await
+		.unwrap();
 	let (status, body) = cancel(app, &token, run.id).await;
 	assert_eq!(status, 200, "cancel: {body}");
 	let request = aidash_application::capabilities::approvals::SamplingApprovalRequest {

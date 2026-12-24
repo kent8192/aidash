@@ -7,6 +7,7 @@ use super::common;
 use aidash_application::oauth_connections::Owner;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{agent_plugin::ConnectionCause, oauth_connections::ConnectionState};
+use aidash_server::database::test_root;
 use aidash_server::{
 	federation::{Federation, Home},
 	tool::{PluginTool, Tool, ToolContext},
@@ -845,8 +846,12 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();
-	t.f.registry.register(&tenant, tool).await.unwrap();
-	t.f.registry.register(&tenant, agent.clone()).await.unwrap();
+	test_root(async |outside| t.f.registry.register(outside, &tenant, tool).await)
+		.await
+		.unwrap();
+	test_root(async |outside| t.f.registry.register(outside, &tenant, agent.clone()).await)
+		.await
+		.unwrap();
 	common::approve_agent(&t.f, "acme", &agent).await;
 	common::start_agent_on_node(
 		&t.browser.app,
@@ -1127,30 +1132,40 @@ async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_perm
 			"context_window":8192,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	t.f.registry.register(&tenant, model).await.unwrap();
-	t.f.registry
-		.register(
-			&tenant,
-			tool(
-				"other-resource",
-				json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
+	test_root(async |outside| t.f.registry.register(outside, &tenant, model).await)
+		.await
+		.unwrap();
+	test_root(async |outside| {
+		t.f.registry
+			.register(
+				outside,
+				&tenant,
+				tool(
+					"other-resource",
+					json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
 					"tool_name":"lookup","replay":"read_only","idempotency_argument":null,
 					"scopes":["read"]}),
-			),
-		)
-		.await
-		.unwrap();
-	t.f.registry
-		.register(
-			&tenant,
-			tool(
-				"this-resource",
-				json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		t.f.registry
+			.register(
+				outside,
+				&tenant,
+				tool(
+					"this-resource",
+					json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
 					"replay":"read_only","idempotency_argument":null,"scopes":["read"]}),
-			),
-		)
-		.await
-		.unwrap();
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let start = async |body: Value| {
 		t.browser
 			.send("POST", "/api/tenants/acme/connections/authorizations", body)

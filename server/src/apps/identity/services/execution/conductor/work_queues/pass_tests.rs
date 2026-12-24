@@ -2,6 +2,7 @@
 use super::super::journal;
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	NewTask,
@@ -858,30 +859,36 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
-					"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
-				}),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"model",
+					"model",
+					json!({
+						"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+						"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["feeder", "reader", "collector"] {
 		let config = json!({
 			"model":{"id":"model","version":"1.0.0"},
 			"instructions":"Work","bindings":[],"remove_default":[]
 		});
-		let agent = f
-			.registry
-			.register(&tenant, entry("agent", id, config))
-			.await
-			.unwrap();
+		let agent = test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, entry("agent", id, config))
+				.await
+		})
+		.await
+		.unwrap();
 		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	}
 	let authorization = crate::authorization::Authorization {
@@ -1259,38 +1266,45 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider": "openai_compatible", "model_id": "fixture",
-					"endpoint": "http://127.0.0.1:9/v1",
-					"context_window": 128000, "provider_max_output_tokens": 4096,
-					"modalities": ["text"], "cost": {}
-				}),
-			),
-		)
-		.await
-		.unwrap();
-	for id in ["feeder", "reader", "collector"] {
-		let agent = f
-			.registry
+	test_root(async |outside| {
+		f.registry
 			.register(
+				outside,
 				&tenant,
 				entry(
-					"agent",
-					id,
+					"model",
+					"model",
 					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work", "bindings": [], "remove_default": []
+						"provider": "openai_compatible", "model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9/v1",
+						"context_window": 128000, "provider_max_output_tokens": 4096,
+						"modalities": ["text"], "cost": {}
 					}),
 				),
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
+	for id in ["feeder", "reader", "collector"] {
+		let agent = test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&tenant,
+					entry(
+						"agent",
+						id,
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work", "bindings": [], "remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	}
 	let authorization = crate::authorization::Authorization {
@@ -2276,37 +2290,44 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		}))
 		.unwrap()
 	};
-	f.registry
-		.register(
-			&tenant,
-			entry(
-				"model",
-				"model",
-				json!({
-					"provider": "openai_compatible", "model_id": "fixture",
-					"endpoint": "http://127.0.0.1:9/v1",
-					"context_window": 128000, "provider_max_output_tokens": 4096,
-					"modalities": ["text"], "cost": {}
-				}),
-			),
-		)
-		.await
-		.unwrap();
-	let agent = f
-		.registry
-		.register(
-			&tenant,
-			entry(
-				"agent",
-				"worker",
-				json!({
-					"model": {"id": "model", "version": "1.0.0"},
-					"instructions": "Work", "bindings": [], "remove_default": []
-				}),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible", "model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9/v1",
+						"context_window": 128000, "provider_max_output_tokens": 4096,
+						"modalities": ["text"], "cost": {}
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let agent = test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work", "bindings": [], "remove_default": []
+					}),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
 	let authorization = crate::authorization::Authorization {
 		pool: store.pool.clone(),

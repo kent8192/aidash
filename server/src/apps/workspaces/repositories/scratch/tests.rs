@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 use aidash_domain::{
 	nodes::NodeName,
 	scratch::{ScratchSettings, ScratchState},
@@ -1008,7 +1009,11 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 
-	crate::apps::execution::repositories::task_pods::ensure_base(&store, "acme", space).await;
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(outside, &store, "acme", space)
+			.await
+	})
+	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let settings = place_wipe_task(&store, &mut tx, space, task).await;
 	let warm_id = Uuid::new_v4();
@@ -1276,11 +1281,15 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	.unwrap();
 	seed_tx.commit().await.unwrap();
 	// stop_run only contacts the Runner for placements with a volume.
-	crate::apps::execution::repositories::task_pods::ensure_base(
-		&store,
-		"acme",
-		thread.scratch_space_id,
-	)
+	test_root(async |outside| {
+		crate::apps::execution::repositories::task_pods::ensure_base(
+			outside,
+			&store,
+			"acme",
+			thread.scratch_space_id,
+		)
+		.await
+	})
 	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	place_wipe_task(&store, &mut tx, thread.scratch_space_id, task).await;
@@ -1316,7 +1325,9 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	assert_eq!(wipe.runs.len(), 1);
 
 	let store_exec = store.clone();
-	let mut exec = tokio::spawn(async move { execute_thread_wipe(&store_exec, &wipe).await });
+	let mut exec = tokio::spawn(async move {
+		test_root(async |outside| execute_thread_wipe(outside, &store_exec, &wipe).await).await
+	});
 	gate.wait_for_runner(&mut exec).await;
 
 	// While stop_run is stalled at the Runner, no threads row lock is held.

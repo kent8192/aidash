@@ -31,6 +31,7 @@ use aidash_integrations::{
 	egress,
 	tools::{HttpTools, ToolClients},
 };
+use aidash_server::database::test_root;
 use async_trait::async_trait;
 use axum::{
 	Json, Router,
@@ -615,19 +616,23 @@ impl Harness {
 		name: &str,
 		hosts: &[&str],
 	) -> aidash_application::tenant_secrets::Metadata {
-		self.service
-			.put(
-				tenant,
-				name,
-				Put {
-					expected_revision: 0,
-					value: Some(SecretString::from(VALUE)),
-					hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
-				},
-				"actor",
-			)
-			.await
-			.unwrap()
+		test_root(async |outside| {
+			self.service
+				.put(
+					outside,
+					tenant,
+					name,
+					Put {
+						expected_revision: 0,
+						value: Some(SecretString::from(VALUE)),
+						hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
+					},
+					"actor",
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	}
 
 	fn claims(&self, tenant: &str, secret: Uuid, origin: &str, prefix: &str) -> SecretClaims {
@@ -1386,10 +1391,13 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 
 	// A deleted Tenant Secret is the same repairable refusal before any broker
 	// call is minted.
-	h.service
-		.delete("tenant-a", "search", metadata.revision, "actor")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		h.service
+			.delete(outside, "tenant-a", "search", metadata.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	let error = match h
 		.service
 		.resolve(

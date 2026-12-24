@@ -18,6 +18,7 @@ use aidash_domain::{
 	plan_connections::{PlanModel, SCOPES},
 	run_state::OutageCadence,
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	activation::{Broker, Settings},
 	apps::identity::repositories::plan_connections::NativeRepository,
@@ -390,11 +391,16 @@ async fn install_plan_connection(
 	}))
 	.unwrap();
 	let tenant_name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	f.registry.register(&tenant_name, model).await.unwrap();
-	f.registry
-		.register(&tenant_name, agent.clone())
+	test_root(async |outside| f.registry.register(outside, &tenant_name, model).await)
 		.await
 		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant_name, agent.clone())
+			.await
+	})
+	.await
+	.unwrap();
 	common::approve_agent(f, tenant, &agent).await;
 	agent_id
 }
@@ -913,14 +919,17 @@ async fn dropped_run_activations_publication_still_wakes_representative_and_coho
 		assert!(start.elapsed() < Duration::from_secs(30));
 		tokio::time::sleep(Duration::from_millis(25)).await;
 	}
-	broker
-		.context
-		.get_stream(&broker.stream_name)
-		.await
-		.unwrap()
-		.purge()
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		broker
+			.context
+			.get_stream(&broker.stream_name)
+			.await
+			.unwrap()
+			.purge(outside)
+			.await
+	})
+	.await
+	.unwrap();
 
 	// Mark all `outage` obligations as already published in a future epoch so
 	// the publisher doesn't republish them while recovery scan handles them.

@@ -3001,11 +3001,14 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		result,
 		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
 	);
-	let agent = snapshot
-		.definitions
-		.iter_mut()
-		.find(|entry| entry.identity == snapshot.agent)
-		.unwrap();
+	let agent = crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.definitions
+			.iter_mut()
+			.find(outside, |entry| entry.identity == snapshot.agent)
+			.await
+	})
+	.unwrap();
 	agent.definition.config["exposure"] = json!({"version":"deferred@1"});
 	agent.definition.config["remove_default"] = json!(["memory_lookup"]);
 	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));

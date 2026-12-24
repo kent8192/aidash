@@ -15,6 +15,7 @@ use aidash_capability::{
 	},
 };
 use aidash_domain::{nodes::DeploymentKeyId, tenancy::TenantName};
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;
 #[path = "../../../../execution/tests/support/federation_clock.rs"]
@@ -85,7 +86,9 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		200
 	);
 
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
@@ -206,14 +209,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		node: b.node_address().node,
 		source_node: a.node_address(),
 	};
-	let initial = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+	let initial = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(initial.keys_revision, 1);
 	let other_owner = ReceivingKeyOwner::Registration {
 		tenant: tenant.clone(),
 		node: name.clone(),
 		source_node: other.clone(),
 	};
-	let other_initial = b.f.receiving_keys(&other_owner).await.unwrap().unwrap();
+	let other_initial = test_root(async |outside| b.f.receiving_keys(outside, &other_owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	// Every negative carries a valid successor proof and a correctly signed
 	// outer request; the durable owner must refuse BEFORE any key write.
 	let mut changed = manifest.clone();
@@ -250,10 +259,19 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 				.0,
 			401
 		);
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), initial);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			initial
+		);
 	}
 	assert_eq!(
-		b.f.receiving_keys(&other_owner).await.unwrap().unwrap(),
+		test_root(async |outside| b.f.receiving_keys(outside, &other_owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
 		other_initial
 	);
 	let wrong_binding = FederationClaims {
@@ -276,7 +294,13 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		.0,
 		401
 	);
-	assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), initial);
+	assert_eq!(
+		test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
+		initial
+	);
 
 	let mut disable = common::peering::registration(&a.address, None);
 	disable["enabled"] = json!(false);
@@ -345,15 +369,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		401,
 		"stale authority/quarantine cannot promote captured keys"
 	);
-	let before =
-		b.f.registration(&tenant, &name, &a.node_address())
+	let before = test_root(async |outside| {
+		b.f.registration(outside, &tenant, &name, &a.node_address())
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(!before.enabled);
 	assert!(!before.atomic_transactions);
 	assert_eq!(before.revision, 2);
-	let retained = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+	let retained = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(retained.keys.current.key_id, initial.keys.current.key_id);
 	assert_eq!(retained.keys_revision, if quarantine { 2 } else { 1 });
 	let token = FederationClaims {
@@ -374,7 +403,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	if quarantine {
 		assert_eq!(status, 401, "{value}");
 		assert!(
-			b.f.receiving_keys(&owner)
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
 				.await
 				.unwrap()
 				.unwrap()
@@ -386,11 +415,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 			status, 200,
 			"fresh exact recovery must learn while still disabled: {value}"
 		);
-		let learned = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+		let learned = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap();
 		assert_eq!(learned.keys.current.key_id.as_str(), next.kid());
 		assert_eq!(learned.keys_revision, 2);
 		b.restart().await;
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			learned
+		);
 		// Only time is virtual. All authority/key reads use the restarted real
 		// adapter, then the actual participant owner retrieves the coordinator
 		// decision over HTTP and returns its terminal outcome again.
@@ -463,13 +501,21 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 				1
 			);
 		}
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			learned
+		);
 	}
-	let after =
-		b.f.registration(&tenant, &name, &a.node_address())
+	let after = test_root(async |outside| {
+		b.f.registration(outside, &tenant, &name, &a.node_address())
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(
 		(
 			after.enabled,

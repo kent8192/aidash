@@ -12,6 +12,7 @@ mod peering;
 #[allow(dead_code)]
 #[path = "../../../execution/tests/provider_fixtures.rs"]
 mod provider_fixtures;
+use aidash_server::database::test_root;
 use aidash_server::{apps::execution::models::Run, registry::digest};
 use endpoint::EndpointFixture;
 use execution_fixtures::{ExecutionFixture, execution};
@@ -37,15 +38,18 @@ fn decoded(response: TestResponse) -> (u16, Value) {
 }
 async fn deployment_administrator(app: &EndpointFixture, path: &str, input: Value) -> (u16, Value) {
 	if path == "/api/registry" {
-		let entry = app
-			.runtime
-			.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(input).unwrap(),
-			)
-			.await
-			.unwrap();
+		let entry = test_root(async |outside| {
+			app.runtime
+				.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					serde_json::from_value(input).unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		return (200, serde_json::to_value(entry).unwrap());
 	}
 	if let Some(tenant) = path
@@ -481,8 +485,19 @@ async fn an_agent_bound_to_an_agent_on_another_node_is_refused_like_any_foreign_
 		Err(aidash_server::Error::Invalid(message)) => message,
 		other => panic!("expected Invalid, got {other:?}"),
 	};
-	let through_agent = refusal(home.runtime.registry.register(&acme, through_agent).await);
-	let direct = refusal(home.runtime.registry.register(&acme, direct).await);
+	let through_agent = refusal(
+		test_root(async |outside| {
+			home.runtime
+				.registry
+				.register(outside, &acme, through_agent)
+				.await
+		})
+		.await,
+	);
+	let direct = refusal(
+		test_root(async |outside| home.runtime.registry.register(outside, &acme, direct).await)
+			.await,
+	);
 	assert_eq!(through_agent, "Binding origin is unavailable on this Node");
 	assert_eq!(through_agent, direct);
 	assert!(

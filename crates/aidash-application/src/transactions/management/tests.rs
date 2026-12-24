@@ -176,7 +176,7 @@ impl ManagementRepository for Repository {
 			state
 				.rows
 				.iter_mut()
-				.find(|stored| stored.id == row.id)
+				.find(outside, |stored| stored.id == row.id)
 				.unwrap()
 				.decision = Some("ABORT".into());
 		}
@@ -184,14 +184,17 @@ impl ManagementRepository for Repository {
 	}
 	async fn status(&self, id: Uuid) -> Result<Status> {
 		self.event("status")?;
-		self.state
-			.lock()
-			.unwrap()
-			.rows
-			.iter()
-			.find(|row| row.id == id)
-			.cloned()
-			.ok_or_else(|| Error::NotFound("transaction".into()))
+		crate::OutsideTx::test_root(async |outside| {
+			self.state
+				.lock()
+				.unwrap()
+				.rows
+				.iter()
+				.find(outside, |row| row.id == id)
+				.await
+		})
+		.cloned()
+		.ok_or_else(|| Error::NotFound("transaction".into()))
 	}
 	async fn history(
 		&self,
@@ -351,9 +354,15 @@ async fn details_fail_before_disclosing_vote_or_audit_history(
 ) {
 	repository.state.lock().unwrap().failure = Some(failure);
 	assert!(
-		details(&repository, &identity, Uuid::from_u128(1))
-			.await
-			.is_err()
+		crate::OutsideTx::test_root(async |outside| details(
+			outside,
+			&repository,
+			&identity,
+			Uuid::from_u128(1)
+		)
+		.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(repository.calls(), calls);
 }
@@ -365,7 +374,11 @@ async fn authorized_details_preserve_vote_and_audit_facts(
 	identity: ExecutionPrincipal,
 ) {
 	let id = Uuid::from_u128(1);
-	let details = details(&repository, &identity, id).await.unwrap();
+	let details = crate::OutsideTx::test_root(async |outside| {
+		details(outside, &repository, &identity, id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(details.transaction, status(id));
 	assert_eq!(
 		details.participants,

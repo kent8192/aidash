@@ -446,12 +446,16 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 	);
 	// Deployment Administrator participation bypasses subject preflight, but must
 	// independently enforce the same stored ownership before any mutation.
-	let result = aidash_server::transactions::participant::reserve(
-		&f,
-		None,
-		&manifest.coordinator,
-		&common::share(&f, &manifest, &manifest.coordinator).await,
-	)
+	let result = aidash_server::database::test_root(async |outside| {
+		aidash_server::transactions::participant::reserve(
+			outside,
+			&f,
+			None,
+			&manifest.coordinator,
+			&common::share(&f, &manifest, &manifest.coordinator).await,
+		)
+		.await
+	})
 	.await;
 	assert!(
 		matches!(result, Err(aidash_server::Error::Forbidden)),

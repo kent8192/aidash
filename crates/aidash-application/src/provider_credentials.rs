@@ -1265,15 +1265,19 @@ pub mod testing {
 			key: SecretString,
 			actor: &str,
 		) -> Result<Validated> {
-			self.write_new(
-				tenant,
-				id,
-				provider,
-				key,
-				None,
-				KeyOrigin::Authorization,
-				actor,
-			)
+			crate::OutsideTx::test_root(async |outside| {
+				self.write_new(
+					outside,
+					tenant,
+					id,
+					provider,
+					key,
+					None,
+					KeyOrigin::Authorization,
+					actor,
+				)
+				.await
+			})
 			.await
 		}
 		async fn rotate(
@@ -1284,15 +1288,19 @@ pub mod testing {
 			key: SecretString,
 			actor: &str,
 		) -> Result<Validated> {
-			self.write_rotation(
-				tenant,
-				id,
-				expected,
-				key,
-				None,
-				KeyOrigin::Authorization,
-				actor,
-			)
+			crate::OutsideTx::test_root(async |outside| {
+				self.write_rotation(
+					outside,
+					tenant,
+					id,
+					expected,
+					key,
+					None,
+					KeyOrigin::Authorization,
+					actor,
+				)
+				.await
+			})
 			.await
 		}
 	}

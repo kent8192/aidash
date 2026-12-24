@@ -224,9 +224,11 @@ async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usag
 		usage["used_tokens"], 28,
 		"two embedding and inference results add their reported tokens"
 	);
-	aidash_server::generation::provision::reconcile(&fixture.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &fixture.f).await
+	})
+	.await
+	.unwrap();
 	let (_, policies) = common::get(
 		&fixture.app,
 		&fixture.token,
@@ -463,9 +465,11 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	.await;
 	assert_eq!(status, 200, "{child}");
 	fixture.job = child["generation"].clone();
-	aidash_server::generation::provision::reconcile(&fixture.f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &fixture.f).await
+	})
+	.await
+	.unwrap();
 	fixture.drive_with_new_queries().await;
 	assert_eq!(
 		fixture.embeddings.load(Ordering::SeqCst),
@@ -893,8 +897,8 @@ mod semantic_fixture_composition {
 		.await;
 		assert_eq!(status, 200, "{assignment}");
 		assert_eq!(assignment["kind"], "generated");
-		aidash_server::generation::provision::reconcile(&f)
-			.await
+		aidash_server::database::test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f)
+			.await).await
 			.unwrap();
 		Harness {
 			federation: f.clone(),

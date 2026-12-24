@@ -818,10 +818,14 @@ async fn metered_storage_counts_stored_attachments_once_and_inline_bytes_separat
 		.await
 		.unwrap();
 	async fn sampled(app: &crate::endpoint::EndpointFixture, tenant: &str) -> u64 {
-		aidash_server::apps::execution::services::storage_usage::samples(
-			&app.runtime.store,
-			chrono::Utc::now(),
-		)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::execution::services::storage_usage::samples(
+				outside,
+				&app.runtime.store,
+				chrono::Utc::now(),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()

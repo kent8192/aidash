@@ -454,7 +454,7 @@ impl ExecutionHome for HarnessBackend {
 		let inputs = self.0.inputs.lock().unwrap();
 		let input = inputs
 			.iter()
-			.find(|input| input.message_id == Some(id))
+			.find(outside, |input| input.message_id == Some(id))
 			.expect("run input");
 		Ok(json!(Message {
 			causing_event: None,

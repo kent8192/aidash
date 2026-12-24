@@ -25,11 +25,14 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	t.d.federation
-		.registry
-		.register(&tenant, entry)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		t.d.federation
+			.registry
+			.register(outside, &tenant, entry)
+			.await
+	})
+	.await
+	.unwrap();
 	for (route, update) in [
 		("subnode-limits", json!({"remote_runs_may_create":true})),
 		("credential-maximum", json!({"seconds":7200})),

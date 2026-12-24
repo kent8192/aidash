@@ -10,6 +10,7 @@ use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use aidash_server::database::native::{query, query_scalar};
+use aidash_server::database::test_root;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -492,7 +493,11 @@ async fn seat_queue_notices_for_item(
 	let key_marker = format!("queue:{queue}:{item_id}:");
 	let mut hits = Vec::new();
 	for (_, run) in member_runs_for_seat(s, seat).await {
-		for input in store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap() {
+		for input in
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+				.await
+				.unwrap()
+		{
 			let matches_key = input.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
 				&& input.idempotency_key.contains(&key_marker);
 			let matches_payload = input.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
@@ -625,12 +630,14 @@ async fn assert_undelivered_blockage_visible(
 }
 
 async fn conductor_received(s: &Scenario, prompts: &[String], needles: &[&str]) -> bool {
-	let ledger = s
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, s.run)
-		.await
-		.unwrap();
+	let ledger = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, s.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let in_ledger = ledger
 		.iter()
 		.any(|input| needles.iter().all(|n| input.content.contains(n)));
@@ -1765,12 +1772,15 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 			if runs.is_empty() {
 				return false;
 			}
-			let inputs = scenario
-				.runtime
-				.store
-				.run_inputs(&TEST_FIXTURE, runs[0].1.id)
-				.await
-				.unwrap();
+			let inputs = test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run_inputs(outside, &TEST_FIXTURE, runs[0].1.id)
+					.await
+			})
+			.await
+			.unwrap();
 			let has_1 = inputs.iter().any(|i| i.content.contains(&p1_req));
 			let has_2 = inputs.iter().any(|i| i.content.contains(&p2_req));
 			has_1
@@ -2068,12 +2078,15 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 			if runs.is_empty() {
 				return false;
 			}
-			let inputs = scenario
-				.runtime
-				.store
-				.run_inputs(&TEST_FIXTURE, runs[0].1.id)
-				.await
-				.unwrap();
+			let inputs = test_root(async |outside| {
+				scenario
+					.runtime
+					.store
+					.run_inputs(outside, &TEST_FIXTURE, runs[0].1.id)
+					.await
+			})
+			.await
+			.unwrap();
 			inputs.iter().any(|i| i.content.contains(&req_1))
 				&& inputs.iter().any(|i| i.content.contains(&req_2))
 				&& pending_human_request_matching(&scenario, "Hold expert until both asks arrive.")

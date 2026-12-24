@@ -74,12 +74,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			aidash_server::database::test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}

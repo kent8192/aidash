@@ -740,9 +740,11 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 		.execute(p.a.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let renewal = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
-		.await
-		.unwrap();
+	let renewal = aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::identity::services::remote_renewal::sweep(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	let expiry = Query::select()
 		.column(Alias::new("expires_at"))
 		.from(Alias::new("authorization_remote_grants"))
@@ -1579,11 +1581,13 @@ async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: 
 	let p = scoped_pair;
 	p.step().await;
 	p.step().await;
-	let events =
+	let events = aidash_server::database::test_root(async |outside| {
 		p.b.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+			.events(outside, &TEST_FIXTURE, 0, None, 1000)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let run_events: Vec<_> = events
 		.iter()
 		.filter(|event| event.thread_id.is_none() && event.data["run_id"] == json!(p.admission))
@@ -1601,11 +1605,13 @@ async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: 
 		);
 	}
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let tenant_event =
+	let tenant_event = aidash_server::database::test_root(async |outside| {
 		p.b.store
-			.emit(&scope, None, "tenant.fixture", json!({}))
+			.emit(outside, &scope, None, "tenant.fixture", json!({}))
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(tenant_event.node, None);
 	assert_eq!(
 		tenant_event.cloud_event(p.b.config.deployment.as_str())["source"],
@@ -1961,9 +1967,18 @@ async fn home_describe_reports_the_corpus_digest_and_it_changes_with_the_corpus(
 		body
 	};
 	let expected = || async {
-		aidash_server::semantic::services::corpus_digest(&p.a.store, &TEST_FIXTURE, thread, None)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::semantic::services::corpus_digest(
+				outside,
+				&p.a.store,
+				&TEST_FIXTURE,
+				thread,
+				None,
+			)
 			.await
-			.unwrap()
+		})
+		.await
+		.unwrap()
 	};
 
 	// Act
@@ -3310,11 +3325,13 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			.count(),
 		1
 	);
-	let events =
+	let events = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.events(&TEST_FIXTURE, 0, Some(task.thread_id), 1000)
+			.events(outside, &TEST_FIXTURE, 0, Some(task.thread_id), 1000)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let completed = events
 		.iter()
 		.filter(|event| event.kind == "task.remote_tool_completed")
@@ -3647,71 +3664,75 @@ async fn pod_work_of_a_foreign_run_is_recorded_only_while_the_receiver_allows_it
 ) {
 	let p = scoped_pair;
 	let run = p.run().await.metadata();
-	let result = aidash_server::authorization::services::execution::pod_work_may_commit(
-		&p.b.store,
-		&run,
-		async || match withdrawal {
-			Withdrawal::Nothing => {}
-			Withdrawal::SourceDenied
-			| Withdrawal::OtherSourceDenied
-			| Withdrawal::TransportDenied => {
-				let (attribute, value) = match withdrawal {
-					Withdrawal::SourceDenied => (
-						json!({"source":"resource","path":"/source_node"}),
-						node_of(&p.a),
-					),
-					Withdrawal::OtherSourceDenied => (
-						json!({"source":"resource","path":"/source_node"}),
-						node_of(&p.b),
-					),
-					_ => (
-						json!({"source":"environment","path":"/transport"}),
-						"federation".to_owned(),
-					),
-				};
-				let mut policy = p.receiver_policy.clone();
-				policy["policies"].as_array_mut().unwrap().push(json!({
-					"id":"deny-source-threads","effect":"deny","subjects":{"any":true},
-					"actions":["thread.read"],"resources":{"kinds":["thread"]},
-					"condition":{
-						"op":"eq",
-						"left":attribute,
-						"right":{"source":"literal","value":value}
-					}
-				}));
-				common::replace_policy(&p.b.store, "acme", policy).await;
-			}
-			Withdrawal::MappingDisabled => {
-				let credential: Uuid = sqlx::query_scalar(
-					"SELECT credential_id FROM authorization_remote_admissions WHERE id = $1",
-				)
-				.bind(p.admission)
-				.fetch_one(p.b.store.pool.fixture_driver())
-				.await
-				.unwrap();
-				let disabled = common::set_peer_mapping(
-					&p.b,
-					"acme",
-					"alice",
-					json!({
-						"node":aidash_domain::nodes::NodeName::derived("acme"),
-						"source_node":node_of(&p.a),"source_subject":"alice",
-						"credential_id":credential,"enabled":false,"expected_revision":1
-					}),
-				)
-				.await;
-				assert_eq!(disabled.0, 200, "{}", disabled.1);
-				let revoked: bool = sqlx::query_scalar(
-					"SELECT revoked_at IS NOT NULL FROM authorization_credentials WHERE id = $1",
-				)
-				.bind(credential)
-				.fetch_one(p.b.store.pool.fixture_driver())
-				.await
-				.unwrap();
-				assert!(!revoked, "only the mapping is withdrawn");
-			}
-		},
-	)
+	let result = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::services::execution::pod_work_may_commit(
+			outside,
+			&p.b.store,
+			&run,
+			async || match withdrawal {
+				Withdrawal::Nothing => {}
+				Withdrawal::SourceDenied
+				| Withdrawal::OtherSourceDenied
+				| Withdrawal::TransportDenied => {
+					let (attribute, value) = match withdrawal {
+						Withdrawal::SourceDenied => (
+							json!({"source":"resource","path":"/source_node"}),
+							node_of(&p.a),
+						),
+						Withdrawal::OtherSourceDenied => (
+							json!({"source":"resource","path":"/source_node"}),
+							node_of(&p.b),
+						),
+						_ => (
+							json!({"source":"environment","path":"/transport"}),
+							"federation".to_owned(),
+						),
+					};
+					let mut policy = p.receiver_policy.clone();
+					policy["policies"].as_array_mut().unwrap().push(json!({
+						"id":"deny-source-threads","effect":"deny","subjects":{"any":true},
+						"actions":["thread.read"],"resources":{"kinds":["thread"]},
+						"condition":{
+							"op":"eq",
+							"left":attribute,
+							"right":{"source":"literal","value":value}
+						}
+					}));
+					common::replace_policy(&p.b.store, "acme", policy).await;
+				}
+				Withdrawal::MappingDisabled => {
+					let credential: Uuid = sqlx::query_scalar(
+						"SELECT credential_id FROM authorization_remote_admissions WHERE id = $1",
+					)
+					.bind(p.admission)
+					.fetch_one(p.b.store.pool.fixture_driver())
+					.await
+					.unwrap();
+					let disabled = common::set_peer_mapping(
+						&p.b,
+						"acme",
+						"alice",
+						json!({
+							"node":aidash_domain::nodes::NodeName::derived("acme"),
+							"source_node":node_of(&p.a),"source_subject":"alice",
+							"credential_id":credential,"enabled":false,"expected_revision":1
+						}),
+					)
+					.await;
+					assert_eq!(disabled.0, 200, "{}", disabled.1);
+					let revoked: bool = sqlx::query_scalar(
+						"SELECT revoked_at IS NOT NULL FROM authorization_credentials WHERE id = $1",
+					)
+					.bind(credential)
+					.fetch_one(p.b.store.pool.fixture_driver())
+					.await
+					.unwrap();
+					assert!(!revoked, "only the mapping is withdrawn");
+				}
+			},
+		)
+		.await
+	})
 	.await;
 	if recorded {
 		result.expect("the receiver still allows the work");
@@ -4727,10 +4748,13 @@ async fn a_changed_execution_boundary_stops_before_inference(
 			.unwrap();
 			// Revoking a Tenant's credential is a member's act through a Mapping or
 			// the host's through the service; the credential is the host's here (#484).
-			aidash_server::authorization::Authorization {
-				pool: p.a.store.pool.clone(),
-			}
-			.revoke_credential("acme", id)
+			aidash_server::database::test_root(async |outside| {
+				aidash_server::authorization::Authorization {
+					pool: p.a.store.pool.clone(),
+				}
+				.revoke_credential(outside, "acme", id)
+				.await
+			})
 			.await
 			.unwrap();
 		}
@@ -4899,11 +4923,14 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	.await;
 	assert_eq!(sent.0, 200, "{}", sent.1);
 	assert_eq!(
-		p.b.store
-			.run_inputs(&TEST_FIXTURE, p.admission)
-			.await
-			.unwrap()
-			.len(),
+		aidash_server::database::test_root(async |outside| p
+			.b
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, p.admission)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let (status, states) = request(
@@ -5571,9 +5598,11 @@ async fn the_renewal_extends_only_a_grant_whose_activation_was_recorded(
 			.unwrap()
 	};
 	let before = expiry().await;
-	let pass = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
-		.await
-		.unwrap();
+	let pass = aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::identity::services::remote_renewal::sweep(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pass.renewed, 0, "{pass:?}");
 	assert_eq!(expiry().await, before);
 	sqlx::query(
@@ -5583,9 +5612,11 @@ async fn the_renewal_extends_only_a_grant_whose_activation_was_recorded(
 	.execute(home)
 	.await
 	.unwrap();
-	let pass = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
-		.await
-		.unwrap();
+	let pass = aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::identity::services::remote_renewal::sweep(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pass.renewed, 1, "{pass:?}");
 	assert!(
 		expiry().await > before + chrono::Duration::minutes(30),
@@ -5781,11 +5812,14 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 		409
 	);
 	assert_eq!(
-		p.b.store
-			.run_inputs(&TEST_FIXTURE, p.admission)
-			.await
-			.unwrap()
-			.len(),
+		aidash_server::database::test_root(async |outside| p
+			.b
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, p.admission)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
@@ -6038,11 +6072,14 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 	.await;
 	assert_eq!(after.0, 200, "{}", after.1);
 	assert_eq!(
-		p.b.store
-			.run_inputs(&TEST_FIXTURE, p.admission)
-			.await
-			.unwrap()
-			.len(),
+		aidash_server::database::test_root(async |outside| p
+			.b
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, p.admission)
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 
@@ -6208,11 +6245,14 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
 	assert_eq!(sent.0, 403, "{}", sent.1);
 	assert!(
-		p.b.store
-			.run_inputs(&TEST_FIXTURE, p.admission)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| p
+			.b
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, p.admission)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	let resumed = request(
 		&p.aa,
@@ -6229,11 +6269,13 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 		request(&p.aa, &p.token, "POST", &path, correction.clone()).await,
 		sent
 	);
-	let inputs =
+	let inputs = aidash_server::database::test_root(async |outside| {
 		p.b.store
-			.run_inputs(&TEST_FIXTURE, p.admission)
+			.run_inputs(outside, &TEST_FIXTURE, p.admission)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(inputs.len(), 1);
 	assert_eq!(inputs[0].content, correction["content"].as_str().unwrap());
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
@@ -6277,13 +6319,25 @@ async fn the_executor_recovers_all_pages_of_admitted_home_messages(
 	}
 	let run = p.run().await;
 	let home = aidash_server::federation::Home::new(p.b.clone(), run.clone());
-	let delivered = home.historical_run_messages().await.unwrap();
+	let delivered = aidash_server::database::test_root(async |outside| {
+		home.historical_run_messages(outside).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		delivered.iter().map(|m| &m.content).collect::<Vec<_>>(),
 		expected.iter().collect::<Vec<_>>()
 	);
-	p.b.reconcile_run_messages(&run).await.unwrap();
-	let inputs = p.b.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		p.b.reconcile_run_messages(outside, &run).await
+	})
+	.await
+	.unwrap();
+	let inputs = aidash_server::database::test_root(async |outside| {
+		p.b.store.run_inputs(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(inputs.len(), expected.len());
 	for (input, message) in inputs.iter().zip(delivered) {
 		assert_eq!(input.message_id, Some(message.id));
@@ -6789,9 +6843,11 @@ async fn prepare_generated_pair(
 	.await;
 	assert_eq!(status, 200, "{parent}");
 	assert_eq!(parent["kind"], "generated");
-	aidash_server::generation::provision::reconcile(a)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, a).await
+	})
+	.await
+	.unwrap();
 	let parent_run: Uuid = {
 		let query_bind_1 = parent_id;
 		sqlx::query_scalar(
@@ -7215,9 +7271,11 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 					.await
 				}
 				.unwrap();
-				aidash_server::generation::provision::reconcile(&p.b)
-					.await
-					.unwrap();
+				aidash_server::database::test_root(async |outside| {
+					aidash_server::generation::provision::reconcile(outside, &p.b).await
+				})
+				.await
+				.unwrap();
 			}
 			_ => unreachable!(),
 		}
@@ -7363,9 +7421,11 @@ async fn cancelled_foreign_intent_retries_delivery_after_an_uncertain_ack(
 		.await
 	}
 	.unwrap();
-	aidash_server::generation::provision::reconcile(&p.a)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	assert!(delivered().await);
 	p.close().await;
 }
@@ -7990,9 +8050,11 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&p.b)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.b).await
+	})
+	.await
+	.unwrap();
 	let run = p.run().await;
 	let actual: String = {
 		let query_bind_1 = serde_json::from_value::<Uuid>(job.clone()).unwrap();
@@ -8632,8 +8694,12 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 	let (entered, release, server) = reconciliation_provider;
 	redirect_peer(local, &node_of(remote), &server.url).await;
 	let f = local.clone();
-	let reconcile =
-		tokio::spawn(async move { aidash_server::generation::provision::reconcile(&f).await });
+	let reconcile = tokio::spawn(async move {
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
 		.await
 		.unwrap();
@@ -10225,9 +10291,11 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 			let (status, body) = common::administer_node(&p.b, "acme", &path, body).await;
 			assert_eq!(status, 200, "{body}");
 		}
-		aidash_server::generation::provision::reconcile(&p.b)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &p.b).await
+		})
+		.await
+		.unwrap();
 	}
 	use aidash_application::{
 		federation::key::Signing,
@@ -10250,11 +10318,13 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 		node: receiver.node.clone(),
 		source_node: sender.clone(),
 	};
-	let before =
-		p.b.registration(&tenant, &receiver.node, &sender)
+	let before = aidash_server::database::test_root(async |outside| {
+		p.b.registration(outside, &tenant, &receiver.node, &sender)
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	let raw = InMemorySigner::new("temporary".into(), [24; 32]);
 	let next = InMemorySigner::new(
 		DeploymentKeyId::of_public_key(&raw.public_key().to_bytes()).to_string(),
@@ -10276,7 +10346,12 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 	)
 	.await
 	.unwrap();
-	let initial = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+	let initial = aidash_server::database::test_root(async |outside| {
+		p.b.receiving_keys(outside, &owner).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	if deletion {
 		// Each denied request is otherwise correctly signed. None may advance
 		// cryptographic trust before the durable stop binding is established.
@@ -10297,7 +10372,16 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 				matches!(status, 400 | 401 | 403 | 404 | 409),
 				"closed stop proof admitted another request: {status} {response}"
 			);
-			assert_eq!(p.b.receiving_keys(&owner).await.unwrap().unwrap(), initial);
+			assert_eq!(
+				aidash_server::database::test_root(async |outside| p
+					.b
+					.receiving_keys(outside, &owner)
+					.await)
+				.await
+				.unwrap()
+				.unwrap(),
+				initial
+			);
 		}
 	}
 	for _ in 0..2 {
@@ -10336,14 +10420,21 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 
 		assert!(p.b.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 		if deletion {
-			let learned = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+			let learned = aidash_server::database::test_root(async |outside| {
+				p.b.receiving_keys(outside, &owner).await
+			})
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(learned.keys.current.key_id.as_str(), next.kid());
 			assert_eq!(learned.keys_revision, initial.keys_revision + 1);
-			let after =
-				p.b.registration(&tenant, &receiver.node, &sender)
+			let after = aidash_server::database::test_root(async |outside| {
+				p.b.registration(outside, &tenant, &receiver.node, &sender)
 					.await
-					.unwrap()
-					.unwrap();
+			})
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(
 				(
 					after.enabled,
@@ -10394,13 +10485,23 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 	if deletion {
 		// Restoration refusal above is checked before quarantine, so it cannot
 		// be explained by an unrelated authentication failure.
-		let learned = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+		let learned = aidash_server::database::test_root(async |outside| {
+			p.b.receiving_keys(outside, &owner).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
 		let (status, state) = common::administer_node(&p.b, "acme",
 			&format!("/api/tenants/acme/nodes/{}/registration-keys", receiver.node),
 			json!({"source_node":sender.to_string(),"action":"quarantine",
 				"expected_keys_revision":learned.keys_revision,"expected_authorization_revision":before.revision})).await;
 		assert_eq!(status, 200, "{state}");
-		let quarantined = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+		let quarantined = aidash_server::database::test_root(async |outside| {
+			p.b.receiving_keys(outside, &owner).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
 		assert!(quarantined.keys.quarantined);
 		assert_eq!(quarantined.keys_revision, learned.keys_revision + 1);
 		assert_eq!(
@@ -10416,7 +10517,13 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 			401
 		);
 		assert_eq!(
-			p.b.receiving_keys(&owner).await.unwrap().unwrap(),
+			aidash_server::database::test_root(async |outside| p
+				.b
+				.receiving_keys(outside, &owner)
+				.await)
+			.await
+			.unwrap()
+			.unwrap(),
 			quarantined
 		);
 		assert!(p.b.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
@@ -10547,9 +10654,11 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	let unavailable_url = format!("http://{}", unavailable.local_addr().unwrap());
 	drop(unavailable);
 	redirect_peer(&p.b, &node_of(&p.a), &unavailable_url).await;
-	aidash_server::generation::provision::reconcile(&p.b)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.b).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!p.run().await.phase().is_terminal(),
 		"a failed saved delivery must stay retryable"
@@ -10602,9 +10711,11 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	// Reconciliation wins the race with the stale worker/callback. It must
 	// finish only the durable continuation, including after retry/reload.
 	for _ in 0..2 {
-		aidash_server::generation::provision::reconcile(&p.b)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &p.b).await
+		})
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		p.run().await.phase().as_str(),
@@ -10637,9 +10748,11 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 		2,
 		"saved inference must not repeat"
 	);
-	aidash_server::generation::provision::reconcile(&p.b)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.b).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		p.run().await.phase().as_str(),
 		if saved_failure { "FAILED" } else { "COMPLETED" }
@@ -10824,9 +10937,11 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		let (status, body) = common::administer_node(&p.a, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&p.a)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(p.run().await.control.as_str(), "CANCELLED");
 	assert!(
 		!p.run().await.phase().is_terminal(),
@@ -10869,9 +10984,11 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		if lose_reply {
 			// The terminal response commits at the receiver, then is lost before Home learns it.
 			*p.drop_reply.lock().await = Some("execution.control".into());
-			aidash_server::generation::provision::reconcile(&p.a)
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &p.a).await
+			})
+			.await
+			.unwrap();
 			assert!(
 				p.drop_reply.lock().await.is_none(),
 				"actual terminal reply was lost"
@@ -11030,16 +11147,20 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			let (status, body) = common::administer_node(&p.b, "acme", &path, body).await;
 			assert_eq!(status, 200, "{body}");
 		}
-		aidash_server::generation::provision::reconcile(&p.b)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &p.b).await
+		})
+		.await
+		.unwrap();
 		sqlx::query("UPDATE node_deletions SET purge_step='capability_objects' WHERE tenant='acme' AND node=$1 AND restored_at IS NULL")
 			.bind(receiver.node.as_str()).execute(p.b.store.pool.fixture_driver()).await.unwrap();
-		let deletion = aidash_server::apps::identity::services::node_purge::claim(&p.b.store)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
+		let deletion = aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::identity::services::node_purge::claim(outside, &p.b.store).await
+		})
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
 		if lose_reply {
 			// A structurally valid but contradictory saved outcome must block
 			// before physical unlink, rather than fail only when Rows persists.
@@ -11148,9 +11269,14 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		.unwrap();
 		sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND restored_at IS NULL")
 			.bind(receiver.node.as_str()).execute(p.b.store.pool.fixture_driver()).await.unwrap();
-		aidash_server::apps::identity::services::node_purge::erase_audit(&p.b.store, 365)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::identity::services::node_purge::erase_audit(
+				outside, &p.b.store, 365,
+			)
 			.await
-			.unwrap();
+		})
+		.await
+		.unwrap();
 		for table in ["authorization_remote_admissions", "task_executions"] {
 			let count: i64 =
 				sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE id=$1"))
@@ -11386,7 +11512,12 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 				node: receiver.node.clone(),
 				source_node: aidash_domain::nodes::NodeAddress::parse(&node_of(&p.a)).unwrap(),
 			};
-			let initial = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+			let initial = aidash_server::database::test_root(async |outside| {
+				p.b.receiving_keys(outside, &owner).await
+			})
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(
 				successor_cancel(
 					&p,
@@ -11400,7 +11531,13 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 				401
 			);
 			assert_eq!(
-				p.b.receiving_keys(&owner).await.unwrap().unwrap(),
+				aidash_server::database::test_root(async |outside| p
+					.b
+					.receiving_keys(outside, &owner)
+					.await)
+				.await
+				.unwrap()
+				.unwrap(),
 				initial,
 				"wrongbinding never advances trust"
 			);
@@ -11408,7 +11545,12 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 				successor_cancel(&p, &next, &transition, "", exact.clone()).await;
 			assert_eq!(status, 200, "{response}");
 			assert_eq!(response, saved);
-			let learned = p.b.receiving_keys(&owner).await.unwrap().unwrap();
+			let learned = aidash_server::database::test_root(async |outside| {
+				p.b.receiving_keys(outside, &owner).await
+			})
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(learned.keys_revision, initial.keys_revision + 1);
 			assert_eq!(learned.keys.current.key_id.as_str(), next.kid());
 			let after:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM node_registrations r WHERE tenant='acme' AND node=$1 AND source_node=$2")
@@ -11462,9 +11604,11 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		.await
 		.unwrap();
 	}
-	aidash_server::generation::provision::reconcile(&p.a.clone())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.a.clone()).await
+	})
+	.await
+	.unwrap();
 	let jobs: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM node_cancellation_jobs WHERE tenant='acme' AND kind='grant' AND work_id=$1",
 	)
@@ -11507,9 +11651,11 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			.0,
 		403
 	);
-	aidash_server::generation::provision::reconcile(&p.a)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &p.a).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
@@ -11570,9 +11716,14 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			.unwrap()
 			.pop()
 			.unwrap();
-		aidash_server::apps::identity::services::tenant_purge::purge_tenant(&p.b.store, deletion)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::identity::services::tenant_purge::purge_tenant(
+				outside, &p.b.store, deletion,
+			)
 			.await
-			.unwrap();
+		})
+		.await
+		.unwrap();
 		let after: i64 = sqlx::query_scalar(
 			"SELECT count(*) FROM authorization_remote_terminal_receipts WHERE id=$1",
 		)
@@ -11668,7 +11819,11 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 		"isolation":"serializable","deadline":chrono::Utc::now()+chrono::Duration::minutes(5),
 		"participants":[{"node_id":node_of(&p.a),"mutations":[{"kind":"thread_title","thread_id":task.thread_id,
 		"expected_revision":revision,"title":"Committed"}]}]})).unwrap();
-	coordinator::submit(&p.a, &manifest).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		coordinator::submit(outside, &p.a, &manifest).await
+	})
+	.await
+	.unwrap();
 	for _ in 0..12 {
 		let state = coordinator::advance(&p.a, manifest.id).await.unwrap();
 		if state.decision.is_some() {
@@ -11791,11 +11946,13 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	let source = common::register_local_node(&f, &app, "acme", "beta").await;
 	let receiver = common::register_local_node(&f, &app, "beta", "acme").await;
 	let tenant = TenantName::new("acme").unwrap();
-	let registered = f
-		.registration(&tenant, &receiver.node, &source)
-		.await
-		.unwrap()
-		.unwrap();
+	let registered = aidash_server::database::test_root(async |outside| {
+		f.registration(outside, &tenant, &receiver.node, &source)
+			.await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(registered.counterpart, Counterpart::SameDeployment);
 	let (status, mut policy) = request(
 		&app,
@@ -11913,16 +12070,20 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		let (status, body) = common::administer_node(&f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-	aidash_server::generation::provision::reconcile(&f)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &f).await
+	})
+	.await
+	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purge_step='capability_objects' WHERE tenant='acme' AND node=$1 AND restored_at IS NULL")
 		.bind(receiver.node.as_str()).execute(f.store.pool.fixture_driver()).await.unwrap();
-	let deletion = aidash_server::apps::identity::services::node_purge::claim(&f.store)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
+	let deletion = aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::identity::services::node_purge::claim(outside, &f.store).await
+	})
+	.await
+	.unwrap()
+	.pop()
+	.unwrap();
 	if wrong_counterpart {
 		let before: Value = sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2")
 			.bind(receiver.node.as_str()).bind(source.to_string()).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
@@ -11936,11 +12097,13 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		sqlx::query("UPDATE node_registrations SET source_endpoint='http://127.0.0.1:9',source_public_key_pem=$3,source_key_id=$4,source_keys=$5 WHERE tenant='acme' AND node=$1 AND source_node=$2")
 			.bind(receiver.node.as_str()).bind(source.to_string()).bind(pinned.public_key_pem).bind(pinned.key_id.as_str()).bind(serde_json::to_string(&keys).unwrap()).execute(f.store.pool.fixture_driver()).await.unwrap();
 		assert!(matches!(
-			f.registration(&tenant, &receiver.node, &source)
-				.await
-				.unwrap()
-				.unwrap()
-				.counterpart,
+			aidash_server::database::test_root(async |outside| f
+				.registration(outside, &tenant, &receiver.node, &source)
+				.await)
+			.await
+			.unwrap()
+			.unwrap()
+			.counterpart,
 			Counterpart::OtherDeployment { .. }
 		));
 		let corrupt: Value = sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2")

@@ -248,11 +248,16 @@ async fn service_guidance_follows_discovery_without_changing_the_request_head(
 		assert!(!history.contains("private-"));
 		assert!(!history.contains("untrusted description"));
 		// Earlier guidance is still visible. Only the latest state applies.
-		let current = native
-			.history
-			.iter()
-			.rev()
-			.find(|message| matches!(message, NativeMessage::StepState { .. }));
+		let current = aidash_application::OutsideTx::test_root(async |outside| {
+			native
+				.history
+				.iter()
+				.rev()
+				.find(outside, |message| {
+					matches!(message, NativeMessage::StepState { .. })
+				})
+				.await
+		});
 		let guidance = match current {
 			Some(NativeMessage::StepState {
 				harness: Some(harness),
@@ -815,11 +820,14 @@ async fn native_offloading_keeps_calls_and_original_journal_results(mut fixture:
 	let originals = fixture.run.context.history.clone();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	// The step state recorded before fitting is journaled after the originals (#942).
 	let (states, journal): (Vec<_>, Vec<_>) = journal.into_iter().partition(|entry| {
 		matches!(
@@ -920,11 +928,14 @@ async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixtu
 	assert!(aidash_application::context::offload::is_marker(
 		&projected[0].content
 	));
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	let journaled = notes(&journal);
 	assert_eq!(journaled.len(), 1);
 	// The Journal holds the bytes the item was admitted with, as its digest
@@ -996,15 +1007,18 @@ async fn structured_native_moves_harness_requirements_to_the_last_aidash_envelop
 	let body = request.input_body();
 	let messages = body["messages"].as_array().unwrap();
 	// The step state, recorded in history (#942), carries the requirements.
-	let content = messages
-		.iter()
-		.rev()
-		.find(|message| {
-			message["content"][0]["text"]
-				.as_str()
-				.is_some_and(|text| text.contains(r#""provenance":{"scope":"step"}"#))
-		})
-		.unwrap()["content"]
+	let content = aidash_application::OutsideTx::test_root(async |outside| {
+		messages
+			.iter()
+			.rev()
+			.find(outside, |message| {
+				message["content"][0]["text"]
+					.as_str()
+					.is_some_and(|text| text.contains(r#""provenance":{"scope":"step"}"#))
+			})
+			.await
+	})
+	.unwrap()["content"]
 		.as_array()
 		.expect("the step data and the harness envelope are separate text parts");
 	let harness: Value = serde_json::from_str(
@@ -1169,10 +1183,13 @@ async fn native_summaries_continue_the_main_request_with_its_reasoning(
 		assert_eq!(*fixture.backend.0.summary_folds.lock().unwrap(), vec![1]);
 	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	let summary = requests
-		.iter()
-		.find(|request| request.response_format.is_some())
-		.unwrap();
+	let summary = aidash_application::OutsideTx::test_root(async |outside| {
+		requests
+			.iter()
+			.find(outside, |request| request.response_format.is_some())
+			.await
+	})
+	.unwrap();
 	assert_eq!(summary.routing_run, Some(fixture.run.id));
 	assert_eq!(
 		native_context(summary).revision,
@@ -1316,12 +1333,18 @@ async fn pinned_standing_instructions_reach_the_system_text(mut canonical: Fixtu
 	);
 	let instructions = &requests[0].instructions;
 	assert!(instructions.starts_with(&expected));
-	let tenant = instructions
-		.find("# Tenant instructions\n\nReply in Japanese.")
-		.unwrap();
-	let agent = instructions
-		.find("# Agent instructions\n\nDo the task")
-		.unwrap();
+	let tenant = aidash_application::OutsideTx::test_root(async |outside| {
+		instructions
+			.find(outside, "# Tenant instructions\n\nReply in Japanese.")
+			.await
+	})
+	.unwrap();
+	let agent = aidash_application::OutsideTx::test_root(async |outside| {
+		instructions
+			.find(outside, "# Agent instructions\n\nDo the task")
+			.await
+	})
+	.unwrap();
 	assert!(tenant < agent);
 }
 
@@ -1398,10 +1421,13 @@ async fn summary_respects_the_thread_of_a_message_read(
 	outcome.unwrap();
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	let summary = requests
-		.iter()
-		.find(|request| request.response_format.is_some())
-		.unwrap();
+	let summary = aidash_application::OutsideTx::test_root(async |outside| {
+		requests
+			.iter()
+			.find(outside, |request| request.response_format.is_some())
+			.await
+	})
+	.unwrap();
 	let input = summary.input_body().to_string();
 	assert!(!input.contains("child result sentinel"));
 	assert!(!input.contains(&call));
@@ -1492,16 +1518,21 @@ async fn memory_recall_keeps_canonical_bytes_when_reordered(mut fixture: Fixture
 	// Simulate reloading persisted Run context where `content` is skipped.
 	fixture.run.context =
 		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
-	let pinned_context = fixture
-		.backend
-		.0
-		.writes
-		.lock()
-		.unwrap()
-		.iter()
-		.find(|(kind, _)| kind == "execution.memory_recall_pinned")
-		.map(|(_, run)| serde_json::to_string(&run.context).unwrap())
-		.expect("memory_recall_pinned snapshot");
+	let pinned_context = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.find(outside, |(kind, _)| {
+				kind == "execution.memory_recall_pinned"
+			})
+			.await
+	})
+	.map(|(_, run)| serde_json::to_string(&run.context).unwrap())
+	.expect("memory_recall_pinned snapshot");
 	assert!(!pinned_context.contains("fact A"));
 	assert!(!pinned_context.contains("fact B"));
 	assert!(
@@ -1614,17 +1645,22 @@ async fn memory_recall_digest_is_checkpointed_before_failed_inference(mut fixtur
 	state.provider_status = Some(500);
 	assert!(advance_sources(&mut fixture).await.is_err());
 	// The digest was persisted before inference failed, so reloading still detects revocation.
-	let saved = fixture
-		.backend
-		.0
-		.writes
-		.lock()
-		.unwrap()
-		.iter()
-		.rev()
-		.find(|(kind, _)| kind == "execution.memory_recall_pinned")
-		.map(|(_, run)| run.context.clone())
-		.expect("memory_recall_pinned checkpoint");
+	let saved = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.rev()
+			.find(outside, |(kind, _)| {
+				kind == "execution.memory_recall_pinned"
+			})
+			.await
+	})
+	.map(|(_, run)| run.context.clone())
+	.expect("memory_recall_pinned checkpoint");
 	assert!(!saved.memory_recall_digests.is_empty());
 	assert_eq!(saved.authorization_rewrites, 0);
 	fixture.run.context = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();

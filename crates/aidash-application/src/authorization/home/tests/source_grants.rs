@@ -645,7 +645,15 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 	repository.races.store(3, Ordering::SeqCst);
 	let start = tokio::time::Instant::now();
 	assert!(matches!(
-		use_case::description_mode(&repository, &receiver(), Uuid::from_u128(4), command).await,
+		crate::OutsideTx::test_root(async |outside| use_case::description_mode(
+			outside,
+			&repository,
+			&receiver(),
+			Uuid::from_u128(4),
+			command
+		)
+		.await)
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -708,13 +716,16 @@ fn inspection_with_memory(change: impl Fn(&mut Value)) -> Inspection {
 			saved.digest = digest(&json!(saved.definition));
 		}
 	}
-	let agent = snapshot
-		.definitions
-		.iter()
-		.find(|saved| saved.identity == snapshot.agent)
-		.unwrap()
-		.definition
-		.clone();
+	let agent = crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.definitions
+			.iter()
+			.find(outside, |saved| saved.identity == snapshot.agent)
+			.await
+	})
+	.unwrap()
+	.definition
+	.clone();
 	let definitions = snapshot
 		.definitions
 		.iter()
@@ -814,7 +825,14 @@ async fn selection_inspection_checks_assignment_authority_without_creating_a_gra
 		agent: input.agent,
 	};
 	assert!(matches!(
-		use_case::agent_inspection(&repository, task().id, preview).await,
+		crate::OutsideTx::test_root(async |outside| use_case::agent_inspection(
+			outside,
+			&repository,
+			task().id,
+			preview
+		)
+		.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
@@ -605,14 +606,18 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	};
 
 	// List active grants returns both node_a and node_b grants.
-	let listed = list_grants(
-		&f.store,
-		f.alice.clone(),
-		ListGrantsQuery {
-			thread_id: Some(thread),
-			..Default::default()
-		},
-	)
+	let listed = test_root(async |outside| {
+		list_grants(
+			outside,
+			&f.store,
+			f.alice.clone(),
+			ListGrantsQuery {
+				thread_id: Some(thread),
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(listed.grants.len(), 2);
@@ -662,7 +667,9 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	.unwrap();
 	let unsharing = {
 		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
-		tokio::spawn(async move { unshare(&store, alice, grant).await })
+		tokio::spawn(async move {
+			test_root(async |outside| unshare(outside, &store, alice, grant).await).await
+		})
 	};
 	tokio::time::timeout(std::time::Duration::from_secs(30), async {
 		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
@@ -1158,19 +1165,25 @@ async fn tenant_admin_can_promote_to_tenant_and_unshare(#[future] database: Data
 	assert!(matches!(tenant_promoted.target, PromotionTarget::Tenant));
 	// Unrelated user cannot unshare admin's grant.
 	assert!(matches!(
-		unshare(
+		test_root(async |outside| unshare(
+			outside,
 			&f_clean.store,
 			f_clean.other.clone(),
 			tenant_promoted.grant_id
 		)
+		.await)
 		.await,
 		Err(Error::Forbidden)
 	));
-	let res = unshare(
-		&f_clean.store,
-		f_clean.admin.clone(),
-		tenant_promoted.grant_id,
-	)
+	let res = test_root(async |outside| {
+		unshare(
+			outside,
+			&f_clean.store,
+			f_clean.admin.clone(),
+			tenant_promoted.grant_id,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(res.rebuild_status, "completed");

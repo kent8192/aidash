@@ -21,6 +21,7 @@ use aidash_domain::{
 	nodes::{DeploymentKeyId, NodeAddress},
 	tenancy::TenantName,
 };
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;
 #[path = "../../../execution/tests/support/federation_clock.rs"]
@@ -270,7 +271,7 @@ async fn purge_and_expire(node: &Node, target: &str) {
 		.administrator_post(&format!("{path}/purge"), &json!({}))
 		.await;
 	assert_eq!(status, 200, "{purging}");
-	let deletion = node_purge::claim(&node.f.store)
+	let deletion = test_root(async |outside| node_purge::claim(outside, &node.f.store).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -282,7 +283,9 @@ async fn purge_and_expire(node: &Node, target: &str) {
 	.await
 	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND purged_at IS NOT NULL").bind(target).execute(node.f.store.pool.fixture_driver()).await.unwrap();
-	node_purge::erase_audit(&node.f.store, 365).await.unwrap();
+	test_root(async |outside| node_purge::erase_audit(outside, &node.f.store, 365).await)
+		.await
+		.unwrap();
 	for table in [
 		"nodes",
 		"node_deletions",
@@ -363,7 +366,9 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	a.submit(&manifest).await;
 	if abort {
 		steps(&a, manifest.id, 2).await;
-		coordinator::abort(&a.f, manifest.id).await.unwrap();
+		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
+			.await
+			.unwrap();
 	} else {
 		for _ in 0..16 {
 			if a.status(manifest.id).await.visible {
@@ -487,8 +492,14 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 		node: NodeAddress::parse(&a.address).unwrap().node,
 		source_node: NodeAddress::parse(&b.address).unwrap(),
 	};
-	let learned_b = b.f.receiving_keys(&owner_b).await.unwrap().unwrap();
-	let learned_a = a.f.receiving_keys(&owner_a).await.unwrap().unwrap();
+	let learned_b = test_root(async |outside| b.f.receiving_keys(outside, &owner_b).await)
+		.await
+		.unwrap()
+		.unwrap();
+	let learned_a = test_root(async |outside| a.f.receiving_keys(outside, &owner_a).await)
+		.await
+		.unwrap()
+		.unwrap();
 	for (learned, expected) in [(&learned_b, next_a.kid()), (&learned_a, next_b.kid())] {
 		assert_eq!(learned.keys.current.key_id.as_str(), expected);
 		assert_eq!(learned.keys_revision, 2);
@@ -519,11 +530,17 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	a.restart().await;
 	b.restart().await;
 	assert_eq!(
-		a.f.receiving_keys(&owner_a).await.unwrap().unwrap(),
+		test_root(async |outside| a.f.receiving_keys(outside, &owner_a).await)
+			.await
+			.unwrap()
+			.unwrap(),
 		learned_a
 	);
 	assert_eq!(
-		b.f.receiving_keys(&owner_b).await.unwrap().unwrap(),
+		test_root(async |outside| b.f.receiving_keys(outside, &owner_b).await)
+			.await
+			.unwrap()
+			.unwrap(),
 		learned_b
 	);
 	// Only admission time is virtual. Restarted production adapters retain all

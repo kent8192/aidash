@@ -216,10 +216,13 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		approve(id, "1.0.0").await;
 	}
 	let token = subject_credential(&f.store, "acme", "alice").await;

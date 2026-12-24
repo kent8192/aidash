@@ -77,13 +77,15 @@ impl DutyScope for Fake {
 		Ok(self.credential)
 	}
 	async fn created_by(&mut self, run: Uuid, key: &str) -> Result<Option<Duty>> {
-		Ok(self
-			.duties
-			.values()
-			.find(|duty| {
-				duty.created_by_run_id == Some(run) && duty.creation_key.as_deref() == Some(key)
-			})
-			.cloned())
+		Ok(crate::OutsideTx::test_root(async |outside| {
+			self.duties
+				.values()
+				.find(outside, |duty| {
+					duty.created_by_run_id == Some(run) && duty.creation_key.as_deref() == Some(key)
+				})
+				.await
+		})
+		.cloned())
 	}
 	fn now(&self) -> DateTime<Utc> {
 		self.now

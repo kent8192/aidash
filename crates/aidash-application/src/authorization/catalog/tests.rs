@@ -100,11 +100,15 @@ impl CatalogScope for Fixture {
 		if self.unapproved.contains(&reference.id) {
 			return Ok(None);
 		}
-		Ok(self
-			.documents
-			.iter()
-			.find(|d| d["id"] == reference.id && d["version"] == reference.version)
-			.cloned())
+		Ok(crate::OutsideTx::test_root(async |outside| {
+			self.documents
+				.iter()
+				.find(outside, |d| {
+					d["id"] == reference.id && d["version"] == reference.version
+				})
+				.await
+		})
+		.cloned())
 	}
 	async fn registered(&mut self, reference: &EntityRef) -> Result<bool> {
 		Ok(self

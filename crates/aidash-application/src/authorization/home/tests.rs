@@ -697,7 +697,10 @@ async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_
 	let repository = Repository::default();
 	repository.state.lock().unwrap().rpc_error = Some((ACTIVATE, error));
 	// Act
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	// Assert
 	assert!(
 		matches!(&result, Err(Error::Refused(message))
@@ -717,7 +720,10 @@ async fn an_ask_after_admission_stays_an_authority_pause_for_the_tool(#[case] as
 	repository.state.lock().unwrap().rpc_error =
 		Some((ACTIVATE, Error::RemoteExecutionRefused(ask.clone())));
 	// Act
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	// Assert
 	assert!(
 		matches!(&result, Err(Error::RemoteExecutionRefused(reason)) if reason == &ask),
@@ -733,7 +739,10 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 		ACTIVATE,
 		Error::RemoteExecutionRefused(Refusal::CatalogApproval),
 	));
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(&result, Err(Error::Refused(message))
 			if message.contains("no Catalog Approval") && message.contains("may have partly happened")),
@@ -746,7 +755,10 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 async fn a_pending_transaction_after_admission_keeps_its_retry_path() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().rpc_error = Some((ACTIVATE, Error::TransactionPending));
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(result, Err(Error::TransactionPending)),
 		"{result:?}"
@@ -759,7 +771,10 @@ async fn a_denied_description_after_admission_tells_the_tool_the_delegation_may_
  {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().description_denied = true;
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(&result, Err(Error::Refused(message)) if message.contains("may have partly happened")),
 		"{result:?}"
@@ -773,7 +788,10 @@ async fn a_conflict_after_admission_still_fails_the_tools_run() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().binding_changed = true;
 	// Act
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	// Assert
 	assert!(
 		matches!(&result, Err(Error::Conflict(text)) if text == "remote execution identity changed"),
@@ -874,14 +892,18 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 		id: "agent".into(),
 		version: "1.0.0".into(),
 	};
-	let result = delegate_with_model(
-		&repository,
-		task().id,
-		"aidash://receiver",
-		&agent,
-		true,
-		Some(&requested),
-	)
+	let result = crate::OutsideTx::test_root(async |outside| {
+		delegate_with_model(
+			outside,
+			&repository,
+			task().id,
+			"aidash://receiver",
+			&agent,
+			true,
+			Some(&requested),
+		)
+		.await
+	})
 	.await;
 	assert!(
 		matches!(result, Err(Error::Upstream(failure)) if failure.to_string() == "admission unavailable")
@@ -1304,12 +1326,15 @@ async fn the_requester_declines_under_what_resuming_needs_and_the_home_names_the
 		1
 	);
 	let state = repository.state.lock().unwrap();
-	let request = &state
-		.requests
-		.iter()
-		.find(|(path, _)| path.ends_with("/declined-calls"))
-		.unwrap()
-		.1;
+	let request = &crate::OutsideTx::test_root(async |outside| {
+		state
+			.requests
+			.iter()
+			.find(outside, |(path, _)| path.ends_with("/declined-calls"))
+			.await
+	})
+	.unwrap()
+	.1;
 	assert_eq!(
 		request.get("rest_of_run"),
 		rest_of_run.then_some(&json!(true)),
@@ -1352,13 +1377,17 @@ async fn a_tool_ask_is_declined_by_a_list_holder_without_the_runs_own_rights() {
 		state.grant_root = Some("other");
 		state.replies = vec![declined_reply()];
 	}
-	decline_tool_ask(
-		&repository,
-		task().id,
-		Uuid::from_u128(4),
-		"run:7:0",
-		"file_read",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		decline_tool_ask(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			"run:7:0",
+			"file_read",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let calls = repository.calls();
@@ -1379,27 +1408,34 @@ async fn an_answer_that_allows_the_tool_resumes_the_remote_run_without_the_runs_
 		state.grant_root = Some("other");
 		state.replies = vec![activation()];
 	}
-	resume_after_tool_answer(
-		&repository,
-		task().id,
-		Uuid::from_u128(4),
-		&aidash_domain::federation::execution::admission::ToolAskTarget {
-			call: "run:7:0".into(),
-			key: "file_read".into(),
-		},
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		resume_after_tool_answer(
+			outside,
+			&repository,
+			task().id,
+			Uuid::from_u128(4),
+			&aidash_domain::federation::execution::admission::ToolAskTarget {
+				call: "run:7:0".into(),
+				key: "file_read".into(),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let calls = repository.calls();
 	assert!(calls.iter().any(|c| c.ends_with("/control")), "{calls:?}");
 	assert!(!calls.contains(&"run.control".into()));
 	let state = repository.state.lock().unwrap();
-	let request = &state
-		.requests
-		.iter()
-		.find(|(path, _)| path.ends_with("/control"))
-		.unwrap()
-		.1;
+	let request = &crate::OutsideTx::test_root(async |outside| {
+		state
+			.requests
+			.iter()
+			.find(outside, |(path, _)| path.ends_with("/control"))
+			.await
+	})
+	.unwrap()
+	.1;
 	assert_eq!(request["action"], "resume");
 }
 #[rstest]

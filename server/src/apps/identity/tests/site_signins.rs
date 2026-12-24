@@ -27,9 +27,17 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 	let app = fixture.application;
 	let (mut policy, alice, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let store = Arc::new(
-		PostgresStore::new(f.store.control_pool.clone(), "11".repeat(32).into(), vec![])
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
 			.await
-			.unwrap(),
+		})
+		.await
+		.unwrap(),
 	);
 	let service = Arc::new(Service {
 		repository: Arc::new(NativeRepository {

@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures as upstream;
 use http::Method;
 use reinhardt::ServerRouter as Router;
@@ -101,8 +102,7 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 		seeded_definitions + 1
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 100)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 100).await)
 			.await
 			.unwrap()
 			.iter()
@@ -498,30 +498,42 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 	let mut skill = tool("large-skill");
 	skill.kind = "skill".into();
 	skill.config = json!({"instructions":"x".repeat(60000)});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			skill.clone(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				skill.clone(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	skill.id = "large-skill-second".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			skill,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				skill,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut large_tool = tool("large-schema");
 	large_tool.schema = json!({"type":"object","description":"x".repeat(128000)});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			large_tool,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				large_tool,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for source in ["instructions", "skills", "tools"] {
 		let mut agent = f
 			.registry
@@ -545,13 +557,16 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 			agent.config["bindings"] = json!(ids.into_iter().map(|id| json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}})).collect::<Vec<_>>());
 		}
 		assert!(
-			f.registry
+			test_root(async |outside| f
+				.registry
 				.register(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					agent.clone()
 				)
-				.await
-				.is_err()
+				.await)
+			.await
+			.is_err()
 		);
 		assert_eq!(
 			common::post(&app, &token, "/api/registry", json!(agent))
@@ -602,7 +617,9 @@ async fn malformed_broker_messages_do_not_stop_valid_delivery(
 	// Act: start delivery after publishing the malformed broker inputs.
 	let worker_bus = bus.clone();
 	let worker_f = f.clone();
-	let consumer = tokio::spawn(async move { worker_bus.consumer(worker_f).await });
+	let consumer = tokio::spawn(async move {
+		test_root(async |outside| worker_bus.consumer(outside, worker_f).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		loop {
 			let count: i64 = {
@@ -661,8 +678,7 @@ async fn registry_replays_emit_once(
 		assert_eq!(status, 200, "{body}");
 	}
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -698,21 +714,26 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		)
 		.await
 		.unwrap();
-	let bob = authorization
-		.issue_credential("acme", "bob", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
+	let bob = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "bob", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	// The request created the Thread's first message before these retries.
-	let before_retries = f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(thread), 500)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|event| event.sequence)
-		.max()
-		.unwrap_or_default();
+	let before_retries = test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, Some(thread), 500)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|event| event.sequence)
+	.max()
+	.unwrap_or_default();
 	let key = Uuid::new_v4();
 	let path = format!("/api/threads/{thread}/channel-messages");
 	for actor in [&token, &bob] {
@@ -748,13 +769,15 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		2
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, before_retries, Some(thread), 500)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|e| e.kind == "message.created")
-			.count(),
+		test_root(async |outside| f
+			.store
+			.events(outside, &TEST_FIXTURE, before_retries, Some(thread), 500)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.filter(|e| e.kind == "message.created")
+		.count(),
 		2
 	);
 	let other = f

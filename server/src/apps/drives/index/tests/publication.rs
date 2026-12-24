@@ -1,6 +1,7 @@
 //! Isolation, recovery and visibility at the public cache boundary.
 use super::*;
 use crate::database::leased_settlement::{SettlementClock, SettlementPolicy};
+use crate::database::test_root;
 
 /// Publishes on a task root of its own, as the indexing sweep does.
 async fn publish_now(store: &Store, request: &Pending, claim: &staging::Claim) -> Result<()> {
@@ -394,16 +395,20 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 	assert_ne!(first.claim.owner.token, second.claim.owner.token);
 	assert_eq!(first.claim.id, second.claim.id);
 	let work = IndexWork::Personal(&request);
-	let attempts = paid::run(
-		&f.store,
-		TENANT,
-		work.build(),
-		part(&first.missing[0].entry, &first.claim.owner, 0),
-		|dispatch| async move {
-			dispatch.begin(None).await?;
-			panic!("old owner was admitted")
-		},
-	)
+	let attempts = test_root(async |outside| {
+		paid::run(
+			outside,
+			&f.store,
+			TENANT,
+			work.build(),
+			part(&first.missing[0].entry, &first.claim.owner, 0),
+			|dispatch| async move {
+				dispatch.begin(None).await?;
+				panic!("old owner was admitted")
+			},
+		)
+		.await
+	})
 	.await;
 	assert!(attempts.is_err());
 	assert!(f.records("embedding_attempts").await.is_empty());
@@ -484,9 +489,11 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	let original = f.publish("library", 2).await;
 	tick(&f.store).await.unwrap();
 	let target = reference("2.0.0");
-	let selection = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
-		.await
-		.unwrap();
+	let selection = test_root(async |outside| {
+		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
+	})
+	.await
+	.unwrap();
 	tick(&f.store).await.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 4);
 	assert_eq!(f.hits("alice").await.len(), 2);
@@ -577,7 +584,9 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"1.0.0"
 	);
-	reembedding::sweep(&f.store).await.unwrap();
+	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let active = f
 		.records("drive_passages")
 		.await
@@ -690,19 +699,24 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 	let request = f.publish("draft", 1).await;
 	let first = f.claim(&request).await;
 	let target = reference("2.0.0");
-	let selection = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
-		.await
-		.unwrap();
+	let selection = test_root(async |outside| {
+		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(selection.pending, Some(target.clone()));
 	// Personal work that is not ready must not hold back activation.
-	reembedding::sweep(&f.store).await.unwrap();
+	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"2.0.0"
 	);
 	let input = part(&first.missing[0].entry, &first.claim.owner, 0);
 	assert!(
-		paid::run(
+		test_root(async |outside| paid::run(
+			outside,
 			&f.store,
 			TENANT,
 			paid::Build::Drive(request.id),
@@ -712,6 +726,7 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 				panic!("the old model was dispatched")
 			}
 		)
+		.await)
 		.await
 		.is_err()
 	);

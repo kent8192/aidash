@@ -3,6 +3,7 @@
 use super::super::super::super::settle_trees;
 use super::super::super::pending_checkpoint;
 use super::*;
+use crate::database::test_root;
 
 #[derive(Clone, Copy, Debug)]
 enum Required {
@@ -29,9 +30,11 @@ impl Queue {
 			Some(self.reader.task_id),
 		)
 		.await;
-		let lower = task_pods::bases::ensure(&rig.store, "acme", rig.space)
-			.await
-			.unwrap();
+		let lower = test_root(async |outside| {
+			task_pods::bases::ensure(outside, &rig.store, "acme", rig.space).await
+		})
+		.await
+		.unwrap();
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
 			.await
@@ -271,9 +274,11 @@ async fn busy_placement_row_releases_the_whole_attempt(
 						.iter()
 						.all(|path| !path.contains("/layer/"))
 				);
-				task_pods::outbox::run_layer_now(&rig.store, layer.id)
-					.await
-					.unwrap();
+				test_root(async |outside| {
+					task_pods::outbox::run_layer_now(outside, &rig.store, layer.id).await
+				})
+				.await
+				.unwrap();
 				// The Item starts from the copy's Checkpoint Tree.
 				settle_trees(&rig.store).await;
 				let context = queue

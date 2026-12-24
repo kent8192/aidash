@@ -65,17 +65,21 @@ async fn metrics_all(processes: &[Process]) -> Vec<String> {
 }
 async fn prime(fixture: &Fixture, received: &mut mpsc::UnboundedReceiver<Received>) {
 	for thread in &fixture.threads {
-		fixture
-			.f
-			.store
-			.emit(
-				&TEST_FIXTURE,
-				Some(*thread),
-				"thread.updated",
-				json!({"id":thread,"warmup":true}),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			fixture
+				.f
+				.store
+				.emit(
+					outside,
+					&TEST_FIXTURE,
+					Some(*thread),
+					"thread.updated",
+					json!({"id":thread,"warmup":true}),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let mut counts = [0_usize; 100];
 	for observation in receive(received, 190, 10).await {

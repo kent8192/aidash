@@ -3,6 +3,7 @@ use crate::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::memory::Bounds;
 use aidash_server::authorization::identity::Actor;
+use aidash_server::database::test_root;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -86,22 +87,29 @@ async fn memory_run(
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap();
 	let actor = authorization.authenticate(&issued.token).await.unwrap();
 	let Actor::Subject(identity) = &actor else {
 		panic!("subject fixture");
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: agent_ref.clone(),
-		},
-	)
+	let participant = test_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: agent_ref.clone(),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let task = store
@@ -122,20 +130,24 @@ async fn memory_run(
 		)
 		.await
 		.unwrap();
-	memory::assign_participant(
-		&store,
-		&actor,
-		thread,
-		task.id,
-		memory::AssignmentChange {
-			task_revision: task.revision,
-			expected: None,
-			target: Some(memory::AssignedParticipant {
-				participant_id: participant.id,
-				participant_revision: participant.revision,
-			}),
-		},
-	)
+	test_root(async |outside| {
+		memory::assign_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			task.id,
+			memory::AssignmentChange {
+				task_revision: task.revision,
+				expected: None,
+				target: Some(memory::AssignedParticipant {
+					participant_id: participant.id,
+					participant_revision: participant.revision,
+				}),
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let f = Federation {

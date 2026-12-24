@@ -1809,9 +1809,11 @@ async fn a_key_saved_around_the_wait_releases_it(
 
 	let pool = s.runtime.store.control_pool.clone();
 	let store = Arc::new(
-		PostgresStore::new(pool.clone(), "33".repeat(32).into(), vec![])
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(outside, pool.clone(), "33".repeat(32).into(), vec![]).await
+		})
+		.await
+		.unwrap(),
 	);
 	Service {
 		repository: Arc::new(NativeRepository { pool }),

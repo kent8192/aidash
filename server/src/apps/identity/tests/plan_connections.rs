@@ -15,6 +15,7 @@ use aidash_application::{
 };
 use aidash_domain::plan_connections::{Failure, PlanModel, SCOPES};
 use aidash_domain::provider_credentials::Provider;
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::identity::repositories::{
 		plan_connections::{NativeRepository, admit, pinned},
@@ -980,7 +981,8 @@ async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 			subject: "alice".into(),
 		};
 		assert!(matches!(
-			service.disconnect(&owner, 1, "fixture").await,
+			test_root(async |outside| service.disconnect(outside, &owner, 1, "fixture").await)
+				.await,
 			Err(Error::NotFound(_))
 		));
 		pool.close().await;
@@ -1934,13 +1936,17 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingSnapshot {
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-agent","version":"1.0.0","kind":"agent","name":{"en":"Plan agent"},"description":{"en":"Plan agent"},"config":{"bindings":[],"model":{"id":"plan-model","version":"1.0.0"},"instructions":"Test admission"}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	struct Lookup<'a>(&'a aidash_server::registry::Registry);
 	#[async_trait]
 	impl aidash_application::ports::registry::DefinitionLookup for Lookup<'_> {
@@ -2515,7 +2521,7 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
-		self.inner.create(tenant, id).await
+		self.inner.create(outside, tenant, id).await
 	}
 	async fn create_plan(
 		&self,
@@ -2523,7 +2529,7 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
-		self.inner.create_plan(tenant, id).await
+		self.inner.create_plan(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,
@@ -2537,7 +2543,10 @@ impl Store for InterruptedStore {
 			self.reached.notify_one();
 			std::future::pending::<()>().await;
 		}
-		let version = self.inner.add_version(tenant, resource, value).await?;
+		let version = self
+			.inner
+			.add_version(outside, tenant, resource, value)
+			.await?;
 		if replacement && self.after_commit {
 			self.reached.notify_one();
 			std::future::pending::<()>().await;
@@ -2553,7 +2562,7 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {
-		self.inner.disable(tenant, version).await
+		self.inner.disable(outside, tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
 		self.inner.destroy(tenant, version).await?;
@@ -2569,17 +2578,21 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		self.inner.delete(tenant, resource).await
+		self.inner.delete(outside, tenant, resource).await
 	}
 }
 
 async fn durable_service(f: &Federation, openai: &FakeOpenAi) -> Service {
 	let store = Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"41".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"41".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -2635,22 +2648,26 @@ async fn connect_durable(
 		&request.redirect_uri,
 	)
 	.unwrap();
-	service
-		.complete(
-			&owner,
-			identity_of(&fixture.f, "plan-connection-alice").await,
-			Pending {
-				state: request.state.expose_secret(),
-				verifier: &request.verifier,
-				nonce: request.nonce.expose_secret(),
-				redirect_uri: &request.redirect_uri,
-				saved_client: saved_client.as_deref(),
-			},
-			&callback,
-			"fixture",
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.complete(
+				outside,
+				&owner,
+				identity_of(&fixture.f, "plan-connection-alice").await,
+				Pending {
+					state: request.state.expose_secret(),
+					verifier: &request.verifier,
+					nonce: request.nonce.expose_secret(),
+					redirect_uri: &request.redirect_uri,
+					saved_client: saved_client.as_deref(),
+				},
+				&callback,
+				"fixture",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut row = service
 		.repository
 		.read_snapshot(&owner)
@@ -2698,11 +2715,15 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 	let mut service = durable_service(&fixture.f, &fixture.openai).await;
 	let row = connect_durable(&fixture, &service).await;
 	let encrypted = Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			fixture.f.store.control_pool.clone(),
-			"41".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				fixture.f.store.control_pool.clone(),
+				"41".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -2714,7 +2735,10 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 	});
 	service.store = interrupted.clone();
 	let pin = row.pin();
-	let task = tokio::spawn(async move { service.bearer(pin).await });
+	let task =
+		tokio::spawn(
+			async move { test_root(async |outside| service.bearer(outside, pin).await).await },
+		);
 	tokio::time::timeout(
 		std::time::Duration::from_secs(15),
 		interrupted.reached.notified(),
@@ -2759,10 +2783,13 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 			.openai
 			.revoke_unavailable
 			.store(revoke_unavailable, std::sync::atomic::Ordering::SeqCst);
-		let disconnected = restarted
-			.disconnect(&owner, row.revision, "fixture")
-			.await
-			.unwrap();
+		let disconnected = test_root(async |outside| {
+			restarted
+				.disconnect(outside, &owner, row.revision, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(disconnected.revoked, after_commit && !revoke_unavailable);
 		if after_commit && !revoke_unavailable {
 			assert!(
@@ -2788,7 +2815,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		return;
 	}
 	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
-	let recovered = restarted.bearer(pin).await;
+	let recovered = test_root(async |outside| restarted.bearer(outside, pin).await).await;
 	if after_commit {
 		assert_eq!(recovered.unwrap().expose_secret(), "plan-access-101");
 		let status = restarted.status(&owner).await.unwrap().unwrap();
@@ -2800,7 +2827,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 			Err(Error::Plan(Failure::NeedsReconnection))
 		));
 		assert!(matches!(
-			restarted.bearer(pin).await,
+			test_root(async |outside| restarted.bearer(outside, pin).await).await,
 			Err(Error::Plan(Failure::NeedsReconnection))
 		));
 	}
@@ -2817,10 +2844,13 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 			&& !metadata.contains("oaiapp_")
 			&& !metadata.contains("chatgpt-account")
 	);
-	let disconnected = restarted
-		.disconnect(&owner, status.revision, "fixture")
-		.await
-		.unwrap();
+	let disconnected = test_root(async |outside| {
+		restarted
+			.disconnect(outside, &owner, status.revision, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(disconnected.revoked, after_commit);
 	assert!(
 		encrypted

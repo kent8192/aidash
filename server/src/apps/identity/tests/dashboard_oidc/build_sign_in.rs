@@ -89,8 +89,10 @@ impl SignInProvider for FixtureSignIn {
 		query: LoginQuery,
 	) -> aidash_server::Result<reinhardt::Response> {
 		let destination = sign_in::return_path(query.return_to.as_deref())?;
-		match sign_in::session_issuer(f, &headers).await {
-			Some(issuer) => sign_in::begin(f, &headers, destination, issuer, self.callback()).await,
+		match sign_in::session_issuer(outside, f, &headers).await {
+			Some(issuer) => {
+				sign_in::begin(outside, f, &headers, destination, issuer, self.callback()).await
+			}
 			None => sign_in::sign_in_page(&[("return_to", destination)]),
 		}
 	}
@@ -103,7 +105,15 @@ impl SignInProvider for FixtureSignIn {
 	) -> aidash_server::Result<reinhardt::Response> {
 		sign_in::require_origin(&headers, &self.0.public_origin)?;
 		let destination = sign_in::return_path(input.return_to.as_deref())?;
-		sign_in::begin(f, &headers, destination, ISSUER.into(), self.callback()).await
+		sign_in::begin(
+			outside,
+			f,
+			&headers,
+			destination,
+			ISSUER.into(),
+			self.callback(),
+		)
+		.await
 	}
 	async fn transaction(
 		&self,
@@ -125,7 +135,7 @@ impl SignInProvider for FixtureSignIn {
 		id_token: String,
 	) -> aidash_server::Result<reinhardt::Response> {
 		sign_in::require_origin(&headers, &self.0.public_origin)?;
-		let pending = sign_in::pending(f, &headers, &state, &self.callback()).await?;
+		let pending = sign_in::pending(outside, f, &headers, &state, &self.callback()).await?;
 		let signed_in = aidash_domain::identity::dashboard::SignIn {
 			issuer: pending.issuer,
 			subject: id_token,
@@ -133,10 +143,10 @@ impl SignInProvider for FixtureSignIn {
 			verified_email: None,
 			display_name: None,
 		};
-		let existing = sign_in::existing_identity(f, &signed_in).await?;
-		let identity = sign_in::admit(f, &signed_in).await?;
+		let existing = sign_in::existing_identity(outside, f, &signed_in).await?;
+		let identity = sign_in::admit(outside, f, &signed_in).await?;
 		assert!(existing.is_none_or(|id| id == identity.id));
-		sign_in::start_session(f, &headers, &state, &identity, signed_in.auth_time).await
+		sign_in::start_session(outside, f, &headers, &state, &identity, signed_in.auth_time).await
 	}
 }
 

@@ -257,7 +257,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
-		self.inner.source_revision(source, run).await
+		self.inner.source_revision(outside, source, run).await
 	}
 
 	async fn cache_scope(
@@ -265,7 +265,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::projection::CacheScope> {
-		self.inner.cache_scope(run).await
+		self.inner.cache_scope(outside, run).await
 	}
 
 	async fn retrieval_scope(
@@ -293,7 +293,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<usize> {
-		self.inner.run_message_limit(run).await
+		self.inner.run_message_limit(outside, run).await
 	}
 
 	async fn deliver_run_messages(
@@ -301,7 +301,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
-		self.inner.deliver_run_messages(run).await
+		self.inner.deliver_run_messages(outside, run).await
 	}
 
 	async fn reconcile_run_messages(
@@ -309,7 +309,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
-		self.inner.reconcile_run_messages(run).await
+		self.inner.reconcile_run_messages(outside, run).await
 	}
 
 	async fn require_terminal_safe_delivery(
@@ -317,7 +317,9 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
-		self.inner.require_terminal_safe_delivery(run).await
+		self.inner
+			.require_terminal_safe_delivery(outside, run)
+			.await
 	}
 
 	async fn transition_terminal_run_messages(
@@ -342,7 +344,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		included_input_seq: i64,
 	) -> Result<aidash_application::ports::execution::InferenceInterruption> {
 		self.inner
-			.wait_for_inference_interruption(run, included_input_seq)
+			.wait_for_inference_interruption(outside, run, included_input_seq)
 			.await
 	}
 
@@ -373,7 +375,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
 		self.inner
-			.summary_dependencies_current(run, dependencies)
+			.summary_dependencies_current(outside, run, dependencies)
 			.await
 	}
 }
@@ -427,19 +429,23 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 			}),
 		),
 	] {
-		f.registry
-			.register(
-				&name,
-				serde_json::from_value(json!({
-					"id": id, "version": "1.0.0", "kind": kind,
-					"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
-					"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-					"config": config,
-				}))
-				.unwrap(),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&name,
+					serde_json::from_value(json!({
+						"id": id, "version": "1.0.0", "kind": kind,
+						"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
+						"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+						"config": config,
+					}))
+					.unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let agent = f
 		.registry
@@ -589,7 +595,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 					ChildContext::new().abort_under(sup_parent),
 					move |child| {
 						Box::pin(disposal::run_owner(async move {
-							let guard = Guard::begin(&f_parent, &leased).await.unwrap();
+							let guard = Guard::begin(outside, &f_parent, &leased).await.unwrap();
 							let mut visibility_epoch =
 								VisibilityEpoch::begin_for(outside, &f_parent.store, "step")
 									.await
@@ -777,14 +783,14 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	// A flow of its own: the transactions opened beside the step are not the step's.
 	let step = held::flow(provider_io::run_owner(provider_io::run_root(
 		async |outside| {
-			let guard = Guard::begin(&f, &leased).await.unwrap();
+			let guard = Guard::begin(outside, &f, &leased).await.unwrap();
 			assert_eq!(guard.transaction_active().await, calls);
 			begun.notify_one();
 			let refused = if calls {
 				give_up.notified().await;
 				let error = guard
 					.authority()
-					.outside_transaction(changed.notified())
+					.outside_transaction(outside, changed.notified())
 					.await
 					.expect_err("a call cannot take back an authority that was withdrawn");
 				assert!(

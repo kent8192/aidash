@@ -3,6 +3,7 @@
 //! The owner's resume of every Run a suspension paused goes through the same checks (#876).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -79,12 +80,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -673,12 +674,12 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}

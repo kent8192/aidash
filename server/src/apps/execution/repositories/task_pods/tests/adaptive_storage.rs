@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::database::test_root;
 use aidash_application::ports::capabilities::runner::RunnerTransport;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use serde_json::{Value, json};
@@ -92,7 +93,7 @@ async fn start(
 		.await
 		.unwrap(),
 	);
-	ensure_base(store, tenant, space).await;
+	test_root(async |outside| ensure_base(outside, store, tenant, space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(store, &mut tx, tenant, space, task.id, &settings)
 		.await
@@ -194,7 +195,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	poll().await;
 	assert_eq!(get().await.pending_bytes, Some(1 << 30));
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_some()
@@ -206,14 +207,14 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	poll().await;
 	assert!(get().await.pending_bytes.is_none());
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_some()
 	);
 	poll().await; // A duplicate is not a second reading.
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_some()
@@ -240,14 +241,14 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	};
 	let lease = set_lease(Some(Utc::now() - chrono::Duration::seconds(1))).await;
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_none()
 	);
 	set_lease(lease).await;
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_some()
@@ -258,7 +259,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	report(0, 3, 3, 2950);
 	poll().await;
 	assert!(
-		storage::write_hold(&store, "acme", task)
+		test_root(async |outside| storage::write_hold(outside, &store, "acme", task).await)
 			.await
 			.unwrap()
 			.is_none()

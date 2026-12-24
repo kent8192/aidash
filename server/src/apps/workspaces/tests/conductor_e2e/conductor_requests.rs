@@ -23,6 +23,7 @@ use aidash_domain::conductor_wait::AbandoningWait;
 use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 use aidash_domain::{RunControl, RunControlAction, RunState, WaitingState};
 use aidash_server::authorization::services::execution::{StepAuthority, testing};
+use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------- the router
@@ -487,11 +488,14 @@ async fn run(s: &Scenario, id: Uuid) -> Run {
 }
 
 async fn inputs(s: &Scenario, run: Uuid) -> Vec<aidash_domain::run_input::RunInput> {
-	s.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, run)
-		.await
-		.unwrap()
+	test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, run)
+			.await
+	})
+	.await
+	.unwrap()
 }
 
 /// The replies a Run received from its Conductor Requests.
@@ -644,7 +648,12 @@ fn receipts(run: &Run, tool: &str) -> Vec<Value> {
 /// The Conductor's step authority for a call the test makes in its place.
 async fn authority(s: &Scenario) -> (StepAuthority, Run) {
 	let root = conductor(s).await;
-	(StepAuthority::begin(&s.runtime, &root).await.unwrap(), root)
+	(
+		test_root(async |outside| StepAuthority::begin(outside, &s.runtime, &root).await)
+			.await
+			.unwrap(),
+		root,
+	)
 }
 
 /// Wait until the Conductor holds on the person again and answer nothing.
@@ -1171,12 +1180,14 @@ async fn a_pending_delivery_never_resumes_the_participant_on_an_unrelated_input(
 	);
 	assert_wait_parity(&s).await;
 	// The gate a woken Participant consults keeps it parked: no resume.
-	let gate = s
-		.runtime
-		.store
-		.conductor_reply(&TEST_FIXTURE, &asker, request)
-		.await
-		.unwrap();
+	let gate = test_root(async |outside| {
+		s.runtime
+			.store
+			.conductor_reply(outside, &TEST_FIXTURE, &asker, request)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(
 			gate,

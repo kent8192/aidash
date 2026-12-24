@@ -4,6 +4,7 @@
 
 use super::*;
 use aidash_capability::{InMemorySigner, TokenSigner, TokenSubject, mint};
+use aidash_server::database::test_root;
 use async_trait::async_trait;
 use axum::{Json, routing::any};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2723,76 +2724,135 @@ async fn responses_admits_only_validated_nested_audio() {
 		("no audio", user_parts(json!([audio("wav", b"")]))),
 		(
 			"an unknown format",
-			with(&|part| part["input_audio"]["format"] = json!("pcm")),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["format"] = json!("pcm")
+				})
+				.await
+			}),
 		),
 		(
 			"a MIME type",
-			with(&|part| part["input_audio"]["format"] = json!("audio/wav")),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["format"] = json!("audio/wav")
+				})
+				.await
+			}),
 		),
 		(
 			"data that is not base64",
-			with(&|part| part["input_audio"]["data"] = json!("%%%")),
+			test_root(async |outside| {
+				with(outside, &|part| part["input_audio"]["data"] = json!("%%%")).await
+			}),
 		),
 		(
 			"a data URL",
-			with(&|part| {
-				part["input_audio"]["data"] =
-					json!(format!("data:audio/wav;base64,{}", encode(wav)))
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["data"] =
+						json!(format!("data:audio/wav;base64,{}", encode(wav)))
+				})
+				.await
 			}),
 		),
 		(
 			"a remote URL as data",
-			with(&|part| part["input_audio"]["data"] = json!("https://example.invalid/x.wav")),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["data"] = json!("https://example.invalid/x.wav")
+				})
+				.await
+			}),
 		),
 		(
 			"missing data",
-			with(&|part| {
-				part["input_audio"].as_object_mut().unwrap().remove("data");
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"].as_object_mut().unwrap().remove("data");
+				})
+				.await
 			}),
 		),
 		(
 			"missing format",
-			with(&|part| {
-				part["input_audio"]
-					.as_object_mut()
-					.unwrap()
-					.remove("format");
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]
+						.as_object_mut()
+						.unwrap()
+						.remove("format");
+				})
+				.await
 			}),
 		),
 		(
 			"a string",
-			with(&|part| part["input_audio"] = json!(encode(wav))),
+			test_root(async |outside| {
+				with(outside, &|part| part["input_audio"] = json!(encode(wav))).await
+			}),
 		),
-		("null", with(&|part| part["input_audio"] = Value::Null)),
+		(
+			"null",
+			test_root(async |outside| {
+				with(outside, &|part| part["input_audio"] = Value::Null).await
+			}),
+		),
 		(
 			"a sample rate",
-			with(&|part| part["input_audio"]["sample_rate"] = json!(16000)),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["sample_rate"] = json!(16000)
+				})
+				.await
+			}),
 		),
 		(
 			"a remote URL beside the data",
-			with(&|part| part["audio_url"] = json!("https://example.invalid/x.wav")),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["audio_url"] = json!("https://example.invalid/x.wav")
+				})
+				.await
+			}),
 		),
 		(
 			"a sibling format",
-			with(&|part| part["format"] = json!("wav")),
+			test_root(async |outside| with(outside, &|part| part["format"] = json!("wav")).await),
 		),
-		("a sibling text", with(&|part| part["text"] = json!("x"))),
+		(
+			"a sibling text",
+			test_root(async |outside| with(outside, &|part| part["text"] = json!("x")).await),
+		),
 		(
 			"only a remote URL",
 			user_parts(json!([{"type":"input_audio","audio_url":"https://example.invalid/x.wav"}])),
 		),
 		(
 			"a Chat breakpoint",
-			with(&|part| part["cache_control"] = json!({"type":"ephemeral"})),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["cache_control"] = json!({"type":"ephemeral"})
+				})
+				.await
+			}),
 		),
 		(
 			"a Responses breakpoint",
-			with(&|part| part["prompt_cache_breakpoint"] = json!({"mode":"explicit"})),
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["prompt_cache_breakpoint"] = json!({"mode":"explicit"})
+				})
+				.await
+			}),
 		),
 		(
 			"a breakpoint inside the audio",
-			with(&|part| {
-				part["input_audio"]["prompt_cache_breakpoint"] = json!({"mode":"explicit"})
+			test_root(async |outside| {
+				with(outside, &|part| {
+					part["input_audio"]["prompt_cache_breakpoint"] = json!({"mode":"explicit"})
+				})
+				.await
 			}),
 		),
 		(

@@ -1,6 +1,7 @@
 //! A Tenant decides its own policy, Subject Credentials and Peer Mappings
 //! through its members' Mappings, without a Deployment Administrator (#363).
 use super::*;
+use aidash_server::database::test_root;
 
 /// A Tenant created by alice, who administers it, with bob as a member.
 struct Team {
@@ -2542,7 +2543,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -2715,13 +2718,12 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.collect();
 	// The member already holds its team notice as an input; the batch includes
 	// it, or the harness would judge the batch stale and infer again (#1384).
-	let notice = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(0, |input| input.seq);
+	let notice =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.map_or(0, |input| input.seq);
 	let pending = common::tool_pending(
 		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
 	);
@@ -3709,7 +3711,9 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry.clone()).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
+		.await
+		.unwrap();
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3757,7 +3761,9 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	let context = t.d.context(&t.bob, other).await;
 	let node = t.d.nodes_of(&t.bob, &context, other).await[0]["name"].clone();
 	let other_tenant = aidash_domain::tenancy::TenantName::new(other).unwrap();
-	f.registry.register(&other_tenant, entry).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &other_tenant, entry).await)
+		.await
+		.unwrap();
 	let (status, approval) =
 		t.d.as_person(
 			&t.bob,

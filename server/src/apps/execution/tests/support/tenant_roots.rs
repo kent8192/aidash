@@ -1,6 +1,7 @@
 //! Fixtures create Tenants under fixed names, which the Tenant creation API
 //! never does: it assigns them (ADR 0050). These write the root record a
 //! Tenant needs before its first policy, as the API's creation steps would.
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 
 // Some isolated test binaries use just this fixture and others use both.
@@ -212,13 +213,12 @@ pub async fn local_run(
 		&agent.version,
 	);
 	if task.owner.as_deref() != Some(owner.as_str()) {
-		store
-			.claim(scope, task.id, task.revision, &owner, agent)
-			.await
+		test_root(async |outside| store
+			.claim(outside, scope, task.id, task.revision, &owner, agent)
+			.await).await
 			.expect("the local Run is queued; build the Store with `.with_cache_salt(Some(tenant_roots::cache_salt()))`");
 	}
-	store
-		.runs(scope)
+	test_root(async |outside| store.runs(outside, scope).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -369,10 +369,13 @@ async fn run_with_ids(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	store
-		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
-		.await
-		.expect("the fixture Run is readable")
+	test_root(async |outside| {
+		store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, id)
+			.await
+	})
+	.await
+	.expect("the fixture Run is readable")
 }
 
 #[allow(dead_code)]
@@ -391,13 +394,16 @@ pub async fn subject_credential(
 	tenant: &str,
 	subject: &str,
 ) -> String {
-	aidash_server::apps::identity::services::subject_credential_command::issue(
+	test_root(async |outside| {
+		aidash_server::apps::identity::services::subject_credential_command::issue(outside,
 		&store.pool,
 		tenant,
 		subject,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LIFETIME_SECONDS,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LABEL,
 	)
+	.await
+	})
 	.await
 	.expect("the Subject Credential is issued")
 	.token
@@ -412,13 +418,16 @@ pub async fn issued_credential(
 	tenant: &str,
 	subject: &str,
 ) -> serde_json::Value {
-	let issued = aidash_server::apps::identity::services::subject_credential_command::issue(
+	let issued = test_root(async |outside| {
+		aidash_server::apps::identity::services::subject_credential_command::issue(outside,
 		&store.pool,
 		tenant,
 		subject,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LIFETIME_SECONDS,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LABEL,
 	)
+	.await
+	})
 	.await
 	.expect("the Subject Credential is issued");
 	serde_json::to_value(issued).expect("the issued credential serializes")
@@ -543,11 +552,14 @@ pub async fn subject_claim(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let token = authorization
-		.issue_credential(tenant, "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
+	let token = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
 		authorization.authenticate(&token).await.unwrap()
 	else {

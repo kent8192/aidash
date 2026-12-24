@@ -266,11 +266,14 @@ async fn a_marketplace_copy_needs_activation_and_carries_its_fence() {
 		},
 	);
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
-	let copy = review
-		.items
-		.iter()
-		.find(|item| item.reference.id == "copy")
-		.unwrap();
+	let copy = crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == "copy")
+			.await
+	})
+	.unwrap();
 	assert_eq!(copy.status, ReviewStatus::NeedsMarketplaceActivation);
 	assert_eq!(
 		copy.installation.as_ref().unwrap(),
@@ -369,16 +372,22 @@ async fn an_agent_root_proposes_its_subject_on_dependencies_but_not_itself() {
 	]);
 	fixture.approve("model", None);
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
-	let root = review
-		.items
-		.iter()
-		.find(|item| item.reference.id == "writer")
-		.unwrap();
-	let model = review
-		.items
-		.iter()
-		.find(|item| item.reference.id == "model")
-		.unwrap();
+	let root = crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == "writer")
+			.await
+	})
+	.unwrap();
+	let model = crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == "model")
+			.await
+	})
+	.unwrap();
 	assert_eq!(root.proposed_restriction, None);
 	assert_eq!(
 		model.proposed_restriction.as_ref().unwrap().subjects,
@@ -402,11 +411,14 @@ async fn an_approved_dependency_restricted_to_others_is_marked_widen() {
 		}),
 	);
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
-	let model = review
-		.items
-		.iter()
-		.find(|item| item.reference.id == "model")
-		.unwrap();
+	let model = crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == "model")
+			.await
+	})
+	.unwrap();
 	assert!(model.widen);
 	assert_eq!(model.status, ReviewStatus::Approved);
 	assert!(!review.ready);
@@ -427,12 +439,15 @@ async fn provider_and_slot_blockers_are_reported_before_approval_readiness() {
 	fixture.slot_missing.insert(key("slot", "1.0.0"));
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
 	let status = |id: &str| {
-		review
-			.items
-			.iter()
-			.find(|item| item.reference.id == id)
-			.unwrap()
-			.status
+		crate::OutsideTx::test_root(async |outside| {
+			review
+				.items
+				.iter()
+				.find(outside, |item| item.reference.id == id)
+				.await
+		})
+		.unwrap()
+		.status
 	};
 	assert_eq!(status("remote"), ReviewStatus::ProviderUnavailable);
 	assert_eq!(status("slot"), ReviewStatus::SecretOrConnectionMissing);
@@ -492,11 +507,14 @@ fn submission(review: &ApprovalReview, ids: &[&str]) -> ApprovalReviewSubmission
 		items: ids
 			.iter()
 			.map(|id| {
-				let item = review
-					.items
-					.iter()
-					.find(|item| item.reference.id == *id)
-					.unwrap();
+				let item = crate::OutsideTx::test_root(async |outside| {
+					review
+						.items
+						.iter()
+						.find(outside, |item| item.reference.id == *id)
+						.await
+				})
+				.unwrap();
 				ReviewApproval {
 					expected_node_revisions: item.expected_node_revisions.clone(),
 					carry_over: Some(false),
@@ -533,21 +551,25 @@ async fn omitted_carry_options_keep_existing_values_and_default_new_approvals() 
 		item.scope = None;
 	}
 	let plan = plan(&review, &request).unwrap();
-	let existing = plan
-		.approvals
-		.iter()
-		.find(|item| item.entry.id == "model")
-		.unwrap();
+	let existing = crate::OutsideTx::test_root(async |outside| {
+		plan.approvals
+			.iter()
+			.find(outside, |item| item.entry.id == "model")
+			.await
+	})
+	.unwrap();
 	assert!(!existing.carry_over);
 	assert_eq!(
 		existing.scope,
 		aidash_domain::identity::catalog::ApprovalScope::Deployment
 	);
-	let new = plan
-		.approvals
-		.iter()
-		.find(|item| item.entry.id == "writer")
-		.unwrap();
+	let new = crate::OutsideTx::test_root(async |outside| {
+		plan.approvals
+			.iter()
+			.find(outside, |item| item.entry.id == "writer")
+			.await
+	})
+	.unwrap();
 	assert!(new.carry_over);
 	assert_eq!(
 		new.scope,
@@ -587,16 +609,20 @@ async fn root_agent_groups_are_carried_only_to_its_approval() {
 	value["root_groups"] = json!(["operators"]);
 	let input: ApprovalReviewSubmission = serde_json::from_value(value).unwrap();
 	let plan = plan(&review, &input).unwrap();
-	let root = plan
-		.approvals
-		.iter()
-		.find(|a| a.entry.id == "writer")
-		.unwrap();
-	let model = plan
-		.approvals
-		.iter()
-		.find(|a| a.entry.id == "model")
-		.unwrap();
+	let root = crate::OutsideTx::test_root(async |outside| {
+		plan.approvals
+			.iter()
+			.find(outside, |a| a.entry.id == "writer")
+			.await
+	})
+	.unwrap();
+	let model = crate::OutsideTx::test_root(async |outside| {
+		plan.approvals
+			.iter()
+			.find(outside, |a| a.entry.id == "model")
+			.await
+	})
+	.unwrap();
 	assert_eq!(root.groups, Some(BTreeSet::from(["operators".into()])));
 	assert_eq!(model.groups, None);
 }
@@ -727,11 +753,14 @@ async fn widening_the_active_revision_skips_activation_while_a_newer_one_is_stag
 		},
 	);
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
-	let item = review
-		.items
-		.iter()
-		.find(|item| item.reference.id == "copy")
-		.unwrap();
+	let item = crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == "copy")
+			.await
+	})
+	.unwrap();
 	assert_eq!(item.status, ReviewStatus::Approved);
 	assert!(item.widen);
 	// Act: widen it together with an unrelated local approval of the root.
@@ -780,11 +809,14 @@ fn subject(id: &str) -> String {
 	aidash_domain::qualified_agent(&node(), id, "1.0.0")
 }
 fn item<'a>(review: &'a ApprovalReview, id: &str) -> &'a ReviewItem {
-	review
-		.items
-		.iter()
-		.find(|item| item.reference.id == id)
-		.unwrap()
+	crate::OutsideTx::test_root(async |outside| {
+		review
+			.items
+			.iter()
+			.find(outside, |item| item.reference.id == id)
+			.await
+	})
+	.unwrap()
 }
 fn delegated(shared: bool) -> Fixture {
 	Fixture::new(vec![
@@ -1055,12 +1087,13 @@ async fn a_deployment_wide_submission_may_approve_a_dependency_missing_on_other_
 	}
 	let planned = plan(&review, &request).unwrap();
 	assert_eq!(
-		planned
+		crate::OutsideTx::test_root(async |outside| planned
 			.approvals
 			.iter()
-			.find(|a| a.entry.id == "model")
-			.unwrap()
-			.scope,
+			.find(outside, |a| a.entry.id == "model")
+			.await)
+		.unwrap()
+		.scope,
 		ApprovalScope::Deployment
 	);
 }

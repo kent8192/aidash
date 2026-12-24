@@ -3,6 +3,7 @@ use crate::apps::{
 	execution::test_database::{DatabaseFixture, database},
 	knowledge::repositories::recovery::FileRecovery,
 };
+use crate::database::test_root;
 use candidates::distill_tenant;
 use fences::{read_revision, withdraw};
 use rstest::rstest;
@@ -2000,13 +2001,17 @@ async fn tenant_dreaming_respects_opt_in_disabled(#[future] database: DatabaseFi
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(outcome.skipped_disabled);
 	assert_eq!(outcome.distilled_topics, 0);
 	assert_eq!(outcome.drafted_candidates, 0);
 
 	// sweep_tenant must not distill Node documents into Tenant while disabled.
-	sweep_tenant(&pool, TENANT).await.unwrap();
+	test_root(async |outside| sweep_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		active(&mut tx, &job(MemoryScope::Tenant, "topics/release.md"))
@@ -2172,7 +2177,9 @@ async fn multi_node_tenant_dreaming_excludes_leaks_and_separates_maturity_from_v
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(!outcome.skipped_disabled);
 	assert_eq!(outcome.distilled_topics, 3);
 	assert_eq!(outcome.drafted_candidates, 2);
@@ -2271,7 +2278,9 @@ async fn multi_node_tenant_dreaming_excludes_leaks_and_separates_maturity_from_v
 	tx.commit().await.unwrap();
 
 	// Idempotent re-run reuses existing candidates without creating duplicates.
-	let second = distill_tenant(&pool, TENANT).await.unwrap();
+	let second = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(second.drafted_candidates, 0);
 	assert_eq!(second.reused_candidates, 2);
 }
@@ -2335,7 +2344,9 @@ async fn unshare_withdraws_unapproved_candidate_and_deletion_notices_approved(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(outcome.drafted_candidates, 1);
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -2431,7 +2442,9 @@ async fn unshare_withdraws_unapproved_candidate_and_deletion_notices_approved(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	distill_tenant(&pool, TENANT).await.unwrap();
+	test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let cand2 =
 		crate::apps::knowledge::models::memory_documents::MemoryDistilledCandidate::objects()
@@ -2536,7 +2549,9 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let first = distill_tenant(&pool, TENANT).await.unwrap();
+	let first = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(first.drafted_candidates, 1);
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -2686,7 +2701,9 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let rebuilt = distill_tenant(&pool, TENANT).await.unwrap();
+	let rebuilt = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(rebuilt.drafted_candidates, 1);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let versions =
@@ -2756,7 +2773,7 @@ async fn phase2_dispatch_overlaps_topic_transactions(
 	let mut tasks = tokio::task::JoinSet::new();
 	tasks.spawn(async move {
 		if candidates {
-			distill_tenant(&worker, TENANT)
+			test_root(async |outside| distill_tenant(outside, &worker, TENANT).await)
 				.await
 				.unwrap()
 				.distilled_topics

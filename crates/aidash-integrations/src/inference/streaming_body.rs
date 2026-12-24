@@ -658,11 +658,15 @@ mod tests {
 				WireSegment::Bytes(br#""}"#.to_vec()),
 			],
 		};
-		let err = prepare_media(
-			&wire,
-			&[ContentPart::Handle(Box::new(handle))],
-			Some(&opener),
-		)
+		let err = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(
+				outside,
+				&wire,
+				&[ContentPart::Handle(Box::new(handle))],
+				Some(&opener),
+			)
+			.await
+		})
 		.await
 		.err()
 		.unwrap();
@@ -757,7 +761,9 @@ mod tests {
 		let (wire, parts) = request(3);
 		let refused = tokio::time::timeout(
 			Duration::from_secs(1),
-			prepare_media(&wire, &parts, Some(&opener)),
+			aidash_application::OutsideTx::test_root(async |outside| {
+				prepare_media(outside, &wire, &parts, Some(&opener)).await
+			}),
 		)
 		.await
 		.expect("an oversized request must not wait");
@@ -765,14 +771,20 @@ mod tests {
 		assert_eq!(spool.snapshot().used_bytes, 0);
 		// 2 × 60 fits; a second request waits for it instead of deadlocking.
 		let (wire, parts) = request(2);
-		let first = prepare_media(&wire, &parts, Some(&opener)).await.unwrap();
+		let first = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &parts, Some(&opener)).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(spool.snapshot().used_bytes, 120);
 		let (wire_b, parts_b) = request(1);
 		let opener_b = SpoolOpener(spool.clone());
 		let second = tokio::spawn(async move {
-			prepare_media(&wire_b, &parts_b, Some(&opener_b))
-				.await
-				.map(drop)
+			aidash_application::OutsideTx::test_root(async |outside| {
+				prepare_media(outside, &wire_b, &parts_b, Some(&opener_b)).await
+			})
+			.await
+			.map(drop)
 		});
 		tokio::task::yield_now().await;
 		assert!(!second.is_finished());
@@ -814,7 +826,11 @@ mod tests {
 			],
 		};
 		let expected_len = wire.content_length(&[]).unwrap();
-		let prepared = prepare_media(&wire, &[], None).await.unwrap();
+		let prepared = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &[], None).await
+		})
+		.await
+		.unwrap();
 		let (mut body, progress) = build_streaming_body(
 			wire,
 			expected_len,
@@ -881,7 +897,11 @@ mod tests {
 			opens: AtomicUsize::new(0),
 			chunk_size: STREAM_CHUNK_BYTES,
 		};
-		let prepared = prepare_media(&wire, &parts, Some(&opener)).await.unwrap();
+		let prepared = aidash_application::OutsideTx::test_root(async |outside| {
+			prepare_media(outside, &wire, &parts, Some(&opener)).await
+		})
+		.await
+		.unwrap();
 		let (body, _progress) =
 			build_streaming_body(wire, expected_len, prepared, None, Duration::from_secs(5));
 		let collected = body.collect().await.unwrap().to_bytes();

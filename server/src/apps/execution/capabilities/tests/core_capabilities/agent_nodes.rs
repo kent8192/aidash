@@ -2,6 +2,7 @@
 //! what each flow made, and one action stops a flow (#1012, ADR 0143).
 use super::*;
 use aidash_server::apps::identity::services::nodes::agent_tool as node_tool;
+use aidash_server::database::test_root;
 use common::duty_tools::agent_tool as duty_tool;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
@@ -333,8 +334,10 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let pool = c.f.store.pool.fixture_driver();
 	let (thread_lock, blocker) =
 		super::lifecycle_tests::hold_thread_lock(&c.f.store.pool, thread).await;
-	let scheduler =
-		aidash_server::apps::workspaces::services::duties::pass(&c.f, chrono::Utc::now());
+	let scheduler = test_root(async |outside| {
+		aidash_server::apps::workspaces::services::duties::pass(outside, &c.f, chrono::Utc::now())
+			.await
+	});
 	let stop = async {
 		// The tick holds the Duty and is waiting to start work in its Thread.
 		let tick = super::lifecycle_tests::wait_for_blocked_connection(pool, blocker).await;
@@ -899,20 +902,26 @@ async fn a_soft_limit_mail_that_fails_is_sent_again_on_the_next_pass(
 	c.f.config.smtp = Some(smtp(closed.local_addr().unwrap().port()));
 	drop(closed);
 	// Act
-	let failed = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
+	let failed = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
 	// Assert: nothing was sent and the window has one pending notice.
 	assert_eq!(failed, 0);
 	assert_eq!(notices(&c, budget).await, 1);
 	// Act: the next pass goes through (no SMTP settings: recorded only).
 	c.f.config.smtp = None;
-	let sent = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
-	let again = aidash_server::apps::identity::services::budgets::notice_pass(&c.f)
-		.await
-		.unwrap();
+	let sent = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::budgets::notice_pass(outside, &c.f).await
+	})
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!((sent, again), (1, 0));
 	assert_eq!(notices(&c, budget).await, 1);
@@ -933,7 +942,7 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	let budget = over_soft_limit(&c, "total").await;
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	c.f.config.smtp = Some(smtp(listener.local_addr().unwrap().port()));
-	let mut sending = Box::pin(notice_pass(&c.f));
+	let mut sending = Box::pin(test_root(async |outside| notice_pass(outside, &c.f).await));
 	// A TCP connection has opened, but the peer has sent no SMTP greeting.
 	let (connection, _) = timeout(Duration::from_secs(10), async {
 		tokio::select! {
@@ -944,10 +953,13 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	.await
 	.unwrap();
 	assert_eq!(
-		timeout(Duration::from_secs(10), notice_pass(&c.f))
-			.await
-			.unwrap()
-			.unwrap(),
+		timeout(
+			Duration::from_secs(10),
+			test_root(async |outside| notice_pass(outside, &c.f).await)
+		)
+		.await
+		.unwrap()
+		.unwrap(),
 		0,
 		"the claim is still leased"
 	);
@@ -1004,7 +1016,12 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	};
 	let ((first, second), delivered) = timeout(Duration::from_secs(10), async {
 		tokio::join!(
-			async { tokio::join!(notice_pass(&c.f), notice_pass(&c.f)) },
+			async {
+				tokio::join!(
+					test_root(async |outside| notice_pass(outside, &c.f).await),
+					test_root(async |outside| notice_pass(outside, &c.f).await)
+				)
+			},
 			smtp_peer
 		)
 	})
@@ -1012,7 +1029,12 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	.unwrap();
 	assert_eq!(first.unwrap() + second.unwrap(), 1);
 	assert!(delivered);
-	assert_eq!(notice_pass(&c.f).await.unwrap(), 0);
+	assert_eq!(
+		test_root(async |outside| notice_pass(outside, &c.f).await)
+			.await
+			.unwrap(),
+		0
+	);
 	assert!(
 		sqlx::query_scalar::<_, bool>(&sent)
 			.fetch_one(pool)

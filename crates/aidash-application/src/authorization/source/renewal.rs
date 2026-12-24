@@ -219,7 +219,12 @@ mod tests {
 	#[tokio::test]
 	async fn a_grant_near_expiry_with_a_holding_chain_gets_a_fresh_hour() {
 		let fake = Fake::new(10, true);
-		assert_eq!(renew(&fake, Uuid::nil()).await.unwrap(), Renewal::Renewed);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::Renewed
+		);
 		assert_eq!(fake.expires_at(), fake.now + Duration::hours(1));
 	}
 
@@ -227,7 +232,12 @@ mod tests {
 	async fn a_grant_with_time_left_is_not_touched_and_its_chain_is_not_evaluated() {
 		let fake = Fake::new(45, true);
 		let before = fake.expires_at();
-		assert_eq!(renew(&fake, Uuid::nil()).await.unwrap(), Renewal::NotDue);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::NotDue
+		);
 		assert_eq!(fake.expires_at(), before);
 		assert_eq!(*fake.chain_checks.lock().unwrap(), 0);
 	}
@@ -237,7 +247,9 @@ mod tests {
 		let fake = Fake::new(5, false);
 		let before = fake.expires_at();
 		assert_eq!(
-			renew(&fake, Uuid::nil()).await.unwrap(),
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
 			Renewal::ChainBroken
 		);
 		assert_eq!(fake.expires_at(), before);
@@ -255,7 +267,11 @@ mod tests {
 			fake.change(edit);
 			let before = fake.expires_at();
 			assert_eq!(
-				renew(&fake, Uuid::nil()).await.unwrap(),
+				crate::OutsideTx::test_root(
+					async |outside| renew(outside, &fake, Uuid::nil()).await
+				)
+				.await
+				.unwrap(),
 				Renewal::Ineligible
 			);
 			assert_eq!(fake.expires_at(), before);
@@ -265,19 +281,30 @@ mod tests {
 	#[tokio::test]
 	async fn a_second_renewal_in_the_same_window_changes_nothing() {
 		let fake = Fake::new(5, true);
-		assert_eq!(renew(&fake, Uuid::nil()).await.unwrap(), Renewal::Renewed);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::Renewed
+		);
 		// The second caller read the life before the first renewed it.
 		let stale = GrantLife {
 			expires_at: fake.now + Duration::minutes(5),
 			..fake.state.lock().unwrap().clone()
 		};
 		assert!(
-			!fake
-				.extend(Uuid::nil(), stale.expires_at, RENEWED_TTL_SECONDS)
-				.await
-				.unwrap()
+			!crate::OutsideTx::test_root(async |outside| fake
+				.extend(outside, Uuid::nil(), stale.expires_at, RENEWED_TTL_SECONDS)
+				.await)
+			.await
+			.unwrap()
 		);
-		assert_eq!(renew(&fake, Uuid::nil()).await.unwrap(), Renewal::NotDue);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| renew(outside, &fake, Uuid::nil()).await)
+				.await
+				.unwrap(),
+			Renewal::NotDue
+		);
 		assert_eq!(fake.expires_at(), fake.now + Duration::hours(1));
 	}
 
@@ -285,7 +312,14 @@ mod tests {
 	async fn use_renews_without_evaluating_the_chain_again() {
 		let fake = Fake::new(19, false);
 		assert_eq!(
-			renew_after_use(&fake, Uuid::nil()).await.unwrap(),
+			crate::OutsideTx::test_root(async |outside| renew_after_use(
+				outside,
+				&fake,
+				Uuid::nil()
+			)
+			.await)
+			.await
+			.unwrap(),
 			Renewal::Renewed
 		);
 		assert_eq!(*fake.chain_checks.lock().unwrap(), 0);

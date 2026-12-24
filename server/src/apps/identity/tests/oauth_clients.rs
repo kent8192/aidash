@@ -17,6 +17,7 @@ use aidash_server::apps::identity::repositories::{
 	connection_policy::NativeConnectionPolicy, oauth_clients::NativeRepository,
 	retired_secrets::RetiringStore,
 };
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
 use rstest::rstest;
@@ -48,7 +49,7 @@ impl Store for Gated {
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
-		self.store.create(tenant, id).await
+		self.store.create(outside, tenant, id).await
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
 		self.store.secret_resource(id)
@@ -59,7 +60,7 @@ impl Store for Gated {
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
-		self.store.create_secret(tenant, id).await
+		self.store.create_secret(outside, tenant, id).await
 	}
 	async fn create_oauth_client(
 		&self,
@@ -67,7 +68,7 @@ impl Store for Gated {
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
-		self.store.create_oauth_client(tenant, id).await
+		self.store.create_oauth_client(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,
@@ -76,7 +77,10 @@ impl Store for Gated {
 		resource: &str,
 		key: &secrecy::SecretString,
 	) -> StoreResult<String> {
-		let version = self.store.add_version(tenant, resource, key).await?;
+		let version = self
+			.store
+			.add_version(outside, tenant, resource, key)
+			.await?;
 		self.writing.notify_one();
 		drop(self.gate.lock().await);
 		Ok(version)
@@ -90,7 +94,7 @@ impl Store for Gated {
 		tenant: &str,
 		version: &str,
 	) -> StoreResult<()> {
-		self.store.disable(tenant, version).await
+		self.store.disable(outside, tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> StoreResult<()> {
 		self.store.destroy(tenant, version).await
@@ -101,7 +105,7 @@ impl Store for Gated {
 		tenant: &str,
 		resource: &str,
 	) -> StoreResult<()> {
-		self.store.delete(tenant, resource).await
+		self.store.delete(outside, tenant, resource).await
 	}
 }
 
@@ -200,7 +204,9 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 	};
 	let id = Uuid::now_v7();
 	let resource = store.oauth_client_resource(id);
-	store.create_oauth_client("alpha", id).await.unwrap();
+	test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
+		.await
+		.unwrap();
 	store
 		.add_version("alpha", &resource, &"first-client-secret".into())
 		.await
@@ -209,7 +215,7 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 	assert!(remote.0.lock().unwrap().is_empty());
 
 	for refused in [
-		store.create_oauth_client("alpha", id).await,
+		test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await).await,
 		store
 			.add_version("alpha", &resource, &"late-client-secret".into())
 			.await
@@ -221,7 +227,9 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 		);
 	}
 	for _ in 0..2 {
-		remote.create_oauth_client("alpha", id).await.unwrap();
+		test_root(async |outside| remote.create_oauth_client(outside, "alpha", id).await)
+			.await
+			.unwrap();
 		remote
 			.add_version("alpha", &resource, &"late-client-secret".into())
 			.await
@@ -278,7 +286,9 @@ async fn names_that_cannot_be_deleted_do_not_hold_up_the_sweep(
 		.execute(f.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	remote.create_oauth_client("alpha", last).await.unwrap();
+	test_root(async |outside| remote.create_oauth_client(outside, "alpha", last).await)
+		.await
+		.unwrap();
 	assert_eq!(sweep().await, 25);
 	assert!(remote.0.lock().unwrap().contains_key(&resource));
 	assert_eq!(sweep().await, 0);
@@ -431,16 +441,27 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		.unwrap();
 	assert!(public_row.secret_resource.is_none());
 	assert!(public_row.pinned_version.is_none());
-	let (personal, tenant) = policy
-		.registered_clients("alpha", "alice", "https://AUTH.example.test/issuer/")
-		.await
-		.unwrap();
+	let (personal, tenant) = test_root(async |outside| {
+		policy
+			.registered_clients(
+				outside,
+				"alpha",
+				"alice",
+				"https://AUTH.example.test/issuer/",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(personal.unwrap().id, alice.id);
 	assert_eq!(tenant.unwrap().id, shared.id);
-	let (other_personal, other_tenant) = policy
-		.registered_clients("beta", "alice", "https://auth.example.test/issuer")
-		.await
-		.unwrap();
+	let (other_personal, other_tenant) = test_root(async |outside| {
+		policy
+			.registered_clients(outside, "beta", "alice", "https://auth.example.test/issuer")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(other_personal.is_none());
 	assert!(other_tenant.is_none());
 
@@ -526,10 +547,18 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	.await
 	.unwrap();
 	assert!(store.versions("alpha", &resource).await.unwrap().is_empty());
-	let (personal, tenant) = policy
-		.registered_clients("alpha", "alice", "https://AUTH.example.test/issuer/")
-		.await
-		.unwrap();
+	let (personal, tenant) = test_root(async |outside| {
+		policy
+			.registered_clients(
+				outside,
+				"alpha",
+				"alice",
+				"https://AUTH.example.test/issuer/",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(personal.is_none());
 	assert_eq!(tenant.unwrap().id, shared.id);
 	assert_eq!(
@@ -557,17 +586,19 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		.unwrap();
 	assert_eq!(ceiling.resource, "https://mcp.example.test/tools");
 	assert_eq!(
-		policy
-			.scope_ceiling("alpha", "https://mcp.example.test/tools")
-			.await
-			.unwrap(),
+		test_root(async |outside| policy
+			.scope_ceiling(outside, "alpha", "https://mcp.example.test/tools")
+			.await)
+		.await
+		.unwrap(),
 		Some(vec!["read".into(), "write".into()])
 	);
 	assert_eq!(
-		policy
-			.scope_ceiling("beta", "https://mcp.example.test/tools")
-			.await
-			.unwrap(),
+		test_root(async |outside| policy
+			.scope_ceiling(outside, "beta", "https://mcp.example.test/tools")
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert!(
@@ -595,10 +626,11 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		.unwrap();
 	assert_eq!(updated.revision, ceiling.revision + 1);
 	assert_eq!(
-		policy
-			.scope_ceiling("alpha", &ceiling.resource)
-			.await
-			.unwrap(),
+		test_root(async |outside| policy
+			.scope_ceiling(outside, "alpha", &ceiling.resource)
+			.await)
+		.await
+		.unwrap(),
 		Some(vec!["read".into()])
 	);
 	let other =
@@ -623,17 +655,19 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	.await
 	.unwrap();
 	assert_eq!(
-		policy
-			.scope_ceiling("alpha", &ceiling.resource)
-			.await
-			.unwrap(),
+		test_root(async |outside| policy
+			.scope_ceiling(outside, "alpha", &ceiling.resource)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert_eq!(
-		policy
-			.scope_ceiling("alpha", &other.resource)
-			.await
-			.unwrap(),
+		test_root(async |outside| policy
+			.scope_ceiling(outside, "alpha", &other.resource)
+			.await)
+		.await
+		.unwrap(),
 		Some(vec!["write".into()])
 	);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -676,16 +710,22 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.runtime.store.pool.clone(),
 	};
-	let alice = authorization
-		.issue_credential("alpha", "alice", 3600, "admin")
-		.await
-		.unwrap()
-		.token;
-	let bob = authorization
-		.issue_credential("alpha", "bob", 3600, "admin")
-		.await
-		.unwrap()
-		.token;
+	let alice = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "alpha", "alice", 3600, "admin")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
+	let bob = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "alpha", "bob", 3600, "admin")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	let url = format!("{}/api/tenants/alpha/oauth-clients", f.server.url);
 	let unavailable = client
 		.put(&url)
@@ -840,20 +880,24 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 	let secrets = format!("{}/api/tenants/alpha/secrets/api", f.server.url);
 	let secret_service = f.runtime.store.tenant_secrets.as_ref().unwrap();
 	for owner in [None, Some("bob")] {
-		secret_service
-			.put_owned(
-				"alpha",
-				owner,
-				"api",
-				aidash_application::tenant_secrets::Put {
-					expected_revision: 0,
-					value: Some("other-owner-canary".into()),
-					hosts: Some(vec!["api.example.test".into()]),
-				},
-				"fixture",
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			secret_service
+				.put_owned(
+					outside,
+					"alpha",
+					owner,
+					"api",
+					aidash_application::tenant_secrets::Put {
+						expected_revision: 0,
+						value: Some("other-owner-canary".into()),
+						hosts: Some(vec!["api.example.test".into()]),
+					},
+					"fixture",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 
 	let result = client.put(&secrets).bearer_auth(&alice).json(&json!({"owner":"me","expected_revision":0,"value":"alice-personal-canary","hosts":["api.example.test"]})).send().await.unwrap();
@@ -999,11 +1043,14 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.runtime.store.pool.clone(),
 	};
-	let token = authorization
-		.issue_credential("alpha", "alice", 3600, "admin")
-		.await
-		.unwrap()
-		.token;
+	let token = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "alpha", "alice", 3600, "admin")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	let client = reqwest::Client::new();
 	let url = format!("{}/api/tenants/alpha/oauth-clients", f.server.url);
 	assert_eq!(
@@ -1113,10 +1160,13 @@ async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_auth
 		},
 	));
 	f.context.set_singleton(f.runtime.clone());
-	let token = aidash_server::authorization::Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.issue_credential("alpha", "alice", 3600, "admin")
+	let token = test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.issue_credential(outside, "alpha", "alice", 3600, "admin")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -1254,10 +1304,13 @@ async fn a_replaced_secret_needs_the_authority_it_commits_under(
 		max_per_tenant: secrets.max_per_tenant,
 	}));
 	f.context.set_singleton(f.runtime.clone());
-	let token = aidash_server::authorization::Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.issue_credential("alpha", "alice", 3600, "admin")
+	let token = test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.issue_credential(outside, "alpha", "alice", 3600, "admin")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;

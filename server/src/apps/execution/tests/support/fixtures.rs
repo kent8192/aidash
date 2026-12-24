@@ -1,3 +1,4 @@
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{Authorization, identity::Actor},
 	config::Config,
@@ -1258,10 +1259,13 @@ async fn bootstrap_environment(
 	}
 	for (kind, id, config) in definitions {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		approve(id).await;
 	}
 	// The first Subject Credential of a Tenant comes from the host, never from
@@ -1520,10 +1524,13 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 	let playbook = aidash_domain::playbook::Playbook::from_topology(&team, "Fixture team");
 	let entry = json!({"id":reference.id,"version":reference.version,"kind":"playbook",
 		"name":{"en":reference.id},"description":{"en":"Fixture team"},"config":playbook});
-	f.registry
-		.register(&tenant, serde_json::from_value(entry).unwrap())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+			.await
+	})
+	.await
+	.unwrap();
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Authorization {
 			pool: f.store.pool.clone(),
@@ -1883,11 +1890,15 @@ pub fn execution_database(
 #[allow(dead_code)]
 pub async fn configure_webhook_store(f: &mut Federation) {
 	f.store.duty_webhook_secrets = Some(Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			secrecy::SecretString::from("1f".repeat(32)),
-			Vec::new(),
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				secrecy::SecretString::from("1f".repeat(32)),
+				Vec::new(),
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	));

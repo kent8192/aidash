@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -245,7 +246,7 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	.await;
 	assert_eq!(status, 200, "{approved}");
 	assert_eq!(approved["status"], "QUEUED");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -524,7 +525,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 	assert_eq!(assignment["kind"], "generated");
 	let request = assignment["generation"]["id"].as_str().unwrap();
 	let usage_path = format!("/api/generation/acme/requests/{request}/usage");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (status, before) = get(&app, &token, &usage_path).await;
@@ -622,8 +623,12 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		200
 	);
 	let (a, b) = tokio::join!(
-		aidash_server::generation::provision::reconcile(&f),
-		aidash_server::generation::provision::reconcile(&f)
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		}),
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
 	);
 	a.unwrap();
 	b.unwrap();
@@ -663,10 +668,10 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 			.as_str(),
 		"COMPLETED"
 	);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (_, policies) = request(
@@ -786,7 +791,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	.await;
 	assert_eq!(status, 200, "{generated}");
 	assert_eq!(generated["kind"], "generated");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -883,7 +888,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 		}
 	};
 	complete(original).await;
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (_, jobs) = request(
@@ -954,10 +959,12 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	.await
 	.unwrap();
 	let runtime = f.clone();
-	let sweep =
-		tokio::spawn(
-			async move { aidash_server::generation::provision::reconcile(&runtime).await },
-		);
+	let sweep = tokio::spawn(async move {
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &runtime).await
+		})
+		.await
+	});
 	let request_id: uuid::Uuid =
 		serde_json::from_value(generated["generation"]["id"].clone()).unwrap();
 	let committed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -980,7 +987,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	locked_run.rollback().await.unwrap();
 	committed.expect("retirement must commit before cleanup acquires the creator lock");
 	assert_eq!(subnode_state().await.unwrap(), ("active".into(), None));
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (_, jobs) = request(
@@ -1132,7 +1139,7 @@ async fn agent_created_tasks_keep_generation_depth_when_requested_by_root(
 		.0,
 		200
 	);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
@@ -1257,7 +1264,7 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	// Every credential of Alice is revoked, so a new one reads the outcome.
@@ -1333,7 +1340,7 @@ async fn partial_usage_stays_unknown_and_only_the_next_complete_call_is_charged(
 	assert_eq!(status, 200, "{assignment}");
 	let request_id = assignment["generation"]["id"].as_str().unwrap();
 	let usage_path = format!("/api/generation/acme/requests/{request_id}/usage");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
@@ -1367,7 +1374,7 @@ async fn partial_usage_stays_unknown_and_only_the_next_complete_call_is_charged(
 	assert_eq!(status, 200, "{usage}");
 	assert_eq!(usage["inference_attempts"], 2);
 	assert_eq!(usage["used_tokens"], 12);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (_, policies) = request(
@@ -1428,7 +1435,7 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 		.0,
 		200
 	);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
@@ -1463,7 +1470,7 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 		.unwrap();
 	assert_eq!(child["status"], "QUEUED");
 	assert_eq!(child["subject_chain"].as_array().unwrap().len(), 2);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -1674,7 +1681,7 @@ async fn expiration_cancels_generated_run_before_any_provider_call(
 		.0,
 		200
 	);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	sqlx::query(
@@ -1696,7 +1703,7 @@ async fn expiration_cancels_generated_run_before_any_provider_call(
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	assert_eq!(run.control.as_str(), "PAUSED");
 	assert_eq!(run.phase().as_str(), "READY");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	worker.worker_once().await.unwrap();
@@ -1768,7 +1775,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 		json!({"policy_id":"research","reason":"controlled inference"}),
 	)
 	.await;
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (_, policies) = request(
@@ -1892,7 +1899,7 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	)
 	.await;
 	assert_eq!(status, 200, "{assignment}");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
@@ -2408,7 +2415,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 		.0,
 		200
 	);
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
@@ -3195,9 +3202,11 @@ async fn node_deletion_settles_generation_once_after_restore(
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		aidash_server::generation::provision::reconcile(&f)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
 	}
 	let base = "/api/tenants/acme/nodes";
@@ -3262,7 +3271,7 @@ async fn node_deletion_settles_generation_once_after_restore(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	aidash_server::generation::provision::reconcile(&f)
+	test_root(async |outside| aidash_server::generation::provision::reconcile(outside, &f).await)
 		.await
 		.unwrap();
 	let (status, body) = common::administer_node(
@@ -3282,9 +3291,11 @@ async fn node_deletion_settles_generation_once_after_restore(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	for _ in 0..2 {
-		aidash_server::generation::provision::reconcile(&f)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &f).await
+		})
+		.await
+		.unwrap();
 	}
 	let (status, jobs) = request(
 		&app,

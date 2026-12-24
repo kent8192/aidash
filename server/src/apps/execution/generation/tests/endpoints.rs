@@ -2,6 +2,7 @@ use crate::endpoint::{assert_json, endpoint, subject};
 use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::generation::models::{GenerationBudget, GenerationUsage};
+use aidash_server::database::test_root;
 use aidash_server::generation::provision;
 use aidash_server::harness::Harness;
 use reinhardt::db::orm::Model;
@@ -113,15 +114,21 @@ async fn generated_execution_reports_charged_usage_and_releases_unused_quota_ove
 	assert!(fixture.provider.received.try_recv().is_err());
 
 	// Act: complete one admitted inference, then reconcile its generation quota twice.
-	provision::reconcile(&app.runtime).await.unwrap();
+	test_root(async |outside| provision::reconcile(outside, &app.runtime).await)
+		.await
+		.unwrap();
 	let worker = Harness {
 		federation: app.runtime.clone(),
 	};
 	for _ in 0..8 {
 		worker.worker_once().await.unwrap();
 	}
-	provision::reconcile(&app.runtime).await.unwrap();
-	provision::reconcile(&app.runtime).await.unwrap();
+	test_root(async |outside| provision::reconcile(outside, &app.runtime).await)
+		.await
+		.unwrap();
+	test_root(async |outside| provision::reconcile(outside, &app.runtime).await)
+		.await
+		.unwrap();
 
 	// Assert the HTTP projection and native records agree on the actual provider usage.
 	let usage = assert_json(fixture.subject.get(&usage_path).await.unwrap(), 200);

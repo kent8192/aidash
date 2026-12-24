@@ -55,13 +55,17 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 	entry
 		.description
 		.insert("en".into(), "remote-private-metadata".into());
-	b.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			entry,
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		b.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				entry,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		request(
 			&b_app,

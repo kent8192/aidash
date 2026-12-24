@@ -3,6 +3,7 @@
 // See enterprise/LICENSE.
 
 use super::*;
+use aidash_server::database::test_root;
 #[test]
 fn resources_and_numeric_pins_are_confined_to_the_configured_environment() {
 	let store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
@@ -333,20 +334,24 @@ async fn oauth_client_writes_seal_binding_and_raw_writes_cannot_forge_connection
 		} else {
 			SecretString::from("client-canary")
 		};
-		store
-			.add_client_version(
-				"tenant",
-				&resource,
-				ClientBinding {
-					configured_resource: None,
-					issuer: "https://auth.example".into(),
-					client_id: "client".into(),
-					redirect_uri: redirect,
-				},
-				&secret,
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			store
+				.add_client_version(
+					outside,
+					"tenant",
+					&resource,
+					ClientBinding {
+						configured_resource: None,
+						issuer: "https://auth.example".into(),
+						client_id: "client".into(),
+						redirect_uri: redirect,
+					},
+					&secret,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	assert!(
 		store
@@ -568,10 +573,13 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		.await
 		.unwrap();
 	assert_eq!(second, "2");
-	managed
-		.retire_older("alpha", trigger, &second, Some(&first))
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		managed
+			.retire_older(outside, "alpha", trigger, &second, Some(&first))
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		managed
 			.verify("alpha", trigger, &second, BODY, Some(NEXT))
@@ -648,24 +656,32 @@ async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	store.metadata = format!("{url}/token");
 	let id = Uuid::now_v7();
 	let resource = store.oauth_client_resource(id);
-	store.create_oauth_client("alpha", id).await.unwrap();
+	test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
+		.await
+		.unwrap();
 	// An interrupted write continues with the secret it created.
-	store.create_oauth_client("alpha", id).await.unwrap();
+	test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await)
+		.await
+		.unwrap();
 	store.delete("alpha", &resource).await.unwrap();
 	assert!(secrets.lock().unwrap().is_empty());
-	let late = store
-		.add_client_version(
-			"alpha",
-			&resource,
-			ClientBinding {
-				configured_resource: None,
-				issuer: "https://auth.example.test".into(),
-				client_id: "client-id".into(),
-				redirect_uri: None,
-			},
-			&"late-client-secret".into(),
-		)
-		.await;
+	let late = test_root(async |outside| {
+		store
+			.add_client_version(
+				outside,
+				"alpha",
+				&resource,
+				ClientBinding {
+					configured_resource: None,
+					issuer: "https://auth.example.test".into(),
+					client_id: "client-id".into(),
+					redirect_uri: None,
+				},
+				&"late-client-secret".into(),
+			)
+			.await
+	})
+	.await;
 	assert!(late.is_err(), "{late:?}");
 	store.delete("alpha", &resource).await.unwrap();
 }

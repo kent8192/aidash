@@ -63,11 +63,15 @@ impl WithdrawalImpactScope for Fixture {
 		&self.node
 	}
 	async fn definition(&mut self, reference: &EntityRef) -> Result<Option<Entry>> {
-		Ok(self
-			.definitions
-			.iter()
-			.find(|entry| entry.id == reference.id && entry.version == reference.version)
-			.cloned())
+		Ok(crate::OutsideTx::test_root(async |outside| {
+			self.definitions
+				.iter()
+				.find(outside, |entry| {
+					entry.id == reference.id && entry.version == reference.version
+				})
+				.await
+		})
+		.cloned())
 	}
 	async fn can_approve(&mut self, _: &Entry) -> Result<bool> {
 		Ok(self.may_approve)

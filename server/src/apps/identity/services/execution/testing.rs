@@ -7,6 +7,7 @@ use super::{Access, Error, Federation, Result, conductor};
 use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
+use crate::database::test_root;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
 };
@@ -202,7 +203,7 @@ impl super::StepAuthority {
 			return Err(Error::Forbidden);
 		}
 		// The harness opens the execution lease again before dispatching a tool.
-		self.0.authority.take_back().await?;
+		test_root(async |outside| self.0.authority.take_back(outside).await).await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
@@ -226,7 +227,7 @@ impl super::StepAuthority {
 		prompt: &str,
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		self.0.authority.take_back().await?;
+		test_root(async |outside| self.0.authority.take_back(outside).await).await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
@@ -270,7 +271,7 @@ impl super::StepAuthority {
 		) {
 			return Err(Error::Forbidden);
 		}
-		self.0.authority.take_back().await?;
+		test_root(async |outside| self.0.authority.take_back(outside).await).await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
@@ -295,7 +296,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.authority.call().await?;
+		let mut call = test_root(async |outside| self.0.authority.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -327,7 +328,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.authority.call().await?;
+		let mut call = test_root(async |outside| self.0.authority.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -379,7 +380,7 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut call = self.0.authority.call().await?;
+		let mut call = test_root(async |outside| self.0.authority.call(outside).await).await?;
 		let result = batch::scope(async {
 			let lease = call.access_mut()?;
 			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
@@ -412,7 +413,7 @@ impl super::StepAuthority {
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
 	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut call = self.0.authority.call().await?;
+		let mut call = test_root(async |outside| self.0.authority.call(outside).await).await?;
 		let result = Box::pin(conductor::plan::view(call.access_mut()?, run.thread_id)).await;
 		Ok(serde_json::to_value(call.end(result).await?)?)
 	}
@@ -425,7 +426,7 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		self.0.authority.take_back().await?;
+		test_root(async |outside| self.0.authority.take_back(outside).await).await?;
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				self.0
@@ -885,7 +886,7 @@ pub async fn recheck_admitting_run(
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let prepared = parent::describe(f, record).await;
+	let prepared = test_root(async |outside| parent::describe(outside, f, record).await).await;
 	after_describe().await;
 	// The scope ends with an error, so a refusal rolls back as it does in `require`.
 	let mut failure = None;
@@ -981,7 +982,7 @@ pub async fn conductor_requests(
 /// sweep included, as the server's loop runs it.
 #[doc(hidden)]
 pub async fn reconcile_pass(f: &Federation) -> Result<()> {
-	conductor::journal::reconcile::reconcile(f).await
+	test_root(async |outside| conductor::journal::reconcile::reconcile(outside, f).await).await
 }
 
 /// Deliver an ordinary team notice to `run`: an input that has nothing to do

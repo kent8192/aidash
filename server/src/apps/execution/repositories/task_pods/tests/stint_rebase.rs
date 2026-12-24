@@ -2,6 +2,7 @@
 //! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
@@ -176,12 +177,16 @@ impl Rig {
 
 	async fn dispatch(&self) {
 		// The first pass may claim the snapshot while the stop is still in flight.
-		outbox::run_layer_now(&self.store, self.layer().await.id)
-			.await
-			.unwrap();
-		outbox::run_layer_now(&self.store, self.layer().await.id)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			outbox::run_layer_now(outside, &self.store, self.layer().await.id).await
+		})
+		.await
+		.unwrap();
+		test_root(async |outside| {
+			outbox::run_layer_now(outside, &self.store, self.layer().await.id).await
+		})
+		.await
+		.unwrap();
 	}
 
 	async fn place(&self) -> TaskPlacement {
@@ -203,10 +208,19 @@ impl Rig {
 			fixtures::store_blobs(&self.store, "acme", [b"folded by another Task".to_vec()]).await
 				[0];
 		let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
-		self.store
-			.publish("acme", self.space, Some(expected.parse().unwrap()), &next)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			self.store
+				.publish(
+					outside,
+					"acme",
+					self.space,
+					Some(expected.parse().unwrap()),
+					&next,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 
 	/// The Runner reported the Pod started and ready: it is Running.
@@ -260,9 +274,11 @@ impl Rig {
 	}
 
 	async fn start(&self, stint: Uuid) -> Vec<String> {
-		stint::start_task(&self.store, self.task, "acme", stint)
-			.await
-			.unwrap()
+		test_root(async |outside| {
+			stint::start_task(outside, &self.store, self.task, "acme", stint).await
+		})
+		.await
+		.unwrap()
 	}
 
 	/// The Pod never started and its placement is given up: the Layer is
@@ -360,9 +376,11 @@ impl Rig {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let row = bases::ensure(&self.store, "acme", self.space)
-			.await
-			.unwrap();
+		let row = test_root(async |outside| {
+			bases::ensure(outside, &self.store, "acme", self.space).await
+		})
+		.await
+		.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
 			.await
 			.unwrap()
@@ -820,11 +838,13 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 	assert!(pending.fold_pending);
 	assert!(pending.result_version_id.is_none());
 	assert!(calls.lock().unwrap().is_empty());
-	let events = rig
-		.store
-		.events(&rig.scope, 0, Some(parent.thread_id), 1000)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		rig.store
+			.events(outside, &rig.scope, 0, Some(parent.thread_id), 1000)
+			.await
+	})
+	.await
+	.unwrap();
 	let completions: Vec<_> = events
 		.iter()
 		.filter(|e| e.kind == "task.completed" && e.data["task"]["id"] == json!(rig.task))

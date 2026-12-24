@@ -3,6 +3,7 @@
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
 use super::*;
+use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
@@ -820,9 +821,10 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 	let scenario =
 		Scenario::open(&fixture, false, vec![ask_user("What should the Goal say?")]).await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let f = &scenario.runtime;
 	let team = document();
 	let apply = json!({"document":team.to_string()});
@@ -1386,8 +1388,7 @@ pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> 
 		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
 		if task.title == id || task.description.contains(&marker) {
 			inputs.extend(
-				store
-					.run_inputs(&TEST_FIXTURE, run.id)
+				test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 					.await
 					.unwrap()
 					.into_iter()
@@ -1843,15 +1844,18 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 	let notice = "would deadlock with outstanding work";
 	let mut told = false;
 	for _ in 0..200 {
-		let inputs: Vec<String> = scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.into_iter()
-			.map(|input| input.content)
-			.collect();
+		let inputs: Vec<String> = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| input.content)
+		.collect();
 		told = inputs.iter().any(|text| text.contains(notice));
 		if told && requests_mentioning(&scenario, "circular_wait") >= 1 {
 			break;
@@ -2622,12 +2626,15 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	}
 	assert!(requests_mentioning(&scenario, "send_held") > 0);
 	assert_eq!(received_count, 3);
-	let conductor = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let conductor = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		conductor
 			.iter()
@@ -2687,7 +2694,9 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	.await;
 	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
 	// Every Participant uses the Card's model, so this is `b`'s room too.
-	let room = scenario.runtime.run_message_limit(&root).await.unwrap();
+	let room = test_root(async |outside| scenario.runtime.run_message_limit(outside, &root).await)
+		.await
+		.unwrap();
 	let long = format!("{HEAD} {}", "x".repeat(room));
 	let note = |content: &str| {
 		call(
@@ -2755,8 +2764,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	let mut delivered = Vec::new();
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		delivered.extend(
-			store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.into_iter()
@@ -3624,7 +3632,10 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 		child.outcome,
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
-	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
+	let inputs =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, scenario.run).await)
+			.await
+			.unwrap();
 	// The failed item reports the reason directly and settles its bound
 	// work with a wave manifest. Require exactly one notice of each kind.
 	let failures: Vec<_> = inputs
@@ -3940,9 +3951,10 @@ async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_re
 		.run(&TEST_FIXTURE, scenario.run)
 		.await
 		.unwrap();
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let reason = "The reviews are saved outside the Fold Scope.";
 	let stop = json!({"revision":1,"operations":[
 		{"operation":"stop","id":"review","reason":reason}
@@ -4143,8 +4155,7 @@ async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	let mut keys = Vec::new();
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		keys.extend(
-			store
-				.run_inputs(&TEST_FIXTURE, run.id)
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 				.await
 				.unwrap()
 				.into_iter()
@@ -4172,12 +4183,15 @@ async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> 
 async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String, usize> {
 	let prefix = format!("team-notice:{event}:");
 	let mut seen = BTreeMap::new();
-	for input in scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap()
+	for input in test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap()
 	{
 		if let Some(item) = input
 			.idempotency_key
@@ -4412,21 +4426,24 @@ async fn conductor_queue_deliveries(
 	queue: &str,
 ) -> BTreeSet<String> {
 	let prefix = format!("team-notice:queue:{card_id}:{queue}:");
-	scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter_map(|input| {
-			input
-				.idempotency_key
-				.strip_prefix(&prefix)
-				.and_then(|rest| rest.split(':').next())
-				.map(str::to_owned)
-		})
-		.collect()
+	test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter_map(|input| {
+		input
+			.idempotency_key
+			.strip_prefix(&prefix)
+			.and_then(|rest| rest.split(':').next())
+			.map(str::to_owned)
+	})
+	.collect()
 }
 
 /// Reviews complete while another transaction holds the collector's Run row,
@@ -4809,12 +4826,15 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 	);
 	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
 	assert_eq!(delivered, items, "{queue}");
-	let conductor_inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let conductor_inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	for item in &items {
 		let prefix = format!("team-notice:queue:{card_id}:reviews:{item}:");
 		assert_eq!(
@@ -4945,12 +4965,15 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	assert_eq!(status, 200, "{history}");
 	let ceiling = "stopped at the Tenant round limit (1)";
 	assert_eq!(history.to_string().contains(ceiling), again, "{history}");
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		inputs
 			.iter()
@@ -5537,9 +5560,10 @@ async fn a_script_starts_in_the_persistent_entry_point(
 	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let started = authority
 		.start_subnode_script(&scenario.runtime, &root, subnode, "script")
 		.await
@@ -5599,9 +5623,10 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		"{before}"
 	);
 
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.reapply_subnode(&scenario.runtime, &root, subnode, "reapply")
 		.await
@@ -5757,9 +5782,10 @@ async fn edit_ocrsource(scenario: &Scenario, topology: &Value, manifest: Uuid, k
 		.await
 		.unwrap();
 	let revision = scenario.card().await["task_plan"]["plan"]["revision"].clone();
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let edited = authority
 		.task_plan_call(
 			&scenario.runtime,

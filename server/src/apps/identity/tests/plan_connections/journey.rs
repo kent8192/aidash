@@ -12,6 +12,7 @@ use aidash_domain::{
 };
 use aidash_integrations::{inference::responses::ResponsesProvider, keyless::Clients};
 use aidash_server::apps::identity::models::AuthorizationExecution;
+use aidash_server::database::test_root;
 use reinhardt::db::orm::Model;
 use std::time::Duration;
 
@@ -169,7 +170,9 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
 	for entry in [model.clone(), agent.clone()] {
-		fixture.f.registry.register(&tenant, entry).await.unwrap();
+		test_root(async |outside| fixture.f.registry.register(outside, &tenant, entry).await)
+			.await
+			.unwrap();
 	}
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),
@@ -483,7 +486,9 @@ async fn start_plan_worker(fixture: &Fixture, model_id: &str) -> aidash_server::
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
 	for entry in [model, agent.clone()] {
-		fixture.f.registry.register(&tenant, entry).await.unwrap();
+		test_root(async |outside| fixture.f.registry.register(outside, &tenant, entry).await)
+			.await
+			.unwrap();
 	}
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),

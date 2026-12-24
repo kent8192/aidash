@@ -233,7 +233,9 @@ async fn a_slow_archive_of_stored_members_locks_nothing_and_uploads_only_what_is
 		held,
 		async move {
 			let (_stop, stopping) = watch::channel(false);
-			once(&store, FAST, &stopping).await.unwrap()
+			crate::database::test_root(async |outside| once(outside, &store, FAST, &stopping).await)
+				.await
+				.unwrap()
 		},
 		async {
 			assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));

@@ -82,10 +82,10 @@ fn listings(fixture: &Fixture) -> usize {
 
 fn written(fixture: &Fixture, event: &str) -> Run {
 	let writes = fixture.backend.0.writes.lock().unwrap();
-	let (_, run) = writes
-		.iter()
-		.find(|(kind, _)| kind == event)
-		.unwrap_or_else(|| panic!("{event} was not saved"));
+	let (_, run) = aidash_application::OutsideTx::test_root(async |outside| {
+		writes.iter().find(outside, |(kind, _)| kind == event).await
+	})
+	.unwrap_or_else(|| panic!("{event} was not saved"));
 	run.clone()
 }
 
@@ -163,11 +163,14 @@ async fn mandatory_plugin_tools_over_the_soft_threshold_reach_inference(mut fixt
 	}
 	with_plugin(&mut fixture, Some(pinned));
 	let snapshot = fixture.run.context.binding_snapshot.as_mut().unwrap();
-	let agent = snapshot
-		.definitions
-		.iter_mut()
-		.find(|definition| definition.identity == snapshot.agent)
-		.unwrap();
+	let agent = aidash_application::OutsideTx::test_root(async |outside| {
+		snapshot
+			.definitions
+			.iter_mut()
+			.find(outside, |definition| definition.identity == snapshot.agent)
+			.await
+	})
+	.unwrap();
 	// Without an Exposure policy every bound tool is mandatory (legacy@1 is
 	// no longer written; registry 0098 removed it).
 	agent

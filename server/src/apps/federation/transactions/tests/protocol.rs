@@ -1,6 +1,7 @@
 //! Distributed transaction behavior over production Reinhardt routes.
 use crate::fixtures::{Node, Pair, WorkerProcess, pair};
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
 	apps::{
@@ -137,7 +138,7 @@ async fn unavailable(node: &Node, thread_id: Uuid) {
 		matches!(worker, Err(Error::TransactionPending)),
 		"worker result: {worker:?}"
 	);
-	let provisioned = provision::reconcile(&node.f).await;
+	let provisioned = test_root(async |outside| provision::reconcile(outside, &node.f).await).await;
 	assert!(
 		matches!(provisioned, Err(Error::TransactionPending)),
 		"provision result: {provisioned:?}"
@@ -184,12 +185,14 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	.unwrap();
 	// A recovery step can hold this lease during slow peer I/O. A durable abort
 	// must not be lost merely because that step is in flight.
-	let aborted = coordinator::abort(&a.f, manifest.id).await.unwrap();
+	let aborted = test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
+		.await
+		.unwrap();
 	transition.commit().await.unwrap();
 	assert_eq!(aborted.decision.as_deref(), Some("ABORT"));
 	assert!(!aborted.complete);
 	assert_eq!(
-		coordinator::abort(&a.f, manifest.id)
+		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
 			.await
 			.unwrap()
 			.decision
@@ -246,14 +249,20 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		a.status(manifest.id).await.decision.as_deref(),
 		Some("COMMIT")
 	);
-	assert!(coordinator::abort(&a.f, manifest.id).await.is_err());
 	assert!(
-		!coordinator_records::transition(
+		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
+			.await
+			.is_err()
+	);
+	assert!(
+		!test_root(async |outside| coordinator_records::transition(
+			outside,
 			&a.f.store.control_pool,
 			manifest.id,
 			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
 			"late conflicting decision"
 		)
+		.await)
 		.await
 		.unwrap()
 	);
@@ -318,12 +327,14 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 		assert_eq!(thread(node, thread_id).await.revision, 0);
 		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
 		assert_eq!(
-			participant::reserve(
+			test_root(async |outside| participant::reserve(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&share_for(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -418,20 +429,28 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 	};
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","bindings":[],"remove_default":[]}})).unwrap();
 	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
-	b.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
-	b.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			agent.clone(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		b.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		b.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				agent.clone(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let owner = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(b.f.config.deployment.as_str(), "acme"),
@@ -576,12 +595,16 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		);
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
-		let rejected = participant::reserve(
-			&b.f,
-			None,
-			a.address.as_str(),
-			&share_for(&a.f, &fresh, &b.address).await,
-		)
+		let rejected = test_root(async |outside| {
+			participant::reserve(
+				outside,
+				&b.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &fresh, &b.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap_err();
 		assert!(
@@ -594,7 +617,9 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		Some("COMMIT")
 	);
 	if delete_after_decision {
-		provision::reconcile(&b.f).await.unwrap();
+		test_root(async |outside| provision::reconcile(outside, &b.f).await)
+			.await
+			.unwrap();
 		let remaining: i64 = sqlx::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("COUNT(*)"))
@@ -614,12 +639,14 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		fresh.id = Uuid::new_v4();
 		assert!(
 			matches!(
-				participant::reserve(
+				test_root(async |outside| participant::reserve(
+					outside,
 					&b.f,
 					None,
 					a.address.as_str(),
 					&share_for(&a.f, &fresh, &b.address).await
 				)
+				.await)
 				.await,
 				Err(aidash_server::Error::Forbidden)
 			),
@@ -681,13 +708,23 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await;
 	a.stop().await;
-	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 0);
+	assert_eq!(
+		test_root(async |outside| participant::recover_once(outside, &b.f).await)
+			.await
+			.unwrap(),
+		0
+	);
 	assert_eq!(thread(&b, wb).await.revision, 0);
 	unavailable(&b, wb).await;
 	a.restart().await;
 	steps(&a, manifest.id, 1).await;
 	// The coordinator has not sent apply, but a participant can recover its vote.
-	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 1);
+	assert_eq!(
+		test_root(async |outside| participant::recover_once(outside, &b.f).await)
+			.await
+			.unwrap(),
+		1
+	);
 	assert_eq!(thread(&b, wb).await.revision, 1);
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
@@ -954,7 +991,9 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 		let mut old = manifest.clone();
 		old.id = Uuid::new_v4();
 		a.submit(&old).await;
-		coordinator::abort(&a.f, old.id).await.unwrap();
+		test_root(async |outside| coordinator::abort(outside, &a.f, old.id).await)
+			.await
+			.unwrap();
 		steps(&a, old.id, 1).await;
 	}
 	b.stop().await;
@@ -963,7 +1002,9 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 	local.participants.truncate(1);
 	a.submit(&local).await;
 	for _ in 0..20 {
-		coordinator::recover_once(&a.f).await.unwrap();
+		test_root(async |outside| coordinator::recover_once(outside, &a.f).await)
+			.await
+			.unwrap();
 		if a.status(local.id).await.complete {
 			break;
 		}

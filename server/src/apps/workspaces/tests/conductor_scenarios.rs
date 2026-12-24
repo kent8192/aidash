@@ -3,6 +3,7 @@ use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::test_root;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
 use reinhardt::query::ExprTrait as _;
@@ -520,11 +521,14 @@ impl Scenario {
 				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
 					"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			runtime
-				.registry
-				.register(&tenant, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				runtime
+					.registry
+					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{result}");
@@ -831,9 +835,12 @@ impl Scenario {
 		)
 		.await;
 		assert_eq!(status, 200, "{msg}");
-		aidash_server::apps::workspaces::services::reopening::sweep(&self.runtime)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::apps::workspaces::services::reopening::sweep(outside, &self.runtime)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 }
 
@@ -1119,12 +1126,16 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	// Compaction can remove earlier cards from the working context.
-	let journal = aidash_application::ports::execution::ExecutionStore::context_journal(
-		&scenario.runtime.store.for_run(TEST_FIXTURE),
-		run.id,
-		1,
-		run.context.journal.head,
-	)
+	let journal = test_root(async |outside| {
+		aidash_application::ports::execution::ExecutionStore::context_journal(
+			&scenario.runtime.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			1,
+			run.context.journal.head,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let discoveries = journal
@@ -1191,8 +1202,7 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	// sibling search must not prevent (#1468 Q87, ADR 0201).
 	let handoff_notice = format!("{TEAM_NOTICE_PREFIX}{}:", scenario.run);
 	assert!(
-		store
-			.run_inputs(&TEST_FIXTURE, member.id)
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, member.id).await)
 			.await
 			.unwrap()
 			.iter()
@@ -1780,9 +1790,12 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	)
 	.await;
 	assert_eq!(status, 409, "{msg}");
-	aidash_server::apps::workspaces::services::reopening::sweep(&scenario.runtime)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::apps::workspaces::services::reopening::sweep(outside, &scenario.runtime)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(scenario.requests.lock().unwrap().len(), before);
 }
 
@@ -2416,7 +2429,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	if planned {
 		use aidash_server::authorization::services::execution::StepAuthority;
 		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
-		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let authority = test_root(async |outside| StepAuthority::begin(outside, &a, &root).await)
+			.await
+			.unwrap();
 		let stop = json!({
 			"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"The audit was withdrawn."}]
 		});
@@ -2460,9 +2475,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		};
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
 		loop {
-			aidash_server::generation::provision::reconcile(&a)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &a).await
+			})
+			.await
+			.unwrap();
 			let execution =
 				scenario.card().await["task_plan"]["plan"]["entries"]["audit"]["execution"].clone();
 			if execution == "stopped" {
@@ -2480,7 +2497,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(remote.control, aidash_domain::RunControl::Cancelled);
 		assert!(remote.phase().is_terminal());
 		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
-		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let authority = test_root(async |outside| StepAuthority::begin(outside, &a, &root).await)
+			.await
+			.unwrap();
 		let replaced = authority
 			.task_plan_call(
 				&a,
@@ -2576,7 +2595,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.contains("task.goal")
 		);
 	}
-	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
+	let inputs =
+		test_root(async |outside| a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await)
+			.await
+			.unwrap();
 	let question = inputs
 		.iter()
 		.find(|i| {
@@ -2688,7 +2710,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		]);
 		let mut returned = false;
 		for _ in 0..35 {
-			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
+			let inbox = test_root(async |outside| {
+				a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await
+			})
+			.await
+			.unwrap();
 			if inbox.iter().any(|i| {
 				i.is_data
 					&& i.content.contains("All twelve receipts use yen.")
@@ -2733,11 +2759,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.count(),
 				1
 			);
-			let inputs = a
-				.store
-				.run_inputs(&TEST_FIXTURE, scenario.run)
-				.await
-				.unwrap();
+			let inputs = test_root(async |outside| {
+				a.store
+					.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				inputs
 					.iter()
@@ -2873,15 +2901,18 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 				.collect();
 			let mut inputs = Vec::new();
 			for run in &runs {
-				let keys: Vec<_> = scenario
-					.runtime
-					.store
-					.run_inputs(&TEST_FIXTURE, run.id)
-					.await
-					.unwrap()
-					.into_iter()
-					.map(|input| (input.seq, input.idempotency_key))
-					.collect();
+				let keys: Vec<_> = test_root(async |outside| {
+					scenario
+						.runtime
+						.store
+						.run_inputs(outside, &TEST_FIXTURE, run.id)
+						.await
+				})
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|input| (input.seq, input.idempotency_key))
+				.collect();
 				inputs.push((run.agent_id.clone(), run.observed_input_seq, keys));
 			}
 			panic!(
@@ -2954,12 +2985,15 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	let mut copies = Vec::new();
 	for id in &waiting.recovery.team_tasks {
 		let member = members.iter().find(|run| run.task_id == *id).unwrap();
-		let inputs = scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, member.id)
-			.await
-			.unwrap();
+		let inputs = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, member.id)
+				.await
+		})
+		.await
+		.unwrap();
 		let handoffs: Vec<_> = inputs
 			.iter()
 			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
@@ -3014,12 +3048,15 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 
 	assert_eq!(status, 200, "{posted}");
 	let message: Uuid = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let delivered = inputs
 		.iter()
 		.find(|input| input.message_id == Some(message))
@@ -4055,25 +4092,31 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..50 {
-		if scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.iter()
-			.any(|input| input.content == "Collected summary 2.")
+		if test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.any(|input| input.content == "Collected summary 2.")
 		{
 			break;
 		}
 		tick(&worker).await;
 	}
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	for summary in ["Collected summary 1.", "Collected summary 2."] {
 		assert!(
 			inputs.iter().any(|input| input.content == summary),
@@ -4363,9 +4406,10 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
 	)));
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let task = |id: &str, dependencies: Value| {
 		json!({
 			"id":id,"deliverable":format!("Accepted {id}"),"completion_criteria":"Cites the authoritative source.",
@@ -5255,14 +5299,17 @@ impl SavedTeam {
 	async fn notices(&self, task: Uuid) -> usize {
 		let runs = self.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
 		let member = runs.iter().find(|run| run.task_id == task).unwrap();
-		self.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, member.id)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
-			.count()
+		test_root(async |outside| {
+			self.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, member.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+		.count()
 	}
 }
 
@@ -5277,7 +5324,9 @@ async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 	let (runtime, origin) = (&team.runtime, team.origin);
 	let id = team.duty(json!({})).await;
 	team.make_due(id).await;
-	let started = pass(runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let task = runtime
 		.store
@@ -5324,7 +5373,9 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 		.duty(json!({"title":"Moded team","approval_mode":"dont_ask"}))
 		.await;
 	team.make_due(moded).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let run = team.run_of(started.started[0]).await;
 	assert_eq!(run.recovery.team_tasks.len(), 2);
@@ -5342,7 +5393,9 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 	// Negative control: a Duty without a mode leaves its member Threads alone.
 	let plain = team.duty(json!({"title":"Plain team"})).await;
 	team.make_due(plain).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let run = team.run_of(started.started[0]).await;
 	assert_eq!(run.recovery.team_tasks.len(), 2);
@@ -5414,14 +5467,18 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 		let id = team
 			.duty(json!({"watcher":{"script":script,"every_seconds":60}}))
 			.await;
-		let first = pass(&team.runtime, Utc::now()).await.unwrap();
+		let first = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 		assert_eq!(first.watchers_started.len(), 1, "{first:?}");
 		sqlx::query("UPDATE duties SET watcher_next_at = now() - interval '1 min' WHERE id = $1")
 			.bind(id)
 			.execute(driver)
 			.await
 			.unwrap();
-		let again = pass(&team.runtime, Utc::now()).await.unwrap();
+		let again = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 		assert!(again.watchers_started.is_empty(), "{again:?}");
 		assert_eq!(
 			scripts_of(&team, id, role).await,
@@ -5459,15 +5516,17 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	assert_eq!(team.notices(member).await, 1);
 	let mut total = 0;
 	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
-		total += team
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
-			.count();
+		total += test_root(async |outside| {
+			team.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, run.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+		.count();
 	}
 	assert_eq!(total, 1, "one notice for one script invocation");
 	assert!(
@@ -5598,9 +5657,10 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let queued = json!({
 		"participants": [
 			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
@@ -5756,9 +5816,10 @@ async fn team_stop_lists_the_running_work_it_discards(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let stopped = authority
 		.team_stop(
 			&scenario.runtime,
@@ -6272,9 +6333,10 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let queued = json!({
 		"participants": [
 			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
@@ -6400,7 +6462,10 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let ready = scenario.until(RunPhase::Thinking).await;
-	let limit = scenario.runtime.run_message_limit(&ready).await.unwrap();
+	let limit =
+		test_root(async |outside| scenario.runtime.run_message_limit(outside, &ready).await)
+			.await
+			.unwrap();
 
 	let channel_path = format!("/api/threads/{}/channel-messages", scenario.thread);
 	let filler_len = (limit / 4).saturating_sub(78);
@@ -6417,12 +6482,15 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 		.await;
 		assert_eq!(status, 200, "{posted}");
 	}
-	let initial_inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let initial_inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(initial_inputs.len(), 4);
 	let latest_seq = initial_inputs.last().unwrap().seq;
 
@@ -6545,12 +6613,15 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 		"{oversized}"
 	);
 
-	let inputs_after_followup = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs_after_followup = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(inputs_after_followup.len(), 5);
 	for (before, after) in initial_inputs.iter().zip(inputs_after_followup.iter()) {
 		assert_eq!(after.seq, before.seq);

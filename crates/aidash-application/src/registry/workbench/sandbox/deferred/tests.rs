@@ -6,11 +6,14 @@ fn snapshot() -> BindingSnapshot {
 	crate::test_support::resolve("aidash://local", &agent, false, vec![])
 }
 fn binding<'a>(snapshot: &'a BindingSnapshot, alias: &str) -> &'a ResolvedBinding {
-	snapshot
-		.bindings
-		.iter()
-		.find(|binding| binding.alias.as_deref() == Some(alias))
-		.unwrap()
+	crate::OutsideTx::test_root(async |outside| {
+		snapshot
+			.bindings
+			.iter()
+			.find(outside, |binding| binding.alias.as_deref() == Some(alias))
+			.await
+	})
+	.unwrap()
 }
 fn call(name: &str, arguments: Value) -> ToolCall {
 	ToolCall {

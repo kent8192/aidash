@@ -363,12 +363,15 @@ async fn required_home_disclosure_recheck_restores_admitted_provider_attributes(
 		.await
 		.unwrap()
 	);
-	let (_, thread, _) = reader
-		.base
-		.calls
-		.iter()
-		.find(|(action, ..)| action == "semantic.disclose")
-		.unwrap();
+	let (_, thread, _) = crate::OutsideTx::test_root(async |outside| {
+		reader
+			.base
+			.calls
+			.iter()
+			.find(outside, |(action, ..)| action == "semantic.disclose")
+			.await
+	})
+	.unwrap();
 	assert!(thread.attributes.get("inference_model").is_some());
 	assert!(thread.attributes.get("summarizer").is_none());
 }

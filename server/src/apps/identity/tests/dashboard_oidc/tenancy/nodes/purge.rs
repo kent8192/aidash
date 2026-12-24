@@ -2,6 +2,7 @@
 use super::*;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::capabilities::services::core::{Profile, Runtime};
+use aidash_server::database::test_root;
 
 fn fixture_bytes(file: Uuid) -> Vec<u8> {
 	file.as_bytes()[..4].to_vec()
@@ -405,15 +406,27 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	tx.commit().await.unwrap();
 
 	assert_eq!(
-		node_purge::retained_storage_bytes(&d.federation.store, &tenant, &target)
-			.await
-			.unwrap(),
+		test_root(async |outside| node_purge::retained_storage_bytes(
+			outside,
+			&d.federation.store,
+			&tenant,
+			&target
+		)
+		.await)
+		.await
+		.unwrap(),
 		12
 	);
 	assert_eq!(
-		node_purge::retained_storage_bytes(&d.federation.store, &tenant, &sibling)
-			.await
-			.unwrap(),
+		test_root(async |outside| node_purge::retained_storage_bytes(
+			outside,
+			&d.federation.store,
+			&tenant,
+			&sibling
+		)
+		.await)
+		.await
+		.unwrap(),
 		4
 	);
 	let management_path = format!("/api/tenants/{tenant}/nodes?include_deleted=true&limit=2");
@@ -571,7 +584,7 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	sqlx::query("INSERT INTO node_cancellation_jobs(id,deletion_id,tenant,node,kind,work_id,binding,retry_at) VALUES ($1,$2,$3,$4,'task',$5,'{}',clock_timestamp()+interval '1 day')")
         .bind(&job).bind(deletion).bind(&tenant).bind(&target).bind(parent)
         .execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-	let claimed = node_purge::claim(&d.federation.store)
+	let claimed = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()
@@ -625,7 +638,10 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.await
 		.unwrap();
 
-	for claimed in node_purge::claim(&d.federation.store).await.unwrap() {
+	for claimed in test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+		.await
+		.unwrap()
+	{
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			node_purge::purge_node(outside, &d.federation.store, claimed).await
 		}))
@@ -808,15 +824,27 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		0
 	);
 	assert_eq!(
-		node_purge::retained_storage_bytes(&d.federation.store, &tenant, &target)
-			.await
-			.unwrap(),
+		test_root(async |outside| node_purge::retained_storage_bytes(
+			outside,
+			&d.federation.store,
+			&tenant,
+			&target
+		)
+		.await)
+		.await
+		.unwrap(),
 		0
 	);
 	assert_eq!(
-		node_purge::retained_storage_bytes(&d.federation.store, &tenant, &sibling)
-			.await
-			.unwrap(),
+		test_root(async |outside| node_purge::retained_storage_bytes(
+			outside,
+			&d.federation.store,
+			&tenant,
+			&sibling
+		)
+		.await)
+		.await
+		.unwrap(),
 		4
 	);
 	let used: i64 = sqlx::query_scalar("SELECT used_bytes FROM core_quotas WHERE tenant=$1")
@@ -987,7 +1015,7 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -1013,7 +1041,7 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -1091,13 +1119,13 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 	let (_, target) = d.create_node(&alice, &context, &tenant, "Delete").await;
 	let target = target["name"].as_str().unwrap();
 	let deletion = request_purge(&d, &tenant, target).await;
-	let old = node_purge::claim(&d.federation.store)
+	let old = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()
 		.unwrap();
 	assert!(
-		node_purge::claim(&d.federation.store)
+		test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -1109,7 +1137,7 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let fresh = node_purge::claim(&d.federation.store)
+	let fresh = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()
@@ -1357,7 +1385,9 @@ async fn node_purge_starts_only_from_a_committed_request_or_due_deadline(
 			.fetch_one(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	let claimed = node_purge::claim(&d.federation.store).await.unwrap();
+	let claimed = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+		.await
+		.unwrap();
 	assert_eq!(claimed.len(), 1);
 	assert_eq!(claimed[0].purge_after, before);
 	assert_eq!(claimed[0].purge_step.as_deref(), Some("capability_objects"));
@@ -1687,7 +1717,7 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		_ => unreachable!(),
 	};
 	let deletion = request_purge(&d, &tenant, &target).await;
-	let claimed = node_purge::claim(&d.federation.store)
+	let claimed = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()
@@ -1778,7 +1808,10 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 			.execute(d.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-		let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
+		let mut claimed =
+			test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+				.await
+				.unwrap();
 		assert_eq!(claimed.len(), 1);
 		assert_eq!(claimed[0].id, deletion);
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -1860,7 +1893,10 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 	for node in [&target, &sibling] {
 		request_purge(&d, &tenant, node).await;
 	}
-	let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed =
+		test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+			.await
+			.unwrap();
 	assert_eq!(claimed.len(), 2);
 	let first = claimed.remove(claimed.iter().position(|r| r.node == target).unwrap());
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -2142,11 +2178,12 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		let file = Uuid::new_v4();
 		object(&d, &tenant, thread, file).await;
 		let deletion = request_purge(&d, &tenant, &node).await;
-		let claimed = node_purge::claim(&d.federation.store)
-			.await
-			.unwrap()
-			.pop()
-			.unwrap();
+		let claimed =
+			test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
+				.await
+				.unwrap()
+				.pop()
+				.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			node_purge::purge_node(outside, &d.federation.store, claimed).await
 		}))
@@ -2176,9 +2213,11 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
         .bind(purged_tenant).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
 	assert_eq!(claimed.len(), 1);
-	tenant_purge::purge_tenant(&d.federation.store, claimed.pop().unwrap())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		tenant_purge::purge_tenant(outside, &d.federation.store, claimed.pop().unwrap()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		d.count(&format!(
 			"SELECT count(*) FROM authorization_bundles WHERE tenant='{purged_tenant}'"
@@ -2217,7 +2256,7 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 			1
 		);
 	}
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 	for (tenant, node, _) in &targets {
@@ -2253,7 +2292,7 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		.await,
 		1
 	);
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 
@@ -2263,7 +2302,7 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	let (_, node) = d.create_node(&alice, &context, &tenant, "Delete").await;
 	let node = node["name"].as_str().unwrap();
 	let deletion = request_purge(&d, &tenant, node).await;
-	let claimed = node_purge::claim(&d.federation.store)
+	let claimed = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()
@@ -2299,7 +2338,8 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		.await
 		.unwrap();
 	assert!(matches!(
-		node_purge::erase_audit(&d.federation.store, 365).await,
+		test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
+			.await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	assert_eq!(
@@ -2431,7 +2471,7 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 	sqlx::query("INSERT INTO core_quotas (tenant,used_bytes) VALUES ($1,$2) ON CONFLICT (tenant) DO UPDATE SET used_bytes=$2")
         .bind(&tenant).bind((exclusive.len()+shared.len()) as i64).execute(pool).await.unwrap();
 	request_purge(&d, &tenant, &target).await;
-	let claimed = node_purge::claim(&d.federation.store)
+	let claimed = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.pop()

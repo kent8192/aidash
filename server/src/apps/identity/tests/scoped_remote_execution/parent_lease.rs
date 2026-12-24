@@ -121,7 +121,11 @@ async fn borrowed_parent_rejects_a_withdrawal_after_home_describes_the_grant(
 			.await;
 			assert_eq!(status, 200, "{body}");
 		} else {
-			auth.revoke_credential("acme", credential).await.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				auth.revoke_credential(outside, "acme", credential).await
+			})
+			.await
+			.unwrap();
 		}
 	})
 	.await;

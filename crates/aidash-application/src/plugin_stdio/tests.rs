@@ -305,7 +305,7 @@ impl ExecutionPodRuntime for Pod {
 					.lock()
 					.unwrap()
 					.iter()
-					.find(|start| start.operation_id == request.operation_id)
+					.find(outside, |start| start.operation_id == request.operation_id)
 					.and_then(|start| start.env.get("MODE").cloned())
 					.unwrap_or_default();
 				self.delay(&mode, "list").await;
@@ -619,11 +619,14 @@ async fn fast_stdio_servers_list_while_another_server_is_slow(
 	assert_eq!(listings.len(), 3, "{listings:?}");
 	let listed_at = pod.listed_at.lock().unwrap();
 	let listing = |name| {
-		listings
-			.iter()
-			.find(|((_, server), _)| server.as_str() == name)
-			.map(|(_, listing)| listing)
-			.unwrap()
+		crate::OutsideTx::test_root(async |outside| {
+			listings
+				.iter()
+				.find(outside, |((_, server), _)| server.as_str() == name)
+				.await
+		})
+		.map(|(_, listing)| listing)
+		.unwrap()
 	};
 	for (name, mode) in [("b-fast", "first"), ("c-fast", "second")] {
 		assert!(

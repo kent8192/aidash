@@ -4,6 +4,7 @@ use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::models::HumanRequest;
 use aidash_server::apps::identity::models::AuthorizationExecution;
+use aidash_server::database::test_root;
 use aidash_server::{domain::Run, harness::Harness};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
@@ -907,12 +908,14 @@ async fn control_rotates_credentials_atomically_and_cancellation_remains_termina
 			assert_eq!(cancelled["control"], "CANCELLED");
 		}
 	}
-	let events = app
-		.runtime
-		.store
-		.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		app.runtime
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+			.await
+	})
+	.await
+	.unwrap();
 	let actions: Vec<_> = events
 		.iter()
 		.filter(|event| event.kind == "execution.control")
@@ -1123,12 +1126,14 @@ async fn human_answers_replay_once_and_enforce_live_read_and_write_authority(
 			.unwrap(),
 		409,
 	);
-	let events = app
-		.runtime
-		.store
-		.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		app.runtime
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		events
 			.iter()
@@ -1205,9 +1210,16 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	std::fs::write(&master, "66".repeat(32)).unwrap();
 	std::fs::write(&fingerprint, "setting-request-fixture-fingerprint-key").unwrap();
 	let settings=serde_json::from_value(json!({"fingerprint_key":{"file":fingerprint},"store":{"kind":"postgres","master_key":{"file":master}}})).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(&mut app.runtime.store, &settings)
+	test_root(async |outside| {
+		aidash_server::bootstrap::configure_provider_credentials(
+			outside,
+			&mut app.runtime.store,
+			&settings,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	aidash_server::bootstrap::configure_tenant_secrets(
 		&mut app.runtime.store,
 		&settings,
@@ -1377,8 +1389,9 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	// Simulate a writer that passed authorization just before the decline committed.
 	// It must never replace the pinned value or publish an additional saved receipt.
 	assert!(
-		service
+		test_root(async |outside| service
 			.put_setting(
+				outside,
 				later.id,
 				"acme",
 				"fixture-key",
@@ -1386,8 +1399,9 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 				String::from("superseded answer").into(),
 				"alice",
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		service

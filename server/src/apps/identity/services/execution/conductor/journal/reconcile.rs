@@ -714,42 +714,49 @@ pub(crate) mod tests {
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = TenantName::new("acme").unwrap();
 
-		fed.registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = fed
-			.registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			fed.registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		let agent = crate::database::test_root(async |outside| {
+			fed.registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 
 		let card = store
 			.create_thread(&scope, "alice", "Journal reconcile")
@@ -1131,13 +1138,17 @@ pub(crate) mod tests {
 		tx.commit().await.unwrap();
 
 		let deploy_scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
-		reconcile_subnode(&fed, &deploy_scope, card.id)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			reconcile_subnode(outside, &fed, &deploy_scope, card.id).await
+		})
+		.await
+		.unwrap();
 		// Second pass must not duplicate EndWarningRecorded or NodeStopConfirmed.
-		reconcile_subnode(&fed, &deploy_scope, card.id)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			reconcile_subnode(outside, &fed, &deploy_scope, card.id).await
+		})
+		.await
+		.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();

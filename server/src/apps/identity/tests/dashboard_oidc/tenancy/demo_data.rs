@@ -5,6 +5,7 @@ use super::*;
 use aidash_domain::identity::dashboard::SignIn;
 use aidash_domain::identity::tenant_administration::add_user_subject;
 use aidash_server::apps::identity::models::DemoReservation;
+use aidash_server::database::test_root;
 use std::collections::BTreeSet;
 
 const GOOGLE: &str = "https://accounts.google.com";
@@ -50,29 +51,37 @@ impl Deployment {
 
 	/// The people step for one person.
 	async fn provide(&self, tenant: &str, email: &str, subject: &str) {
-		DemoReservation::provide(
-			&self.federation.store.pool,
-			self.federation.config.dashboard_policy().as_ref(),
-			tenant,
-			email,
-			subject,
-		)
+		test_root(async |outside| {
+			DemoReservation::provide(
+				outside,
+				&self.federation.store.pool,
+				self.federation.config.dashboard_policy().as_ref(),
+				tenant,
+				email,
+				subject,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
 
 	/// A sign-in of a new External Identity, as the dashboard admits it.
 	async fn sign_in_as(&self, subject: &str, email: Option<&str>) -> Uuid {
-		let account = aidash_server::authorization::sign_in::admit(
-			&self.federation,
-			&SignIn {
-				issuer: GOOGLE.into(),
-				subject: subject.into(),
-				auth_time: chrono::Utc::now(),
-				verified_email: email.map(str::to_owned),
-				display_name: None,
-			},
-		)
+		let account = test_root(async |outside| {
+			aidash_server::authorization::sign_in::admit(
+				outside,
+				&self.federation,
+				&SignIn {
+					issuer: GOOGLE.into(),
+					subject: subject.into(),
+					auth_time: chrono::Utc::now(),
+					verified_email: email.map(str::to_owned),
+					display_name: None,
+				},
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		account.id
@@ -301,20 +310,28 @@ async fn bootstrap_reserves_both_roles_and_reruns_idempotently(
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
-	let first = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"dana@example.com",
-		"default",
-	)
+	let first = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"dana@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let second = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"dana@example.com",
-		"default",
-	)
+	let second = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"dana@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(first.tenant, second.tenant);
@@ -373,21 +390,29 @@ async fn bootstrap_grants_an_existing_identity_immediately(
 	let identity = d
 		.sign_in_as("existing-bootstrap", Some("existing@example.com"))
 		.await;
-	let result = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"existing@example.com",
-		"default",
-	)
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(d.mappings(identity, &result.tenant).await, 1);
-	let again = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"existing@example.com",
-		&result.tenant,
-	)
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			&result.tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(again.tenant_administrator, "already mapped");
@@ -409,12 +434,16 @@ async fn bootstrap_grants_an_existing_identity_immediately(
 	.execute(db)
 	.await
 	.unwrap();
-	let recovered = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"existing@example.com",
-		&result.tenant,
-	)
+	let recovered = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"existing@example.com",
+			&result.tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(recovered.tenant_administrator, "mapped");
@@ -439,23 +468,31 @@ async fn bootstrap_reuses_name_and_refuses_ambiguous_labels(
 	let b = d.demo_tenant("Duplicate", "member-b").await;
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
-	let error = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"admin@example.com",
-		"Duplicate",
-	)
+	let error = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"admin@example.com",
+			"Duplicate",
+		)
+		.await
+	})
 	.await
 	.unwrap_err()
 	.to_string();
 	assert!(error.contains(&a));
 	assert!(error.contains(&b));
-	let by_name = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"admin@example.com",
-		&a,
-	)
+	let by_name = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"admin@example.com",
+			&a,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(by_name.tenant, a);
@@ -492,13 +529,17 @@ async fn demo_reservation_never_maps_a_tenant_bound_issuer(
 		personal_tenants: false,
 		demo_data: true,
 	};
-	DemoReservation::provide(
-		&d.federation.store.pool,
-		Some(&policy),
-		&tenant,
-		"bound@example.com",
-		"dana",
-	)
+	test_root(async |outside| {
+		DemoReservation::provide(
+			outside,
+			&d.federation.store.pool,
+			Some(&policy),
+			&tenant,
+			"bound@example.com",
+			"dana",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(d.mappings(identity, &tenant).await, 0);
@@ -515,12 +556,16 @@ async fn a_tenant_bound_issuer_never_claims_the_deployment_administrator_reserva
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let pool = &d.federation.store.pool;
 	let other = d.demo_tenant("Other", "member").await;
-	let result = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		&d.federation.config,
-		"ops@example.com",
-		"default",
-	)
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			&d.federation.config,
+			"ops@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(result.deployment_administrator, "reserved");
@@ -533,12 +578,16 @@ async fn a_tenant_bound_issuer_never_claims_the_deployment_administrator_reserva
 		personal_tenants: false,
 		demo_data: false,
 	};
-	BootstrapDeploymentAdministratorReservation::consume(
-		pool,
-		Some(&policy),
-		"ops@example.com",
-		bound,
-	)
+	test_root(async |outside| {
+		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
+			pool,
+			Some(&policy),
+			"ops@example.com",
+			bound,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{bound}' AND enabled")).await, 0);
@@ -571,12 +620,16 @@ async fn the_deployment_administrator_reservation_follows_the_tenant_reservation
 	let b = d
 		.sign_in_as("split-second", Some("split@example.com"))
 		.await;
-	let result = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		&d.federation.config,
-		"split@example.com",
-		"default",
-	)
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			&d.federation.config,
+			"split@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(result.deployment_administrator, "reserved");
@@ -589,21 +642,29 @@ async fn the_deployment_administrator_reservation_follows_the_tenant_reservation
 	.execute(pool.fixture_driver())
 	.await
 	.unwrap();
-	BootstrapDeploymentAdministratorReservation::consume(
-		pool,
-		policy.as_ref(),
-		"split@example.com",
-		b,
-	)
+	test_root(async |outside| {
+		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
+			pool,
+			policy.as_ref(),
+			"split@example.com",
+			b,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{b}' AND enabled")).await, 0);
-	BootstrapDeploymentAdministratorReservation::consume(
-		pool,
-		policy.as_ref(),
-		"split@example.com",
-		a,
-	)
+	test_root(async |outside| {
+		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
+			pool,
+			policy.as_ref(),
+			"split@example.com",
+			a,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{a}' AND enabled")).await, 1);
@@ -624,12 +685,16 @@ async fn bootstrap_coexists_with_an_existing_demo_reservation(
 	let tenant = d.demo_tenant("Demo", "alex").await;
 	let identity = d.sign_in_as("alex-demo", Some("alex@example.com")).await;
 	d.provide(&tenant, "alex@example.com", "alex").await;
-	let result = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"alex@example.com",
-		&tenant,
-	)
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"alex@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(result.tenant, tenant);
@@ -651,12 +716,16 @@ async fn bootstrap_with_ambiguous_email_waits_for_the_next_sign_in(
 	let b = d
 		.sign_in_as("shared-second", Some("shared@example.com"))
 		.await;
-	let result = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"shared@example.com",
-		"default",
-	)
+	let result = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"shared@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(result.tenant_administrator, "reserved");
@@ -669,12 +738,16 @@ async fn bootstrap_with_ambiguous_email_waits_for_the_next_sign_in(
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{b}' AND enabled")).await, 1);
 	d.sign_in_as("shared-first", Some("shared@example.com"))
 		.await;
-	let again = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"shared@example.com",
-		&result.tenant,
-	)
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"shared@example.com",
+			&result.tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(again.tenant_administrator, "already mapped");
@@ -693,18 +766,26 @@ async fn concurrent_bootstrap_reuses_one_tenant_and_reservations(
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
 	let (a, b) = tokio::join!(
-		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-			pool,
-			config,
-			"race@example.com",
-			"Race"
-		),
-		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-			pool,
-			config,
-			"race@example.com",
-			"Race"
-		),
+		test_root(async |outside| {
+			aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+				outside,
+				pool,
+				config,
+				"race@example.com",
+				"Race",
+			)
+			.await
+		}),
+		test_root(async |outside| {
+			aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+				outside,
+				pool,
+				config,
+				"race@example.com",
+				"Race",
+			)
+			.await
+		}),
 	);
 	let a = a.unwrap();
 	let b = b.unwrap();
@@ -781,12 +862,16 @@ async fn bootstrap_recovers_a_tenant_whose_owner_is_disabled(
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
-	let first = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"first@example.com",
-		"default",
-	)
+	let first = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"first@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let tenant = first.tenant;
@@ -799,12 +884,16 @@ async fn bootstrap_recovers_a_tenant_whose_owner_is_disabled(
 	})
 	.await;
 
-	let second = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"second@example.com",
-		&tenant,
-	)
+	let second = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"second@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(second.subject, "host-administrator");
@@ -814,12 +903,16 @@ async fn bootstrap_recovers_a_tenant_whose_owner_is_disabled(
 	// The earlier identity's Mapping to `owner` is left as it was.
 	assert_eq!(d.mappings(earlier, &tenant).await, 1);
 
-	let again = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"second@example.com",
-		&tenant,
-	)
+	let again = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"second@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(again.subject, "host-administrator");
@@ -862,12 +955,16 @@ async fn bootstrap_repairs_a_policy_without_administrators(
 		.sign_in_as("integrator", Some("integrator@example.com"))
 		.await;
 
-	let outcome = bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"integrator@example.com",
-		&tenant,
-	)
+	let outcome = test_root(async |outside| {
+		bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"integrator@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -929,12 +1026,16 @@ async fn bootstrap_refused_by_a_deny_still_grants_deployment_administrator(
 	.revision;
 	let identity = d.sign_in_as("denied", Some("denied@example.com")).await;
 
-	let error = bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"denied@example.com",
-		&tenant,
-	)
+	let error = test_root(async |outside| {
+		bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"denied@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap_err()
 	.to_string();
@@ -976,9 +1077,11 @@ async fn bootstrap_keeps_a_removed_administrator_subject_dormant(
 	let tenant = d.demo_tenant("Existing", "owner").await;
 	d.change_subject(&tenant, "owner", |owner| owner.enabled = false)
 		.await;
-	let first = bootstrap(pool, config, "former@example.com", &tenant)
-		.await
-		.unwrap();
+	let first = test_root(async |outside| {
+		bootstrap(outside, pool, config, "former@example.com", &tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(first.subject, "host-administrator");
 	assert_eq!(d.mappings(former, &tenant).await, 1);
 	d.change_policy(&tenant, |bundle| {
@@ -986,9 +1089,11 @@ async fn bootstrap_keeps_a_removed_administrator_subject_dormant(
 	})
 	.await;
 
-	let second = bootstrap(pool, config, "replacement@example.com", &tenant)
-		.await
-		.unwrap();
+	let second = test_root(async |outside| {
+		bootstrap(outside, pool, config, "replacement@example.com", &tenant).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(second.subject, "host-administrator-2");
 	assert!(d.subject(&tenant, &first.subject).await.is_none());
 	assert_eq!(d.mappings(former, &tenant).await, 1);
@@ -1006,12 +1111,16 @@ async fn bootstrap_moves_a_mapped_address_off_an_unusable_subject(
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
 	let identity = d.sign_in_as("moving", Some("moving@example.com")).await;
-	let first = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"moving@example.com",
-		"default",
-	)
+	let first = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let tenant = first.tenant;
@@ -1019,12 +1128,16 @@ async fn bootstrap_moves_a_mapped_address_off_an_unusable_subject(
 		owner.groups.remove("administrators");
 	})
 	.await;
-	let moved = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"moving@example.com",
-		&tenant,
-	)
+	let moved = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(moved.subject, "host-administrator");
@@ -1039,12 +1152,16 @@ async fn bootstrap_moves_a_mapped_address_off_an_unusable_subject(
 		subject.enabled = false;
 	})
 	.await;
-	let next = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"moving@example.com",
-		&tenant,
-	)
+	let next = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"moving@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(next.subject, "host-administrator-2");
@@ -1069,12 +1186,16 @@ async fn bootstrap_grants_deployment_administrator_when_the_tenant_is_deleted(
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
-	let tenant = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"keeper@example.com",
-		"default",
-	)
+	let tenant = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"keeper@example.com",
+			"default",
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.tenant;
@@ -1090,12 +1211,16 @@ async fn bootstrap_grants_deployment_administrator_when_the_tenant_is_deleted(
 	.unwrap();
 	let identity = d.sign_in_as("rescuer", Some("rescuer@example.com")).await;
 
-	let error = aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-		pool,
-		config,
-		"rescuer@example.com",
-		&tenant,
-	)
+	let error = test_root(async |outside| {
+		aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+			outside,
+			pool,
+			config,
+			"rescuer@example.com",
+			&tenant,
+		)
+		.await
+	})
 	.await
 	.unwrap_err()
 	.to_string();
@@ -1118,12 +1243,16 @@ async fn bootstrap_grants_deployment_administrator_with_an_invalid_tenant_select
 	use aidash_server::apps::identity::services::bootstrap_command::bootstrap;
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let identity = d.sign_in_as("rescuer", Some("rescuer@example.com")).await;
-	let error = bootstrap(
-		&d.federation.store.pool,
-		&d.federation.config,
-		"rescuer@example.com",
-		"   ",
-	)
+	let error = test_root(async |outside| {
+		bootstrap(
+			outside,
+			&d.federation.store.pool,
+			&d.federation.config,
+			"rescuer@example.com",
+			"   ",
+		)
+		.await
+	})
 	.await
 	.unwrap_err()
 	.to_string();
@@ -1146,10 +1275,11 @@ async fn bootstrap_fallback_waits_for_a_concurrent_host_access_reservation_spend
 	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
-	let tenant = bootstrap(pool, config, EMAIL, "initial")
-		.await
-		.unwrap()
-		.tenant;
+	let tenant =
+		test_root(async |outside| bootstrap(outside, pool, config, EMAIL, "initial").await)
+			.await
+			.unwrap()
+			.tenant;
 	let first = d.sign_in_as("first", None).await;
 	let second = d.sign_in_as("second", None).await;
 	d.demo_tenant("Ambiguous", "admin").await;
@@ -1199,7 +1329,8 @@ async fn bootstrap_fallback_waits_for_a_concurrent_host_access_reservation_spend
 	.await
 	.unwrap();
 
-	let call = bootstrap(pool, config, EMAIL, "Ambiguous");
+	let call =
+		test_root(async |outside| bootstrap(outside, pool, config, EMAIL, "Ambiguous").await);
 	let release_after_wait = async {
 		tokio::time::timeout(std::time::Duration::from_secs(10), async {
 			loop {

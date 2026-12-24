@@ -2082,7 +2082,11 @@ fn prepared_activation(
 				.filter(|name| *name != "task_wait")
 				.collect::<Vec<_>>()
 		);
-		f.registry.register(&tenant, agent.clone()).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry.register(outside, &tenant, agent.clone()).await
+		})
+		.await
+		.unwrap();
 		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),

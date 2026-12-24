@@ -3499,10 +3499,14 @@ mod tests {
 		let child_raw_pool = raw_pool.clone();
 		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
 			Box::pin(async move {
-				let _epoch = crate::database::visibility::VisibilityEpoch::begin_on_pool(
-					&child_raw_pool,
-					"wave8_cancel_open",
-				)
+				let _epoch = crate::database::test_root(async |outside| {
+					crate::database::visibility::VisibilityEpoch::begin_on_pool(
+						outside,
+						&child_raw_pool,
+						"wave8_cancel_open",
+					)
+					.await
+				})
 				.await?;
 				child_epoch_ready.notify_one();
 				child_proceed.notified().await;
