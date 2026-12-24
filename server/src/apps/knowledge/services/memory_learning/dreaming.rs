@@ -743,11 +743,6 @@ pub(crate) async fn authorize_reconciliation(
 	];
 	let duty = AuthorizedDuty {
 		external_scopes: vec![],
-		pin: DutyPin {
-			duty: Uuid::nil(),
-			revision: 0,
-			stage: LearningStage::Consolidation,
-		},
 		payer: route.payer,
 		model: route.model,
 		charge: identity::budgets::Charge {
@@ -805,7 +800,6 @@ pub(crate) async fn authorize(
 			.selection
 			.map(|s| s.external_scopes)
 			.unwrap_or_default(),
-		pin: pin.clone(),
 		payer,
 		model,
 		charge: identity::budgets::Charge {

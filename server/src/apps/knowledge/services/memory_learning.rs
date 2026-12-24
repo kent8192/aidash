@@ -626,7 +626,6 @@ pub(crate) struct DutyPin {
 pub(crate) struct AuthorizedDuty {
 	pub allowance: Option<dreaming::Allowance>,
 	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
-	pub pin: DutyPin,
 	pub payer: Payer,
 	pub model: aidash_domain::registry::Entry,
 	pub charge: identity::budgets::Charge,
@@ -708,7 +707,6 @@ pub(crate) async fn duty_authority(
 	Ok(AuthorizedDuty {
 		allowance: None,
 		external_scopes: selection.external_scopes,
-		pin: pin.clone(),
 		payer,
 		model,
 		charge,
