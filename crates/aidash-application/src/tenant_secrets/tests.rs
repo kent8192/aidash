@@ -193,16 +193,13 @@ impl Store for FakeStore {
 	}
 	async fn versions(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		_: &str,
 		resource: &str,
 	) -> Result<Vec<String>> {
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
-			let version = crate::OutsideTx::test_root(async |outside| {
-				self.add_version(outside, "alpha", resource, &value).await
-			})
-			.await?;
+			let version = self.add_version(outside, "alpha", resource, &value).await?;
 			let mut data = repo.0.lock().await;
 			data.claim_lost = true;
 			for row in data.rows.values_mut() {
