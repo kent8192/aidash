@@ -54,15 +54,20 @@ FROM (
       FROM (
         SELECT DISTINCT tid::text AS t
         FROM (
-          SELECT (s.metadata->>'thread_id')::uuid AS tid
-          WHERE COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          SELECT CASE
+            WHEN COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (s.metadata->>'thread_id')::uuid
+          END AS tid
           UNION
-          SELECT (elem #>> '{}')::uuid AS tid
+          SELECT CASE
+            WHEN COALESCE(elem #>> '{}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (elem #>> '{}')::uuid
+          END AS tid
           FROM jsonb_array_elements(
             CASE WHEN jsonb_typeof(s.metadata->'read_threads') = 'array' THEN s.metadata->'read_threads' ELSE '[]'::jsonb END
           ) AS elem
-          WHERE COALESCE(elem #>> '{}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         ) AS raw_threads
+        WHERE tid IS NOT NULL
       ) AS distinct_threads
     ) AS threads
   FROM public.memory_sources AS s
@@ -86,21 +91,28 @@ FROM (
       FROM (
         SELECT DISTINCT tid::text AS t
         FROM (
-          SELECT (s.metadata->>'thread_id')::uuid AS tid
-          WHERE COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          SELECT CASE
+            WHEN COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (s.metadata->>'thread_id')::uuid
+          END AS tid
           UNION
           SELECT te.thread_id AS tid
           FROM public.task_executions AS te
-          WHERE COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            AND te.tenant = s.tenant
-            AND te.id = (s.metadata #>> '{origin,origin_run_id}')::uuid
+          WHERE te.tenant = s.tenant
+            AND te.id = CASE
+              WHEN COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN (s.metadata #>> '{origin,origin_run_id}')::uuid
+            END
           UNION
           SELECT arr.thread_id AS tid
           FROM public.authorization_run_reads AS arr
-          WHERE COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            AND arr.tenant = s.tenant
-            AND arr.run_id = (s.metadata #>> '{origin,origin_run_id}')::uuid
+          WHERE arr.tenant = s.tenant
+            AND arr.run_id = CASE
+              WHEN COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN (s.metadata #>> '{origin,origin_run_id}')::uuid
+            END
         ) AS raw_threads
+        WHERE tid IS NOT NULL
       ) AS distinct_threads
     ) AS threads
   FROM public.memory_sources AS s
@@ -113,13 +125,13 @@ FROM (
     AND NOT (s.source_kind = 'drive' AND COALESCE(s.metadata #>> '{origin,origin_run_id}', '') = '')
     AND (
       COALESCE(s.metadata #>> '{origin,origin_run_id}', '') = ''
-      OR (
-        COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        AND EXISTS (
-          SELECT 1 FROM public.task_executions AS te
-          WHERE te.tenant = s.tenant
-            AND te.id = (s.metadata #>> '{origin,origin_run_id}')::uuid
-        )
+      OR EXISTS (
+        SELECT 1 FROM public.task_executions AS te
+        WHERE te.tenant = s.tenant
+          AND te.id = CASE
+            WHEN COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN (s.metadata #>> '{origin,origin_run_id}')::uuid
+          END
       )
     )
 ) AS derived
