@@ -120,7 +120,9 @@ impl ScopeAuthority for Authority {
 	}
 	async fn current(&self, id: &ScopeId) -> aidash_application::Result<ScopeSettings> {
 		if id != &self.0.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(self.0.clone())
 	}
@@ -133,7 +135,9 @@ impl ScopeAuthority for Authority {
 		_: &str,
 	) -> aidash_application::Result<ExternalAdmission> {
 		if scope.id != self.0.id || service != "maps" {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(ExternalAdmission::Admitted(Box::new(Admission {
 			destination: aidash_domain::keyless::Destination::PublicOnly,
@@ -572,7 +576,7 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 		tx.commit().await.unwrap();
 		let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 		assert!(
-			matches!(result, Err(aidash_application::Error::Forbidden)),
+			matches!(&result, Err(error) if error.is_forbidden()),
 			"{phase}: {result:?}"
 		);
 	}
@@ -1374,18 +1378,13 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(
-		durable.resolve(&credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		durable.admit_connection(&resolved).await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		durable.check_active(&resolved, &credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
+	assert!(
+		matches!(&durable.admit_connection(&resolved).await, Err(error) if error.is_forbidden())
+	);
+	assert!(
+		matches!(&durable.check_active(&resolved, &credential).await, Err(error) if error.is_forbidden())
+	);
 	let other = authority
 		.credential(
 			"acme",
@@ -1399,10 +1398,7 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		.preparation_credential("acme", space, run_id)
 		.await
 		.unwrap();
-	assert!(matches!(
-		durable.resolve(&preparation).await,
-		Err(aidash_application::Error::Forbidden)
-	)); // No active preparation operation owns this ID.
+	assert!(matches!(&durable.resolve(&preparation).await, Err(error) if error.is_forbidden())); // No active preparation operation owns this ID.
 
 	let mut tx = federation
 		.store
@@ -1425,10 +1421,7 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(
-		durable.resolve(&credential).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
 	delete_space(&federation, "acme", space).await;
 	assert!(matches!(
 		durable.resolve(&other).await,
@@ -1766,18 +1759,13 @@ async fn deleting_the_tenant_or_the_node_closes_the_scope_credential_until_it_is
 	let pool = federation.store.pool.fixture_driver();
 	let closed = async || {
 		// Admission, the periodic recheck and the live read behind a debit.
-		assert!(matches!(
-			durable.resolve(&credential).await,
-			Err(aidash_application::Error::Forbidden)
-		));
-		assert!(matches!(
-			durable.check_active(&open, &credential).await,
-			Err(aidash_application::Error::Forbidden)
-		));
-		assert!(matches!(
-			durable.admit_connection(&open).await,
-			Err(aidash_application::Error::Forbidden)
-		));
+		assert!(matches!(&durable.resolve(&credential).await, Err(error) if error.is_forbidden()));
+		assert!(
+			matches!(&durable.check_active(&open, &credential).await, Err(error) if error.is_forbidden())
+		);
+		assert!(
+			matches!(&durable.admit_connection(&open).await, Err(error) if error.is_forbidden())
+		);
 	};
 
 	sqlx::query(
@@ -1877,10 +1865,9 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		meter.charge(Direction::Received, 10).await,
 		Err(aidash_application::Error::Unavailable(_))
 	));
-	assert!(matches!(
-		meter.charge(Direction::Received, 10).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&meter.charge(Direction::Received, 10).await, Err(error) if error.is_forbidden())
+	);
 	assert_eq!(
 		(
 			received_bytes(&federation.store, &open.id, day, "").await,
@@ -1922,10 +1909,7 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		.execute(pool)
 		.await
 		.unwrap();
-	assert!(matches!(
-		meter.charge(Direction::Sent, 1).await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(matches!(&meter.charge(Direction::Sent, 1).await, Err(error) if error.is_forbidden()));
 	let rows: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM egress_scope_daily WHERE scope_id = $1 AND day = $2",
 	)

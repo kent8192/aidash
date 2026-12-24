@@ -38,12 +38,9 @@ pub(crate) type ScopeWork<'o> = Box<
 	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
 >;
 
-/// Runs `work` in the caller's transaction, one scope per Tenant at a time.
-pub(crate) async fn run_scope(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	work: ScopeWork<'_>,
-) -> Result<()> {
+/// Admits one scope per Tenant at a time. An authorized scope asks for it before its check,
+/// which may read the Run and Thread of a Setting Request (ADR 0256).
+pub(crate) async fn hold_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	crate::database::lock_order::advisory_xact(
 		&mut *tx,
 		crate::database::lock_order::LockResource::AdvisoryOauthClient,
@@ -53,7 +50,17 @@ pub(crate) async fn run_scope(
 			vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
 		)],
 	)
-	.await?;
+	.await
+	.map_err(Into::into)
+}
+
+/// Runs `work` in the caller's transaction, which holds [`hold_tenant`] from here on.
+pub(crate) async fn run_scope(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	work: ScopeWork<'_>,
+) -> Result<()> {
+	hold_tenant(&mut *tx, tenant).await?;
 	let mut scope = NativeScope {
 		tx,
 		tenant: tenant.to_owned(),
@@ -202,7 +209,9 @@ impl Scope for NativeScope<'_> {
 	}
 	async fn save_client(&mut self, row: &OAuthClient, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut value = serde_json::to_value(row)?;
 		// The application does not see who holds the client. Keep it.
@@ -307,7 +316,9 @@ impl Scope for NativeScope<'_> {
 	}
 	async fn save_ceiling(&mut self, row: &ScopeCeiling, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let record: CeilingRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
@@ -346,14 +357,19 @@ impl Scope for NativeScope<'_> {
 	) -> Result<()> {
 		use crate::apps::execution::models::HumanRequest;
 		let tx = &mut *self.tx;
-		let row = HumanRequest::read_in(tx, request, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let row =
+			HumanRequest::read_in(tx, request, false)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 		let row = HumanRequest::lock_setting(tx, request, row.run_id).await?;
 		let form: aidash_domain::setting_requests::Form = serde_json::from_str(&row.prompt)?;
 		if !matches!(form,aidash_domain::setting_requests::Form::Secret{oauth_client:Some(id),..} if id==client)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		HumanRequest::record_answer(
 			tx,

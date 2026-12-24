@@ -364,8 +364,8 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 		rx,
 	));
 	let (status, denied) = common::post(&c.app, &c.token, &path, json!({"idempotency_key":Uuid::new_v4(),"expected_revision":first["revision"],"code":"raise RuntimeError('disabled work ran')"})).await;
-	assert_eq!(status, 409, "{denied}");
-	assert_eq!(denied["error"]["code"], "CAPABILITIES_DISABLED", "{denied}");
+	assert_eq!(status, 400, "{denied}");
+	assert_eq!(denied["error"]["code"], "capabilities_disabled", "{denied}");
 	assert_eq!(denied["error"]["retryable"], false, "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;

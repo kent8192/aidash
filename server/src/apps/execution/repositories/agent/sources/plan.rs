@@ -192,10 +192,9 @@ impl Environment<'_> {
 		handle: &ContextSourceHandle,
 	) -> Result<Slot> {
 		let planned = self.native_context_source_plan(run)?;
-		let plan = planned
-			.iter()
-			.find(|plan| plan.handle == *handle)
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let plan = planned.iter().find(|plan| plan.handle == *handle).ok_or(
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		)?;
 		// Only this native provider owns these opaque handles. This dispatch never
 		// crosses the application port into the Harness.
 		match plan.contribution_slot.as_str() {
@@ -206,7 +205,9 @@ impl Environment<'_> {
 			"reference_images" => Ok(Slot::ReferenceImages),
 			"thread" => Ok(Slot::Observation),
 			"semantic_memory" => Ok(Slot::Semantic),
-			_ => Err(aidash_application::Error::Forbidden),
+			_ => Err(aidash_application::Error::Internal(
+				"a planned context source has an unknown slot".into(),
+			)),
 		}
 	}
 
@@ -282,10 +283,11 @@ impl Environment<'_> {
 			Slot::References => self.documents(frame.entry).await.map(Some),
 			Slot::ReferenceImages => {
 				async {
-					let authority = self
-						.authority
-						.as_ref()
-						.ok_or(aidash_application::Error::Forbidden)?;
+					let authority = self.authority.as_ref().ok_or(
+						aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						),
+					)?;
 					let query =
 						QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES).text;
 					authority

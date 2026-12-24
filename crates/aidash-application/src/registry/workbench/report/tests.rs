@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::workbench::{
 	incident::Incident, inspection::Inspection, permissions::PermissionContext,
 };
@@ -100,7 +101,7 @@ impl ReportSources for Sources {
 		assert_eq!(*entry, reference());
 		self.state.lock().unwrap().calls.push("inspection");
 		if self.failed == Some("inspection") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(observation())
 	}
@@ -117,7 +118,7 @@ impl ReportSources for Sources {
 			json!({"tenant":input.tenant,"subject":input.subject,"thread_id":input.thread_id}),
 		);
 		if self.failed == Some("permissions") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(PermissionContext {
 			tenant: input.tenant,
@@ -192,7 +193,7 @@ async fn subject_context_cannot_be_overridden_after_the_authorized_inspection(
 	input.subject = selected_subject.map(str::to_owned);
 	assert!(matches!(
 		assemble(&sources, reference(), input).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(sources.state.lock().unwrap().calls, vec!["inspection"]);
 }
@@ -201,7 +202,10 @@ async fn subject_context_cannot_be_overridden_after_the_authorized_inspection(
 async fn a_deployment_administrator_assembles_no_report() {
 	let sources = Sources::new(Principal::DeploymentAdministrator);
 	let result = assemble(&sources, reference(), query()).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+	));
 	assert_eq!(sources.state.lock().unwrap().calls, vec!["inspection"]);
 }
 #[rstest]

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RawRun, RunControl, RunMetadata, RunPhase,
 	context::Context,
@@ -51,7 +52,7 @@ impl State {
 	fn record(&mut self, action: &str) -> Result<()> {
 		self.calls.push(action.into());
 		if self.deny == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if self.fail == Some(action) {
 			return Err(Error::Port(Box::new(std::io::Error::other(format!(
@@ -247,6 +248,10 @@ impl RunControlScope for Scope {
 		state.record("use")?;
 		Ok(state.use_block.clone())
 	}
+	async fn hold_own_grant(&mut self, key: Uuid) -> Result<()> {
+		assert_eq!(key, id(1));
+		self.state.lock().unwrap().record("own_grant")
+	}
 	async fn lock_execution_grant(&mut self, key: Uuid) -> Result<Option<ExecutionGrant>> {
 		assert_eq!(key, id(1));
 		let mut state = self.state.lock().unwrap();
@@ -307,6 +312,7 @@ impl RunControlScope for Scope {
 fn expected() -> Vec<&'static str> {
 	vec![
 		"begin",
+		"own_grant",
 		"run",
 		"thread",
 		"thread.read",
@@ -403,7 +409,7 @@ async fn someone_who_may_not_resume_an_invalidated_run_never_learns_why(
 	}
 	assert!(matches!(
 		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -463,7 +469,7 @@ async fn someone_who_may_not_resume_never_learns_what_blocks_it(
 	}
 	assert!(matches!(
 		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -477,7 +483,7 @@ async fn a_failed_authorize_never_reports_a_block(repository: Repository) {
 	}
 	assert!(matches!(
 		test_root(async |outside| authorize_run(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!repository.0.lock().unwrap().calls.contains(&"block".into()));
 }
@@ -505,7 +511,7 @@ async fn undisclosable_or_unowned_runs_do_not_refresh_credentials_or_mutate(
 	}
 	assert!(matches!(
 		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.committed);
@@ -525,7 +531,7 @@ async fn revocation_prevents_control_before_the_resume_grant_lock(
 	repository.0.lock().unwrap().deny = Some(action);
 	assert!(matches!(
 		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"grant_lock".into()));
@@ -534,6 +540,7 @@ async fn revocation_prevents_control_before_the_resume_grant_lock(
 }
 #[rstest]
 #[case::begin("begin")]
+#[case::own_grant("own_grant")]
 #[case::run("run")]
 #[case::thread("thread")]
 #[case::thread_authority("thread.read")]
@@ -615,6 +622,7 @@ fn call() -> &'static str {
 fn expected_decline() -> Vec<&'static str> {
 	vec![
 		"begin",
+		"own_grant",
 		"run",
 		"thread",
 		"thread.read",
@@ -718,7 +726,7 @@ async fn nobody_declines_without_the_authority_for_their_relation(
 	assert!(matches!(
 		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(state.declined.is_none());
@@ -735,7 +743,7 @@ async fn a_run_another_node_executes_is_never_declined_here(repository: Reposito
 	assert!(matches!(
 		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(state.declined.is_none());
@@ -764,7 +772,7 @@ async fn declining_says_what_blocks_it_only_to_someone_who_may_decline(repositor
 	assert!(matches!(
 		test_root(async |outside| decline_call(&repository, outside, id(1), call(), false).await)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -831,7 +839,7 @@ async fn the_use_recheck_runs_only_for_someone_who_may_resume(
 	}
 	assert!(matches!(
 		test_root(async |outside| resume(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert!(!repository.0.lock().unwrap().calls.contains(&"use".into()));
 }
@@ -855,6 +863,7 @@ async fn an_authorized_human_recompact_runs_resume_checks_and_commits_before_not
 		state.calls,
 		vec![
 			"begin",
+			"own_grant",
 			"run",
 			"thread",
 			"thread.read",
@@ -876,7 +885,13 @@ async fn recompact_rejects_agents_without_reading_or_mutating_the_run(repository
 	repository.0.lock().unwrap().is_human = false;
 	let result =
 		test_root(async |outside| recompact(&repository, outside, id(1), id(55)).await).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
+		),
+		"{result:?}"
+	);
 	let state = repository.0.lock().unwrap();
 	assert!(!state.committed);
 	assert_eq!(state.recompact_pause_id, None);
@@ -902,7 +917,7 @@ async fn recompact_enforces_the_same_authorization_and_read_checks_as_resume(
 	}
 	assert!(matches!(
 		test_root(async |outside| recompact(&repository, outside, id(1), id(55)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.committed);

@@ -9,6 +9,7 @@ use crate::{
 		reads::{ProducerScope, SourceReadScope},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::federation::{
 	dependencies::Reference,
 	execution::home::{Grant, HomeBinding},
@@ -141,7 +142,7 @@ impl ProducerScope for Producer<'_> {
 				.skip(1)
 				.any(|s| !self.base.bundle.subjects.contains_key(s))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		if self.blocked {
 			std::future::pending::<()>().await;
@@ -199,7 +200,7 @@ impl SourceReadScope for Reader {
 	fn record_admission(&mut self, node: &str, grant: Uuid, admission: Uuid) -> Result<()> {
 		self.frontier
 			.as_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?
 			.push(Reference::Admission {
 				node_id: node.into(),
 				home_node: "aidash://home".into(),
@@ -280,7 +281,7 @@ async fn rejected_producer_authority_restores_current_viewer_context() {
 			Uuid::from_u128(5)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(reader.producer_entered);
 	assert_eq!(reader.base.subjects, vec!["viewer"]);

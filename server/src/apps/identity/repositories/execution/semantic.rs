@@ -38,7 +38,9 @@ impl RunSemanticRepository for ContextRepository<'_> {
 		query: &str,
 		budget: usize,
 	) -> Result<Option<Value>> {
-		let federation = self.authority.remote().ok_or(Error::Forbidden)?;
+		let federation = self.authority.remote().ok_or_else(|| {
+			Error::Internal("remote semantic context was asked for a Run that is not remote".into())
+		})?;
 		let tenancy = self.authority.tenancy().await?;
 		self.authority.release().await?;
 		crate::apps::identity::services::peer::semantic::context(

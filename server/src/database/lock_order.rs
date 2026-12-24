@@ -5,16 +5,16 @@
 pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 mod survey;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, execute_built_row_update, execute_checked_insert_for,
-	execute_fresh_row_returning_optional, execute_insert_returning_optional,
-	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
-	execute_update_returning_optional, gateway_found_late, gateway_rows, lock_event_keys,
-	locked_ids, query_all_models, query_optional_columns,
+	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
+	execute_checked_insert_for, execute_fresh_row_returning_optional,
+	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found_late,
+	gateway_rows, lock_event_keys, locked_ids, query_all_models, query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -674,7 +674,11 @@ impl Tracker {
 			};
 			if !allowed {
 				#[cfg(test)]
-				if !self.production && survey::note(entry.resource, &self.history) {
+				let surveyed = !self.production;
+				#[cfg(all(not(test), debug_assertions))]
+				let surveyed = true;
+				#[cfg(any(test, debug_assertions))]
+				if surveyed && survey::note(entry.resource, &self.history) {
 					continue;
 				}
 				let _ = request.reply.set(Err(Error::LockOrderViolation));

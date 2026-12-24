@@ -456,7 +456,7 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 		fed.body_json::<Value>()
 			.unwrap()
 			.to_string()
-			.contains("The Goal is not yet met"),
+			.contains("the Goal is not yet met"),
 		"the model must hear why the Goal is not met"
 	);
 

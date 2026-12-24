@@ -140,7 +140,9 @@ pub trait SelectedMediaScope: Send {
 		_path: &str,
 		_max_bytes: u64,
 	) -> Result<(String, Vec<u8>)> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// A selected Drive image and its path. The image is encoded as it is
 	/// read, so the request holds one copy of it (#1168, ADR 0146).
@@ -148,7 +150,9 @@ pub trait SelectedMediaScope: Send {
 		&mut self,
 		_selection: &aidash_domain::media::DriveFileSelection,
 	) -> Result<(String, aidash_domain::provider::ContentPart)> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Whether this Run may see a page drawn from the original `digest` of a
 	/// Reference Document of `source`: only Runs of that Agent version read its
@@ -165,11 +169,15 @@ pub trait SelectedMediaScope: Send {
 		&mut self,
 		_selection: &aidash_domain::media::PageImageSelection,
 	) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// A selected file's bytes, for an adapter that resolves it to no handle.
 	async fn read(&mut self, _file: Uuid) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(

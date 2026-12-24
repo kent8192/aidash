@@ -1,15 +1,20 @@
 //! Tool validation, skill reads, and delegated task execution.
 use crate::{
 	Error, Result,
-	ports::tools::{ToolOperations, ToolTransport},
+	ports::{
+		execution::CallRecord,
+		tools::{ToolOperations, ToolTransport},
+	},
 	tenant_secrets::{SecretCall, endpoint_destination},
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
+use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
-	NewTask, Run,
+	NewTask, Run, coordination,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
-	tool::ToolConfig,
+	tool::{KnowledgeRefusal, ReceiptRefusal, Settlement, ToolConfig, outside::OutsideRefusal},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -31,24 +36,35 @@ pub struct ToolContext<'a> {
 	pub run: &'a Run,
 }
 
+/// A failed memory lookup, without its content. A read a repository refused is rejected;
+/// after any other error it is known to have failed.
+fn memory_unavailable(error: &Error) -> Value {
+	let settlement = if error.is_refusal() {
+		Settlement::Rejected
+	} else {
+		Settlement::Failed
+	};
+	KnowledgeRefusal::MemoryUnavailable.receipt(settlement)
+}
+
 fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 	let from = input
 		.get("from_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid from_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	let through = input
 		.get("through_seq")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid through_seq".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRangeInvalid.boxed()))
 		})
 		.transpose()?;
 	if required && (from.is_none() || through.is_none()) {
-		return Err(Error::Invalid(
-			"from_seq and through_seq are required".into(),
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalRangeMissing.boxed(),
 		));
 	}
 	match (from, through) {
@@ -56,7 +72,9 @@ fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
 		(from, through) => {
 			let range = (from.unwrap_or(0), through.unwrap_or(i64::MAX as u64));
 			if range.0 > range.1 || range.1 > i64::MAX as u64 {
-				return Err(Error::Invalid("invalid journal range".into()));
+				return Err(Error::ToolRefused(
+					KnowledgeRefusal::JournalRangeInvalid.boxed(),
+				));
 			}
 			Ok(Some(range))
 		}
@@ -69,25 +87,11 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.map(|value| {
 			value
 				.as_str()
-				.ok_or_else(|| Error::Invalid("invalid run_id".into()))?
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))?
 				.parse()
-				.map_err(|_| Error::Invalid("invalid run_id".into()))
+				.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalRunIdInvalid.boxed()))
 		})
 		.transpose()
-}
-
-fn journal_result(result: Result<Value>) -> Result<Value> {
-	match result {
-		Err(Error::JournalExpired) => Ok(
-			json!({"error":aidash_domain::capabilities::errors::CapabilityError {
-				code: "journal_expired".into(),
-				message: "This Context Journal is no longer available.".into(),
-				retryable: false,
-				details: None,
-			}}),
-		),
-		other => other,
-	}
 }
 
 async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
@@ -96,7 +100,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("offset")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid offset".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalOffsetInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(0);
@@ -104,12 +108,14 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 		.get("max_chars")
 		.map(|v| {
 			v.as_u64()
-				.ok_or_else(|| Error::Invalid("invalid max_chars".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalMaxCharsInvalid.boxed()))
 		})
 		.transpose()?
 		.unwrap_or(4000);
 	if maximum > 4000 {
-		return Err(Error::Invalid("max_chars must not exceed 4000".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalMaxCharsTooLarge.boxed(),
+		));
 	}
 	let target = journal_target(input)?;
 	let lines = ctx.operations.journal(target, range).await?;
@@ -126,22 +132,26 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let query = required(input, "query")?.to_lowercase();
 	if query.is_empty() {
-		return Err(Error::Invalid("query must not be empty".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryEmpty.boxed(),
+		));
 	}
 	if query.len() > 2048 {
-		return Err(Error::Invalid("query is too long".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::JournalQueryTooLong.boxed(),
+		));
 	}
 	let offset = input
 		.get("cursor")
 		.map(|v| {
 			v.as_str()
-				.ok_or_else(|| Error::Invalid("invalid cursor".into()))
+				.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))
 		})
 		.transpose()?
 		.filter(|cursor| !cursor.trim().is_empty())
 		.unwrap_or("0")
 		.parse::<usize>()
-		.map_err(|_| Error::Invalid("invalid cursor".into()))?;
+		.map_err(|_| Error::ToolRefused(KnowledgeRefusal::JournalCursorInvalid.boxed()))?;
 	let target = journal_target(input)?;
 	let lines = ctx
 		.operations
@@ -215,11 +225,7 @@ fn tenant_secret_call(config: &ToolConfig, run: &Run, endpoint: &str) -> Result<
 		ToolConfig::Mcp { .. } => {
 			vec!["POST".to_owned(), "GET".to_owned(), "DELETE".to_owned()]
 		}
-		_ => {
-			return Err(Error::Invalid(
-				"tool configuration has no external transport".into(),
-			));
-		}
+		_ => return Err(OutsideRefusal::TransportUnconfigured.error().into()),
 	};
 	Ok(SecretCall {
 		destination: endpoint_destination(endpoint)?,
@@ -254,10 +260,9 @@ async fn connection_for(
 }
 
 pub fn validate_native_http_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url> {
-	let url = url::Url::parse(raw).map_err(|_| Error::Invalid("invalid URL".into()))?;
-	let host = url
-		.host_str()
-		.ok_or_else(|| Error::Invalid("invalid URL host".into()))?;
+	let invalid = || Error::from(OutsideRefusal::UrlInvalid.error());
+	let url = url::Url::parse(raw).map_err(|_| invalid())?;
+	let host = url.host_str().ok_or_else(invalid)?;
 	if url.scheme() != "https"
 		|| url.port_or_known_default() != Some(443)
 		|| !matches!(url.host(), Some(url::Host::Domain(_)))
@@ -265,9 +270,7 @@ pub fn validate_native_http_url(raw: &str, allowed_hosts: &[String]) -> Result<u
 		|| !url.username().is_empty()
 		|| url.password().is_some()
 	{
-		return Err(Error::Invalid(
-			"URL is outside the tool's configured public HTTPS hosts".into(),
-		));
+		return Err(OutsideRefusal::UrlNotAllowed.error().into());
 	}
 	Ok(url)
 }
@@ -286,6 +289,24 @@ impl Plugin {
 	}
 	pub fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
+	}
+
+	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// delegation answer in Aidash's own fixed shape.
+	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
+		match &self.config {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+				aidash_domain::agent_result::AgentResult::from_transport(receipt)
+			}
+			ToolConfig::Native { operation, .. } if operation == "http_get" => {
+				aidash_domain::agent_result::AgentResult::from_transport(receipt)
+			}
+			ToolConfig::Native { .. } => {
+				aidash_domain::agent_result::AgentResult::Done { data: receipt }
+			}
+			ToolConfig::Agent { .. } => aidash_domain::tool::ReceiptRefusal::result(&receipt)
+				.unwrap_or(aidash_domain::agent_result::AgentResult::Done { data: receipt }),
+		}
 	}
 
 	pub async fn invoke(
@@ -308,7 +329,7 @@ impl Plugin {
 					.invoke(outside, &self.config, input, key, None)
 					.await
 			}
-			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
+			ToolConfig::Native { .. } => Err(OutsideRefusal::NativeToolUnknown.error().into()),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
 				let preinstalled = crate::registry::system::is_external_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
@@ -419,9 +440,12 @@ impl Plugin {
 							)
 							.await
 							.map_err(|_| {
-								Error::Invalid(aidash_domain::oauth_connections::reconnect(
-									resource,
-								))
+								Error::from(
+									OutsideRefusal::OauthConnectionUnusable {
+										resource: resource.clone(),
+									}
+									.error(),
+								)
 							})?,
 					)
 				} else if matches!(self.config, ToolConfig::Mcp { .. }) || preinstalled {
@@ -461,7 +485,8 @@ impl Plugin {
 					&& secret.is_none()
 					&& !ctx.operations.allows_anonymous_preinstalled_calls()
 				{
-					let resource = resource.ok_or(Error::Forbidden)?;
+					let resource =
+						resource.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 					let resource = aidash_domain::oauth_connections::canonical_resource(&resource)?;
 					return Err(Error::Connection(
 						aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
@@ -474,8 +499,14 @@ impl Plugin {
 					.await
 			}
 			ToolConfig::Agent { node_id, agent } => {
-				let mut input: NewTask =
-					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				let mut input: NewTask = serde_json::from_value(input).map_err(|error| {
+					Error::from(
+						OutsideRefusal::Arguments {
+							words: error.to_string(),
+						}
+						.error(),
+					)
+				})?;
 				if input.task_model.is_none() {
 					input.task_model = child_task_model(ctx.run, &Value::Null)?;
 				}
@@ -485,9 +516,24 @@ impl Plugin {
 					.create_task(outside, &format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
-				Ok(
-					json!({"task":task,"delegation":ctx.operations.delegate_with_key(outside, &delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
-				)
+				let delegated = ctx
+					.operations
+					.delegate_with_key(
+						outside,
+						&delegation_key,
+						task.id,
+						node_id,
+						agent,
+						input.task_model.as_ref(),
+					)
+					.await
+					.map(|delegation| json!({"task":task,"delegation":delegation}));
+				after_kept_step(after_remote_effect(task.id, delegated), |words| {
+					coordination::Refusal::TaskCreatedNotDelegated {
+						task: task.id,
+						words,
+					}
+				})
 			}
 		}
 	}
@@ -499,7 +545,7 @@ use arguments::{parse, parse_memory_arguments};
 /// An Agent named as `id`, `id@latest` or `id@version`.
 fn agent_reference(value: &str) -> Result<EntityRef> {
 	EntityRef::parse_short(value)
-		.ok_or_else(|| Error::Invalid("agent must be id, id@latest or id@version".into()))
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::AgentReferenceInvalid.refused()))
 }
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
@@ -564,6 +610,21 @@ impl Builtin {
 		self.contract().replay_safe()
 	}
 
+	/// See `ExecutionTool::recorded`. The input is prepared as `invoke` prepares it.
+	pub async fn recorded(
+		&self,
+		ctx: &ToolContext<'_>,
+		mut input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
+		if !aidash_domain::tool::conductor::RECORDED_CALLS.contains(&self.name) {
+			return Ok(CallRecord::Unknown);
+		}
+		let schema = conductor::invocation_schema(self, ctx.run);
+		arguments::omit_optional_placeholders(schema, &mut input);
+		ctx.operations.conducted(self.name, input, key).await
+	}
+
 	pub async fn invoke(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -577,18 +638,20 @@ impl Builtin {
 			&& ctx.run.agent_id == policy::ID
 			&& (!policy::is_intake_version(&ctx.run.agent_version) || input["scope"] == "personal")
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if lookup && let Some(pin) = ctx.run.context.binding_snapshot.as_ref() {
 			let root = pin
 				.definitions
 				.iter()
 				.find(|d| d.identity == pin.agent)
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::Internal("pinned binding snapshot holds no agent definition".into())
+				})?;
 			let agent: aidash_domain::registry::bindings::AgentBindings =
 				serde_json::from_value(root.definition.config.clone())?;
 			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 		}
 		if !lookup
@@ -599,7 +662,7 @@ impl Builtin {
 			) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		if self.name == "work_return"
 			&& let Some(message) = arguments::work_return_address_error(&input)
@@ -612,9 +675,7 @@ impl Builtin {
 				.as_str()
 				.is_some_and(|id| id.trim().is_empty())
 		{
-			return Err(Error::Invalid(
-				"request_id must identify an open request".into(),
-			));
+			return Err(Error::ToolRefused(CallRefusal::RequestIdNotOpen.refused()));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		if self.name == "goal_propose" {
@@ -629,7 +690,7 @@ impl Builtin {
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
-			"journal_query" => journal_result(
+			"journal_query" => {
 				ctx.operations
 					.journal_query(
 						outside,
@@ -642,10 +703,10 @@ impl Builtin {
 							.flatten(),
 						key,
 					)
-					.await,
-			),
-			"journal_read" => journal_result(journal_read(ctx, &input).await),
-			"journal_search" => journal_result(journal_search(ctx, &input).await),
+					.await
+			}
+			"journal_read" => journal_read(ctx, &input).await,
+			"journal_search" => journal_search(ctx, &input).await,
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -655,9 +716,9 @@ impl Builtin {
 				use crate::subnodes::Command;
 				let id = || -> Result<aidash_domain::subnodes::SubnodeId> {
 					Ok(aidash_domain::subnodes::SubnodeId(
-						required(&input, "subnode_id")?
-							.parse()
-							.map_err(|_| Error::Invalid("invalid Subnode id".into()))?,
+						required(&input, "subnode_id")?.parse().map_err(|_| {
+							Error::ToolRefused(CallRefusal::SubnodeIdInvalid.refused())
+						})?,
 					))
 				};
 				let parse_agent = || agent_reference(required(&input, "agent")?);
@@ -704,18 +765,23 @@ impl Builtin {
 				let leader = agent_reference(required(&input, "leader")?)?;
 				let members = input["members"]
 					.as_array()
-					.ok_or_else(|| Error::Invalid("members must be an array".into()))?
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::MembersNotArray.refused()))?
 					.iter()
 					.map(|value| {
-						agent_reference(
-							value
-								.as_str()
-								.ok_or_else(|| Error::Invalid("member must be a string".into()))?,
-						)
+						agent_reference(value.as_str().ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::MemberReferenceInvalid.refused())
+						})?)
 					})
 					.collect::<Result<Vec<_>>>()?;
-				let allowance = serde_json::from_value(input["allowance"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
+				let allowance =
+					serde_json::from_value(input["allowance"].clone()).map_err(|error| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: error.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				let create = crate::subnodes::Create {
 					leader: Some(leader),
 					members,
@@ -735,7 +801,7 @@ impl Builtin {
 					.await?
 					.contains(&reference)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				let file = ctx
 					.operations
@@ -743,7 +809,9 @@ impl Builtin {
 					.await?
 					.into_iter()
 					.find(|file| file.path == path)
-					.ok_or_else(|| Error::Invalid(format!("Skill file not found: {path}")))?;
+					.ok_or_else(|| {
+						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
+					})?;
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
 				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
 				let total = file.content.chars().count();
@@ -760,9 +828,9 @@ impl Builtin {
 					.as_object_mut()
 					.and_then(|fields| fields.remove("node"))
 					.map(|node| {
-						let node = node
-							.as_str()
-							.ok_or_else(|| Error::Invalid("node must be a Node address".into()))?;
+						let node = node.as_str().ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::NodeAddressInvalid.refused())
+						})?;
 						Ok::<_, Error>(aidash_domain::nodes::NodeAddress::parse(node)?)
 					})
 					.transpose()?;
@@ -789,7 +857,7 @@ impl Builtin {
 						.context
 						.binding_snapshot
 						.as_deref()
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 					Some(
 						snapshot
 							.bindings
@@ -800,7 +868,7 @@ impl Builtin {
 									== "core.tasks@1" && binding.definition.config["operation"]
 									== "task_delegate"
 							})
-							.ok_or(Error::Forbidden)?,
+							.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
 					)
 				} else {
 					None
@@ -812,54 +880,40 @@ impl Builtin {
 					object.remove("model");
 					object.remove("reasoning_effort");
 				}
-				let mut task: NewTask =
-					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				let mut task: NewTask = serde_json::from_value(input).map_err(|e| {
+					Error::ToolRefused(
+						CallRefusal::ArgumentsNotDecoded {
+							words: e.to_string(),
+						}
+						.refused(),
+					)
+				})?;
 				task.task_model = task_model;
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
 				let created = ctx.operations.create_task(outside, key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let agent = serde_json::from_value(assignee["agent"].clone())?;
-					let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
-					crate::registry::bindings::execution::validate_bound_input(
-						binding, &arguments,
-					)?;
-					binding.narrow.apply(&mut arguments)?;
-					let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-						serde_json::from_value(binding.definition.config.clone())?;
-					let mut contract = descriptor.declared_contract(binding.identity.clone())?;
-					contract.behavior.concurrency = contract
-						.behavior
-						.concurrency
-						.narrowed(binding.narrow.concurrency);
-					let call = aidash_domain::provider::ToolCall {
-						id: format!("{key}:delegate"),
-						name: binding.alias.clone().ok_or(Error::Forbidden)?,
-						arguments,
-					};
-					ctx.operations
-						.authorize_delegation(outside, &call, &contract)
-						.await?;
-					let delegation = ctx
-						.operations
-						.delegate_with_key(
-							outside,
-							&format!("{key}:delegate"),
+					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(outside,&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key(
+							outside, &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
+					return after_kept_step(
+						after_remote_effect(
 							created.id,
-							required(&assignee, "node_id")?,
-							&agent,
-							task.task_model.as_ref(),
-						)
-						.await?;
-					return Ok(json!({"task":created, "delegation":delegation}));
+							delegated
+								.map(|delegation| json!({"task":created, "delegation":delegation})),
+						),
+						|words| coordination::Refusal::TaskCreatedNotDelegated {
+							task: created.id,
+							words,
+						},
+					);
 				}
 				Ok(json!(created))
 			}
 			"task_assign" => {
 				let id = required(&input, "task_id")?
 					.parse()
-					.map_err(|_| Error::Invalid("invalid task id".into()))?;
+					.map_err(|_| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				Ok(json!(
 					ctx.operations
 						.assign(
@@ -871,7 +925,12 @@ impl Builtin {
 								.get("draft")
 								.map(|draft| serde_json::from_value(draft.clone()))
 								.transpose()
-								.map_err(|e| Error::Invalid(e.to_string()))?
+								.map_err(|e| Error::ToolRefused(
+									CallRefusal::ArgumentsNotDecoded {
+										words: e.to_string()
+									}
+									.refused()
+								))?
 								.as_ref(),
 						)
 						.await?
@@ -880,46 +939,50 @@ impl Builtin {
 			"task_delegate" => {
 				let id = required(&input, "task_id")?
 					.parse()
-					.map_err(|_| Error::Invalid("invalid task id".into()))?;
+					.map_err(|_| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				let goal = input
 					.get("goal")
 					.map(|goal| {
 						goal.as_str()
-							.ok_or_else(|| Error::Invalid("Goal must be text".into()))
+							.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalNotText.refused()))
 					})
 					.transpose()?;
 				if input.get("node_id").is_none() && input.get("agent").is_none() {
-					let goal = goal.ok_or_else(|| {
-						Error::Invalid("Goal is required without a delegation target".into())
-					})?;
+					let goal =
+						goal.ok_or_else(|| Error::ToolRefused(CallRefusal::GoalMissing.refused()))?;
 					ctx.operations.set_child_goal(key, id, goal).await?;
 					return Ok(json!({"task_id": id, "goal": goal}));
 				}
 				let node = required(&input, "node_id")?;
-				let agent: EntityRef = serde_json::from_value(input["agent"].clone())
-					.map_err(|e| Error::Invalid(e.to_string()))?;
+				let agent: EntityRef =
+					serde_json::from_value(input["agent"].clone()).map_err(|e| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: e.to_string(),
+							}
+							.refused(),
+						)
+					})?;
+				let selection =
+					if input.get("model").is_some() || input.get("reasoning_effort").is_some() {
+						child_task_model(ctx.run, &input)?
+					} else {
+						None
+					};
 				if let Some(goal) = goal {
 					ctx.operations.set_child_goal(key, id, goal).await?;
 				}
-				Ok(json!(
-					ctx.operations
-						.delegate_with_key(
-							outside,
-							key,
-							id,
-							node,
-							&agent,
-							if input.get("model").is_some()
-								|| input.get("reasoning_effort").is_some()
-							{
-								child_task_model(ctx.run, &input)?
-							} else {
-								None
-							}
-							.as_ref()
-						)
-						.await?
-				))
+				let delegated = ctx
+					.operations
+					.delegate_with_key(outside, key, id, node, &agent, selection.as_ref())
+					.await;
+				let delegated = after_remote_effect(id, delegated);
+				match goal {
+					Some(_) => after_kept_step(delegated, |words| {
+						coordination::Refusal::GoalSetNotDelegated { task: id, words }
+					}),
+					None => delegated,
+				}
 			}
 			"deliverable_note" => {
 				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
@@ -937,11 +1000,21 @@ impl Builtin {
 							.cloned()
 							.unwrap_or_else(|| json!({})),
 					)
-					.map_err(|error| Error::Invalid(error.to_string()))?;
+					.map_err(|error| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: error.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				if let Some(path) = descriptions.keys().find(|path| !files.contains(path)) {
-					return Err(Error::Invalid(format!(
-						"image_descriptions names {path}, which is not in files"
-					)));
+					return Err(Error::ToolRefused(
+						CallRefusal::DescriptionForUnlistedFile {
+							words: path.to_string(),
+						}
+						.refused(),
+					));
 				}
 				for text in descriptions.values() {
 					aidash_domain::semantic::indexing::validate_image_description(text)?;
@@ -1008,8 +1081,8 @@ impl Builtin {
 				let has_text = input.get("query").and_then(Value::as_str).is_some();
 				let has_image = input.get("image").is_some_and(|value| !value.is_null());
 				if has_text == has_image {
-					return Err(Error::Invalid(
-						"provide exactly one text or image query".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::SearchNeedsOneQuery.refused(),
 					));
 				}
 				if has_image
@@ -1018,8 +1091,8 @@ impl Builtin {
 					)
 					.is_err()
 				{
-					return Err(Error::Invalid(
-						"image must name a selected Thread Attachment".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::SearchImageNotAttachment.refused(),
 					));
 				}
 				ctx.operations.thread_search(outside, input).await
@@ -1033,8 +1106,15 @@ impl Builtin {
 			}
 			"task_wait" => {
 				if let Some(trigger) = input.get("on_trigger") {
-					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
-						.map_err(|error| Error::Invalid(error.to_string()))?;
+					let trigger: uuid::Uuid =
+						serde_json::from_value(trigger.clone()).map_err(|error| {
+							Error::ToolRefused(
+								CallRefusal::ArgumentsNotDecoded {
+									words: error.to_string(),
+								}
+								.refused(),
+							)
+						})?;
 					ctx.operations.book_trigger(outside, trigger).await?;
 				}
 				// The model's wish is clamped into a valid wait; no wait is zero.
@@ -1050,9 +1130,11 @@ impl Builtin {
 					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
 				match ctx.operations.memory_lookup(request, ere).await {
 					Ok(data) => Ok(serde_json::to_value(Output { data })?),
-					Err(_) => Ok(
-						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
-					),
+					// A typed refusal names what the Agent can correct. Any other error
+					// is told without its content, so a missing document and a hidden
+					// one stay one answer.
+					Err(error @ (Error::MemoryClosed | Error::ToolRefused(_))) => Err(error),
+					Err(error) => Ok(memory_unavailable(&error)),
 				}
 			}
 			"memory_amend" => {
@@ -1063,7 +1145,7 @@ impl Builtin {
 					.as_ref()
 					.is_some_and(|standing| !standing.duty.trim().is_empty())
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 				}
 				if let Some(node) = input["node"].as_str() {
 					input["node"] = json!(ctx.operations.deployment().parse_tool_node(node)?);
@@ -1100,7 +1182,7 @@ impl Builtin {
 			"setting_request" => {
 				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 				}
 				let mut form: Form = serde_json::from_value(input)?;
 				if let Form::Purge {
@@ -1123,16 +1205,16 @@ impl Builtin {
 				// A Browser Handover is asked only by `browser_handover`, which names the Run's
 				// own browser screen (ADR 0163).
 				if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
-					return Err(Error::Invalid(
-						"use browser_handover to hand the browser to a person".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::BrowserHandedByHandover.refused(),
 					));
 				}
 				let prompt = required(&input, "prompt")?;
 				let participant = named_participant(&input)?;
 				let request = if let Some(call) = uncertain_call(&input)? {
 					if participant.is_some() {
-						return Err(Error::Invalid(
-							"Name either a participant or an uncertain_call.".into(),
+						return Err(Error::ToolRefused(
+							CallRefusal::ParticipantOrUncertainCall.refused(),
 						));
 					}
 					ctx.operations
@@ -1171,8 +1253,38 @@ impl Builtin {
 				ctx.operations.configure(op, input).await
 			}
 			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
-			_ => Err(Error::Invalid("unknown tool".into())),
+			_ => Err(Error::ToolRefused(CallRefusal::UnknownTool.refused())),
 		}
+	}
+}
+/// `result` of the last step of a call whose earlier step is already kept. An error that would
+/// tell the Agent that nothing ran becomes a receipt that says what was kept.
+pub fn after_kept_step(
+	result: Result<Value>,
+	refusal: impl FnOnce(String) -> coordination::Refusal,
+) -> Result<Value> {
+	match result {
+		Err(error) if error.reads_as_nothing_ran() => Ok(refusal(error.words()).after_kept_part()),
+		other => other,
+	}
+}
+/// The one refusal raised after an effect: a delegation whose later step failed once the target
+/// Node had acted. Its outcome is unknown, so it becomes a receipt rather than "nothing ran".
+fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value> {
+	let Err(Error::ToolRefused(refusal)) = result else {
+		return result;
+	};
+	match *refusal {
+		ReceiptRefusal::Coordination(coordination::Refusal::Task(
+			TaskRefusal::DelegationUnrecorded { words, .. },
+		)) => Ok(
+			coordination::Refusal::Task(TaskRefusal::DelegationUnrecorded {
+				task: Some(task),
+				words,
+			})
+			.receipt("uncertain"),
+		),
+		other => Err(Error::ToolRefused(Box::new(other))),
 	}
 }
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -1583,6 +1695,7 @@ mod arguments;
 pub(crate) mod conductor;
 pub mod configurator;
 pub mod exposure;
+pub mod knowledge;
 /// The person Participant a `human_request` names. `null` and a blank string
 /// count as omitted: strict structured outputs fill every optional property,
 /// so some models cannot leave `participant` out (#1482).
@@ -1624,7 +1737,7 @@ pub fn thread_read_subnode(
 			None | Some(Value::Null) => Ok(None),
 			Some(Value::String(value)) if value.is_empty() => Ok(None),
 			Some(Value::String(value)) => Ok(Some(value.as_str())),
-			Some(_) => Err(Error::Invalid("invalid thread id".into())),
+			Some(_) => Err(Error::ToolRefused(CallRefusal::ThreadIdInvalid.refused())),
 		}
 	}
 	let Some(raw) = selector(input, "thread_id")?.or(selector(input, "workspace_id")?) else {
@@ -1632,7 +1745,7 @@ pub fn thread_read_subnode(
 	};
 	let thread: uuid::Uuid = raw
 		.parse()
-		.map_err(|_| Error::Invalid("invalid thread id".into()))?;
+		.map_err(|_| Error::ToolRefused(CallRefusal::ThreadIdInvalid.refused()))?;
 	Ok((!thread.is_nil() && thread != current_thread).then_some(thread))
 }
 
@@ -1642,19 +1755,20 @@ pub fn thread_read_subnode(
 /// attachment's SHA-256 in hexadecimal, optionally prefixed with `sha256:`; a
 /// different digest is refused before anything is written.
 pub fn attachment_copy_digest(input: &Value, actual: &str) -> Result<()> {
+	use aidash_domain::capabilities::faults::PodFault;
 	let Some(expected) = input.get("expected_sha256").and_then(Value::as_str) else {
 		return Ok(());
 	};
 	let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
 	if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-		return Err(Error::Invalid(
-			"expected_sha256 must be a SHA-256 digest in hexadecimal".into(),
-		));
+		return Err(PodFault::ExpectedDigestInvalid.into());
 	}
 	if !actual.eq_ignore_ascii_case(expected) {
-		return Err(Error::Invalid(format!(
-			"ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}"
-		)));
+		return Err(PodFault::AttachmentDigestMismatch {
+			actual: actual.into(),
+			expected: expected.into(),
+		}
+		.into());
 	}
 	Ok(())
 }

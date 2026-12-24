@@ -356,6 +356,9 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		.change_in(&store, &mut *tx, dispatch(task.id), "first".into())
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
+	// The item's Task ends after its dispatch committed, in a transaction of its own.
+	let mut tx = store.pool.begin(&scope).await.unwrap();
 	store
 		.transition_in(
 			&mut tx,
@@ -673,14 +676,17 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 		.insert("reader".into(), "stale".into());
 	progress.pending_notices.push(PendingItemNotice {
 		recipient: Some("reader".into()),
-		messages: vec!["corrected".into()],
+		messages: vec![aidash_domain::agent_result::NoticeText::agent("corrected")],
 		pieces: Vec::new(),
 	});
 	reset_attempt_progress(&mut progress, true);
 	assert!(progress.participant_outputs.is_empty());
 	assert!(progress.delivered_files.is_empty());
 	assert_eq!(progress.files["reader"][0].source, source);
-	assert_eq!(progress.pending_notices[0].messages, ["corrected"]);
+	assert_eq!(
+		progress.pending_notices[0].messages,
+		[aidash_domain::agent_result::NoticeText::agent("corrected")]
+	);
 	reset_attempt_progress(&mut progress, false);
 	assert!(progress.pending_notices.is_empty());
 	assert_eq!(progress.files["reader"].len(), 1);
@@ -1227,14 +1233,18 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	tx.commit().await.unwrap();
 }
 
-#[rstest::rstest]
-fn access_scoped_drops_transaction_before_after_commit_and_skips_on_rollback(
-	database: DatabaseFuture,
-) {
-	run_settlement_test(database, verify_access_scoped_post_commit);
+/// A Card whose Conductor runs, with the approved Agents `feeder`, `reader` and `collector`.
+struct ConductorCard {
+	store: Store,
+	f: Federation,
+	scope: TenancyScope,
+	identity: crate::authorization::identity::SubjectIdentity,
+	card: Uuid,
+	root: Task,
+	creator: Run,
 }
 
-async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
+async fn conductor_card(database: &DatabaseFixture) -> ConductorCard {
 	use crate::apps::identity::services::interaction;
 
 	database.tenant("acme").await;
@@ -1247,7 +1257,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
 	let mut profile = (*store.capabilities.0).clone();
 	profile.admission = true;
-	profile.storage = database.recovery_directory.path().join("scoped-hook");
+	profile.storage = database.recovery_directory.path().join("conductor-card");
 	store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
 	let f = database.federation(store.clone());
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
@@ -1255,7 +1265,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	let entry = |kind: &str, id: &str, config: Value| {
 		serde_json::from_value(json!({
 			"kind": kind, "id": id, "version": "1.0.0", "name": {"en": id},
-			"description": {"en": "Access::scoped regression"}, "config": config
+			"description": {"en": "Conductor Card"}, "config": config
 		}))
 		.unwrap()
 	};
@@ -1318,8 +1328,8 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 			&f,
 			&identity,
 			interaction::ConductedStart {
-				title: "Scoped post-commit",
-				request: "Dispatch pending queue item after commit",
+				title: "Conductor Card",
+				request: "Read page one",
 				node: None,
 				task_model: Some(aidash_domain::TaskModel {
 					model: EntityRef {
@@ -1341,6 +1351,34 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	let card = opened.thread;
 	let root = opened.task.unwrap();
 	let creator = store.lease_run(Uuid::new_v4(), 300).await.unwrap().unwrap();
+	ConductorCard {
+		store,
+		f,
+		scope,
+		identity,
+		card: card.id,
+		root,
+		creator,
+	}
+}
+
+#[rstest::rstest]
+fn access_scoped_drops_transaction_before_after_commit_and_skips_on_rollback(
+	database: DatabaseFuture,
+) {
+	run_settlement_test(database, verify_access_scoped_post_commit);
+}
+
+async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
+	let ConductorCard {
+		store,
+		f,
+		scope,
+		identity,
+		card,
+		root,
+		creator,
+	} = conductor_card(&database).await;
 	let doc = topology::parse(
 		&json!({
 			"participants": [
@@ -1397,13 +1435,13 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		.unwrap();
 	}))
 	.await;
-	let item = pass(&store, &scope, card.id, false, root.id).await;
+	let item = pass(&store, &scope, card, false, root.id).await;
 
 	// Case 1: Error return rolls back and skips after_commit.
 	let rollback_err = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &store, &identity, async |access| {
 			assert_eq!(crate::database::provider_io::open(), 1);
-			let state = super::super::saved(access, card.id).await?.unwrap();
+			let state = super::super::saved(access, card).await?.unwrap();
 			PendingStarts::remember(access, &f, &state, "pages")?;
 			Err::<(), _>(Error::Conflict("force rollback".into()))
 		})
@@ -1416,7 +1454,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	let after_rollback = store
 		.pool
 		.scoped(&scope, async |tx| {
-			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+			Ok(journal::read(&mut **tx, card).await?.unwrap())
 		})
 		.await
 		.unwrap();
@@ -1428,7 +1466,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	// Case 2: Poisoned transaction cannot commit and skips after_commit even if closure returns Ok.
 	let poison_err = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &store, &identity, async |access| {
-			let state = super::super::saved(access, card.id).await?.unwrap();
+			let state = super::super::saved(access, card).await?.unwrap();
 			PendingStarts::remember(access, &f, &state, "pages")?;
 			access.tx.native_mut().cancel_borrow();
 			Ok(())
@@ -1439,14 +1477,14 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	.expect_err("poisoned transaction must not commit");
 	assert!(
 		poison_err.to_string().contains("cancelled")
-			|| matches!(poison_err, Error::Conflict(_) | Error::Forbidden),
+			|| matches!(poison_err, Error::Conflict(_) | Error::ForbiddenBecause(_)),
 		"unexpected poison error: {poison_err:?}"
 	);
 	assert_eq!(crate::database::provider_io::open(), 0);
 	let after_poison = store
 		.pool
 		.scoped(&scope, async |tx| {
-			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+			Ok(journal::read(&mut **tx, card).await?.unwrap())
 		})
 		.await
 		.unwrap();
@@ -1460,8 +1498,8 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &store, &identity, async |access| {
 			assert_eq!(crate::database::provider_io::open(), 1);
-			assert!(super::super::teams::lock_open_root(access, card.id).await?);
-			let state = super::super::saved(access, card.id).await?.unwrap();
+			assert!(super::super::teams::lock_open_root(access, card).await?);
+			let state = super::super::saved(access, card).await?.unwrap();
 			PendingStarts::remember(access, &f, &state, "pages")?;
 			Ok(())
 		})
@@ -1473,7 +1511,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	let after_commit = store
 		.pool
 		.scoped(&scope, async |tx| {
-			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+			Ok(journal::read(&mut **tx, card).await?.unwrap())
 		})
 		.await
 		.unwrap();
@@ -1481,6 +1519,98 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		after_commit.state.queues["pages"].state.items[&item].status,
 		QueueItemStatus::Running
 	);
+}
+
+#[rstest::rstest]
+fn one_handoff_starts_a_seat_and_the_items_of_a_queue_source(database: DatabaseFuture) {
+	run_settlement_test(database, hand_off_to_a_seat_and_a_queue);
+}
+
+/// One transaction creates the Subnode, claims the seat's Task and dispatches the queue's
+/// items, so the later locks meet rows the earlier steps already hold (ADR 0256).
+async fn hand_off_to_a_seat_and_a_queue(database: DatabaseFixture) {
+	let ConductorCard {
+		store,
+		f,
+		scope,
+		identity,
+		card,
+		root,
+		creator,
+	} = conductor_card(&database).await;
+	let doc = topology::parse(
+		&json!({
+			"participants": [
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Read the preface"},
+				{"id": "reader", "agent": "reader@1.0.0", "why": "Read one page"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collect what was read"}
+			],
+			"threads": [{
+				"id": "collect",
+				"participants": ["feeder", "reader", "collector"],
+				"writers": ["feeder", "reader", "collector"],
+				"pass": [["feeder", "collector"], ["reader", "collector"]],
+				"ask": [],
+				"why": "Bring the preface and the pages together"
+			}],
+			"entry_points": ["feeder", "reader"],
+			"exit_points": ["collector"],
+			"why_entry_exit": "The preface and the pages start at once",
+			"load_balancing": [{
+				"queue": "pages",
+				"members": ["reader"],
+				"source": {"items": [{"item_id": "page-1", "instruction": "Read page one"}]},
+				"completion_criteria": "Read",
+				"why": "Read pages"
+			}]
+		})
+		.to_string(),
+		&topology::ALL_PARTICIPANTS,
+	)
+	.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &store, &identity, async |access| {
+			Box::pin(super::super::handoff_document(
+				access,
+				&f,
+				&creator,
+				&root,
+				&doc,
+				super::super::Handoff::Work {
+					goal: "Read the book",
+					seat_instructions: Default::default(),
+				},
+				"handoff",
+			))
+			.await
+		})
+		.await
+		.expect("hand off to the seat and the queue");
+	}))
+	.await;
+
+	let saved = store
+		.pool
+		.scoped(&scope, async |tx| {
+			Ok(journal::read(&mut **tx, card).await?.unwrap())
+		})
+		.await
+		.unwrap();
+	let seat = saved.runtime.members["feeder"]
+		.run
+		.expect("the seat has a Run");
+	let queue = &saved.state.queues["pages"];
+	assert_eq!(queue.state.items["page-1"].status, QueueItemStatus::Running);
+	let item = queue.executions["page-1"].participants["reader"]
+		.run
+		.expect("the item has a Run");
+	let (seat, item) = (
+		store.run(&scope, seat).await.unwrap(),
+		store.run(&scope, item).await.unwrap(),
+	);
+	assert_eq!(seat.agent_id, "feeder");
+	assert_eq!(item.agent_id, "reader");
+	assert_ne!(seat.task_id, item.task_id);
 }
 
 #[rstest::rstest]

@@ -115,7 +115,9 @@ pub(crate) fn scope_sender(
 				subject: None,
 			})
 		}
-		_ => Err(crate::Error::Forbidden),
+		_ => Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
 
@@ -602,7 +604,9 @@ impl Source {
 			.as_deref()
 			!= Some(tenant.as_str())
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let sibling = node.deployment == *deployment
 			&& node_registrations::name_tenant(&mut **tx, node.node.as_str())
@@ -614,10 +618,14 @@ impl Source {
 		} else {
 			let mapping = peer_mappings::resolved_in(&mut **tx, &tenant, receiver, &node, subject)
 				.await?
-				.ok_or(aidash_application::Error::Forbidden)?;
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let local = peer_mappings::credential_subject_in(&mut **tx, &mapping)
 				.await?
-				.ok_or(aidash_application::Error::Forbidden)?;
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			(Some(mapping), local)
 		};
 		Ok(Self {
@@ -701,7 +709,9 @@ pub(crate) async fn authority_request<T: serde::de::DeserializeOwned>(
 /// A peer's 404 as the `Forbidden` it has always read as.
 fn fold_not_found<T>(result: Result<T>) -> Result<T> {
 	result.map_err(|error| match error {
-		crate::Error::NotFound(_) => crate::Error::Forbidden,
+		crate::Error::NotFound(_) => {
+			crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		}
 		error => error,
 	})
 }
@@ -1100,12 +1110,16 @@ pub(crate) async fn task_models_for(
 						access.require(&resource, "federation.discover").await?;
 						let entry = catalog::readable(access, &agent).await?;
 						if entry.kind != "agent" {
-							return Err(crate::Error::Forbidden);
+							return Err(crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						let target = catalog::entry(access, &agent, "agent.execute").await?;
 						crate::marketplace::check_pinned(access, &target).await?;
 						if !target.config["model"].is_null() {
-							return Err(crate::Error::Forbidden);
+							return Err(crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotGranted,
+							));
 						}
 						let caller = access.subjects.clone();
 						access.subjects.push(aidash_domain::agent_subject(
@@ -1164,7 +1178,6 @@ pub(crate) async fn task_models_for(
 								Ok(()) => (),
 								Err(
 									crate::Error::TaskModel(_)
-									| crate::Error::Forbidden
 									| crate::Error::ForbiddenBecause(_)
 									| crate::Error::AuthorityRefused(_),
 								) => continue,
@@ -1322,7 +1335,9 @@ mod authority_tests {
 			fold_not_found::<()>(Err(crate::Error::NotFound(
 				"the target Node did not find it".into()
 			))),
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
 		));
 		assert!(matches!(
 			fold_not_found::<()>(Err(crate::Error::Conflict("changed".into()))),

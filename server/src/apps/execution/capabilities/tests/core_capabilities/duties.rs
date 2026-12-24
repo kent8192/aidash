@@ -1417,6 +1417,7 @@ async fn finish_script(c: &CoreFixture, task: Uuid, stdout: &str) {
 		outcome: None,
 		outcome_reason: None,
 		task_id: task,
+		report: Vec::new(),
 		verdict: None,
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),
@@ -2004,7 +2005,7 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 	// no approved shell or Python, fails its event with the Run's reason.
 	let unrun = send(br#"{"check_run":{"conclusion":"skipped"}}"#).await;
 	let (router, _) = script_task(&c, id, "router").await;
-	let driver = c.f.store.pool.fixture_driver();
+	let _driver = c.f.store.pool.fixture_driver();
 	let reason = "this Duty's Agent cannot run python scripts: approve code_interpreter for the Duty's Node in the Catalog and bind it to the Agent";
 	let mut tx =
 		c.f.store
@@ -3225,7 +3226,7 @@ async fn a_successor_gets_the_new_thread_in_the_nodes_default_scratch_space(
 async fn a_successor_discards_a_booking_already_in_flight(
 	#[future] capability_fixture: CoreFixture,
 ) {
-	use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 
 	let c = capability_fixture.await;
 	let mut body = definition("CI watcher", 3600);
@@ -6314,7 +6315,7 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(err, aidash_server::Error::Forbidden), "{err:?}");
+	assert!(err.is_forbidden(), "{err:?}");
 
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 

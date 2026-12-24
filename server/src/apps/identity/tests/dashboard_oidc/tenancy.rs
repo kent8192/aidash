@@ -435,6 +435,56 @@ async fn a_policy_needs_a_root_record_so_tenants_are_never_created_implicitly(
 	d.finish().await;
 }
 
+/// A Tenant whose policy is missing answers the revision conflict once, after
+/// the administrator is authorized, and then takes its first policy (#2243).
+#[rstest::rstest]
+#[case::host_token(false)]
+#[case::browser_session(true)]
+#[tokio::test]
+async fn a_missing_policy_is_a_revision_conflict_until_its_first_write(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] browser: bool,
+) {
+	let d = Deployment::new(runtime, TenancyRules::of(Offering::SelfHosted)).await;
+	let carol = d.person("carol").await;
+	sqlx::query("INSERT INTO dashboard_deployment_administrator_grants (identity_id) VALUES ($1)")
+		.bind(carol.identity)
+		.execute(d.federation.store.pool.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')",
+	)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	for (expected_revision, expected, stored) in [(3, 409, 0), (0, 200, 1), (3, 409, 1)] {
+		let path = "/api/authorization/acme";
+		let input = json!({"expected_revision":expected_revision,"bundle":{"tenant":"acme","subjects":{},"policies":[]}});
+		let (status, body) = if browser {
+			d.as_person(
+				&carol,
+				"POST",
+				path,
+				Some("deployment_administrator"),
+				input,
+			)
+			.await
+		} else {
+			d.as_deployment_administrator("POST", path, input).await
+		};
+
+		assert_eq!(status, expected, "{body}");
+		assert_eq!(
+			d.count("SELECT count(*) FROM authorization_bundles WHERE tenant = 'acme'")
+				.await,
+			stored
+		);
+	}
+	d.finish().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn only_signed_in_people_and_deployment_administrators_create_tenants(

@@ -13,6 +13,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	Run, RunState, TeamWaitCause, ThinkingState, ToolContinuation,
+	agent_result::GoalNotice,
 	conductor_request::{ConductorRefusals, ConductorRequestId},
 	conductor_wait::{AbandoningWait, ConductorWaitDenial},
 	context::{ContextEvent, EvidenceItem},
@@ -114,19 +115,19 @@ async fn end_stale_wait(
 	// The end of the hand-over was never read as a wake, so its answer goes
 	// with this turn.
 	if let Some(child) = run.recovery.handoff_task.take()
-		&& let Some(answer) = home.handoff_answer(outside, child).await?
+		&& let Some(work) = home.handoff_answer(outside, child).await?
 	{
 		run.context.push(ContextEvent::Evidence {
 			items: vec![EvidenceItem::new(
 				"thread_events",
 				None,
 				false,
-				json!([{"kind":"work_return","task_id":child,"answer":answer}]),
+				json!([work.event(child)]),
 			)],
 		});
 	}
 	run.context.push(ContextEvent::GoalFeedback {
-		instruction: "Nothing you were waiting for is still out. Read what came back, then start the work that is left or give your final answer.".into(),
+		notice: GoalNotice::NothingAwaited,
 	});
 	run.state = RunState::Thinking(ThinkingState::default());
 	store
@@ -174,7 +175,7 @@ pub(super) async fn save_reentry(
 pub(super) fn wake_refused(run: &mut Run, before: Run, denial: &ConductorWaitDenial) {
 	*run = before;
 	run.context.push(ContextEvent::GoalFeedback {
-		instruction: denial.goal_feedback(),
+		notice: denial.goal_feedback(),
 	});
 }
 
@@ -192,7 +193,7 @@ pub(super) async fn refuse_turn_end(
 		denial.open_requests().to_vec(),
 	);
 	run.context.push(ContextEvent::GoalFeedback {
-		instruction: denial.goal_feedback(),
+		notice: denial.goal_feedback(),
 	});
 	run.state = RunState::Thinking(ThinkingState::default());
 	let event = if escalate {

@@ -33,7 +33,11 @@ pub trait RunControlScope: Send {
 	/// this caller may see it. `None` for a Run of another Home. A Run whose Binding
 	/// snapshot cannot be read is checked for its own Agent only, as its next boundary is.
 	async fn use_block(&mut self, run: &RunInspection) -> Result<Option<RunReadsBlock>>;
+	/// Locks the grant of `id` if that Run acts for the caller, before the Thread, which ranks
+	/// after it (ADR 0256). It decides nothing and finds nothing for anybody else.
+	async fn hold_own_grant(&mut self, id: Uuid) -> Result<()>;
 	/// The resume grant remains locked FOR UPDATE until the surrounding transaction finishes.
+	/// A grant that [`Self::hold_own_grant`] did not lock is not waited for.
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>>;
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()>;
 	async fn resume_run(&mut self, id: Uuid) -> Result<RunInspection>;

@@ -2698,21 +2698,21 @@ let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(
 				let next = match history.len() {
 					0 => Some(format!("{endpoint}/blocked")),
 					1 => {
-						assert_eq!(history[0]["result"]["ok"], false);
-						assert_eq!(history[0]["result"]["error"]["kind"], "source_status");
-						assert_eq!(history[0]["result"]["error"]["status"], 403);
+						assert_eq!(history[0]["result"]["data"]["ok"], false);
+						assert_eq!(history[0]["result"]["data"]["error"]["kind"], "source_status");
+						assert_eq!(history[0]["result"]["data"]["error"]["status"], 403);
 						Some(format!("{endpoint}/missing"))
 					}
 					2 => {
-						assert_eq!(history[1]["result"], json!({"ok":false,"error":{"kind":"source_status","status":404}}));
+						assert_eq!(history[1]["result"], json!({"status":"done","data":{"ok":false,"error":{"kind":"source_status","status":404}}}));
 						Some(format!("{endpoint}/alternate"))
 					}
 					3 => {
-						assert_eq!(history[2]["result"]["text"], "Alternate evidence");
+						assert_eq!(history[2]["result"]["data"]["text"], "Alternate evidence");
 						Some(forbidden_host)
 					}
 					4 => {
-						assert!(history[3]["result"]["error"].as_str().unwrap().contains("expected a string matching"));
+						assert!(history[3]["result"]["error"]["quotes"][0]["text"].as_str().unwrap().contains("expected a string matching"));
 						None
 					}
 					_ => panic!("unexpected inference after final response"),
@@ -2793,7 +2793,7 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use tokio::time::{Duration, timeout};
 
 	let (store, url, schema) = _store_fixture.parts();

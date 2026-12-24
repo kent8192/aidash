@@ -42,7 +42,9 @@ impl Gate {
 		}
 		let facts = store::tenant_facts(&self.pool, tenant.as_str())
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let subscription = match facts.account {
 			Some(account) => self.payments.subscription(account).await?,
 			None => None,

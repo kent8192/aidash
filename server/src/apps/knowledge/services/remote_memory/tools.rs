@@ -23,16 +23,17 @@ pub(crate) async fn binding(
 		.column(Alias::new("semantic"))
 		.from(Alias::new("authorization_remote_grants"))
 		.and_where(Expr::col("id").eq(Expr::value(grant)));
-	let saved: Option<serde_json::Value> = lock_order::scalar_optional(
+	let saved: Option<serde_json::Value> = lock_order::late::scalar_optional(
 		lease.tx().as_mut(),
 		LockResource::AuthorizationRemoteGrants,
 		vec![LockKey::Uuid(grant)],
 		LockMode::Share,
-		None,
 		query,
 	)
 	.await?;
-	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
+	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?)?;
 	let binding = semantic
 		.native()
 		.ok_or_else(|| Error::Invalid("this Remote Grant carries no Home memory".into()))?

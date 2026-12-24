@@ -4,8 +4,8 @@ use aidash_application::{
 	Error, Result,
 	authorization::refusal_note::{self, Note as RefusalNote},
 	capabilities::approvals::{
-		AUTO_MODE_INSTRUCTION, DONT_ASK_HUMAN_REQUEST, INVOKE, ToolCallApproval, ToolCallRequest,
-		ToolCallTarget, answer_deadline_response, answer_for_model,
+		AUTO_MODE_INSTRUCTION, INVOKE, ToolCallApproval, ToolCallRequest, ToolCallTarget,
+		answer_deadline_response, answer_for_model,
 	},
 	execution::*,
 	ports::execution::*,
@@ -14,10 +14,12 @@ use aidash_application::{
 use aidash_domain::capabilities::operations::projection::OperationHeader;
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
+	agent_result::{AgentResult, Explain, GoalNotice, Recorded},
 	approval_rules::ApprovalMode,
 	context::{self, Context, ContextEvent, ContextUsage},
 	duties::scripts::TaskScript,
 	exposure,
+	lost_call::{NothingCommitted, UnknownOutcome},
 	media::ModelMedia,
 	model::ModelConfig,
 	provider::cache::{CacheDecision, CacheResolution},
@@ -26,17 +28,14 @@ use aidash_domain::{
 	registry::bindings::{AgentBindings, BindingSnapshot},
 	semantic::{Failure, InputRead},
 	tool::{
-		AuthorityRefusal, Continuation, DO_NOT_REPEAT, RefusalCheck, RefusedCall, RefusedToolCall,
-		ResultFitting, ToolIdentity, ToolUseMode,
+		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
+		ResultFitting, Settles, ToolEffect, ToolIdentity, ToolUseMode,
 	},
 	unassigned, *,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-/// Added when the tool is `Unsafe`: its effect may have committed in several steps.
-const PARTLY_HAPPENED: &str = " The call may have partly happened.";
 
 /// Resolve a receipt's authority from the admitted binding, never the call alias.
 fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Option<&'a str> {
@@ -58,53 +57,6 @@ fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Optio
 	}
 }
 
-fn agent_fixable<T>(outcome: &Result<T>) -> bool {
-	matches!(
-		outcome,
-		Err(Error::Invalid(_)
-			| Error::Domain(aidash_domain::Error::Invalid(_))
-			| Error::Json(_)
-			| Error::NotFound(_))
-	)
-}
-
-fn observe_tool_result(
-	run: &mut Run,
-	call: &aidash_domain::provider::ToolCall,
-	result: &mut Value,
-	fixable: bool,
-) -> Option<aidash_domain::run_state::StepObservation> {
-	let Some(message) = result
-		.get("error")
-		.and_then(Value::as_str)
-		.filter(|_| fixable)
-	else {
-		run.recovery.repeated_refusal = None;
-		return None;
-	};
-	match run
-		.recovery
-		.record_agent_refusal(&call.name, &call.arguments, message)
-	{
-		2 => {
-			result["warning"] = json!(
-				"The same call was refused twice. Change the arguments or use another approach. A third identical refusal will pause this Run."
-			);
-			None
-		}
-		3 => Some(
-			aidash_domain::run_state::StepObservation::RepeatRefusalLimit {
-				tool: call.name.clone(),
-				detail: format!(
-					"Repeat Pause: {} returned the same error three times. Review the tool results and resume the Run.",
-					call.name
-				),
-			},
-		),
-		_ => None,
-	}
-}
-
 /// The wake reason describes the wait. Only a matching committed team
 /// action can attest to the handoff. Keep all other receipt fields private.
 fn team_action_status(
@@ -117,7 +69,7 @@ fn team_action_status(
 	if invocation.status != "COMPLETED" || invocation.agent_refusal {
 		return None;
 	}
-	let receipt = invocation.result.as_ref()?;
+	let receipt = Recorded::read(invocation.result.as_ref()?)?.data()?;
 	if ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
 		!= ToolContinuation::AwaitTeam(TeamWaitCause::Participant)
 	{
@@ -131,10 +83,11 @@ fn team_action_status(
 	}
 }
 
-/// The host operation a tool runs, for choosing its wait contract. A Binding may
-/// give the model any alias for it, `ask` for `task_wait` included, so the call's
-/// name never says which. It grants no authority; `core_operation` checks that.
-fn wait_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
+/// The host operation a tool names, for choosing its wait contract or offering it
+/// to the model. A Binding may give the model any alias for it, `ask` for
+/// `task_wait` included, so the call's name never says which. It grants no
+/// authority; `core_operation` checks that.
+fn named_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
 		ToolIdentity::Descriptor(identity) => run
@@ -158,7 +111,7 @@ fn wait_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a st
 fn wait_receipt(run: &Run, contract: &aidash_domain::tool::ToolContract) -> WaitReceipt {
 	WaitReceipt::for_call(
 		run.agent_id == aidash_domain::tool::conductor::ID,
-		wait_operation(run, &contract.identity).unwrap_or_default(),
+		named_operation(run, &contract.identity).unwrap_or_default(),
 	)
 }
 
@@ -170,6 +123,26 @@ struct DeliveredTool<'a> {
 	/// The call's position in its model response, which a person declining it names.
 	index: usize,
 	replay_safe: bool,
+}
+
+/// Where the call being answered stands.
+#[derive(Clone, Copy)]
+struct At {
+	/// The call's position in its model response.
+	cursor: usize,
+	/// An earlier attempt reached its tool, which may have changed something. Never set
+	/// for a read, which changes nothing.
+	dispatched: bool,
+}
+
+impl At {
+	fn answer(self, result: AgentResult) -> AgentResult {
+		if self.dispatched {
+			result.after_earlier_attempt()
+		} else {
+			result
+		}
+	}
 }
 
 /// Build a [`ChildContext`] carrying the parent's expected Visibility Epoch
@@ -209,9 +182,11 @@ struct BatchStep<'a> {
 	policy: &'a context::policy::Effective,
 }
 
+mod boundary;
 mod connections;
 mod context_sources;
 mod handover;
+use boundary::{CallError, Outcome, Phase};
 use context_sources::{collect_data_phase, read_planned_source};
 
 /// Release the authority transaction and pause visibility checks for provider
@@ -252,7 +227,7 @@ impl<'a> Executor<'a> {
 		key: &str,
 		tool: DeliveredTool<'_>,
 		outcome: (Result<Value>, Option<RefusalNote>),
-	) -> Result<Value> {
+	) -> Result<Outcome> {
 		let (result, note) = outcome;
 		// A Node that did not answer before the call took effect is retried
 		// like a request known not to have been delivered (#751).
@@ -268,9 +243,9 @@ impl<'a> Executor<'a> {
 			}),
 			other => other,
 		};
-		match Self::tool_step_result(run, key, tool, (result, note)) {
-			Ok(Ok(value)) => Ok(value),
-			Ok(Err(message)) => Ok(json!({"error":message})),
+		match Self::tool_step_result(run, key, tool, Phase::Dispatch, (result, note)) {
+			Ok(Ok(value)) => Ok(Outcome::Receipt(value)),
+			Ok(Err(refused)) => Ok(Outcome::Refused(refused)),
 			Err(Error::AuthorityRefused(refusal)) => {
 				if tool.replay_safe && refusal.check != RefusalCheck::RunAuthority {
 					store.invocation_refused(run, token, key, &refusal).await?;
@@ -278,15 +253,11 @@ impl<'a> Executor<'a> {
 				Err(Error::AuthorityRefused(refusal))
 			}
 			// A swallowed denial could leave a note behind; never read it here.
-			Err(Error::TaskModel(reason)) => Ok(json!({"error": reason})),
-			Err(Error::NotFound(message)) => {
-				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
-				Ok(json!({"error":format!(
-					"{}.{} {DO_NOT_REPEAT}",
-					message.trim_end_matches('.'),
-					if tool.replay_safe { "" } else { PARTLY_HAPPENED }
-				)}))
-			}
+			Err(Error::TaskModel(reason)) => Ok(Outcome::Refused(boundary::classified(
+				&CallError::TaskModel(reason),
+				Phase::Dispatch,
+				false,
+			))),
 			Err(Error::ToolNotDelivered {
 				message,
 				retry_after,
@@ -329,66 +300,87 @@ impl<'a> Executor<'a> {
 		run: &Run,
 		key: &str,
 		tool: DeliveredTool<'_>,
+		phase: Phase,
 		(result, note): (Result<T>, Option<RefusalNote>),
-	) -> Result<std::result::Result<T, String>> {
+	) -> Result<std::result::Result<T, AgentResult>> {
+		let refused = |error: CallError, may_have_part_run: bool| {
+			Ok(Err(boundary::classified(&error, phase, may_have_part_run)))
+		};
 		let mut refusal = match result {
 			Ok(value) => return Ok(Ok(value)),
+			// No arm below may record an error that the application does not call "nothing
+			// ran": partial effects are reported against that same answer (#2199).
+			Err(error) if !error.reads_as_nothing_ran() => return Err(error),
+			// An `Invalid`, `Refused` or `Json` from dispatch reads as `rejected`. A tool must
+			// not return one after an effect; each family's own typing checks that (#2199).
 			Err(
 				Error::Invalid(message)
 				| Error::Refused(message)
 				| Error::Domain(aidash_domain::Error::Invalid(message)),
 			) => {
 				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %message, "tool call refused");
+				if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL {
+					return refused(CallError::RemoteToolUnavailable, false);
+				}
 				let message =
 					match aidash_application::capabilities::input_correction::guidance(&message) {
 						Some(guidance) => format!("{message}. {guidance}"),
 						None => message,
 					};
-				return Ok(Err(message));
+				return refused(CallError::Refused(message), false);
+			}
+			Err(
+				Error::ToolRefused(refusal)
+				| Error::Domain(aidash_domain::Error::ToolRefused(refusal)),
+			) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, ?refusal, "tool call refused");
+				return Ok(Err(boundary::refused(&refusal, phase)));
 			}
 			// Both refuse the call before it takes effect and name what the model
 			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
-			Err(error @ (Error::StaleTaskPodRead | Error::RecipientInputLimit(_))) => {
+			Err(error @ Error::StaleTaskPodRead) => {
 				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %error, "tool call refused");
-				return Ok(Err(error.to_string()));
+				return refused(CallError::StaleRead(error.to_string()), false);
+			}
+			Err(error @ Error::RecipientInputLimit(_)) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %error, "tool call refused");
+				return refused(CallError::RecipientLimit(error.to_string()), false);
 			}
 			// Arguments that do not deserialize are the model's to fix, not a
 			// reason to fail the Run (#1155 live check: a path given as a file id).
 			Err(Error::Json(error)) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %error, "tool input unreadable");
-				return Ok(Err(format!(
-					"The tool input could not be read: {error}. Correct the arguments to match the tool's schema and call it again."
-				)));
+				return refused(CallError::InputUnreadable(error.to_string()), false);
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
-				match note {
-					Some(note) => AuthorityRefusal {
-						tool: tool.name.to_owned(),
-						check: note.check,
-						action: note.action,
-						subject: note.subject,
-						call: None,
-					},
-					None => {
-						tracing::warn!(
-							run_id = %run.id,
-							tool = tool.name,
-							key,
-							"unclassified tool refusal returned to the model"
-						);
-						let partly = if !tool.replay_safe {
-							PARTLY_HAPPENED
-						} else {
-							""
-						};
-						return Ok(Err(format!(
-							"An internal check refused this call. Changing authority will not help, so \
-						 another way is needed.{partly} {DO_NOT_REPEAT}"
-						)));
-					}
-				}
+			// An absent row and a hidden one read alike (ADR 0258), so the words of the check
+			// go to the log only.
+			Err(Error::NotFound(message)) => {
+				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
+				return refused(CallError::NotFound, !tool.replay_safe);
 			}
+			Err(error @ (Error::ForbiddenBecause(_) | Error::Unauthorized)) => match note {
+				Some(note) => AuthorityRefusal {
+					tool: tool.name.to_owned(),
+					check: note.check,
+					action: note.action,
+					subject: note.subject,
+					call: None,
+				},
+				None => {
+					if let Some(reason) = error.forbidden_reason() {
+						tracing::info!(run_id = %run.id, tool = tool.name, key, ?reason, "tool call refused");
+						return refused(CallError::Reasoned(reason), !tool.replay_safe);
+					}
+					tracing::warn!(
+						run_id = %run.id,
+						tool = tool.name,
+						key,
+						"unclassified tool refusal returned to the model"
+					);
+					return refused(CallError::InternalCheck, !tool.replay_safe);
+				}
+			},
 			Err(error) => return Err(error),
 		};
 		if refusal.tool.is_empty() {
@@ -477,62 +469,65 @@ impl<'a> Executor<'a> {
 		}
 		Ok(())
 	}
-	async fn tool_error(
-		&self,
-		run: &mut Run,
-		token: Uuid,
-		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
-		message: String,
-	) -> Result<()> {
-		self.record_refusal(run, token, call, cursor, message, false)
-			.await
-	}
-
+	/// Answer the call at `cursor` with a result that no journal row holds.
 	async fn record_refusal(
 		&self,
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
-		message: String,
-		fixable: bool,
+		at: At,
+		result: AgentResult,
 	) -> Result<()> {
-		let mut output = json!({"error": message});
-		aidash_domain::provider::strip_nul(&mut output);
-		let observation = observe_tool_result(run, call, &mut output, fixable);
+		let output = boundary::sealed(at.answer(result), false, boundary::waited(run))?;
+		// A record of this call, where there is one, holds its result alone. The
+		// warning of the Repeat Pause is Aidash's remark beside it, added once,
+		// as the result is adopted in call order.
+		let observed = boundary::observe(run, call, &output);
 		let window = run.state.tool()?.request_window;
 		let first = run.context.journal.head.saturating_add(1);
 		let mut context = run.context.clone();
-		let event = ContextEvent::tool(call.clone(), output);
+		let event = boundary::tool_event(call, output, &observed, None);
 		let growth = context::tool_event_growth(&context, &event);
 		context.push(event);
 		run.state.tool_mut()?.request_tokens =
 			run.state.tool()?.request_tokens.saturating_add(growth);
 		run.context = context.clone();
-		run.state.tool_mut()?.advance(cursor + 1);
-		self.save_tool_result(run, token, window, first, observation)
+		run.state.tool_mut()?.advance(at.cursor + 1);
+		self.save_tool_result(run, token, window, first, observed.observation)
 			.await?;
 		Ok(())
+	}
+	/// Refuse a call before it is invoked.
+	async fn refuse(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		call: &aidash_domain::provider::ToolCall,
+		at: At,
+		error: CallError,
+	) -> Result<()> {
+		let result = boundary::classified(&error, Phase::BeforeDispatch, false);
+		self.record_refusal(run, token, call, at, result).await
 	}
 	async fn tool_invocation_error(
 		&self,
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
-		cursor: usize,
+		at: At,
 		unfinished_key: Option<&str>,
-		refusal: (String, bool),
+		result: AgentResult,
 	) -> Result<()> {
-		let (message, fixable) = refusal;
+		let result = at.answer(result);
 		if let Some(key) = unfinished_key {
+			let counted = result.repeat_code().is_some();
+			let output = boundary::sealed(result.clone(), false, boundary::waited(run))?;
 			self.environment
 				.store()
-				.finish_tool_result(run, token, key, &json!({"error":message}), fixable)
+				.finish_tool_result(run, token, key, &output, counted)
 				.await?;
 		}
-		self.record_refusal(run, token, call, cursor, message, fixable)
-			.await
+		self.record_refusal(run, token, call, at, result).await
 	}
 	/// Execute the Tool Batch `[cursor, end)` and adopt its results in call
 	/// order. Returns `false`, having persisted nothing, when authority checks
@@ -569,7 +564,6 @@ impl<'a> Executor<'a> {
 		// Current authority precedes the journal, as on the sequential path. A
 		// resumed batch is already journaled: a revoked call records its denial.
 		let mut denied = vec![None; end - cursor];
-		let mut fixable = vec![false; end - cursor];
 		let response_epoch = run.state.tool()?.response_epoch;
 		for index in cursor..end {
 			// Argument text that was not a JSON object leaves a fresh batch and is rejected on
@@ -579,8 +573,11 @@ impl<'a> Executor<'a> {
 					end = index;
 					break;
 				}
-				denied[index - cursor] = Some(message.to_owned());
-				fixable[index - cursor] = true;
+				denied[index - cursor] = Some(boundary::classified(
+					&CallError::Unreadable(message.to_owned()),
+					Phase::BeforeDispatch,
+					false,
+				));
 				continue;
 			}
 			// A person's decision is read before the gate, which would refuse the call again.
@@ -596,7 +593,7 @@ impl<'a> Executor<'a> {
 					end = index;
 					break;
 				}
-				denied[index - cursor] = Some(declined.kind.declined_sentence());
+				denied[index - cursor] = Some(AgentResult::rejected(&declined.kind));
 				continue;
 			}
 			let call = &calls[index];
@@ -608,8 +605,11 @@ impl<'a> Executor<'a> {
 					end = index;
 					break;
 				}
-				denied[index - cursor] = Some(message);
-				fixable[index - cursor] = true;
+				denied[index - cursor] = Some(boundary::classified(
+					&CallError::IndependentReading(message),
+					Phase::BeforeDispatch,
+					false,
+				));
 				continue;
 			}
 			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
@@ -622,8 +622,11 @@ impl<'a> Executor<'a> {
 					end = index;
 					break;
 				}
-				denied[index - cursor] = Some(message);
-				fixable[index - cursor] = true;
+				denied[index - cursor] = Some(boundary::classified(
+					&CallError::InvalidArguments(message),
+					Phase::BeforeDispatch,
+					false,
+				));
 				continue;
 			}
 			let Some(guard) = guard else { continue };
@@ -635,18 +638,17 @@ impl<'a> Executor<'a> {
 				index,
 				replay_safe: contract.replay_safe(),
 			};
-			fixable[index - cursor] = agent_fixable(&outcome.0);
-			match Self::tool_step_result(run, &key, tool, outcome) {
-				Ok(Ok(())) => {}
-				Ok(Err(message)) | Err(Error::NotFound(message)) => {
-					if !resumed {
-						end = index;
-						break;
-					}
-					denied[index - cursor] = Some(message);
-				}
-				Err(error) => return Err(error),
+			let refused =
+				match Self::tool_step_result(run, &key, tool, Phase::BeforeDispatch, outcome) {
+					Ok(Ok(())) => continue,
+					Ok(Err(refused)) => refused,
+					Err(error) => return Err(error),
+				};
+			if !resumed {
+				end = index;
+				break;
 			}
+			denied[index - cursor] = Some(refused);
 		}
 		if end - cursor < 2 {
 			return Ok(false);
@@ -667,7 +669,27 @@ impl<'a> Executor<'a> {
 		if outcomes.len() != end - cursor {
 			return Err(Error::Conflict("Tool Batch admission lost a call".into()));
 		}
-		let mut outputs: Vec<Option<Value>> = vec![None; end - cursor];
+		// Which calls an earlier attempt already dispatched and may have changed
+		// something with. A stored result may say that it changed nothing.
+		let dispatched_before: Vec<bool> = outcomes
+			.iter()
+			.zip(&calls[cursor..end])
+			.map(|(outcome, call)| -> Result<bool> {
+				let nothing_ran = outcome.status == "COMPLETED"
+					&& outcome
+						.result
+						.as_ref()
+						.and_then(Recorded::read)
+						.is_some_and(Recorded::nothing_ran);
+				let effect = tool(call)?
+					.contract()
+					.for_call(&call.arguments)
+					.behavior
+					.effect;
+				Ok(!outcome.unexecuted && !nothing_ran && effect != ToolEffect::ReadOnly)
+			})
+			.collect::<Result<_>>()?;
+		let mut outputs: Vec<Option<Outcome>> = (cursor..end).map(|_| None).collect();
 		let mut dispatch = Vec::new();
 		// Admit every call before dispatching any, so checks that need the Run's
 		// authority scope exclusively never wait behind a sibling's execution.
@@ -676,14 +698,8 @@ impl<'a> Executor<'a> {
 			let denial = denied[offset].take();
 			match outcome.status.as_str() {
 				"COMPLETED" => {
-					if denial.is_none() {
-						fixable[offset] = outcome.agent_refusal;
-					}
-					let result = outcome.result.clone().ok_or_else(|| {
-						Error::Conflict("completed invocation has no result".into())
-					})?;
-					outputs[offset] =
-						Some(denial.map_or(result, |message| json!({"error":message})));
+					let stored = Outcome::stored(outcome.result.clone())?;
+					outputs[offset] = Some(denial.map_or(stored, Outcome::Refused));
 					continue;
 				}
 				// A refused call is reopened by the store; it never ran, so it runs now.
@@ -696,7 +712,7 @@ impl<'a> Executor<'a> {
 			}
 			let tool = tool(call)?;
 			let input = match denial {
-				Some(message) => Err(message),
+				Some(refused) => Err(refused),
 				None => {
 					let key = &keys[offset];
 					let delivered = DeliveredTool {
@@ -708,8 +724,13 @@ impl<'a> Executor<'a> {
 					let outcome =
 						refusal_note::scoped(tool.admit(outside, run, call.arguments.clone()))
 							.await;
-					fixable[offset] = agent_fixable(&outcome.0);
-					match Self::tool_step_result(run, key, delivered, outcome) {
+					match Self::tool_step_result(
+						run,
+						key,
+						delivered,
+						Phase::BeforeDispatch,
+						outcome,
+					) {
 						Err(Error::AuthorityRefused(refusal)) => {
 							if refusal.check != RefusalCheck::RunAuthority {
 								// No sibling dispatched in this attempt. Keep that evidence only
@@ -739,7 +760,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 			};
-			dispatch.push((offset, tool, input, fixable[offset]));
+			dispatch.push((offset, tool, input));
 		}
 		// Lives only from the race to its match, so its size costs nothing.
 		#[allow(clippy::large_enum_variant)]
@@ -750,9 +771,8 @@ impl<'a> Executor<'a> {
 			Finished {
 				offset: usize,
 				key: String,
-				rejected: bool,
 				dispatched: Option<(Result<Value>, Option<RefusalNote>)>,
-				denied: Option<String>,
+				denied: Option<aidash_domain::agent_result::AgentResult>,
 				visibility_stale: bool,
 				ack_tx: tokio::sync::oneshot::Sender<()>,
 			},
@@ -809,7 +829,7 @@ impl<'a> Executor<'a> {
 			return Err(Error::Conflict(error.to_string()));
 		}
 		let mut remaining = dispatch.len();
-		for (offset, tool, input, rejected) in dispatch {
+		for (offset, tool, input) in dispatch {
 			let key = keys[offset].clone();
 			let admitted_run = run.clone();
 			let slots = slots.clone();
@@ -836,7 +856,6 @@ impl<'a> Executor<'a> {
 											let event = BatchEvent::Finished {
 												offset,
 												key,
-												rejected,
 												dispatched: Some((Err(error), None)),
 												denied: None,
 												visibility_stale,
@@ -852,15 +871,14 @@ impl<'a> Executor<'a> {
 								};
 								let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
 								let message = match input {
-									Err(message) => {
+									Err(refused) => {
 										let visibility_stale =
 												aidash_application::task_group::visibility::current_epoch_is_stale();
 										BatchEvent::Finished {
 											offset,
 											key,
-											rejected,
 											dispatched: None,
-											denied: Some(message),
+											denied: Some(refused),
 											visibility_stale,
 											ack_tx,
 										}
@@ -878,7 +896,6 @@ impl<'a> Executor<'a> {
 										BatchEvent::Finished {
 											offset,
 											key,
-											rejected,
 											dispatched: Some(outcome),
 											denied: None,
 											visibility_stale,
@@ -925,45 +942,34 @@ impl<'a> Executor<'a> {
 				interrupted?;
 				return Err(Error::Conflict("run cancelled during tool batch".into()));
 			}
-			let (offset, key, mut rejected, dispatched, denied, visibility_stale, ack_tx) =
-				match event {
-					BatchEvent::Finished {
-						offset,
-						key,
-						rejected,
-						dispatched,
-						denied,
-						visibility_stale,
-						ack_tx,
-					} => (
-						offset,
-						key,
-						rejected,
-						dispatched,
-						denied,
-						visibility_stale,
-						ack_tx,
-					),
-					BatchEvent::Interrupted => continue,
-					BatchEvent::Lost => {
-						// Joining the siblings first, this raises the panic of the lost child.
-						watcher.abort_and_join().await;
-						group.abort_and_join().await;
-						return Err(Error::Conflict(
-							"a call of the tool batch ended without a result".into(),
-						));
-					}
-				};
+			let (offset, key, dispatched, denied, visibility_stale, ack_tx) = match event {
+				BatchEvent::Finished {
+					offset,
+					key,
+					dispatched,
+					denied,
+					visibility_stale,
+					ack_tx,
+				} => (offset, key, dispatched, denied, visibility_stale, ack_tx),
+				BatchEvent::Interrupted => continue,
+				BatchEvent::Lost => {
+					// Joining the siblings first, this raises the panic of the lost child.
+					watcher.abort_and_join().await;
+					group.abort_and_join().await;
+					return Err(Error::Conflict(
+						"a call of the tool batch ended without a result".into(),
+					));
+				}
+			};
 			remaining -= 1;
 			if visibility_stale {
 				any_stale = true;
 				let _ = ack_tx.send(());
 				continue;
 			}
-			let output = match (dispatched, denied) {
-				(_, Some(message)) => Ok(json!({"error": message})),
+			let outcome = match (dispatched, denied) {
+				(_, Some(refused)) => Ok(Outcome::Refused(refused)),
 				(Some(outcome), None) => {
-					rejected = agent_fixable(&outcome.0);
 					Self::tool_delivery_result(
 						store,
 						run,
@@ -981,23 +987,34 @@ impl<'a> Executor<'a> {
 				}
 				(None, None) => unreachable!("batch entry had neither dispatch nor denial"),
 			};
-			let result = match output {
-				Ok(mut output) => {
-					// A tool result is display text; a NUL in provider or shell
-					// output must never reach `jsonb` (#1373).
-					aidash_domain::provider::strip_nul(&mut output);
-					store
-						.finish_tool_result(run, token, &key, &output, rejected)
+			let sealed = outcome.and_then(|outcome| {
+				let called = tool(&calls[cursor + offset])?;
+				outcome.envelope(
+					called.as_ref(),
+					true,
+					false,
+					std::time::Duration::ZERO,
+					run,
+					tools,
+					dispatched_before[offset],
+				)
+			});
+			let result = match sealed {
+				Ok(output) => {
+					let counted = boundary::counted(&output);
+					match store
+						.finish_tool_result(run, token, &key, &output, counted)
 						.await
-						.map(|output| (offset, output, rejected))
+					{
+						Ok(stored) => {
+							journal_query_ack |= boundary::is_journal_query(&stored);
+							Outcome::stored(Some(stored)).map(|outcome| (offset, outcome))
+						}
+						Err(error) => Err(error),
+					}
 				}
 				Err(error) => Err(error),
 			};
-			if let Ok((_, ref output, _)) = result
-				&& output["contract"] == "aidash.journal.query/1"
-			{
-				journal_query_ack = true;
-			}
 			let _ = ack_tx.send(());
 			finished.push(result);
 		}
@@ -1022,10 +1039,7 @@ impl<'a> Executor<'a> {
 		let mut failure: Option<Error> = None;
 		for result in finished {
 			match result {
-				Ok((offset, output, rejected)) => {
-					outputs[offset] = Some(output);
-					fixable[offset] = rejected;
-				}
+				Ok((offset, output)) => outputs[offset] = Some(output),
 				Err(Error::ToolRetry {
 					message,
 					count,
@@ -1067,30 +1081,38 @@ impl<'a> Executor<'a> {
 		let mut repeat_observation = None;
 		for (offset, output) in outputs.into_iter().enumerate() {
 			let call = &calls[cursor + offset];
-			let mut output =
+			let outcome =
 				output.ok_or_else(|| Error::Conflict("batched call has no result".into()))?;
-			if let Some(observation) = observe_tool_result(run, call, &mut output, fixable[offset])
-			{
-				repeat_observation = Some(observation);
+			let called = tool(call)?;
+			let output = outcome.envelope(
+				called.as_ref(),
+				true,
+				false,
+				std::time::Duration::ZERO,
+				run,
+				tools,
+				dispatched_before[offset],
+			)?;
+			// The record finished above holds the call's result alone; the warning
+			// of the Repeat Pause is added here, once, in call order.
+			let observed = boundary::observe(run, call, &output);
+			if observed.observation.is_some() {
+				repeat_observation = observed.observation;
 			}
-			let contract = tool(call)?.contract();
+			let contract = called.contract();
+			let receipt = outcome.data().unwrap_or(&Value::Null);
 			if contract
 				.behavior
-				.model_media_selection(&call.arguments, &output)?
+				.model_media_selection(&call.arguments, receipt)?
 				.is_some() || !matches!(
-				decode_continuation(
-					&contract,
-					&output,
-					&call.arguments,
-					wait_receipt(run, &contract)
-				)?,
+				boundary::continuation(run, &contract, call, outcome.data(), false)?,
 				ToolContinuation::Continue
 			) {
 				return Err(Error::Conflict(
 					"batched call produced a continuation or model media".into(),
 				));
 			}
-			let event = ContextEvent::tool(call.clone(), output.clone());
+			let event = boundary::tool_event(call, output.clone(), &observed, None);
 			record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 			let growth = context::tool_event_growth(&context, &event);
 			context.push(event);
@@ -1100,7 +1122,7 @@ impl<'a> Executor<'a> {
 				run.id,
 				&contract,
 				&call.arguments,
-				&output,
+				outcome.data().unwrap_or(&output),
 				result_seq,
 				u32::try_from(run.step).unwrap_or_default(),
 				policy,
@@ -1190,7 +1212,6 @@ impl<'a> Executor<'a> {
 						title: task.title.clone(),
 					})
 					.collect(),
-				instruction: unassigned::TOLD_INSTRUCTION.into(),
 			});
 			run.context = context;
 			run.step += 1;
@@ -1585,14 +1606,12 @@ impl<'a> Executor<'a> {
 				{
 					Ok(reservation) => reservation,
 					Err(error) => {
-						let outcome = if matches!(
-							error,
-							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized
-						) {
-							Outcome::Unauthorized
-						} else {
-							Outcome::Unavailable
-						};
+						let outcome =
+							if matches!(error, Error::ForbiddenBecause(_) | Error::Unauthorized) {
+								Outcome::Unauthorized
+							} else {
+								Outcome::Unavailable
+							};
 						store
 							.settle_compaction(
 								run,
@@ -3360,7 +3379,7 @@ impl<'a> Executor<'a> {
                         // Summaries derive their evidence from the Journal, never
                         // from the markers in the model-visible projection.
                         for entry in &mut plan.absorbed {
-                            if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_marker(result)) {
+                            if matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_offloaded_result(result)) {
                                 let original = store.context_journal(run.id, entry.seq, entry.seq).await?;
                                 *entry = original.into_iter().find(|item| item.seq == entry.seq)
                                     .ok_or_else(|| { Error::Conflict("offloaded Journal result is missing".into(),)
@@ -4035,8 +4054,9 @@ impl<'a> Executor<'a> {
 				}
 				run.context = context;
 				run.state = RunState::ToolCall(Box::new(ToolCallState {
-wait_result: None,
-connection: None,
+					wait_result: None,
+					connection: None,
+					waiting_since: None,
 					response: result,
 					response_epoch: response_epoch(run.revision, run.step),
 					cursor: 0,
@@ -4139,18 +4159,26 @@ connection: None,
 						&& wake.get("reason").is_some()
 						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
 					{
-						context.push(ContextEvent::tool(call.clone(), json!({
-							"reason":wake["reason"], "changes":wake["changes"],
-							"has_more":wake["has_more"].as_bool().unwrap_or(false)
-						})));
+						let page = AgentResult::Done {
+							data: json!({
+								"reason":wake["reason"], "changes":wake["changes"],
+								"has_more":wake["has_more"].as_bool().unwrap_or(false)
+							}),
+						};
+						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
-					} else if let Some(result) = &pending.wait_result
-						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_command())
+					} else if let Some(receipt) = &pending.wait_result
+						&& let Ok(header) = OperationHeader::deserialize(receipt)
+						&& header.settled_command()
+						&& let Some(kind) = header.kind.as_deref()
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
-						context.push(ContextEvent::tool(call.clone(), result.clone()));
+						let replay_safe = aidash_domain::tool::builtin_contract(kind)
+							.is_some_and(|contract| contract.replay_safe());
+						let result = aidash_domain::tool::builtin_result(kind, receipt.clone(), replay_safe);
+						context.push(ContextEvent::tool(call.clone(), boundary::sealed(result, false, boundary::waited(run))?));
 					}
 					deliver_declined_calls(run, &mut context)?;
 					let next_pending = stale_media_pending(
@@ -4358,8 +4386,13 @@ connection: None,
 						for entry in &mut context.history {
 							if summarized(&entry.event)
 								&& let ContextEvent::Tool { result, .. } = &mut entry.event
+								&& !aidash_domain::agent_result::is_error(result)
 							{
-								*result = aidash_application::context::offload::marker(entry.seq, result);
+								let marker = aidash_application::context::offload::marker(
+									entry.seq,
+									aidash_domain::agent_result::payload(result),
+								);
+								*aidash_domain::agent_result::payload_mut(result) = marker;
 								offloaded = true;
 							}
 						}
@@ -4481,10 +4514,10 @@ connection: None,
 						let answer = match aidash_domain::deliverable::Answer::parse(&result.text) {
 							Ok(answer) => answer,
 							Err(error) => {
-								let instruction = format!(
-									"The final answer was not published: {error}. Answer again with a valid attachment list."
-								);
-								// StepState and Evidence wrap the instruction for the
+								let notice = GoalNotice::AnswerInvalid {
+									error: error.to_string(),
+								};
+								// StepState and Evidence wrap the notice for the
 								// next request; only the last answer or Goal feedback
 								// says whether the model was already told this.
 								let repeated = run
@@ -4501,14 +4534,14 @@ connection: None,
 									.is_some_and(|event| {
 										matches!(
 											event,
-											ContextEvent::GoalFeedback { instruction: last } if *last == instruction
+											ContextEvent::GoalFeedback { notice: last } if *last == notice
 										)
 									});
 								if repeated {
 									return Err(error.into());
 								}
 								record_model_turn(run, &result.text, &[])?;
-								run.context.push(ContextEvent::GoalFeedback { instruction });
+								run.context.push(ContextEvent::GoalFeedback { notice });
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
 								store.save_run(run, token, RunEventKind::AnswerInvalid).await?;
@@ -4524,8 +4557,11 @@ connection: None,
 						if holding && run.recovery.held_work_notices < 2 {
 							record_model_turn(run, &result.text, &[])?;
 							run.recovery.held_work_notices += 1;
+							let tools = self.environment.binding_resolver().tools(run).await?;
 							run.context.push(ContextEvent::GoalFeedback {
-								instruction: "You still hold work. Hand it on with `pass`, the Work Queue, or (Exit Point only) `work_return`. If there is nowhere to hand it, or you cannot, end with the reason.".into(),
+								notice: GoalNotice::HoldingWork {
+									tools: offered(run, &tools, &[BuiltinTool::Pass, BuiltinTool::WorkReturn]),
+								},
 							});
 							run.step += 1;
 							run.state = RunState::Thinking(ThinkingState::default());
@@ -4562,11 +4598,12 @@ connection: None,
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
 								run.recovery.plan_not_started_told = true;
+								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
-									instruction: format!(
-										"Tasks not started: {}. Start them or retire them before ending the turn.",
-										activity.not_started.join(", ")
-									),
+									notice: GoalNotice::TasksNotStarted {
+										tasks: activity.not_started.clone(),
+										tools: offered(run, &tools, &[BuiltinTool::TaskPlanApply]),
+									},
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
@@ -4595,11 +4632,12 @@ connection: None,
 							let keys = home.pending_playbook_omissions(outside).await?;
 							if !keys.is_empty() {
 								record_model_turn(run, &result.text, &[])?;
+								let tools = self.environment.binding_resolver().tools(run).await?;
 								run.context.push(ContextEvent::GoalFeedback {
-									instruction: format!(
-										"Before finishing, start the pending Playbook Tasks or call task_plan_apply with the current revision, empty operations and a departure_reasons object giving 1 to 500 characters for each omitted Task: {}.",
-										keys.join(", ")
-									),
+									notice: GoalNotice::PlaybookReasonsOwed {
+										keys,
+										tools: offered(run, &tools, &[BuiltinTool::TaskPlanApply]),
+									},
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
@@ -4633,16 +4671,9 @@ connection: None,
 						if let Some(declaration) = declaration {
 							completion.outcome = Some(declaration.outcome);
 							completion.outcome_reason = declaration.reason;
-							if could_not && let Some(reason) = &completion.outcome_reason {
-								completion.text = format!("The Agent could not complete the Task. {reason}\n\n{}", completion.text);
-							}
 						}
 						if let Some(reason) = harness_failure {
 							completion.harness_failure = Some(reason.clone());
-							completion.text = format!(
-								"Aidash ended the Task as failed: {reason}\n\n{}",
-								completion.text
-							);
 						}
 						self.environment.collect_deliverable(outside, run, &mut completion, &answer.attachments).await?;
 						if let Some(guard) = guard {
@@ -4823,37 +4854,41 @@ connection: None,
 					0 => key,
 					attempt => format!("{key}:connection:{attempt}"),
 				};
+				// Read before this attempt journals anything.
+				let at = At {
+					cursor,
+					dispatched: store.invocation_dispatched(run, token, &key).await?,
+				};
 				// Argument text that was not a JSON object is rejected before every other check:
 				// nothing could authorize, approve or run a call whose arguments are unknown (#1193).
 				if let Some(message) = call.unparsed_arguments() {
-					let message = message.to_owned();
-					return self.record_refusal(run, token, &call, cursor, message, true).await;
+					let error = CallError::Unreadable(message.to_owned());
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				// A person's decision comes before every check, because the gate refuses the call
 				// again and would never reach a stored result. Removing it and advancing the cursor
-				// commit together in `tool_error`, so the sentence is delivered exactly once.
+				// commit together in `record_refusal`, so the result is delivered exactly once.
 				if let Some(declined) = run.recovery.declined_calls.iter().position(|declined| declined.key == key) {
 					let declined = run.recovery.declined_calls.remove(declined);
-					return self.tool_error(run, token, &call, cursor, declined.kind.declined_sentence()).await;
+					return self.record_refusal(run, token, &call, at, AgentResult::rejected(&declined.kind)).await;
 				}
 				let Some(tool) = tools.get(&call.name) else {
 					// A Run executing for another Home reports its calls there, so a tool it lacks
 					// answers in the words a blocked or Reach never tool answers: a tool blocked after
 					// the map was built must read the same as one that never was (ADR 0139, decision 14).
-					let message = if home.local() {
-						format!("unavailable tool {}", call.name)
+					let error = if home.local() {
+						CallError::ToolUnavailable(call.name.clone())
 					} else {
-						aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL.to_owned()
+						CallError::RemoteToolUnavailable
 					};
-					return self.record_refusal(run, token, &call, cursor, message, true).await;
+					return self.refuse(run, token, &call, at, error).await;
 				};
 				if run.context.is_independent_reading()
 					&& let Err(message) =
 						independent_reading::validate_tool_call(run, &call, tool.as_ref())
 				{
-					return self
-						.record_refusal(run, token, &call, cursor, message, true)
-						.await;
+					let error = CallError::IndependentReading(message);
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				if !run.context.is_independent_reading()
 					&& let Some((snapshot, budgets)) = deferred_exposure(run)?
@@ -4862,12 +4897,14 @@ connection: None,
 					// advertised; Load/Unload in this response apply to the next one.
 					let catalog = exposure_catalog(outside, self.environment, run, snapshot, &tools).await?;
 					if !exposure::select(&budgets, &catalog, &run.context.exposure)?.tools.contains(&call.name) {
-						let message = if exposure::select(&budgets, &catalog, &run.context.exposure.effective())?.tools.contains(&call.name) {
-							format!("capability {} was loaded in this response; call it after the next model request", call.name)
+						let loaded = exposure::select(&budgets, &catalog, &run.context.exposure.effective())?.tools.contains(&call.name);
+						let (error, way) = if loaded {
+							(CallError::LoadedThisResponse(call.name.clone()), None)
 						} else {
-							format!("capability {} is not loaded; use capability_load", call.name)
+							(CallError::NotLoaded(call.name.clone()), boundary::means(run, &tools, BuiltinTool::CapabilityLoad))
 						};
-						return self.record_refusal(run, token, &call, cursor, message, true).await;
+						let refused = AgentResult::rejected(&error.explain().offering(way));
+						return self.record_refusal(run, token, &call, at, refused).await;
 					}
 				}
 				// An in-history Run sends its tools during catch-up too, so the calls the
@@ -4876,25 +4913,31 @@ connection: None,
 					&& run.context.exposure.in_history()
 					&& !tool.contract().behavior.permits(ToolUseMode::MessageCatchUp)
 				{
-					let message = format!("{} cannot be used while the run-message catch-up is summarizing", call.name);
-					return self.record_refusal(run, token, &call, cursor, message, true).await;
+					let error = CallError::CatchUp(call.name.clone());
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
 				// before any check reads them (#1165, #1312).
-				if let Err(Error::Invalid(message)) = validate_call_arguments(run, &call,tool.as_ref()) {
-					return self.record_refusal(run, token, &call, cursor, message, true).await;
+				if let Err(Error::Invalid(message)) = validate_call_arguments(run, &call, tool.as_ref()) {
+					let error = CallError::InvalidArguments(message);
+					return self.refuse(run, token, &call, at, error).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
+				let at = At {
+					dispatched: at.dispatched && contract.behavior.effect != ToolEffect::ReadOnly,
+					..at
+				};
 				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
-					return self.tool_error(run, token, &call, cursor, "selected model media must be inferred before this tool call; retry it after the next model response".into()).await;
+					return self.refuse(run, token, &call, at, CallError::MediaPending).await;
 				}
 				// Use a fresh refusal note for each check so an earlier success or
 				// an unrelated worker check cannot classify this call's failure.
+				// The phase says whether the tool has already run at the check.
 				macro_rules! tool_step {
-					($call:expr, $operation:expr) => {
-						tool_step!($call, $operation, None)
+					($phase:expr, $call:expr, $operation:expr) => {
+						tool_step!($phase, $call, $operation, None)
 					};
-					($call:expr, $operation:expr, $unfinished:expr) => {{
+					($phase:expr, $call:expr, $operation:expr, $unfinished:expr) => {{
 						let outcome = refusal_note::scoped($operation).await;
 						let delivered = DeliveredTool {
 							name: &$call.name,
@@ -4902,40 +4945,34 @@ connection: None,
 							index: cursor,
 							replay_safe: contract.replay_safe(),
 						};
-						let fixable = agent_fixable(&outcome.0);
-						match Self::tool_step_result(run, &key, delivered, outcome)? {
+						match Self::tool_step_result(run, &key, delivered, $phase, outcome)? {
 							Ok(value) => value,
-							Err(message) => return self
-								.tool_invocation_error(run, token, &$call, cursor, $unfinished, (message, fixable))
+							Err(refused) => return self
+								.tool_invocation_error(run, token, &$call, at, $unfinished, refused)
 								.await,
 						}
 					}};
 				}
 				// Retrieval must have current authority before any resource is fetched.
 				if let Some(guard) = guard {
-					tool_step!(call, async {
-						guard.tool(outside, &call, &contract).await.map_err(|error| match error {
-							Error::NotFound(message) => Error::Invalid(message),
-							error => error,
-						})
-					});
+					tool_step!(Phase::BeforeDispatch, call, guard.tool(outside,&call, &contract));
 				}
 				// A person who asked not to be asked is not asked by the model either.
 				if contract.behavior.continuation == Continuation::Human
                     && !contract.behavior.connection_request
 					&& home.local()
 					&& let Some(guard) = guard
-					&& tool_step!(call, guard.approval_mode(outside, run)) == Some(ApprovalMode::DontAsk)
+					&& tool_step!(Phase::BeforeDispatch, call, guard.approval_mode(outside,run)) == Some(ApprovalMode::DontAsk)
 				{
-					return self.tool_error(run, token, &call, cursor, DONT_ASK_HUMAN_REQUEST.into()).await;
+					return self.refuse(run, token, &call, at, CallError::PersonNotAsked).await;
 				}
 				let mut prepared_result = None;
 				if let Some(fitting) = contract.behavior.fitting_for(&call.arguments) {
 					if matches!(fitting, ResultFitting::ThreadRecord | ResultFitting::Observation) {
 						// These fitters read directly from Home.
-						tool_step!(call, async { tool.validate_input(&call.arguments) });
+						tool_step!(Phase::BeforeDispatch, call, async { tool.validate_input(&call.arguments) });
 					}
-					let (range, saved) = tool_step!(call, async {
+					let (range, saved) = tool_step!(Phase::BeforeDispatch, call, async {
 						tool_result_plan(run.state.tool()?, fitting, &call, run.step, cursor)
 					});
 					if let Some(output) = saved { prepared_result = Some(output); }
@@ -4947,8 +4984,20 @@ connection: None,
 							request_window: run.state.tool()?.request_window,
 							remaining_calls: result.tool_calls.len().saturating_sub(cursor + 1),
 						};
-						let fitted = tool_step!(call, prepare_tool_result(
-							outside, home.as_ref(), tool.as_ref(), run, &context, &call, fitting, budget,
+						// A plan saved before an approval wait is reused after it, and the result
+						// recorded then says how long the call waited.
+						let may_wait = contract.behavior.tool_call_approval
+							|| (contract.behavior.read_only_operation && home.local() && guard.is_some());
+						let waited = boundary::waited(run).max(if may_wait {
+							boundary::LONGEST_WAIT
+						} else {
+							std::time::Duration::ZERO
+						});
+						let proposed = |call: &aidash_domain::provider::ToolCall, receipt: Value| {
+							boundary::proposed_event(run, &tools, tool.as_ref(), contract.replay_safe(), waited, call, receipt)
+						};
+						let fitted = tool_step!(Phase::BeforeDispatch, call, prepare_tool_result(
+							outside, home.as_ref(), tool.as_ref(), run, &context, &call, fitting, &proposed, budget,
 						));
 						match fitted {
 							PreparedResult::Skip => {},
@@ -5007,7 +5056,7 @@ connection: None,
 					if home.local() {
 						let Some(guard) = guard else {
 							return self
-								.tool_error(run, token, call, cursor, "tool call approval is unavailable without scoped authority".into())
+								.refuse(run, token, call, at, CallError::ApprovalUnavailable)
 								.await;
 						};
 						let request = ToolCallRequest {
@@ -5027,12 +5076,12 @@ connection: None,
 									context_revision: (page_reading || contract.is_web_request()).then_some(run.observed_input_seq),
 									ask_person: false,
 						};
-						let mut outcome = tool_step!(*call, guard.tool_call_approval(outside, run, request.clone()));
+						let mut outcome = tool_step!(Phase::BeforeDispatch, *call, guard.tool_call_approval(outside,run, request.clone()));
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
 							let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
 							// Asked again, the approval answers as the Decider settled it.
-							if tool_step!(*call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)).settled() {
-								outcome = tool_step!(*call, guard.tool_call_approval(outside, run, request));
+							if tool_step!(Phase::BeforeDispatch, *call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)).settled() {
+								outcome = tool_step!(Phase::BeforeDispatch, *call, guard.tool_call_approval(outside,run, request));
 							}
 						}
 						match outcome {
@@ -5040,7 +5089,7 @@ connection: None,
 							ToolCallApproval::Pending { approval_id, .. } => {
 								run.state = RunState::Waiting(Box::new(WaitingState::Approval {
 									approval: ApprovalRef::Capability { approval_id },
-									resume: Box::new(run.state.tool()?.clone()),
+									resume: boundary::suspended(run)?,
 								}));
 								store
 									.save_run(run, token, RunEventKind::WaitingForToolApproval)
@@ -5049,7 +5098,7 @@ connection: None,
 							}
 							ToolCallApproval::Refused(refusal) => {
 								return self
-									.tool_error(run, token, call, cursor, refusal.message().into())
+									.record_refusal(run, token, call, at, AgentResult::rejected(&refusal))
 									.await;
 							}
 						}
@@ -5062,18 +5111,12 @@ connection: None,
 					{
 						if !decision.approved {
 							return self
-								.tool_error(
-									run,
-									token,
-									call,
-									cursor,
-									"tool call approval was denied or expired".into(),
-								)
+								.refuse(run, token, call, at, CallError::HomeApprovalDenied)
 								.await;
 						}
 					} else {
 						if let Some(guard) = guard {
-							tool_step!(*call, guard.action(outside, "human.request", "run", run.id));
+							tool_step!(Phase::BeforeDispatch, *call, guard.action(outside,"human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
 						let prompt = if planned_node_grants || (run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply") {
@@ -5081,7 +5124,7 @@ connection: None,
                         } else {
                             format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
                         };
-                        let request = tool_step!(*call, home.human_request(
+                        let request = tool_step!(Phase::BeforeDispatch, *call, home.human_request(
 								run,
 								"APPROVAL_REQUIRED",
 								&prompt,
@@ -5094,7 +5137,7 @@ connection: None,
 								call: call.clone(),
 								expires_at: request.created_at + chrono::Duration::minutes(15),
 							},
-							resume: Box::new(run.state.tool()?.clone()),
+							resume: boundary::suspended(run)?,
 						}));
 						store
 							.save_run(run, token, RunEventKind::WaitingForToolApproval)
@@ -5102,29 +5145,86 @@ connection: None,
 						return Ok(());
 					}
 				}
-				let invocation = if let Some(refused) = run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()) {
-                    InvocationOutcome { agent_refusal: false, status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
-                } else if tool.mcp_rounds() {
-                    let Some(guard) = guard else { return self.tool_error(run, token, call, cursor, "MCP inputs require local authority".into()).await; };
-                    let output = match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
-                        Ok(Some(output))=>output, Ok(None)=>return Ok(()),
-                        Err(Error::Connection(_))=>run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()).ok_or_else(||Error::Conflict("typed MCP refusal was not checkpointed".into()))?,
-                        Err(error)=>return Err(error),
-                    };
-                    InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
-                } else {
-                    store
-					.invocation_start(
-						run,
-						token,
-						&key,
-						&call.name,
-						&call.arguments,
-						contract.replay_safe(),
-					)
-					.await?
-                };
-				if invocation.status == "UNCERTAIN" {
+				let completed = |result: Option<Value>| InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result, uncertain_reason: None, retrying: false, unexecuted: false };
+				// Set when the outcome is not the journal row's own.
+				let mut adopted = None;
+				let invocation = if run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some()) {
+					adopted = Some(connections::checkpointed(run, &tools, guard).await?);
+					completed(None)
+				} else if tool.mcp_rounds() {
+					let Some(guard) = guard else { return self.refuse(run, token, call, at, CallError::AuthorityUnavailable).await; };
+					adopted = Some(match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
+						Ok(Some(outcome)) => outcome,
+						Ok(None) => return Ok(()),
+						Err(Error::Connection(_)) => connections::checkpointed(run, &tools, Some(guard)).await?,
+						Err(error) => return Err(error),
+					});
+					completed(None)
+				} else {
+					store
+						.invocation_start(
+							run,
+							token,
+							&key,
+							&call.name,
+							&call.arguments,
+							contract.replay_safe(),
+						)
+						.await?
+				};
+				// Aidash's record settles an unknown outcome first, then the Agent with the
+				// tool that reads what is in question, then a person (ADR 0258).
+				let mut ask_person = invocation.status == "UNCERTAIN";
+				if ask_person {
+					match contract.behavior.effect.settles() {
+						Some(Settles::Reading(reading)) => {
+							if let Some(means) = boundary::means(run, &tools, reading) {
+								let lost = UnknownOutcome {
+									answer_lost: invocation.uncertain_reason.as_deref() == Some("answer_lost"),
+								};
+								let result = AgentResult::uncertain(&lost).offering([means]);
+								return self
+									.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
+									.await;
+							}
+						}
+						Some(Settles::Record) => {
+							// A narrowed input that differs after a restart, like a check
+							// that refuses now, leaves the record unable to tell.
+							let record = match tool.recorded(outside, run, call.arguments.clone(), &key).await {
+								Err(Error::Conflict(_)) => CallRecord::Unknown,
+								record => Self::tool_step_result(
+									run,
+									&key,
+									DeliveredTool {
+										name: &call.name,
+										arguments: &call.arguments,
+										index: cursor,
+										replay_safe: contract.replay_safe(),
+									},
+									Phase::BeforeDispatch,
+									(record, None),
+								)?
+								.unwrap_or(CallRecord::Unknown),
+							};
+							match record {
+								CallRecord::NothingCommitted => {
+									let result = AgentResult::failed(&NothingCommitted, false);
+									// The record speaks for the earlier attempt too.
+									let at = At { dispatched: false, ..at };
+									return self
+										.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
+										.await;
+								}
+								// Invoking it again answers from the record.
+								CallRecord::Committed => ask_person = false,
+								CallRecord::Unknown => {}
+							}
+						}
+						Some(Settles::Person) | None => {}
+					}
+				}
+				if ask_person {
 					// A reconciliation refusal must leave the effect unresolved.
 					if let Some(guard) = guard {
 						guard.action(outside, "human.request", "run", run.id).await?;
@@ -5143,43 +5243,63 @@ connection: None,
 				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
-				let mut fixable = invocation.agent_refusal;
-				let mut output = if let Some(mut output) = waited_output {
+				// Whether this attempt got its receipt from the tool itself, not from a
+				// record of an earlier one.
+				let mut invoked_again = adopted.is_some();
+				let mut outcome = if let Some(mut output) = waited_output {
 					if let Some(status) = team_action_status(&contract.identity, &invocation)
 						&& let Some(wake) = output.as_object_mut()
 					{
 						wake.insert("status".into(), json!(status));
 					}
-					output
+					Outcome::Receipt(output)
+				} else if let Some(outcome) = adopted {
+					outcome
 				} else if invocation.status == "COMPLETED" {
-					invocation.result.ok_or_else(|| {
-						Error::Conflict("completed invocation has no result".into())
-					})?
+					Outcome::stored(invocation.result)?
 				} else if let Some(output) = prepared_result {
-					output
+					Outcome::Receipt(output)
 				} else {
 					let (invoked, note) = invoke_sequential(
 						outside, tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
-					fixable = agent_fixable(&invoked);
+					// An unknown outcome gets this far only when the record settles it.
+					invoked_again = invocation.status != "UNCERTAIN";
 					match invoked {
-                        Ok(output) => {
-                            if contract.behavior.tenant_tool_call() {
-                                self.checkpoint_connection_success(run, token, &call.name).await?;
-                            }
-                            output
-                        },
-                        Err(Error::Connection(cause)) => self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?,
-                        other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
+						Ok(output) => {
+							if contract.behavior.tenant_tool_call()
+								&& aidash_domain::tool::ReceiptRefusal::result(&output).is_none()
+							{
+								self.checkpoint_connection_success(run, token, &call.name).await?;
+							}
+							Outcome::Receipt(output)
+						},
+						// After an earlier attempt there is no unexecuted call to wait
+						// with: the refusal is the result, and it offers the request.
+						Err(Error::Connection(cause)) if at.dispatched => {
+							connections::refused(run, &tools, guard, &cause).await?
+						},
+						Err(Error::Connection(cause)) => {
+							self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?;
+							connections::checkpointed(run, &tools, guard).await?
+						},
+						other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
 				};
-				let repeat_observation =
-				observe_tool_result(run, call, &mut output, fixable);
-				// PostgreSQL `jsonb` cannot store NUL; strip it before the
-				// invocation result, event and context are written (#1373).
-				aidash_domain::provider::strip_nul(&mut output);
+				// PostgreSQL `jsonb` cannot store NUL; strip it from the receipt the Run
+				// reads, as the envelope is stripped when it is sealed (#1373).
+				if let Some(receipt) = outcome.data_mut() {
+					aidash_domain::provider::strip_nul(receipt);
+				}
+				// The envelope as the journal keeps it. An operation that ends in a wait says so.
+				let waiting = boundary::continuation(run, &contract, call, outcome.data(), resumed_operation)
+					.is_ok_and(|continuation| !matches!(continuation, ToolContinuation::Continue));
+				// What the record holds is what happened; only this attempt's refusal
+				// can be about an earlier one.
+				let after_dispatch = at.dispatched && (invoked_again || matches!(outcome, Outcome::Refused(_)));
+				let output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools, after_dispatch)?;
 				let mut anchor = None;
-				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output)?;
+				let mut selection = contract.behavior.model_media_selection(&call.arguments, outcome.data().unwrap_or(&Value::Null))?;
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
 						.get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
@@ -5200,13 +5320,9 @@ connection: None,
 								run,
 								token,
 								call,
-								cursor,
+								at,
 								unfinished_key,
-								(
-									"selected media is outside the assigned independent reading pages"
-										.into(),
-									false,
-								),
+								AgentResult::failed(&CallError::MediaOutsidePages, true),
 							)
 							.await;
 					}
@@ -5216,9 +5332,9 @@ connection: None,
 								run,
 								token,
 								call,
-								cursor,
+								at,
 								unfinished_key,
-								("model media input requires scoped file access".into(), false),
+								AgentResult::failed(&CallError::MediaWithoutFileAccess, true),
 							)
 							.await;
 					};
@@ -5226,7 +5342,12 @@ connection: None,
 					// metadata; never reload previously selected items 1..=k (eliminates O(N^2)
 					// BlobStore reads per turn, ADR 0246).
 					let mut selected_item = selection;
-					let mut new_parts = tool_step!(*call, Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))), unfinished_key);
+					let mut new_parts = tool_step!(
+						Phase::AfterEffect,
+						*call,
+						Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
+						unfinished_key
+					);
 					let model_entry = self.environment.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
 					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model,
@@ -5236,7 +5357,12 @@ connection: None,
 						&& let Some(switched) = adjusted.into_iter().next()
 					{
 						selected_item = switched;
-						new_parts = tool_step!(*call, Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))), unfinished_key);
+						new_parts = tool_step!(
+							Phase::AfterEffect,
+							*call,
+							Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
+							unfinished_key
+						);
 					}
 					// Route renditions across the whole selected batch, reading earlier
 					// selections' formats from their cached history references so a
@@ -5283,6 +5409,7 @@ connection: None,
 								{
 									selected_item = switched;
 									new_parts = tool_step!(
+										Phase::AfterEffect,
 										*call,
 										Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
 										unfinished_key
@@ -5315,7 +5442,7 @@ connection: None,
 						selected_item.clone(),
 						&new_parts,
 					)));
-					tool_step!(*call, async {
+					tool_step!(Phase::AfterEffect, *call, async {
 						validate_selected_media(new_parts, &model)?;
 						if let Some(formats) = combined_formats.as_deref()
 							&& !model.has_current_media_route(formats.iter().map(String::as_str))
@@ -5362,7 +5489,7 @@ connection: None,
 					{
 						let notice = reference.omission_text(aidash_domain::media::MediaOmission::TooLarge);
 						return self
-							.tool_invocation_error(run, token, call, cursor, unfinished_key, (notice, false))
+							.tool_invocation_error(run, token, call, at, unfinished_key, AgentResult::failed(&CallError::MediaOmitted(notice), true))
 							.await;
 					}
 					let progress = run.state.tool_mut()?;
@@ -5382,25 +5509,28 @@ connection: None,
 					&& !contract.behavior.tenant_tool_call()
 					&& !resumed_operation
 					&& run.state.tool()?.approval.is_some_and(|approval| {
-						matches!(
-							decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, &contract)),
+						outcome.data().is_some_and(|data| matches!(
+							decode_continuation(&contract, data, &call.arguments, wait_receipt(run, &contract)),
 							Ok(ToolContinuation::AwaitApproval { approval_id }) if approval_id == approval
-						)
+						))
 					});
-                let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
-                    let saved = store.finish_tool_result(run, token, &key, &output, fixable).await?;
-                    if saved["contract"] == "aidash.journal.query/1" {
-                        store.acknowledge_journal_query(outside, run).await?;
-                    }
-                    saved
-                } else { output };
-                let Some(output) = tool_step!(*call, self.connection_result(outside,
-					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
-				)) else { return Ok(()) };
+				if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
+					let stored = store.finish_tool_result(run, token, &key, &output, boundary::counted(&output)).await?;
+					if boundary::is_journal_query(&stored) {
+						store.acknowledge_journal_query(outside, run).await?;
+					}
+					// The Run goes on with the result as stored.
+					if stored != output {
+						outcome = Outcome::stored(Some(stored))?;
+					}
+				}
+				if tool_step!(Phase::AfterEffect, *call, self.connection_result(outside,
+					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key },
+				)) { return Ok(()) };
 				if let Some(receipt) = independent_reading::trusted_receipt(
 					run,
 					tool.as_ref(),
-					&output,
+					outcome.data().unwrap_or(&Value::Null),
 					resumed_operation,
 				) {
 					if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
@@ -5416,7 +5546,7 @@ connection: None,
 						let entry = TaskWaitEntry {
 							wake_at: chrono::Utc::now() + wake_after.duration(),
 							cursor: run.recovery.thread_event_cursor.unwrap_or(0),
-							resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
+							resume: ResumeState::ToolCall(boundary::suspended(run)?),
 							cause: TaskWaitCause::ThreadActivity,
 						};
 						let event = enter_task_wait(run, entry)?;
@@ -5426,19 +5556,8 @@ connection: None,
 						return Ok(());
 					}
 				}
-				// An external result cannot direct the Run. The built-in Goal call
-				// uses the same approval gate, then returns its own handoff wait. An
-				// External Agent job keeps its framework result like other jobs.
-				let goal_wait = run.agent_id == aidash_domain::tool::conductor::ID
-					&& call.name == "goal_propose"
-					&& contract.behavior.continuation == Continuation::Wait;
-				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
-				let mut framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait && !external_job) {
-					ToolContinuation::Continue
-				} else {
-					decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, &contract))?
-				};
-				let mut output = output;
+				let external_job = boundary::is_external_job(&contract);
+				let mut framework = boundary::continuation(run, &contract, call, outcome.data(), resumed_operation)?;
 				if !home.local()
 					&& !matches!(framework, ToolContinuation::AwaitApproval { approval_id } if Some(approval_id) == run.state.tool()?.approval)
 				{
@@ -5451,7 +5570,7 @@ connection: None,
 					run.state = RunState::Waiting(Box::new(WaitingState::Operation {
 						operation_id,
 						wake_at: chrono::Utc::now() + poll_after.duration(),
-						resume: Box::new(run.state.tool()?.clone()),
+						resume: boundary::suspended(run)?,
 					}));
 					store.save_run(run, token, RunEventKind::WaitingForOperation).await?;
 					return Ok(());
@@ -5489,7 +5608,7 @@ connection: None,
 					let entry = TaskWaitEntry {
 						wake_at: chrono::Utc::now() + wake_after.duration(),
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
-						resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
+						resume: ResumeState::ToolCall(boundary::suspended(run)?),
 						cause,
 					};
 					let event = enter_task_wait(run, entry)?;
@@ -5505,15 +5624,19 @@ connection: None,
 						// goes on with the refusal in the result (ADR 0240 §6).
 						GatedSave::Denied(denial) => {
 							*run = before;
-							output["conductor_wait"] = json!({
-								"refused": denial.message(),
-								"open_requests": denial.open_requests(),
-							});
+							if let Some(data) = outcome.data_mut() {
+								data["conductor_wait"] = json!({
+									"refused": denial.message(),
+									"open_requests": denial.open_requests(),
+								});
+							}
 						}
 						// The reply reached this Run already, or the request closed.
 						GatedSave::Resume { note } => {
 							*run = before;
-							output["conductor_request_status"] = json!(note);
+							if let Some(data) = outcome.data_mut() {
+								data["conductor_request_status"] = json!(note);
+							}
 						}
 					}
 					framework = ToolContinuation::Continue;
@@ -5526,7 +5649,7 @@ connection: None,
 				if let ToolContinuation::AwaitApproval {approval_id } = framework {
 					if let Some(guard) = guard {
 						let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
-						match tool_step!(*call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)) {
+						match tool_step!(Phase::AfterEffect, *call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)) {
 							// The call runs again at once under the approval's own key.
 							approval::Judged::Allowed => {
 								run.state.tool_mut()?.approval = Some(approval_id);
@@ -5534,16 +5657,16 @@ connection: None,
 								return Ok(());
 							}
 							approval::Judged::Blocked(reason) => {
-								return self.tool_error(run, token, call, cursor, reason.refusal_message().into()).await;
+								return self.record_refusal(run, token, call, at, AgentResult::rejected(&reason)).await;
 							}
 							approval::Judged::Undecided => {}
 						}
 					}
-					let mut resume = run.state.tool()?.clone();
+					let mut resume = boundary::suspended(run)?;
 					resume.approval = Some(approval_id);
 					run.state = RunState::Waiting(Box::new(WaitingState::Approval {
 						approval: ApprovalRef::Capability { approval_id },
-						resume: Box::new(resume),
+						resume,
 					}));
 					store.save_run(run, token, RunEventKind::WaitingForApproval).await?;
 					return Ok(());
@@ -5551,13 +5674,13 @@ connection: None,
 				// Load/Unload results are staged with the same save that records
 				// them and take effect with the next inference.
 				if contract.behavior.exposure_update
-					&& let Some(update) = output.get("exposure_update")
+					&& let Some(update) = outcome.data().and_then(|data| data.get("exposure_update"))
 				{
 					context
 						.exposure
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
 				}
-				if external_job {
+				if external_job && let Some(output) = outcome.data_mut() {
 					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
 					let recovered = output["recovered_exchange_id"].as_str().and_then(|value| value.parse().ok());
 					for exchange in [recovered.filter(|exchange| Some(*exchange) != original), original]
@@ -5572,35 +5695,48 @@ connection: None,
 								output["findings_exchange_id"] = json!(exchange);
 							}
 							Ok(_) => {}
-							Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(error @ (Error::ForbiddenBecause(_) | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
 							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 						}
 					}
 				}
 				if external_job && resumed_operation
-					&& OperationHeader::deserialize(&output).is_ok_and(|header| header.status.as_deref() == Some("allowance_exhausted"))
+					&& let Some(output) = outcome.data()
+					&& OperationHeader::deserialize(output).is_ok_and(|header| header.status.as_deref() == Some("allowance_exhausted"))
 					&& output.get(aidash_application::external_agent::ALLOWANCE_RESUME_REASON).is_none()
 				{
 					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
 						output["allowance_resets_at"].clone(),
 					)?;
-					let mut resume = Box::new(run.state.tool()?.clone());
+					let mut output = output.clone();
+					let mut resume = boundary::suspended(run)?;
 					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
 					resume.wait_result = Some(output);
 					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
 					store.save_run(run, token, RunEventKind::WaitingForExternalAgentAllowance).await?;
 					return Ok(());
 				}
+				// The event holds what was added after storage, and says how the call stands now.
+				let output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools, after_dispatch)?;
+				// Only an adopted result is observed: a call that waits, or is handed
+				// to another step to answer, has not ended. The record holds the
+				// result without the warning added here.
+				let observed = boundary::observe(run, call, &output);
+				let event = boundary::tool_event(call, output, &observed, anchor);
+				let ContextEvent::Tool { result: output, .. } = &event else {
+					unreachable!("tool_event builds a Tool event");
+				};
+				let repeat_observation = observed.observation;
+				let receipt = outcome.data().unwrap_or(output).clone();
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
-				completion::record_completion_tool(&mut context, &contract, call, &output);
-				let event = ContextEvent::Tool { call: call.clone(), result: output.clone(), media: anchor };
+				completion::record_completion_tool(&mut context, &contract, call, output);
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
 				context.push(event);
 				let result_seq = context.journal.head;
 				aidash_application::context::offload::note_journal_result(
-					&mut context, run.id, &contract, &call.arguments, &output, result_seq,
+					&mut context, run.id, &contract, &call.arguments, &receipt, result_seq,
 					u32::try_from(run.step).unwrap_or_default(),
 					&context::policy::Effective::of(agent.context_policy.as_ref()),
 				);
@@ -5617,7 +5753,7 @@ connection: None,
 						// Only a model's question of a person on this Node has an
 						// Answer Deadline; the person's settings are read now. A Browser
 						// Handover waits as long as its tool announced, whatever they say.
-						let answer_by = match handover::answer_by(&output) {
+						let answer_by = match handover::answer_by(&receipt) {
 							Some(answer_by) => Some(answer_by),
 							None => {
 								let seconds = match guard {
@@ -5709,7 +5845,7 @@ connection: None,
 									&& *expires_at > chrono::Utc::now(),
 							})
 						}
-						WaitingState::Reconciliation { key, resume, .. } => {
+						WaitingState::Reconciliation { key, .. } => {
 							#[derive(serde::Deserialize)]
 							struct ReconciliationAnswer {
 								#[serde(deserialize_with = "aidash_domain::required_json")]
@@ -5721,11 +5857,9 @@ connection: None,
 										"reconciliation response must contain result".into(),
 									)
 								})?;
-                            let result = if resume.mcp.as_ref().is_some_and(|checkpoint| *key == format!("{}:mcp:round:{}", checkpoint.key, checkpoint.continuation_sends)) {
-                                // A person's reconciliation is final tool data, even when
-                                // it resembles the adapter's trusted protocol envelope.
-                                serde_json::to_value(aidash_domain::agent_plugin::interaction::ToolRound::Complete(answer.result))?
-                            } else { answer.result };
+                            // A person's reconciliation is final tool data, even when it
+                            // resembles the adapter's trusted protocol envelope.
+                            let result = boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)?;
                             store.invocation_finish(run, token, key, &result).await?;
 						}
 						_ => {}
@@ -5860,7 +5994,7 @@ connection: None,
 							})
 						});
 						if let Some(child) = ended_handoff {
-								returned = home.handoff_answer(outside, child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								returned = home.handoff_answer(outside,child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
 						if team_was_out && !has_more {
@@ -6136,7 +6270,7 @@ connection: None,
 /// the Run's pause for `stage`, with the check its note recorded.
 fn at_stage(stage: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+		Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			let note = refusal_note::take()
 				.unwrap_or_else(|| RefusalNote::new(RefusalCheck::Unnamed, None));
 			Error::AuthorityRefused(Box::new(AuthorityRefusal {
@@ -6242,7 +6376,11 @@ fn deliver_declined_calls(run: &mut Run, context: &mut Context) -> Result<()> {
 			let declined = run.recovery.declined_calls.remove(position);
 			context.push(ContextEvent::tool(
 				call,
-				json!({"error": declined.kind.declined_sentence()}),
+				boundary::sealed(
+					AgentResult::rejected(&declined.kind),
+					false,
+					std::time::Duration::ZERO,
+				)?,
 			));
 		}
 	}
@@ -6264,6 +6402,15 @@ struct Answer<'a> {
 	calls: &'a [aidash_domain::provider::ToolCall],
 	/// Already in the Model Turn and published: the completion conflicted.
 	delivered: bool,
+}
+
+/// The names under which the Run holds `operations`, for a notice to offer.
+fn offered(run: &Run, tools: &Tools, operations: &[BuiltinTool]) -> Vec<String> {
+	operations
+		.iter()
+		.filter_map(|operation| boundary::means(run, tools, *operation))
+		.map(|means| means.as_str().to_owned())
+		.collect()
 }
 
 /// The Tasks the model has been told about, from the Context.
@@ -6442,7 +6589,9 @@ impl InferenceRecheck {
 
 /// The refusal that ended the race. The watch signals only when it has one.
 fn refused(checked: Result<()>) -> Error {
-	checked.err().unwrap_or(Error::Forbidden)
+	checked.err().unwrap_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	))
 }
 
 enum Inference {
@@ -6485,6 +6634,7 @@ async fn prepare_tool_result(
 	context: &Context,
 	call: &aidash_domain::provider::ToolCall,
 	fitting: ResultFitting,
+	proposed: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
 ) -> Result<PreparedResult> {
 	let (parameter, fitted) = match fitting {
@@ -6515,9 +6665,8 @@ async fn prepare_tool_result(
 				home.read_record_chunk(outside, kind, id, budget.offset, budget.requested)
 					.await?
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 0, |chars| {
-				thread_read_result(&output, budget.requested, budget.offset, chars)
-			});
+			let cut = |chars| thread_read_result(&output, budget.requested, budget.offset, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 0, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| {
@@ -6531,9 +6680,8 @@ async fn prepare_tool_result(
 		ResultFitting::SkillText => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-				skill_read_result(&output, chars)
-			});
+			let cut = |chars| skill_read_result(&output, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| (chars, skill_read_result(&output, chars))),
@@ -6551,7 +6699,7 @@ async fn prepare_tool_result(
 				}
 				value
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, result);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, result, proposed)?;
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
 		ResultFitting::SkillAsset => {
@@ -6564,9 +6712,8 @@ async fn prepare_tool_result(
 				requested: budget.requested.min(returned),
 				..budget
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-				skill_asset_result(&output, chars)
-			});
+			let cut = |chars| skill_asset_result(&output, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| (chars, skill_asset_result(&output, chars))),
@@ -6575,7 +6722,7 @@ async fn prepare_tool_result(
 		ResultFitting::CapabilityDescription => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let event = ContextEvent::tool(call.clone(), output.clone());
+			let event = proposed(call, output.clone())?;
 			return Ok(if tool_event_fits(context, &event, budget) {
 				PreparedResult::Fitted {
 					call: call.clone(),
@@ -6589,7 +6736,7 @@ async fn prepare_tool_result(
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			return Ok(
-				match fit_capability_search(context, call, &output, budget) {
+				match fit_capability_search(context, call, &output, proposed, budget)? {
 					Some(mut result) => {
 						if fitting == ResultFitting::JournalSearch && result["deferred"] == true {
 							result["message"] = json!(
@@ -6612,14 +6759,15 @@ async fn prepare_tool_result(
 				budget.offset,
 				budget.requested,
 				&|limit, output| {
-					Ok(tool_result_fits(
+					tool_result_fits(
 						context,
 						call,
 						"limit",
 						limit,
 						output.clone(),
+						proposed,
 						budget,
-					))
+					)
 				},
 			)
 			.await?,
@@ -6647,7 +6795,9 @@ async fn resolve_model_input_media(
 		Vec::new()
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.model_media(outside, MediaRequest::Selected(selections))
 			.await?
 	};
@@ -6665,7 +6815,9 @@ async fn resolve_model_input_media(
 		}
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.human_message_media(outside, messages, model)
 			.await?
 	};
@@ -7176,12 +7328,9 @@ async fn summary_dependencies_current(
 	for id in &dependencies.message_ids {
 		match home.read_record(outside, "message", &id.to_string()).await {
 			Ok(_) => {}
-			Err(
-				Error::NotFound(_)
-				| Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::Unauthorized,
-			) => return Ok(false),
+			Err(Error::NotFound(_) | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error),
 		}
 	}
@@ -7398,6 +7547,8 @@ fn append_thread_language(instructions: &mut String, task: &str) {
 
 #[cfg(test)]
 mod page_image_tests;
+#[cfg(test)]
+mod test_receipts;
 #[cfg(test)]
 mod tests;
 

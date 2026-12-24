@@ -1,5 +1,6 @@
 //! Node declarations are immutable catalog documents, independent of tenant grants.
 use crate::{Result, ports::registry::DefinitionWriter, registry::DefinitionValidation};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	decision::{
 		AnswerType, DECISIONS, DeciderConfig, DeciderRoute, Hook, Mode, Probability, StateBudget,
@@ -1307,7 +1308,9 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 					|| aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
 						.is_some()
 			}) {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	Ok(())
 }

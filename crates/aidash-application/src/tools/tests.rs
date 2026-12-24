@@ -1,6 +1,7 @@
 //! Tool orchestration tests use portable identities and recording effect ports.
 use super::*;
 use crate::tenant_secrets::{CallSecret, SecretRecord};
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, Run, RunControl, RunState, StateVersion,
 	Task, TaskStatus, context::Context, registry::SkillFile,
@@ -44,6 +45,9 @@ struct Operations {
 	connection: bool,
 	anonymous_preinstalled: bool,
 	person: bool,
+	refuse_delegation: bool,
+	/// The delegation grant is taken away after the first step of a call.
+	revoke_grant: bool,
 }
 impl Operations {
 	fn record(&self, name: &'static str) {
@@ -198,6 +202,17 @@ impl ToolOperations for Operations {
 			.push((key.to_owned(), json!(goal)));
 		Ok(())
 	}
+	async fn authorize_delegation(
+		&self,
+		_: &aidash_domain::provider::ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
+		self.record("task.authorize");
+		if self.revoke_grant {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+		}
+		Ok(())
+	}
 	async fn delegate_with_key(
 		&self,
 		_outside: &mut crate::OutsideTx,
@@ -209,6 +224,14 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.record("task.delegate");
 		assert_eq!(id, self.task.id);
+		if self.revoke_grant {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
+		if self.refuse_delegation {
+			return Err(Error::Refused("not delegable".into()));
+		}
 		self.inputs
 			.lock()
 			.unwrap()
@@ -300,11 +323,18 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_lookup(
 		&self,
-		_request: aidash_domain::memory::lookup::Lookup,
+		request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
 		self.record("lookup");
-		Err(Error::Invalid("private backend content".into()))
+		match request {
+			aidash_domain::memory::lookup::Lookup::List(page) if page.cursor.is_some() => {
+				Err(Error::ToolRefused(
+					aidash_domain::tool::KnowledgeRefusal::MemoryCursorInvalid.boxed(),
+				))
+			}
+			_ => Err(Error::Invalid("private backend content".into())),
+		}
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
@@ -708,6 +738,8 @@ fn fixture() -> Fixture {
 	Fixture {
 		operations: Operations {
 			proxy: None,
+			refuse_delegation: false,
+			revoke_grant: false,
 			skill_text: "界ab".into(),
 			connection: false,
 			anonymous_preinstalled: true,
@@ -839,7 +871,7 @@ fn subnode_tools_read_an_agent_reference(#[case] text: &str, #[case] version: Op
 				("writer", version)
 			);
 		}
-		None => assert!(matches!(reference, Err(Error::Invalid(_)))),
+		None => assert!(matches!(reference, Err(Error::ToolRefused(_)))),
 	}
 }
 
@@ -1109,7 +1141,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		} else {
 			assert!(
-				matches!(result, Err(Error::Invalid(_) | Error::Forbidden)),
+				matches!(result, Err(Error::Invalid(_) | Error::ForbiddenBecause(_))),
 				"{version}: {operation}"
 			);
 		}
@@ -1215,7 +1247,10 @@ async fn thread_read_and_alias_reject_non_uuid_selectors(
 	.await
 	.unwrap_err();
 	assert!(
-		matches!(err, Error::Invalid(ref m) if m == "invalid thread id"),
+		matches!(
+			err,
+			Error::ToolRefused(ref refusal) if *refusal == CallRefusal::ThreadIdInvalid.refused()
+		),
 		"{err:?}"
 	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -1311,7 +1346,7 @@ async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fix
 			"key"
 		)
 		.await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
 }
@@ -1445,7 +1480,15 @@ async fn denied_native_urls_never_reach_the_transport(fixture: Fixture, #[case] 
 	)
 	.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if matches!(
+			**refusal,
+			aidash_domain::tool::ReceiptRefusal::Outside(
+				aidash_domain::tool::outside::OutsideRefusal::UrlNotAllowed
+			)
+		)),
+		"{result:?}"
+	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
@@ -1563,6 +1606,109 @@ async fn the_child_writer_can_change_a_goal_without_delegating_again(fixture: Fi
 
 #[rstest]
 #[tokio::test]
+async fn a_refused_delegation_after_the_goal_is_set_says_the_goal_was_kept(mut fixture: Fixture) {
+	// Arrange
+	fixture.operations.refuse_delegation = true;
+	let task_id = fixture.operations.task.id;
+	let tool = builtins().remove("task_delegate").unwrap();
+	// Act
+	let output = invoke_builtin(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"task_id": task_id, "goal": "Check the receipts.",
+			"node_id": "aidash://remote", "agent": {"id": "worker", "version": "1.0.0"}}),
+		"goal-then-delegate",
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(output["status"], "refused", "{output}");
+	assert_eq!(output["part_committed"], true, "{output}");
+	assert_eq!(
+		output["refusal"]["coordination"]["goal_set_not_delegated"]["task"],
+		json!(task_id)
+	);
+}
+
+#[rstest]
+#[case::create_then_delegate(
+	"task_create",
+	json!({"title":"Child","description":"Do the child task",
+		"assignee":{"node_id":"aidash://remote","agent":{"id":"worker","version":"1.0.0"}}}),
+	["task.create", "task.authorize"],
+	"task_created_not_delegated"
+)]
+#[case::goal_then_delegate(
+	"task_delegate",
+	json!({"goal":"Check the receipts.",
+		"node_id":"aidash://remote","agent":{"id":"worker","version":"1.0.0"}}),
+	["task.goal", "task.delegate"],
+	"goal_set_not_delegated"
+)]
+#[tokio::test]
+async fn a_grant_revoked_between_two_steps_reports_the_step_that_was_kept(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] mut input: Value,
+	#[case] steps: [&str; 2],
+	#[case] code: &str,
+) {
+	// Arrange
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	)));
+	fixture.operations.revoke_grant = true;
+	let task_id = fixture.operations.task.id;
+	if name == "task_delegate" {
+		input["task_id"] = json!(task_id);
+	}
+	let tool = builtins().remove(name).unwrap();
+	let context = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	// Act
+	let output = invoke_builtin(&tool, &context, input.clone(), "call")
+		.await
+		.unwrap();
+	let retried = invoke_builtin(&tool, &context, input, "call")
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(output, retried);
+	assert_eq!(
+		output["refusal"]["coordination"][code]["task"],
+		json!(task_id),
+		"{output}"
+	);
+	let result = aidash_domain::tool::ReceiptRefusal::result(&output).unwrap();
+	assert_eq!(
+		result.explanation().unwrap().may_have_run(),
+		Some(true),
+		"{output}"
+	);
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		[steps, steps].concat()
+	);
+	// The retry reaches the first step under the same key, so it keeps no second Task.
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs.len(), 2, "{inputs:?}");
+	assert_eq!(inputs[0].0, inputs[1].0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fixture) {
 	// Arrange
 	let tool = builtins().remove("skill_read").unwrap();
@@ -1578,7 +1724,7 @@ async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fi
 	)
 	.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
 		["skills.authorize"]
@@ -2151,7 +2297,7 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	};
 	assert!(matches!(
 		invoke_builtin(&builtin, &ctx, form.clone(), "form").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	fixture.run.agent_id = "aidash.tenant-configurator".into();
 	let ctx = ToolContext {
@@ -2188,19 +2334,19 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 #[case::omitted(json!({}), None)]
 #[case::matching(json!({"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), None)]
 #[case::matching_with_prefix(json!({"expected_sha256":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}), None)]
-#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some("ATTACHMENT_DIGEST_MISMATCH"))]
-#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some("expected_sha256 must be a SHA-256 digest"))]
+#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some(aidash_domain::capabilities::faults::PodFault::AttachmentDigestMismatch { actual: "a".repeat(64), expected: "b".repeat(64) }))]
+#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some(aidash_domain::capabilities::faults::PodFault::ExpectedDigestInvalid))]
 fn attachment_copy_checks_an_optional_expected_digest(
 	#[case] input: Value,
-	#[case] refusal: Option<&str>,
+	#[case] refusal: Option<aidash_domain::capabilities::faults::PodFault>,
 ) {
 	let actual = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 	let result = attachment_copy_digest(&input, actual);
 	match refusal {
 		None => result.unwrap(),
 		Some(refusal) => {
-			let message = result.unwrap_err().to_string();
-			assert!(message.contains(refusal), "{message}");
+			let error = result.unwrap_err();
+			assert_eq!(error.pod_fault(), Some(&refusal), "{error}");
 		}
 	}
 	let tool = builtins().remove("attachment_copy").unwrap();
@@ -2556,7 +2702,7 @@ async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input:
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &ctx, input, "return-key").await,
-		Err(Error::Invalid(_))
+		Err(Error::Invalid(_) | Error::ToolRefused(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
@@ -2612,7 +2758,7 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &conductor_ctx, valid, "delivery-read-cond").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -2684,7 +2830,7 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &conductor_ctx, input, "decide-cond-key").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -2769,7 +2915,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &prior_ctx, with_recipients, "wave-prior").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -2987,7 +3133,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 	.unwrap();
 	assert_eq!(
 		result,
-		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+		json!({"status":"refused","refusal":{"knowledge":{"reason":"memory_unavailable"}}})
 	);
 	let agent = snapshot
 		.definitions
@@ -3008,10 +3154,27 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 				async |outside| { tools[name].invoke(outside, &ctx, input, "disabled").await }
 			))
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_typed_memory_refusal_keeps_its_reason(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let result = invoke_builtin(
+		&builtins()["memory_list"],
+		&ctx,
+		json!({"scope":"tenant","cursor":"stale"}),
+		"stale-cursor",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 }
 
 #[rstest]
@@ -3073,8 +3236,59 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 				}
 			))
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(_))
 		));
 	}
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+/// The schema check runs before the tool, so it too names the item and the field (#2190).
+#[rstest]
+fn a_queue_item_the_schema_refuses_names_its_index_and_field() {
+	let spec = builtins()["queue_enqueue"].specification().parameters;
+	let input = json!({"queue":"pages","items":["page-1",{"item_id":"b","instruction":"Read.","priority":1}]});
+
+	let error = super::check_call_arguments("queue_enqueue", &spec, &input)
+		.unwrap_err()
+		.to_string();
+
+	assert!(error.contains("/items/1"), "{error}");
+	assert!(error.contains("priority"), "{error}");
+}
+
+#[test]
+fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::DelegationUnrecorded {
+			task: None,
+			words: "not recorded".into(),
+		}
+		.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+	assert_eq!(
+		receipt["refusal"]["coordination"]["task"]["delegation_unrecorded"]["task"],
+		serde_json::json!(task)
+	);
+}
+
+#[rstest]
+fn a_refused_delegation_after_task_create_says_the_task_exists() {
+	use aidash_domain::coordination;
+
+	let task = Uuid::new_v4();
+	let refused = Err(Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()));
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt["status"], "refused", "{receipt}");
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
 }

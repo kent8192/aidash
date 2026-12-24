@@ -13,6 +13,8 @@ mod common;
 mod issue_781_measure;
 #[path = "../../execution/tests/support/late_subnode.rs"]
 mod late_subnode;
+#[path = "execution_authorization/subnode_claims.rs"]
+mod subnode_claims;
 #[path = "execution_authorization/subnode_read_boundary.rs"]
 mod subnode_read_boundary;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
@@ -194,10 +196,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 			return;
 		}
 		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
-		let error = first_result(&json!(current.context))["event"]["result"]["error"]
-			.as_str()
-			.unwrap_or_default()
-			.to_owned();
+		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
 		let expected = match mode {
 			"policy" | "ancestor_policy" => "federation.execute",
 			"catalog" => "Catalog Approval",
@@ -439,8 +438,8 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	);
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(
-		first_result(&json!(run.context))["event"]["result"]["error"],
-		"Skill file not found: references/missing.md"
+		first_result(&json!(run.context))["event"]["result"]["error"]["code"],
+		"skill_file_unavailable"
 	);
 	assert!(
 		Harness {
@@ -2083,7 +2082,7 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	let visible = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let denied: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
 	{
-		use reinhardt::query::{Alias, IntoValue, Query};
+		use reinhardt::query::{Alias, IntoValue};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let newer = chrono::Utc::now() + chrono::Duration::seconds(1);
 		let mut sorted = denied.clone();
@@ -2294,7 +2293,7 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		.iter()
 		.find(|entry| entry["event"]["call"]["id"] == "bad-id")
 		.expect("the malformed call is recorded");
-	assert!(result["event"]["result"]["error"].is_string(), "{result}");
+	assert_eq!(result["event"]["result"]["status"], "rejected", "{result}");
 	assert_eq!(
 		f.store
 			.task(&TEST_FIXTURE, task)
@@ -2436,7 +2435,7 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 		.iter()
 		.find(|entry| entry["event"]["call"]["id"] == "missing-agent")
 		.expect("the delegation is recorded");
-	let error = result["event"]["result"]["error"].as_str().unwrap();
+	let error = result["event"]["result"]["error"].to_string();
 	assert!(error.contains("not found"), "{error}");
 	cleanup(f, &url, &schema).await;
 }
@@ -2498,10 +2497,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
-	let error = first_result(&context)["event"]["result"]["error"]
-		.as_str()
-		.unwrap_or_else(|| panic!("{}", context["history"]))
-		.to_owned();
+	let error = first_result(&context)["event"]["result"]["error"].to_string();
 	assert!(error.contains("was not found in this Thread"), "{error}");
 	let denials: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
@@ -2566,10 +2562,7 @@ async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
 	assert_eq!(run.control.as_str(), "ACTIVE", "error={:?}", run.causes);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
-	let error = first_result(&json!(run.context))["event"]["result"]["error"]
-		.as_str()
-		.unwrap_or_default()
-		.to_owned();
+	let error = first_result(&json!(run.context))["event"]["result"]["error"].to_string();
 	assert!(!error.contains("agent_discover returned"), "{error}");
 	assert!(!error.contains(&run.home_node), "{error}");
 	cleanup(f, &url, &schema).await;
@@ -7642,7 +7635,7 @@ impl SubnodeRig {
 			.iter()
 			.rev()
 			.find(|entry| entry["event"]["call"]["id"] == call_id)
-			.map(|entry| entry["event"]["result"].clone())
+			.map(|entry| aidash_domain::agent_result::payload(&entry["event"]["result"]).clone())
 	}
 
 	/// Call a tool as the creating Run and return its recorded result.
@@ -7709,9 +7702,9 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
-		result["error"].as_str().is_some_and(|error| {
-			error.contains("registry entry subnode-leader@2.0.0 was not found")
-		}),
+		result["error"]
+			.to_string()
+			.contains("registry entry subnode-leader@2.0.0 was not found"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -7766,9 +7759,9 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
 	assert!(
-		result["error"].as_str().is_some_and(|error| {
-			error.contains("registry entry subnode-second@2.0.0 was not found")
-		}),
+		result["error"]
+			.to_string()
+			.contains("registry entry subnode-second@2.0.0 was not found"),
 		"{result}"
 	);
 	let added = rig
@@ -7922,12 +7915,7 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 			run.causes
 		);
 	};
-	assert!(
-		delegated["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("was not found or is not visible to this Run")),
-		"{delegated}"
-	);
+	assert_eq!(delegated["error"]["code"], "not_found", "{delegated}");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -8004,11 +7992,10 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 		.result_of(creator, call)
 		.await
 		.expect("rejected call result");
+	assert_eq!(result["error"]["code"], "own_task_unreadable", "{result}");
 	assert_eq!(
-		result["error"].as_str(),
-		Some(format!(
-			"task {task} was created by this Run, but the task.read policy refuses task {task}. Retrying will not change this"
-		).as_str()),
+		result["error"]["quotes"][0]["text"].as_str(),
+		Some(format!("the task.read policy refuses task {task}").as_str()),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -8346,12 +8333,7 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		.result_of(rig.creator_run, call)
 		.await
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
-	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("was not found or is not visible to this Run")),
-		"{result}"
-	);
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -8428,10 +8410,8 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		.result_of(rig.creator_run, "subnode-task-again")
 		.await
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
-	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("already delegated under a different authority")),
+	assert_eq!(
+		result["error"]["code"], "delegated_under_other_authority",
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -8453,8 +8433,8 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	let refused = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":[],"secrets":[]}}), "refuse-subnode").await;
 	assert!(
 		refused["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("member needs a tool")),
+			.to_string()
+			.contains("A member needs the tool named here"),
 		"refusal: {refused}"
 	);
 	let created = inject("subnode_create", json!({"leader":"subnode-leader@1.0.0","members":["subnode-leader@1.0.0"],"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]},"title":"Investigation"}), "create-subnode").await;
@@ -8789,9 +8769,7 @@ async fn subnode_refuses_member_with_broader_outbound_binding(
 	tools.push("outbound_get");
 	let result = rig.inject("subnode_create", json!({"leader":"restricted-member@1.0.0","members":["restricted-member@1.0.0"],"allowance":{"tools":tools,"secrets":[]}}), "restricted-create").await;
 	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("restriction")),
+		result["error"].to_string().contains("restriction"),
 		"expected binding restriction refusal: {result}"
 	);
 	assert_eq!(subnode_rows(&f).await, 0);
@@ -8891,7 +8869,7 @@ async fn a_run_creates_several_subnodes_with_several_members(
 	cleanup(f, &url, &schema).await;
 }
 
-const CREATOR_BOUNDARY: &str = "That record is in the Thread of the Agent that created this Subnode, which members cannot read. Ask the creator to put what you need in the Task or the Subnode Workspace. Do not repeat this call.";
+const CREATOR_BOUNDARY: &str = "record_in_creator_thread";
 
 fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 	json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}})
@@ -8900,7 +8878,7 @@ fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 fn recorded_tool_result<'a>(run: &'a aidash_domain::Run, id: &str) -> Option<&'a Value> {
 	run.context.events().find_map(|event| match event {
 		aidash_server::context::ContextEvent::Tool { call, result, .. } if call.id == id => {
-			Some(result)
+			Some(aidash_domain::agent_result::payload(result))
 		}
 		_ => None,
 	})
@@ -9048,10 +9026,12 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			run.causes
 		);
 		assert!(run.recovery.paused_call.is_none());
-		assert_eq!(
-			rig.result_of(member, call_id).await,
-			Some(json!({"error":expected}))
-		);
+		let refused = rig
+			.result_of(member, call_id)
+			.await
+			.expect("a refused call is recorded");
+		assert_eq!(refused["status"], "rejected", "{call_id}: {refused}");
+		assert_eq!(refused["error"]["code"], expected, "{call_id}: {refused}");
 	};
 	denied(
 		json!({"kind":"task","id":creator.task_id}),
@@ -9069,8 +9049,9 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 	denied(
 		json!({"kind":"message","id":unknown}),
 		"member-reads-unknown-message",
-		&format!("message {unknown} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."),
-	).await;
+		"record_outside_thread",
+	)
+	.await;
 
 	let requests_before = requests.lock().unwrap().len();
 	replies.lock().unwrap().push_back(vec![
@@ -9104,8 +9085,8 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		"lead-copies-creator-attachment",
 	] {
 		assert_eq!(
-			recorded_tool_result(&member_run, call_id),
-			Some(&json!({"error":CREATOR_BOUNDARY})),
+			recorded_tool_result(&member_run, call_id).map(|result| &result["error"]["code"]),
+			Some(&json!(CREATOR_BOUNDARY)),
 			"{call_id}"
 		);
 	}
@@ -9365,7 +9346,6 @@ struct LateFiles {
 impl LateFiles {
 	async fn new(rig: &mut SubnodeRig) -> Self {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		use reinhardt::query::{PostgresQueryBuilder, Query};
 		use sha2::{Digest as _, Sha256};
 
 		let late = late_subnode(rig, &SUBNODE_FILE_TOOLS).await;
@@ -10019,6 +9999,47 @@ async fn call_after_the_subnode_ended_is_refused(
 	a_call_after_the_end_is_refused(fixture, call).await;
 }
 
+/// A repeat of a completed `attachment_copy` gets its recorded result only while the Run
+/// can read the attachment. Afterwards it gets neither that result nor a claim that nothing
+/// ran (#2199).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_read(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let mut rig =
+		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
+	let files = LateFiles::new(&mut rig).await;
+	let member = files.late.member.id;
+	let arguments =
+		json!({"id":files.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()});
+	assert!(
+		rig.script(member, "attachment_copy", arguments.clone(), "first-copy")
+			.await
+	);
+	let first = rig.result_of(member, "first-copy").await.expect("a result");
+	assert_eq!(first["status"], "completed", "copy: {first}");
+	sqlx::query("DELETE FROM channel_attachments WHERE id = $1")
+		.bind(files.attachment)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	assert!(
+		rig.script(member, "attachment_copy", arguments, "same-key")
+			.await
+	);
+	let repeated = rig.result_of(member, "same-key").await.expect("a result");
+
+	assert_eq!(repeated["status"], "uncertain", "{repeated}");
+	assert_eq!(repeated["error"]["code"], "result_withheld", "{repeated}");
+	assert_eq!(repeated.get("path"), None, "{repeated}");
+	cleanup(f, &url, &schema).await;
+}
+
 /// A member Run asks a person after its Subnode ended: the request is refused
 /// and nothing is recorded.
 #[rstest::rstest]
@@ -10051,7 +10072,12 @@ async fn human_request_after_the_subnode_ended_is_refused(
 		.unwrap();
 	let outcome = asked.as_ref().map(|request| request.id);
 	assert!(
-		matches!(asked, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			asked,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a request after the end must be refused: {outcome:?}, rows {requests}"
 	);
 	assert_eq!(requests, 0, "no request may be recorded");
@@ -10105,7 +10131,12 @@ async fn sampling_approval_after_the_subnode_ended_is_refused(
 			.await
 			.unwrap();
 	assert!(
-		matches!(asked, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			asked,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a sampling approval after the end must be refused: {asked:?}, rows {records}"
 	);
 	assert_eq!(records, 0, "no approval may be recorded");
@@ -10142,7 +10173,12 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 		.await
 		.unwrap();
 	assert!(
-		matches!(started, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			started,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a start after the end must be refused: {started:?}, rows {rows}"
 	);
 	assert_eq!(rows, 0, "no Live preview row may be recorded");

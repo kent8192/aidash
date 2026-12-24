@@ -1,5 +1,6 @@
 use super::super::tests::DeploymentAdministratorFixture;
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::{Principal, catalog::RestrictionChange};
 
 fn widened() -> CatalogRestriction {
@@ -110,7 +111,7 @@ async fn only_the_tenants_approving_subject_edits_a_restriction() {
 	scope.approving = None;
 	assert!(matches!(
 		restrict_active(&mut scope, &input).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(scope.inner.calls.is_empty());
 }

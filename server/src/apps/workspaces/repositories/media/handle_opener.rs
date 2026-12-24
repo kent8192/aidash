@@ -64,7 +64,9 @@ impl StoreMediaOpener {
 		.scalar_optional(&mut *tx)
 		.await?;
 		if active.is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		tx.commit().await?;
 		Ok(())
@@ -82,7 +84,9 @@ impl StoreMediaOpener {
 		.scalar_optional(&mut *tx)
 		.await?;
 		tx.commit().await?;
-		let subject = subject.ok_or(Error::Forbidden)?;
+		let subject = subject.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		crate::apps::identity::services::access::Access::begin_subject(
 			&self.store,
 			&self.tenant,
@@ -275,7 +279,9 @@ impl StoreMediaOpener {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
 			}
 			MediaSource::RemoteAttachment { selection } => {
-				let home = self.home.clone().ok_or(Error::Forbidden)?;
+				let home = self.home.clone().ok_or(Error::Internal(
+					"a remote attachment handle was opened without a Run Home".into(),
+				))?;
 				let selection = selection.clone();
 				let Some((_filename, fetched_media_type, bytes)) = on_own_root(move |outside| {
 					Box::pin(async move {
@@ -339,7 +345,9 @@ async fn pod_context(
 			Ok(subject)
 		})
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let mut rounds = pods::Rounds::default();
 	loop {
 		let attempt = crate::apps::identity::services::access::Access::scoped_subject(
@@ -424,7 +432,9 @@ impl MediaOpener for StoreMediaOpener {
 			MediaSource::BlobStore { selection, .. } => match selection {
 				ModelMedia::PageImage(page) => {
 					if !self.run.is_local(self.store.deployment.as_str()) {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::LocalRunOnly,
+						));
 					}
 					let mut access = self.begin_access().await?;
 					let out: Result<()> = async {
@@ -435,11 +445,15 @@ impl MediaOpener for StoreMediaOpener {
 								if run.agent_id != source.agent_id
 									|| run.agent_version != source.agent_version
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::WrongScope,
+									));
 								}
 								let Some(snapshot) = self.run.context.binding_snapshot.as_deref()
 								else {
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotGranted,
+									));
 								};
 								if !crate::apps::execution::repositories::files::reference_documents::holds_original(
 									&mut access,
@@ -448,7 +462,7 @@ impl MediaOpener for StoreMediaOpener {
 								)
 								.await?
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted));
 								}
 							}
 							PageImageOrigin::ThreadAttachment { attachment, .. } => {
@@ -459,7 +473,9 @@ impl MediaOpener for StoreMediaOpener {
 									.as_deref()
 									.is_some_and(|snap| snap.supports_thread_attachment_selection())
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotGranted,
+									));
 								}
 								let record = access
 									.tool_thread_record(
@@ -473,7 +489,9 @@ impl MediaOpener for StoreMediaOpener {
 									|| record["sha256"] != page.source_digest
 									|| attachment.expected_digest != page.source_digest
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotVisible,
+									));
 								}
 							}
 							PageImageOrigin::Drive {
@@ -485,7 +503,9 @@ impl MediaOpener for StoreMediaOpener {
 								)
 								.await?
 								{
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotVisible,
+									));
 								}
 							}
 							PageImageOrigin::Reference { path } => {
@@ -507,7 +527,9 @@ impl MediaOpener for StoreMediaOpener {
 										},
 									);
 								if !readable {
-									return Err(Error::Forbidden);
+									return Err(Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::NotVisible,
+									));
 								}
 							}
 						}
@@ -518,7 +540,9 @@ impl MediaOpener for StoreMediaOpener {
 				}
 				ModelMedia::DriveFile(drive) => {
 					if !self.run.is_local(self.store.deployment.as_str()) {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::LocalRunOnly,
+						));
 					}
 					let mut access = self.begin_access().await?;
 					let out: Result<()> = async {
@@ -528,7 +552,9 @@ impl MediaOpener for StoreMediaOpener {
 						)
 						.await?
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						let digest: Option<String> = native::query_scalar(
 							&Query::select()
@@ -546,7 +572,9 @@ impl MediaOpener for StoreMediaOpener {
 						.scalar_optional(&mut **access.tx)
 						.await?;
 						if digest.as_deref() != Some(drive.expected_digest.as_str()) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						Ok(())
 					}
@@ -571,7 +599,9 @@ impl MediaOpener for StoreMediaOpener {
 					.await?;
 					tx.commit().await?;
 					if row != Some((handle.sha256.clone(), handle.size_bytes as i64)) {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 				}
 				ModelMedia::ThreadAttachment(att) => {
@@ -602,7 +632,9 @@ impl MediaOpener for StoreMediaOpener {
 						.scalar_optional(&mut **access.tx)
 						.await?;
 						if sha.as_deref() != Some(att.expected_digest.as_str()) {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						Ok(())
 					}
@@ -611,7 +643,9 @@ impl MediaOpener for StoreMediaOpener {
 				}
 				ModelMedia::ScratchImage(_) => {
 					if !self.run.is_local(self.store.deployment.as_str()) {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::LocalRunOnly,
+						));
 					}
 				}
 			},
@@ -643,7 +677,9 @@ impl MediaOpener for StoreMediaOpener {
 					.scalar_optional(&mut **access.tx)
 					.await?;
 					if sha.as_deref() != Some(handle.sha256.as_str()) {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					Ok(())
 				}
@@ -661,7 +697,9 @@ impl MediaOpener for StoreMediaOpener {
 					})
 					.await?;
 					if metadata["message_id"] != serde_json::json!(selection.message_id) {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					if metadata["sha256"] != selection.expected_digest {
 						return Err(aidash_application::Error::Conflict(
@@ -698,7 +736,9 @@ impl MediaOpener for StoreMediaOpener {
 					.scalar_optional(&mut **access.tx)
 					.await?;
 					if sha.as_deref() != Some(selection.expected_digest.as_str()) {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					Ok(())
 				}
@@ -707,7 +747,9 @@ impl MediaOpener for StoreMediaOpener {
 			}
 			MediaSource::ScratchSpace { .. } => {
 				if !self.run.is_local(self.store.deployment.as_str()) {
-					return Err(aidash_application::Error::Forbidden);
+					return Err(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					));
 				}
 			}
 		}

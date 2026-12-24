@@ -93,7 +93,7 @@ impl CapabilityIssuer {
 impl TokenIssuer for CapabilityIssuer {
 	async fn mint(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		credential: &ProviderCredential,
 	) -> Result<Access> {

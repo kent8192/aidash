@@ -36,7 +36,7 @@ pub async fn deliver(
 
 pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) -> Result<()> {
 	let failure = match &result {
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
 			Some(AuthorityFailure::Denied(None))
 		}
 		Err(Error::AuthorityRefused(refusal)) => {

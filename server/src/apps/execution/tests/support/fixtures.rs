@@ -11,8 +11,8 @@ use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{path::PathBuf, str::FromStr, sync::Arc};
+use sqlx::postgres::PgPoolOptions;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// A loaded runner stretches correct requests past the shipped 30 s budget, and
@@ -24,6 +24,26 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
 	// A covered build runs slower, so give a Home command the same room.
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
+}
+
+/// What a tool itself said in a stored result: the `data` of a success, or the words an
+/// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
+/// otherwise). An error that quotes nothing is returned as stored.
+#[allow(dead_code)] // Only suites that read a Run's tool results use it.
+pub fn tool_receipt(stored: &Value) -> Value {
+	if !aidash_domain::agent_result::is_error(stored) {
+		return aidash_domain::agent_result::payload(stored).clone();
+	}
+	let error = &stored["error"];
+	let Some(text) = error["quotes"][0]["text"].as_str() else {
+		return stored.clone();
+	};
+	match serde_json::from_str::<Value>(text) {
+		Ok(violations @ Value::Array(_)) if error["code"] == "change_not_applied" => {
+			json!({"violations": violations})
+		}
+		_ => json!({"error": text}),
+	}
 }
 
 /// Put an HTTP protocol stub behind the same mutual TLS boundary as a Runner.
@@ -1852,19 +1872,20 @@ pub fn execution_database(
 			})
 			.await;
 		let url = logins.server_url;
-		let options = PgConnectOptions::from_str(&url)
-			.unwrap()
-			.application_name(&database);
+		// The server's own pool: it confirms that a cancelled step's transaction
+		// has ended when the connection comes back, which the step waits for.
+		let mut named = reqwest::Url::parse(&url).unwrap();
+		named
+			.query_pairs_mut()
+			.append_pair("application_name", &database);
 		let pool = environment
 			.bounded_setup(
 				format!("connect the server pool to {database}"),
-				PgPoolOptions::new()
-					.max_connections(max_connections)
-					// Match the server pool so its timeout precedes the HTTP deadline.
-					.acquire_timeout(std::time::Duration::from_secs(10))
-					.connect_with(options),
+				aidash_server::database::runtime::connect(named.as_str(), max_connections),
 			)
 			.await
+			.unwrap()
+			.into_postgres()
 			.unwrap();
 		Arc::new(ExecutionDatabase {
 			storage: tempfile::tempdir().unwrap(),
@@ -2014,11 +2035,7 @@ pub async fn update_fixture_pending(
 	run: Uuid,
 	pending: reinhardt::query::SimpleExpr,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, IntoIden, SimpleExpr};
 	let worker = SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![

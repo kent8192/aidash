@@ -1,6 +1,7 @@
 //! Durable operations required by the agent use case. Implementations retain
 //! lease/revision fences, transaction-scoped authority, audit, and outbox writes.
 use crate::{Result, ports::ModelProvider};
+use aidash_domain::tool::outside::mcp::McpFailure;
 use aidash_domain::{
 	model::ModelConfig,
 	provider::{
@@ -86,7 +87,8 @@ pub struct InvocationOutcome {
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
 	pub retrying: bool,
-	/// A new or previously refused invocation with no earlier delivery.
+	/// Nothing was sent for this call before: it is new, was refused, or its only
+	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
 /// One call journaled by Tool Batch admission.
@@ -573,9 +575,7 @@ pub trait ExecutionStore: Send + Sync {
 		_name: &str,
 		_input: &Value,
 	) -> Result<Option<Value>> {
-		Err(crate::Error::Invalid(
-			"MCP_INFERENCE_JOURNAL_UNAVAILABLE".into(),
-		))
+		Err(McpFailure::InferenceJournalUnavailable.error().into())
 	}
 	async fn invocation_start(
 		&self,
@@ -586,6 +586,10 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// Whether an earlier attempt of call `key` may have reached its effect, so that a
+	/// refusal of this one cannot say that nothing ran (ADR 0258). Read before the
+	/// attempt journals anything.
+	async fn invocation_dispatched(&self, run: &Run, token: Uuid, key: &str) -> Result<bool>;
 	/// A placement attempt stopped before dispatch. Preserve that proof for
 	/// crash recovery without spending a Tool delivery retry.
 	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
@@ -881,7 +885,9 @@ pub trait ExecutionHome: Send + Sync {
 		_offset: usize,
 		_maximum: usize,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// The Thread view the model's observe tool reads: every event.
 	async fn observation(
@@ -918,7 +924,7 @@ pub trait ExecutionHome: Send + Sync {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_task: Uuid,
-	) -> Result<Option<String>> {
+	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		Ok(None)
 	}
 	async fn child_summary(
@@ -949,6 +955,17 @@ pub trait ExecutionHome: Send + Sync {
 		text: &str,
 	) -> Result<()>;
 }
+/// What Aidash's own record of a call says after its outcome was lost (ADR 0258).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallRecord {
+	/// The record cannot tell, so a person decides.
+	Unknown,
+	/// The record shows that the call committed nothing.
+	NothingCommitted,
+	/// The record holds the outcome: invoking the call again under the same key answers
+	/// from it and changes nothing again.
+	Committed,
+}
 #[async_trait]
 pub trait ExecutionTool: Send + Sync {
 	fn specification(&self) -> ToolSpec;
@@ -975,6 +992,28 @@ pub trait ExecutionTool: Send + Sync {
 		input: Value,
 		key: &str,
 	) -> Result<Value>;
+	/// The result an Agent reads for one of this tool's receipts: a builtin with
+	/// [`builtin_result`], a tool that leaves Aidash with [`AgentResult::from_transport`].
+	/// There is no default, so a new tool cannot reach an Agent without saying how.
+	///
+	/// [`builtin_result`]: aidash_domain::tool::builtin_result
+	/// [`AgentResult::from_transport`]: aidash_domain::agent_result::AgentResult::from_transport
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult;
+	/// Look a call whose outcome was lost up in Aidash's record, by its invocation key.
+	/// A tool without such a record cannot tell.
+	async fn recorded(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_input: Value,
+		_key: &str,
+	) -> Result<CallRecord> {
+		Ok(CallRecord::Unknown)
+	}
 	fn mcp_rounds(&self) -> bool {
 		false
 	}

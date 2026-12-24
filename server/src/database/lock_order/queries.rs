@@ -1602,6 +1602,31 @@ pub(crate) async fn execute_checked_insert_for(
 	key: LockKey,
 	build: impl FnOnce(&mut InsertStatement),
 ) -> Result<u64> {
+	execute_checked_insert_as(tx, resource, key, FreshInsert::Checked, build).await
+}
+
+/// [`execute_checked_insert_for`] for a row that only another child of `parent`
+/// could conflict with. It is never late when this transaction created the
+/// parent: nobody else can name an uncommitted parent, so no conflicting child
+/// is in progress and the insert has nothing to wait for.
+pub(crate) async fn execute_checked_child_insert_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	parent: (LockResource, LockKey),
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let fresh = FreshInsert::ChildOf(parent.0, parent.1);
+	execute_checked_insert_as(tx, resource, key, fresh, build).await
+}
+
+async fn execute_checked_insert_as(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	fresh: FreshInsert,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
 	let mut insert = Query::insert();
 	insert.into_table(Alias::new(table_name(resource)?));
 	build(&mut insert);
@@ -1612,7 +1637,7 @@ pub(crate) async fn execute_checked_insert_for(
 		None,
 		false,
 		true,
-		Some(FreshInsert::Checked),
+		Some(fresh),
 	);
 	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;

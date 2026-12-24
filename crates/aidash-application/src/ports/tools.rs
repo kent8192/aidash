@@ -41,7 +41,7 @@ pub struct PluginServer {
 }
 
 /// Why a server could not be listed, beyond a refused destination
-/// ([`Error::Forbidden`](crate::Error::Forbidden)) and the deadline the caller enforces.
+/// ([`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause)) and the deadline the caller enforces.
 /// [`Display`](std::fmt::Display) is the cause code a Run's findings carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ListFailure {
@@ -95,7 +95,7 @@ impl McpSessionMemoryShort {
 /// Implementations keep one
 /// session per Run and server, reopen it when it is missing, and never fail a Run for its absence.
 ///
-/// A refused destination is [`Error::Forbidden`](crate::Error::Forbidden). `list` reports every
+/// A refused destination is [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause). `list` reports every
 /// ordinary failure as a [`ListFailure`] (through `From`). Authentication challenges use
 /// structured [`Error::Invalid`](crate::Error::Invalid) values with a canonical resource,
 /// so the Run can retain a connection finding and re-list after consent.
@@ -118,7 +118,7 @@ pub trait PluginSessions: Send + Sync {
 		auth: Option<&CallSecret>,
 	) -> Result<Vec<ListedTool>>;
 	/// `tools/call` over the Run's session. When the session had to be (re)opened, the
-	/// implementation lists tools first and refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
+	/// implementation lists tools first and refuses with `OutsideRefusal::CapabilityChanged`
 	/// if the tool's schema digest differs from `schema_digest`. The result mirrors
 	/// [`ToolTransport`]: `{"is_error":true,"content":…}` for an MCP error result, otherwise the
 	/// serialized result.
@@ -193,7 +193,7 @@ pub trait StdioPluginSessions: Send + Sync {
 		config: &StdioServer,
 	) -> Result<Vec<ListedTool>>;
 	/// `tools/call` over the server's session, with [`PluginSessions::call`]'s result shape. A
-	/// session started for this call first refuses with `Error::Invalid("CAPABILITY_CHANGED: …")`
+	/// session started for this call first refuses with `OutsideRefusal::CapabilityChanged`
 	/// when the tool's schema digest moved. A failure before the request reached the server is
 	/// [`Error::ToolNotDelivered`](crate::Error::ToolNotDelivered); a lost answer is
 	/// [`Error::Upstream`](crate::Error::Upstream) and is never sent again.
@@ -206,6 +206,7 @@ pub trait StdioPluginSessions: Send + Sync {
 		config: &StdioServer,
 		tool: &str,
 		schema_digest: &str,
+		replay_safe: bool,
 		arguments: Value,
 		key: &str,
 	) -> Result<Value>;
@@ -224,7 +225,7 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The gates a bound shell call passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on the `mcp_stdio` operation, and the
 	/// Sandboxed tool usage gate. A refusal is
-	/// [`Error::Refused`](crate::Error::Refused) or [`Error::Forbidden`](crate::Error::Forbidden).
+	/// [`Error::Refused`](crate::Error::Refused) or [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause).
 	async fn admit_call(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// The files of the Tenant's stored plugin copy.
 	async fn plugin_files(
@@ -283,7 +284,9 @@ pub trait ToolOperations: Send + Sync {
 		_range: Option<(u64, u64)>,
 		_key: &str,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Read this Run's resolved Journal, under its execution authority.
 	async fn journal(
@@ -291,7 +294,9 @@ pub trait ToolOperations: Send + Sync {
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn subnode_command(
 		&self,
@@ -346,7 +351,9 @@ pub trait ToolOperations: Send + Sync {
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
 	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Check the separately bound delegation before a combined create and assign hands on a Task.
 	async fn authorize_delegation(
@@ -355,7 +362,9 @@ pub trait ToolOperations: Send + Sync {
 		_call: &aidash_domain::provider::ToolCall,
 		_contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn delegate_with_key(
 		&self,
@@ -372,7 +381,9 @@ pub trait ToolOperations: Send + Sync {
 		_key: &str,
 		_input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn message(&self, outside: &mut crate::OutsideTx, key: &str, content: &str)
 	-> Result<()>;
@@ -436,11 +447,15 @@ pub trait ToolOperations: Send + Sync {
 		_offset: usize,
 		_maximum: usize,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Search the Run's Thread under its current authority.
 	async fn thread_search(&self, _outside: &mut crate::OutsideTx, _input: Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Books the next event of a Duty Trigger for this Run (#1011, decision
 	/// B): the event then wakes this Run instead of starting a new Task.
@@ -473,10 +488,24 @@ pub trait ToolOperations: Send + Sync {
 		_input: Value,
 		_key: &str,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
+	}
+	/// Whether Aidash committed what the call `key` of a
+	/// [`RECORDED_CALLS`](aidash_domain::tool::conductor::RECORDED_CALLS) operation changes.
+	async fn conducted(
+		&self,
+		_operation: &str,
+		_input: Value,
+		_key: &str,
+	) -> Result<super::execution::CallRecord> {
+		Ok(super::execution::CallRecord::Unknown)
 	}
 	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn node(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Invalid(
@@ -495,14 +524,18 @@ pub trait ToolOperations: Send + Sync {
 		_request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn memory_amend(
 		&self,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn ask_participant(
 		&self,
@@ -512,7 +545,9 @@ pub trait ToolOperations: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<HumanRequest> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Ask a person what became of tool call `call`, whose answer was lost.
 	async fn ask_lost_call(

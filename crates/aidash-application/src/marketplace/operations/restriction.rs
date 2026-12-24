@@ -2,6 +2,7 @@
 //! activating anything. Activation stays a separate decision, so a staged
 //! newer revision never blocks a restriction edit on the active one.
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{identity::catalog::CatalogRestriction, registry::rules::digest};
 use serde::{Deserialize, Serialize};
 
@@ -78,9 +79,9 @@ async fn apply(
 		let install = scope
 			.installation(&selection.installation)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if install.tenant != input.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if install.active_revision != Some(selection.revision)
 			|| install.activation_revision != selection.expected_activation_revision

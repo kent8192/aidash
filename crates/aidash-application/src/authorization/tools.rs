@@ -4,6 +4,8 @@ use crate::{
 	capabilities::approvals::{CALL_UNAPPROVED, INVOKE},
 	ports::authorization::tools::{AgentToolRepository, AgentToolScope, MemberAuthority},
 };
+use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	RunMetadata,
 	exposure::{self, CapabilityIdentity},
@@ -30,29 +32,30 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 	if !repository.is_remote() {
 		return Ok(());
 	}
+
 	if !repository.replace_remote_authority().await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	Ok(())
 }
 
-/// The model named a task the Run cannot address; it can clear this by naming another.
-fn task_not_found(id: &str) -> Error {
-	Error::Invalid(format!(
-		"task {id} was not found in this Thread; use a task_id that task_create returned"
-	))
+/// The model named a task the Run cannot address. Absent and hidden read the same.
+fn task_not_found() -> Error {
+	Error::ToolRefused(TaskRefusal::NotVisible.refused())
 }
 
 /// Foreign execution can address only its admitted Task and Thread.
 pub fn remote_identifier(run: &RunMetadata, kind: &str, id: &str) -> Result<String> {
 	// `memory` is no longer refused: a remote Run's memory tools are served by its Home (ADR 0126).
 	if kind == "run" && id != run.id.to_string() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if (kind == "task" && id != run.task_id.to_string())
 		|| (kind == "thread" && id != run.thread_id.to_string())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(format!("{}/{kind}s/{id}", run.home_node))
 }
@@ -164,9 +167,7 @@ fn named<T>(
 	action: Option<&str>,
 ) -> Result<T> {
 	result.map_err(|error| match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
-			refused(call, check, action)
-		}
+		Error::ForbiddenBecause(_) | Error::Unauthorized => refused(call, check, action),
 		error => error,
 	})
 }
@@ -519,7 +520,7 @@ async fn authorize_in(
 						None => {
 							// Direct Skills require the core Skills capability. Without
 							// direct Skill sources the alias names no asset, and the
-							// tool returns its recoverable UNKNOWN_CAPABILITY.
+							// tool returns its recoverable capability_unknown.
 							let direct = !configuration.skill_attachments.is_empty()
 								|| !configuration.skill_roots.is_empty();
 							if direct
@@ -557,7 +558,7 @@ async fn authorize_in(
 				call.arguments["task_id"]
 					.as_str()
 					.and_then(|s| s.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::Invalid("invalid task id".into()))?;
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()))?;
 				// A Goal-only update still requires task.delegate on the child,
 				// but has no destination Agent or Node to authorize.
 				if call.arguments["goal"].is_string()
@@ -568,9 +569,16 @@ async fn authorize_in(
 				}
 				let node = call.arguments["node_id"]
 					.as_str()
-					.ok_or_else(|| Error::Invalid("missing node_id".into()))?;
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::NodeIdMissing.refused()))?;
 				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())
-					.map_err(|e| Error::Invalid(format!("invalid arguments: /agent: {e}")))?;
+					.map_err(|e| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: e.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				if repository.is_remote() {
 					// A Run started by a Remote Grant hands work on through its Home, which
 					// owns the Task and prepares the next grant itself (#654, ADR 0109): the
@@ -595,12 +603,8 @@ async fn authorize_in(
 						.explicitly_denied(&resource, "federation.execute")
 						.await?;
 					let decision = scope.require(&resource, "federation.execute").await;
-					if denied
-						&& matches!(decision, Err(Error::Forbidden | Error::ForbiddenBecause(_)))
-					{
-						return Err(Error::Invalid(
-							"policy denies federation.execute on the target Node".into(),
-						));
+					if denied && matches!(decision, Err(Error::ForbiddenBecause(_))) {
+						return Err(Error::ToolRefused(CallRefusal::TargetNodeDenied.refused()));
 					}
 					named(
 						decision,
@@ -626,12 +630,16 @@ async fn authorize_in(
 						call.arguments[field]
 							.as_str()
 							.and_then(|s| s.parse::<Uuid>().ok())
-							.ok_or_else(|| Error::Invalid("invalid task id".into()))?
+							.ok_or_else(|| {
+								Error::ToolRefused(CallRefusal::TaskIdInvalid.refused())
+							})?
 							.to_string()
 					}
 					ResourceTarget::Argument(field) => call.arguments[field]
 						.as_str()
-						.ok_or_else(|| Error::Invalid("missing generation policy".into()))?
+						.ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::GenerationPolicyMissing.refused())
+						})?
 						.to_owned(),
 				};
 				let resource = protected_resource(
@@ -900,7 +908,7 @@ async fn filter_in<T: Send>(
 		let resource = scope.resource("tool", &grant, json!({}));
 		match scope.require(&resource, "tool.invoke").await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				tools.remove(&name);
 			}
 			Err(error) => return Err(error),
@@ -930,12 +938,12 @@ async fn delegated_output(
 	let Some(named) = call.arguments["task_id"].as_str() else {
 		return Ok(None);
 	};
-	let task: Uuid = named.parse().map_err(|_| task_not_found(named))?;
+	let task: Uuid = named.parse().map_err(|_| task_not_found())?;
 	if task == run.task_id {
 		return Ok(None);
 	}
 	if !repository.grant_output(task).await? {
-		return Err(task_not_found(named));
+		return Err(task_not_found());
 	}
 	Ok(Some(task))
 }
@@ -955,7 +963,7 @@ async fn protected_resource(
 			// recorded as this grant's output (#654). It is judged as that Task,
 			// never with the admitted Task's attributes.
 			let Some(task) = delegated.filter(|task| task.to_string() == id) else {
-				return Err(task_not_found(id));
+				return Err(task_not_found());
 			};
 			return Ok(scope.resource(
 				kind,
@@ -977,7 +985,8 @@ async fn protected_resource(
 			"task" => {
 				let task = scope
 					.task_read(
-						id.parse().map_err(|_| Error::Forbidden)?,
+						id.parse()
+							.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotVisible))?,
 						named_task.then_some(run),
 					)
 					.await;
@@ -985,9 +994,7 @@ async fn protected_resource(
 				// does not exist, the same answer for both.
 				let task = if named_task {
 					task.map_err(|error| match error {
-						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-							task_not_found(id)
-						}
+						Error::ForbiddenBecause(_) | Error::NotFound(_) => task_not_found(),
 						// Named Task refusals are recoverable errors at the tool gate.
 						Error::Refused(message) => Error::Invalid(message),
 						error => error,
@@ -1039,14 +1046,14 @@ pub async fn human_read(
 	id: Uuid,
 ) -> Result<()> {
 	if repository.is_remote() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::LocalRunOnly));
 	}
 	let mut scope = repository.lease(outside).await?;
 	let result = async {
 		let request = scope
 			.human_request(run, id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		let resource = scope.human_resource(&request).await?;
 		scope.require(&resource, "human.read").await
 	}

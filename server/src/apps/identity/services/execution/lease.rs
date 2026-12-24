@@ -230,7 +230,9 @@ impl WorkerAuthority {
 			Box::pin(async move { Ok(meta) })
 		})
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		))?;
 		Ok(Self::new(
 			store.clone(),
 			run.clone(),
@@ -433,7 +435,9 @@ impl WorkerAuthority {
 			let (fresh, _) =
 				crate::apps::identity::services::peer::admission::worker_lease(remote, &self.run)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 			lease.install(fresh);
 			return Ok(());
 		}

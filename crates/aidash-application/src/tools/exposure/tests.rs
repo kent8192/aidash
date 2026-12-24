@@ -5,6 +5,8 @@ use crate::{
 	registry::bindings::execution::bound_specification,
 	tools::{ToolContext, builtins},
 };
+use aidash_domain::ForbiddenReason;
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, RunControl, RunState, StateVersion, Task,
 	capabilities::skills::SkillMetadata,
@@ -152,13 +154,13 @@ impl ToolOperations for Operations {
 		}
 		self.reads.lock().unwrap().push(path.into());
 		if self.denied.contains(path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		self.files
 			.get(path)
 			.cloned()
 			.map(Some)
-			.ok_or_else(|| Error::Invalid("SKILL_FILE_UNAVAILABLE".into()))
+			.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
 		Ok(self.read_bytes)
@@ -403,7 +405,7 @@ async fn search_and_describe_cover_tools_and_skills_of_the_snapshot(fixture: Fix
 	assert_eq!(described["detail"]["files"][0]["path"], "notes.md");
 	assert!(matches!(
 		fixture.call("capability_describe", json!({"alias":"missing"})).await,
-		Err(error) if code(&error) == ("invalid", "UNKNOWN_CAPABILITY")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityUnknown)
 	));
 }
 
@@ -440,7 +442,7 @@ async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fi
 		fixture
 			.call("capability_load", json!({"alias":"beta_report","digest":"stale"}))
 			.await,
-		Err(error) if code(&error) == ("invalid", "CAPABILITY_CHANGED")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	let loaded = fixture
 		.call(
@@ -480,7 +482,7 @@ async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fi
 		fixture
 			.call("capability_unload", json!({"alias":"capability_search"}))
 			.await,
-		Err(error) if code(&error) == ("invalid", "MANDATORY_EXPOSURE")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityMandatory)
 	));
 }
 
@@ -545,7 +547,7 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 				json!({"alias":skill["alias"],"digest":"changed","path":"notes.md"}),
 			)
 			.await,
-		Err(error) if code(&error) == ("invalid", "CAPABILITY_CHANGED")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	assert!(matches!(
 		fixture
@@ -554,7 +556,7 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 				json!({"alias":"beta_report","digest":"x","path":"notes.md"}),
 			)
 			.await,
-		Err(error) if code(&error) == ("invalid", "UNKNOWN_CAPABILITY")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityUnknown)
 	));
 	assert!(matches!(
 		fixture
@@ -563,21 +565,17 @@ async fn registry_skill_assets_continue_within_the_read_budget(fixture: Fixture)
 				json!({"alias":skill["alias"],"digest":skill["digest"],"path":"missing.md"}),
 			)
 			.await,
-		Err(error) if code(&error) == ("invalid", "SKILL_FILE_UNAVAILABLE")
+		Err(error) if refused(&error, KnowledgeRefusal::SkillFileUnavailable)
 	));
 }
 
 /// Domain and use-case errors reach the Executor alike.
-fn code(error: &Error) -> (&'static str, &str) {
-	match error {
-		Error::Invalid(code) | Error::Domain(aidash_domain::Error::Invalid(code)) => {
-			("invalid", code)
-		}
-		Error::Conflict(code) | Error::Domain(aidash_domain::Error::Conflict(code)) => {
-			("conflict", code)
-		}
-		_ => ("other", ""),
-	}
+fn refused(error: &Error, refusal: KnowledgeRefusal) -> bool {
+	matches!(
+		error,
+		Error::ToolRefused(found) | Error::Domain(aidash_domain::Error::ToolRefused(found))
+			if **found == *refusal.clone().boxed()
+	)
 }
 #[rstest]
 #[tokio::test]
@@ -608,7 +606,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 		fixture
 			.call("skill_asset_read", read("missing.md", 0))
 			.await,
-		Err(error) if code(&error) == ("invalid", "SKILL_FILE_UNAVAILABLE")
+		Err(error) if refused(&error, KnowledgeRefusal::SkillFileUnavailable)
 	));
 	assert!(matches!(
 		fixture
@@ -617,11 +615,11 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 				json!({"alias":skill["alias"],"digest":"stale","path":"guide.md"}),
 			)
 			.await,
-		Err(error) if code(&error) == ("invalid", "CAPABILITY_CHANGED")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	fixture.operations.reads.lock().unwrap().clear();
 	assert!(
-		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if code(&error) == ("invalid", "CAPABILITY_NOT_LOADED"))
+		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if refused(&error, KnowledgeRefusal::CapabilityNotLoaded))
 	);
 	assert!(fixture.operations.reads.lock().unwrap().is_empty());
 	let loaded = fixture
@@ -637,7 +635,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 		.exposure
 		.stage(serde_json::from_value(loaded["exposure_update"].clone()).unwrap());
 	assert!(
-		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if code(&error) == ("invalid", "CAPABILITY_NOT_LOADED"))
+		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if refused(&error, KnowledgeRefusal::CapabilityNotLoaded))
 	);
 	assert!(fixture.operations.reads.lock().unwrap().is_empty());
 	fixture.run.context.exposure.activate();
@@ -652,7 +650,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 	fixture.operations.denied.insert("SKILL.md".into());
 	assert!(matches!(
 		fixture.call("skill_asset_read", read("SKILL.md", 0)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		*fixture.operations.reads.lock().unwrap(),
@@ -662,7 +660,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 	fixture.operations.reads.lock().unwrap().clear();
 	fixture.run.context.exposure.loaded[0].digest = "stale-loaded-revision".into();
 	assert!(
-		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if code(&error) == ("invalid", "CAPABILITY_NOT_LOADED"))
+		matches!(fixture.call("skill_asset_read", read("SKILL.md", 0)).await, Err(error) if refused(&error, KnowledgeRefusal::CapabilityNotLoaded))
 	);
 	assert!(fixture.operations.reads.lock().unwrap().is_empty());
 }
@@ -738,7 +736,7 @@ async fn the_capability_tools_describe_and_load_a_tool_the_run_pinned_from_a_plu
 		fixture
 			.call("capability_load", json!({"alias":"acme__docs__search","digest":"stale"}))
 			.await,
-		Err(error) if code(&error) == ("invalid", "CAPABILITY_CHANGED")
+		Err(error) if refused(&error, KnowledgeRefusal::CapabilityChanged)
 	));
 	let loaded = fixture
 		.call(

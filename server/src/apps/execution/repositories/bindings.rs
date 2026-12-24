@@ -8,7 +8,7 @@ use aidash_application::{
 	Error, Result,
 	ports::{
 		bindings::{ProviderCatalog, ProviderSet},
-		execution::ExecutionTool,
+		execution::{CallRecord, ExecutionTool},
 	},
 	registry::bindings::execution::{bound_specification, validate_bound_input},
 };
@@ -240,6 +240,13 @@ struct ProviderTool {
 }
 #[async_trait]
 impl ExecutionTool for ProviderTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.tool.agent_result(receipt, replay_safe)
+	}
 	fn connection_scopes(&self) -> Vec<String> {
 		self.connection_scopes.clone()
 	}
@@ -276,6 +283,28 @@ impl ExecutionTool for ProviderTool {
 		self.tool
 			.invoke(
 				outside,
+				&ToolContext {
+					home: self.home.clone(),
+					store: self.store.clone(),
+					run: run.clone(),
+					scope: self.scope.clone(),
+				},
+				input,
+				key,
+			)
+			.await
+			.map_err(Into::into)
+	}
+	async fn recorded(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> aidash_application::Result<CallRecord> {
+		self.validate_input(&input)?;
+		self.tool
+			.recorded(
 				&ToolContext {
 					home: self.home.clone(),
 					store: self.store.clone(),

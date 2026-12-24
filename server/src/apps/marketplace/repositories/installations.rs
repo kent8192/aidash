@@ -581,7 +581,9 @@ pub(crate) async fn revision(
 ) -> Result<Revision> {
 	get(tx, "marketplace_revisions", &key(&(id, revision)))
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 pub(crate) async fn provenance(
 	tx: &mut crate::database::native::Transaction,

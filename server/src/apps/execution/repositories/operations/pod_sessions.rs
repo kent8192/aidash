@@ -69,7 +69,9 @@ pub(crate) async fn register_stdio(access: &mut Access, run: Uuid, space: &str) 
 	)
 	.await?;
 	if changed == 0 {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
 }

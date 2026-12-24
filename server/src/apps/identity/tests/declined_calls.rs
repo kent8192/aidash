@@ -429,8 +429,14 @@ impl World {
 	}
 }
 
-fn sentence() -> String {
-	RefusalKind::Policy.declined_sentence()
+/// The result a Declined Call of this `kind` records.
+fn declined(kind: RefusalKind) -> Value {
+	aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(&kind),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap()
 }
 
 #[rstest::rstest]
@@ -478,7 +484,7 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 			.unwrap();
 	assert_eq!(
 		row,
-		("COMPLETED".into(), Some(json!({"error": sentence()})))
+		("COMPLETED".into(), Some(declined(RefusalKind::Policy)))
 	);
 	assert!(
 		w.events()
@@ -623,14 +629,14 @@ async fn the_runs_person_declines_the_call_and_the_run_goes_on(
 	let before = w.other_credential().await;
 	w.set_credential(before).await;
 
-	let (status, declined) = w.decline(&alice, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&alice, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	assert_ne!(w.credential().await, before);
 
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
 	assert!(kinds.contains(&"execution.call_declined"), "{kinds:?}");
@@ -855,14 +861,14 @@ async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
 	let (status, page) = w.get(&erin).await;
 	assert_eq!(status, 200, "{page}");
 	assert_eq!(page["declinable_call"]["tool"], "task_delegate");
-	let (status, declined) = w.decline(&erin, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	// The Run goes on in its person's name, with the credential it had.
 	assert_eq!(w.credential().await, before);
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()
@@ -961,13 +967,13 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 	assert_eq!(status, 403, "{body}");
 	assert!(w.row().await.is_none());
 
-	let (status, declined) = w.decline(&erin, &w.key()).await;
-	assert_eq!(status, 200, "{declined}");
-	assert_eq!(declined["control"], "ACTIVE");
+	let (status, answer) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["control"], "ACTIVE");
 	assert_eq!(w.credential().await, before);
 	let (row, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(row, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence()})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()

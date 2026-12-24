@@ -269,5 +269,7 @@ async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
 	assert!(err.has_database_code("08007"), "{err:?}");
 	assert_eq!(attempts.load(Ordering::SeqCst), 1);
 	assert!(super::is_unsettled(&err));
-	assert!(!super::is_unsettled(&crate::Error::Forbidden));
+	assert!(!super::is_unsettled(&crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible
+	)));
 }

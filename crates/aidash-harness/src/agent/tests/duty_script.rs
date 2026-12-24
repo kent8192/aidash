@@ -165,6 +165,13 @@ struct PythonTool {
 
 #[async_trait]
 impl ExecutionTool for PythonTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn mcp_rounds(&self) -> bool {
 		false
 	}

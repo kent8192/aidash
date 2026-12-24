@@ -90,7 +90,9 @@ impl StdioHost {
 		)
 		.await?
 		.map(|(space, _)| space)
-		.ok_or(crate::Error::Forbidden)
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))
 	}
 
 	async fn authorize_data(
@@ -103,7 +105,9 @@ impl StdioHost {
 			self.gate(&mut access).await?;
 			let space = self.space(&mut access).await?;
 			if space.to_string() != pod.settings.scratch_space_id {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			Ok(())
 		}
