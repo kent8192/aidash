@@ -78,6 +78,7 @@ pub(crate) async fn end(
 		return Ok(());
 	}
 	let ending = |column: &str| {
+		// orm-query-exception: used as a subquery of an update
 		let mut select = Query::select();
 		select
 			.column(Alias::new(column))
@@ -132,6 +133,7 @@ async fn release(tx: &mut dyn TransactionExecutor, waits: SelectStatement) -> Re
 pub(crate) async fn release_wait(tx: &mut dyn TransactionExecutor, wait: Uuid) -> Result<()> {
 	release(
 		tx,
+		// orm-query-exception: used as a subquery of an update
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duty_plan_waits"))
@@ -195,12 +197,14 @@ pub(crate) async fn created(
 pub(crate) async fn due(pool: &Pool, limit: u64) -> Result<Vec<(String, Uuid)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let open = || {
+		// orm-query-exception: used as a subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("tasks"))
 			.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING", "BLOCKED"]))
 			.to_owned()
 	};
+	// orm-query-exception: filters by subqueries on another table
 	native::query_as(
 		&Query::select()
 			.columns(["tenant", "id"].map(Alias::new))

@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunControlAction,
-	duties::{Halt, TickStatus},
+	duties::{Duty, Halt, TickStatus},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
@@ -48,18 +48,23 @@ async fn settle(
 		.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			// Before the Duty's row, in the order every event writer locks them.
-			event_repository::lock_retained_quota_if_capped(&mut *tx, tenant).await?;
 			let Some(seat) = repository::unsettled(&mut *tx, tenant, id).await? else {
 				return Ok(Vec::new());
 			};
+			// The Duty's row comes before its seats and its events.
+			let duty = duty_repository::load(&mut *tx, tenant, seat.duty_id, true).await?;
 			if seat.standing {
-				if repository::settle(&mut *tx, id, now).await? && seat.ended_at.is_none() {
-					send_result(&mut *tx, &seat, now).await?;
+				if repository::settle(&mut *tx, id, now).await?
+					&& seat.ended_at.is_none()
+					&& let Some(duty) = duty
+				{
+					send_result(&mut *tx, &seat, &duty, now).await?;
 				}
 				return Ok(Vec::new());
 			}
-			end(&mut *tx, &seat, now).await?;
+			if let Some(duty) = duty {
+				end(&mut *tx, &seat, duty, now).await?;
+			}
 			let working = repository::working(&mut *tx, tenant, seat.duty_id).await?;
 			if working.is_empty() {
 				repository::settle(&mut *tx, id, now).await?;
@@ -78,11 +83,12 @@ async fn settle(
 }
 
 /// Ends a Duty Seat for good. It starts nothing from here on.
-async fn end(tx: &mut dyn TransactionExecutor, seat: &DutySeat, now: DateTime<Utc>) -> Result<()> {
-	let Some(mut duty) = duty_repository::load(&mut *tx, &seat.tenant, seat.duty_id, true).await?
-	else {
-		return Ok(());
-	};
+async fn end(
+	tx: &mut dyn TransactionExecutor,
+	seat: &DutySeat,
+	mut duty: Duty,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	if Halt::ThreadEnded.replaces(duty.halt) {
 		duty.stop(Halt::ThreadEnded, now);
 		duty.updated_at = now;
@@ -96,6 +102,7 @@ async fn end(tx: &mut dyn TransactionExecutor, seat: &DutySeat, now: DateTime<Ut
 async fn send_result(
 	tx: &mut dyn TransactionExecutor,
 	seat: &DutySeat,
+	duty: &Duty,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	if !seat.send_result {
@@ -113,9 +120,5 @@ async fn send_result(
 	if cause.cause_duty_id == Some(seat.duty_id) {
 		return Ok(());
 	}
-	let Some(duty) = duty_repository::load(&mut *tx, &seat.tenant, seat.duty_id, true).await?
-	else {
-		return Ok(());
-	};
-	duty_events::enqueue_thread_result(tx, &seat.tenant, &duty, &task, status, &cause, now).await
+	duty_events::enqueue_thread_result(tx, &seat.tenant, duty, &task, status, &cause, now).await
 }
