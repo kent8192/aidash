@@ -901,7 +901,7 @@ async fn check_admission(
 			subnode_query,
 		)
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or_else(|| crate::Error::Conflict("Subnode removed during admission".into()))?;
 	}
 	if subnode.state != "active" {
 		return Err(crate::Error::Forbidden);
