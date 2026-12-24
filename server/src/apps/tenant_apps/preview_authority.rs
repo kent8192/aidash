@@ -7,11 +7,9 @@
 use super::{
 	builtins::BuiltinAppPackage,
 	pod_runtime::{self, AppPackage},
+	reach::{AppApprovals, Viewer, limited},
 	repository::{self, StoredAppVersion},
-	service::{
-		VIEWER_TOKEN_SECONDS, can_view_placement_in_node, mint_viewer_token,
-		narrow_effects_for_method, readable_local_nodes, subject_groups_of,
-	},
+	service::{VIEWER_TOKEN_SECONDS, mint_viewer_token, narrow_effects_for_method},
 };
 use crate::{
 	Error, Result,
@@ -31,7 +29,6 @@ use aidash_domain::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// The cookie, the session or the Placement does not let this person look.
@@ -44,6 +41,8 @@ struct ResolvedAppVersion {
 	effective_effects: DeclaredEffects,
 	builtin_index: Option<usize>,
 	stored_marketplace: Option<StoredAppVersion>,
+	/// The Nodes where people may use this version.
+	approvals: AppApprovals,
 }
 
 impl ResolvedAppVersion {
@@ -110,6 +109,7 @@ async fn resolve_serving_version(
 			effective_effects: pkg.effective_effects.clone(),
 			builtin_index: Some(idx),
 			stored_marketplace: None,
+			approvals: AppApprovals::BUILT_IN,
 		});
 	}
 	let serving = repository::get_serving_version(&mut *tx, tenant, app_id)
@@ -119,15 +119,22 @@ async fn resolve_serving_version(
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	};
 	let stored = repository::get_app_version_by_id(tx, tenant, version_id).await?;
-	usable(stored)?.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))
+	usable(tx, tenant, stored)
+		.await?
+		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))
 }
 
 /// A stored version that people may open: approved and not withdrawn.
-fn usable(stored: Option<StoredAppVersion>) -> Result<Option<ResolvedAppVersion>> {
+async fn usable(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	stored: Option<StoredAppVersion>,
+) -> Result<Option<ResolvedAppVersion>> {
 	let Some(stored) = stored.filter(|stored| stored.approved && !stored.withdrawn) else {
 		return Ok(None);
 	};
 	let effective_effects = stored.manifest.approved_effects(&stored.chosen_agents)?;
+	let approvals = AppApprovals::of(tx, tenant, &stored).await?;
 	Ok(Some(ResolvedAppVersion {
 		version_id: stored.version_id,
 		version: stored.manifest.version.clone(),
@@ -135,6 +142,7 @@ fn usable(stored: Option<StoredAppVersion>) -> Result<Option<ResolvedAppVersion>
 		effective_effects,
 		builtin_index: None,
 		stored_marketplace: Some(stored),
+		approvals,
 	}))
 }
 
@@ -152,6 +160,12 @@ async fn resolve_app_host(
 	repository::resolve_app_preview_by_label(&store.pool, &label).await
 }
 
+/// A version, and the Nodes where this person uses it through the Placement.
+struct OpenedVersion {
+	version: ResolvedAppVersion,
+	nodes: Vec<NodeName>,
+}
+
 struct VerifiedViewerContext {
 	preview_id: Uuid,
 	placement_id: Uuid,
@@ -160,11 +174,10 @@ struct VerifiedViewerContext {
 	frame_ancestor: String,
 	subject: String,
 	placement_spec: aidash_domain::apps::PlacementSpec,
-	resolved_version: ResolvedAppVersion,
+	opened: OpenedVersion,
 	/// The version it replaces, which answers until this one has run once.
-	predecessor: Option<ResolvedAppVersion>,
+	predecessor: Option<OpenedVersion>,
 	always_on: bool,
-	readable_allowed_nodes: Vec<NodeName>,
 }
 
 async fn authorize_session_and_placement(
@@ -203,18 +216,16 @@ async fn authorize_session_and_placement(
 			repository::get_placement(&mut **access.tx, &preview.tenant, preview.placement_id)
 				.await?
 				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(access, &session.subject);
-		let readable_list = readable_local_nodes(access).await?;
-		let readable_set: BTreeSet<NodeName> = readable_list.iter().cloned().collect();
-		if !can_view_placement_in_node(
-			&placement,
-			&session.subject,
-			&viewer_groups,
-			&readable_set,
-			None,
-		) {
+		let viewer = Viewer::of(access).await?;
+		if !viewer.admitted_by(&placement, None) {
 			return Err(NOT_THE_VIEWER);
 		}
+		let scope = placement.spec.to_placement_scope()?;
+		// The approvals of the version that answers decide where it may.
+		let open = |version: ResolvedAppVersion| {
+			let nodes = viewer.reach(&version.approvals).within(&scope);
+			(!nodes.is_empty()).then_some(OpenedVersion { version, nodes })
+		};
 		let resolved_version = resolve_serving_version(
 			access.tx.native_mut(),
 			&preview.tenant,
@@ -228,22 +239,24 @@ async fn authorize_session_and_placement(
 			&placement.spec.app_id,
 		)
 		.await?;
+		let builtin = resolved_version.builtin_index.is_some();
+		let opened = open(resolved_version).ok_or(NOT_THE_VIEWER)?;
 		let always_on = serving.as_ref().is_some_and(|row| row.always_on);
-		let chosen = serving.filter(|_| resolved_version.builtin_index.is_none());
+		let chosen = serving.filter(|_| !builtin);
 		let predecessor = match chosen.as_ref().and_then(|row| row.answering_meanwhile()) {
-			Some(version) => usable(
-				repository::get_app_version(
-					access.tx.native_mut(),
+			Some(version) => {
+				let tx = access.tx.native_mut();
+				let stored = repository::get_app_version(
+					tx,
 					&preview.tenant,
 					&placement.spec.app_id,
 					version,
 				)
-				.await?,
-			)?,
+				.await?;
+				usable(tx, &preview.tenant, stored).await?.and_then(open)
+			}
 			None => None,
 		};
-		let scope = placement.spec.to_placement_scope()?;
-		let readable_allowed_nodes = scope.narrow_nodes(&readable_list);
 		Ok(VerifiedViewerContext {
 			preview_id: preview.preview_id,
 			placement_id: preview.placement_id,
@@ -252,10 +265,9 @@ async fn authorize_session_and_placement(
 			frame_ancestor: session.origin,
 			subject: session.subject,
 			placement_spec: placement.spec,
-			resolved_version,
+			opened,
 			predecessor,
 			always_on,
-			readable_allowed_nodes,
 		})
 	})
 	.await
@@ -286,7 +298,10 @@ pub async fn handle_app(
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
 	let read_only = is_read_only_method(method);
-	let mut version = ctx.resolved_version;
+	let OpenedVersion {
+		mut version,
+		mut nodes,
+	} = ctx.opened;
 	if let Some(predecessor) = ctx.predecessor
 		&& let Some(stored) = version.stored_marketplace.clone()
 	{
@@ -297,10 +312,10 @@ pub async fn handle_app(
 			Ok(AppPodState::Ready { .. }) => {
 				pod_runtime::settle(outside, store, &package).await?;
 			}
-			Ok(_) => version = predecessor,
+			Ok(_) => OpenedVersion { version, nodes } = predecessor,
 			Err(error) => {
 				tracing::warn!(app = ctx.placement_spec.app_id, %error, "a new app version cannot start yet");
-				version = predecessor;
+				OpenedVersion { version, nodes } = predecessor;
 			}
 		}
 	}
@@ -349,7 +364,10 @@ pub async fn handle_app(
 		AppPodState::NoRoom => return Ok(Some(target(AppUpstream::NoRoom))),
 		AppPodState::Failed { .. } => return Ok(Some(target(AppUpstream::Failed))),
 	};
-	let placement_scope = ctx.placement_spec.to_placement_scope()?;
+	let mut placement_scope = ctx.placement_spec.to_placement_scope()?;
+	if version.builtin_index.is_none() {
+		placement_scope = limited(placement_scope, &nodes);
+	}
 	let declared_effects = narrow_effects_for_method(&version.effective_effects, read_only);
 	let claims = AppTokenClaims {
 		tenant: ctx.tenant.clone(),
@@ -395,7 +413,7 @@ pub async fn handle_app_events(
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
 	// The page on screen comes from the version that answers, as in `handle_app`.
-	let version = ctx.predecessor.unwrap_or(ctx.resolved_version);
+	let OpenedVersion { version, nodes } = ctx.predecessor.unwrap_or(ctx.opened);
 	let effects = &version.effective_effects;
 	let records = effects
 		.iter()
@@ -412,6 +430,6 @@ pub async fn handle_app_events(
 		subject: ctx.subject,
 		records,
 		declared_kinds,
-		allowed_nodes: ctx.readable_allowed_nodes,
+		allowed_nodes: nodes,
 	}))
 }

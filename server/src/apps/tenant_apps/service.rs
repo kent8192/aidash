@@ -2,6 +2,7 @@
 use super::{
 	builtins::{self, BuiltinAppPackage},
 	pod_runtime::{self, WarmApp},
+	reach::{AppApprovals, Reach, Viewer},
 	repository::{
 		self, ServingVersionRecord, StoredAppVersion, StoredPlacement, StoredPlacementChange,
 	},
@@ -523,6 +524,19 @@ pub(crate) async fn require_manage_placement(
 	}
 }
 
+/// Whether this person passes [`require_manage_placement`].
+pub(crate) async fn manages_placement(
+	access: &mut Access,
+	scope: PlacementScopeKind,
+	node: Option<&NodeName>,
+) -> Result<bool> {
+	match require_manage_placement(access, scope, node).await {
+		Ok(()) => Ok(true),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
 async fn require_catalog_approver(
 	access: &mut Access,
 	app_id: &str,
@@ -551,11 +565,12 @@ async fn require_marketplace_install(access: &mut Access) -> Result<()> {
 	access.require(&resource, REGISTRY_CREATE).await
 }
 
+/// `reach` holds the Nodes where this person may use the app at all.
 pub(crate) fn can_view_placement_in_node(
 	placement: &StoredPlacement,
 	viewer: &str,
 	viewer_groups: &BTreeSet<String>,
-	readable_nodes: &BTreeSet<NodeName>,
+	reach: &Reach,
 	filter_node: Option<&NodeName>,
 ) -> bool {
 	if !placement.spec.viewer_access.allows(viewer, viewer_groups) {
@@ -566,7 +581,7 @@ pub(crate) fn can_view_placement_in_node(
 			let Some(node) = &placement.spec.node else {
 				return false;
 			};
-			if !readable_nodes.contains(node) {
+			if !reach.contains(node) {
 				return false;
 			}
 			filter_node.is_none_or(|target| target == node)
@@ -575,7 +590,7 @@ pub(crate) fn can_view_placement_in_node(
 			let matches_filter = match filter_node {
 				None => true,
 				Some(target) => {
-					readable_nodes.contains(target)
+					reach.contains(target)
 						&& placement
 							.spec
 							.allowed_nodes
@@ -587,8 +602,8 @@ pub(crate) fn can_view_placement_in_node(
 				return false;
 			}
 			match &placement.spec.allowed_nodes {
-				None => !readable_nodes.is_empty(),
-				Some(set) => set.iter().any(|node| readable_nodes.contains(node)),
+				None => !reach.is_empty(),
+				Some(set) => set.iter().any(|node| reach.contains(node)),
 			}
 		}
 	}
@@ -685,6 +700,8 @@ pub(crate) struct ResolvedAppEnvelope {
 	pub allowed_nodes: Option<BTreeSet<NodeName>>,
 	pub approved: bool,
 	pub withdrawn: bool,
+	/// Bounds every Placement of the app.
+	pub approvals: AppApprovals,
 }
 
 pub(crate) async fn resolve_app_envelope(
@@ -702,6 +719,7 @@ pub(crate) async fn resolve_app_envelope(
 			allowed_nodes: None,
 			approved: true,
 			withdrawn: false,
+			approvals: AppApprovals::BUILT_IN,
 		});
 	}
 	let serving = repository::get_serving_version(tx, tenant, app_id).await?;
@@ -724,6 +742,7 @@ pub(crate) async fn resolve_app_envelope(
 		allowed_nodes: selected.allowed_nodes.clone(),
 		approved: selected.approved,
 		withdrawn: selected.withdrawn,
+		approvals: AppApprovals::of(tx, tenant, selected).await?,
 	})
 }
 
@@ -804,10 +823,7 @@ pub async fn list_tenant_apps(
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
-		let viewer = access.identity.subject.clone();
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
+		let mut viewer = Viewer::of(access).await?;
 		let serving_rows = repository::list_serving_versions(&mut **access.tx, &tenant).await?;
 		let serving_map: BTreeMap<String, ServingVersionRecord> = serving_rows
 			.into_iter()
@@ -817,9 +833,10 @@ pub async fn list_tenant_apps(
 			repository::list_all_app_versions(access.tx.native_mut(), &tenant).await?;
 		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
 		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
-		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
+		let pinned =
+			repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer.subject).await?;
 		let last_opened =
-			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer).await?;
+			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer.subject).await?;
 
 		let mut app_ids = BTreeSet::new();
 		for pkg in builtins {
@@ -860,20 +877,13 @@ pub async fn list_tenant_apps(
 			}
 			let serving_row = serving_map.get(&app_id);
 			let serving = serving_dto_for_app(&tenant, &app_id, builtin, serving_row);
-			let app_placements: Vec<AppPlacementDto> = placements
-				.iter()
-				.filter(|p| p.spec.app_id == app_id)
-				.filter(|p| {
-					can_view_placement_in_node(
-						p,
-						&viewer,
-						&viewer_groups,
-						&readable,
-						filter_node.as_ref(),
-					)
-				})
-				.map(|p| {
-					placement_dto(
+			let mut app_placements = Vec::new();
+			for p in placements.iter().filter(|p| p.spec.app_id == app_id) {
+				if viewer
+					.sees(access, builtins, p, filter_node.as_ref())
+					.await?
+				{
+					app_placements.push(placement_dto(
 						f,
 						p,
 						&name,
@@ -882,9 +892,9 @@ pub async fn list_tenant_apps(
 						last_opened.get(&p.spec.id).copied(),
 						serving.as_ref(),
 						serving_row.map(|r| r.pod_status.as_str()),
-					)
-				})
-				.collect();
+					));
+				}
+			}
 			summaries.push(TenantAppSummaryDto {
 				id: app_id,
 				source,
@@ -1313,15 +1323,13 @@ pub async fn list_placements(
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
-		let viewer = access.identity.subject.clone();
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
+		let mut viewer = Viewer::of(access).await?;
 		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
 		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
-		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
+		let pinned =
+			repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer.subject).await?;
 		let last_opened =
-			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer).await?;
+			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer.subject).await?;
 		let serving_rows = repository::list_serving_versions(&mut **access.tx, &tenant).await?;
 		let serving_map: BTreeMap<String, ServingVersionRecord> = serving_rows
 			.into_iter()
@@ -1331,13 +1339,10 @@ pub async fn list_placements(
 			repository::list_all_app_versions(access.tx.native_mut(), &tenant).await?;
 		let mut out = Vec::new();
 		for placement in placements {
-			if !can_view_placement_in_node(
-				&placement,
-				&viewer,
-				&viewer_groups,
-				&readable,
-				filter_node.as_ref(),
-			) {
+			if !viewer
+				.sees(access, builtins, &placement, filter_node.as_ref())
+				.await?
+			{
 				continue;
 			}
 			let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
@@ -1383,10 +1388,11 @@ pub async fn get_placement(
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
-		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+		if !Viewer::of(access)
+			.await?
+			.sees(access, builtins, &placement, None)
+			.await?
+		{
 			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			)));
@@ -1522,6 +1528,7 @@ pub async fn create_placement(
 			allowed_nodes,
 		};
 		spec.validate().map_err(Error::from)?;
+		envelope.approvals.bound(&spec)?;
 		let stored = StoredPlacement {
 			spec: spec.clone(),
 			source: envelope.source,
@@ -1657,6 +1664,7 @@ pub async fn update_placement(
 			after.allowed_nodes = narrowed;
 		}
 		after.validate().map_err(Error::from)?;
+		envelope.approvals.bound(&after)?;
 		let updated = StoredPlacement {
 			spec: after.clone(),
 			source: existing.source,
@@ -1757,18 +1765,19 @@ pub async fn list_placement_audit(
 	outside: &mut OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
 	placement_id: Uuid,
 ) -> TenantAppsResult<Vec<PlacementAuditEntryDto>> {
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
-		let viewer = access.identity.subject.clone();
 		if let Some(placement) =
 			repository::get_placement(&mut **access.tx, &tenant, placement_id).await?
 		{
-			let groups = subject_groups_of(access, &viewer);
-			let readable: BTreeSet<NodeName> =
-				readable_local_nodes(access).await?.into_iter().collect();
-			if !can_view_placement_in_node(&placement, &viewer, &groups, &readable, None) {
+			if !Viewer::of(access)
+				.await?
+				.sees(access, builtins, &placement, None)
+				.await?
+			{
 				return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::PolicyDenied,
 				)));
@@ -1828,10 +1837,11 @@ pub async fn issue_placement_ticket(
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
-		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+		if !Viewer::of(access)
+			.await?
+			.opens(access, builtins, &placement, None)
+			.await?
+		{
 			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			)));
@@ -1911,10 +1921,11 @@ pub async fn set_placement_pin(
 		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
 			.await?
 			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
-		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+		if !Viewer::of(access)
+			.await?
+			.opens(access, builtins, &placement, None)
+			.await?
+		{
 			return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			)));
@@ -1941,13 +1952,11 @@ pub async fn warm_recent_placements(
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
 	let targets = scoped(outside, f, identity, async |access| {
 		let tenant = identity.tenant.clone();
-		let viewer = access.identity.subject.clone();
 		let since = Utc::now() - Duration::days(RECENT_WARM_DAYS);
-		let viewer_groups = subject_groups_of(access, &viewer);
-		let readable: BTreeSet<NodeName> =
-			readable_local_nodes(access).await?.into_iter().collect();
+		let mut viewer = Viewer::of(access).await?;
 		let recents =
-			repository::list_recent_opens_since(&mut **access.tx, &tenant, &viewer, since).await?;
+			repository::list_recent_opens_since(&mut **access.tx, &tenant, &viewer.subject, since)
+				.await?;
 		let mut seen_apps = BTreeSet::new();
 		let mut targets = Vec::new();
 		for recent in recents {
@@ -1959,13 +1968,10 @@ pub async fn warm_recent_placements(
 			else {
 				continue;
 			};
-			if !can_view_placement_in_node(
-				&placement,
-				&viewer,
-				&viewer_groups,
-				&readable,
-				filter_node.as_ref(),
-			) {
+			if !viewer
+				.opens(access, builtins, &placement, filter_node.as_ref())
+				.await?
+			{
 				continue;
 			}
 			let app = placement.spec.app_id;

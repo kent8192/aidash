@@ -8,12 +8,22 @@ use crate::apps::collections::{
 	aidash_data::insert_notification, aidash_models::AppNotificationRow, service::open_app_access,
 };
 use crate::apps::identity::models::AuthorizationCatalog;
+use crate::apps::registry::{
+	models::Definition,
+	repositories::{bindings, marketplace_recalls},
+};
 use crate::authorization::{access::Access, catalog, identity::SubjectIdentity};
 use crate::store::Store;
 use crate::{Error, Result};
-use aidash_application::authorization::catalog::{
-	approvals::Approval,
-	review::{AppReview, AppReviewAgent, AppReviewTool},
+use aidash_application::{
+	authorization::{
+		catalog::{
+			approvals::{self, Approval},
+			review::{AppReview, AppReviewAgent, AppReviewTool},
+		},
+		execution::require_agent,
+	},
+	registry::system,
 };
 use aidash_domain::{
 	app_api::AppCallerScope,
@@ -21,12 +31,14 @@ use aidash_domain::{
 	identity::{tenancy::has_unconditional_administrator, tenant_administration::NODE_USE},
 	nodes::{DeploymentId, NodeName},
 	policy::SubjectKind,
-	registry::{EntityRef, Entry},
+	qualified_agent,
+	registry::{AgentConfig, EntityRef, Entry, newest_stable},
 };
 use async_graphql::SimpleObject;
 use chrono::Utc;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::Model;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Where a Tenant Administrator manages apps.
@@ -60,7 +72,19 @@ pub(crate) async fn review(access: &mut Access, entry: &Entry) -> Result<Option<
 		.ok_or_else(|| Error::NotFound("app version".into()))?;
 	let kept = kept_agents(&versions, &entry.version);
 	let manifest = &stored.manifest;
+	let open = manifest
+		.agents
+		.iter()
+		.any(|place| place.agent.is_none() && !kept.contains_key(&place.id));
 	Ok(Some(AppReview {
+		builtin_agents: if open {
+			builtin_agents(&access.node_id)?
+				.into_iter()
+				.map(|agent| agent.id)
+				.collect()
+		} else {
+			Vec::new()
+		},
 		effects: manifest.declared_effects.clone(),
 		nodes: stored
 			.allowed_nodes
@@ -91,42 +115,110 @@ pub(crate) async fn review(access: &mut Access, entry: &Entry) -> Result<Option<
 	}))
 }
 
-/// Whether some Node, or `node` alone, approves a version of the Agent `name`
-/// stands for.
-async fn approved(access: &mut Access, node: Option<&NodeName>, name: &str) -> Result<bool> {
-	let Some(agent) = EntityRef::parse_short(name) else {
-		return Ok(false);
-	};
-	let tenant = access.identity.tenant.clone();
+/// The built-in Agents an app may ask. They need no approval. The Conductor and
+/// the Tenant Configurator do no work for an app.
+fn builtin_agents(deployment: &str) -> Result<Vec<Entry>> {
+	Ok(
+		system::declarations(&crate::bootstrap::registry_validation(), deployment)?
+			.into_iter()
+			.filter(|entry| {
+				entry.kind == "agent"
+					&& system::approval_exempt(entry)
+					&& ![system::conductor::ID, system::configurator::ID]
+						.contains(&entry.id.as_str())
+			})
+			.collect(),
+	)
+}
+
+async fn definition(access: &mut Access, reference: &EntityRef) -> Result<Option<Entry>> {
+	match Definition::read_in_unlocked(&mut **access.tx, &reference.id, &reference.version).await {
+		Ok(entry) => Ok(entry),
+		Err(Error::NotFound(_)) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
+/// The versions of `id` that `node`, or some Node, approves.
+async fn approved_versions(
+	access: &mut Access,
+	node: Option<&NodeName>,
+	id: &str,
+) -> Result<BTreeSet<String>> {
 	let mut rows = AuthorizationCatalog::objects()
-		.filter(AuthorizationCatalog::field_tenant().eq(tenant.clone()))
-		.filter(AuthorizationCatalog::field_entry_key().eq(agent.id.clone()))
+		.filter(AuthorizationCatalog::field_tenant().eq(access.identity.tenant.clone()))
+		.filter(AuthorizationCatalog::field_entry_key().eq(id.to_owned()))
 		.filter(AuthorizationCatalog::field_enabled().eq(true));
 	if let Some(node) = node {
 		rows = rows.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()));
 	}
-	if !agent.is_latest() {
-		rows = rows.filter(AuthorizationCatalog::field_entry_version().eq(agent.version.clone()));
-	}
-	let Some(row) = rows
+	Ok(rows
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(FrameworkError::from)?
-		.pop()
-	else {
-		return Ok(false);
+		.into_iter()
+		.map(|row| row.entry_version)
+		.collect())
+}
+
+/// The Agent `name` stands for where `node`, or some Node, lets an app ask it:
+/// the newest version that is approved or built in, as a start resolves it.
+async fn approved(
+	access: &mut Access,
+	node: Option<&NodeName>,
+	name: &str,
+) -> Result<Option<Entry>> {
+	let Some(agent) = EntityRef::parse_short(name) else {
+		return Ok(None);
 	};
-	match crate::apps::registry::models::Definition::read_in(
-		access.tx.native_mut(),
-		&row.entry_key,
-		&row.entry_version,
-	)
-	.await
-	{
-		Ok(entry) => Ok(entry.kind == "agent"),
-		Err(Error::NotFound(_)) => Ok(false),
-		Err(error) => Err(error),
+	let mut versions = approved_versions(access, node, &agent.id).await?;
+	versions.extend(
+		builtin_agents(&access.node_id)?
+			.into_iter()
+			.filter(|entry| entry.id == agent.id)
+			.map(|entry| entry.version),
+	);
+	let wanted = if agent.is_latest() {
+		newest_stable(versions.iter().map(String::as_str))
+	} else {
+		versions
+			.get(&agent.version)
+			.map(String::as_str)
+			.into_iter()
+			.collect()
+	};
+	for version in wanted {
+		let version = EntityRef {
+			id: agent.id.clone(),
+			version: version.to_owned(),
+		};
+		if let Some(entry) = definition(access, &version).await?
+			&& entry.kind == "agent"
+		{
+			return Ok(Some(entry));
+		}
 	}
+	Ok(None)
+}
+
+/// Everything `agent` needs to work, such as its model and tools, with what
+/// those need. A definition that is gone is None.
+async fn needs(access: &mut Access, agent: &Entry) -> Result<Vec<(EntityRef, Option<Entry>)>> {
+	let deployment = access.node_id.clone();
+	let mut open = approvals::dependencies(agent, &deployment)?;
+	let mut seen = BTreeSet::new();
+	let mut needed = Vec::new();
+	while let Some(reference) = open.pop() {
+		if !seen.insert((reference.id.clone(), reference.version.clone())) {
+			continue;
+		}
+		let entry = definition(access, &reference).await?;
+		if let Some(entry) = &entry {
+			open.extend(approvals::dependencies(entry, &deployment)?);
+		}
+		needed.push((reference, entry));
+	}
+	Ok(needed)
 }
 
 /// Brings the stored app versions in line with approvals just decided on `node`:
@@ -136,10 +228,10 @@ pub(crate) async fn settle_approvals(
 	access: &mut Access,
 	deployment: &DeploymentId,
 	node: &NodeName,
-	approvals: &[Approval],
+	decided: &[Approval],
 ) -> Result<()> {
 	let tenant = access.identity.tenant.clone();
-	for approval in approvals {
+	for approval in decided {
 		let versions =
 			repository::list_app_versions(access.tx.native_mut(), &tenant, &approval.entry.id)
 				.await?;
@@ -163,7 +255,7 @@ pub(crate) async fn settle_approvals(
 				.iter()
 				.filter(|(place, _)| !kept.contains_key(*place))
 			{
-				if !approved(access, Some(node), agent).await? {
+				if approved(access, Some(node), agent).await?.is_none() {
 					return Err(Error::Invalid(format!(
 						"the Agent '{agent}' chosen for '{place}' is not approved on Node '{node}'"
 					)));
@@ -246,21 +338,32 @@ pub(crate) async fn tell_about_lost_agents(
 					gone.id == asked.id && (asked.is_latest() || gone.version == asked.version)
 				})
 			});
-			if !asks || approved(access, Some(node), &name).await? {
-				continue;
-			}
-			let elsewhere = approved(access, None, &name).await?;
+			let why = match approved(access, Some(node), &name).await? {
+				None if !asks => continue,
+				None if approved(access, None, &name).await?.is_some() => {
+					format!("which is no longer approved on Node {node}")
+				}
+				None => "which is no longer approved".to_owned(),
+				Some(agent) => {
+					let missing = needs(access, &agent)
+						.await?
+						.into_iter()
+						.find(|(needed, _)| withdrawn.contains(needed));
+					let Some((missing, _)) = missing else {
+						continue;
+					};
+					format!(
+						"which needs {}@{}, no longer approved on Node {node}",
+						missing.id, missing.version
+					)
+				}
+			};
 			lost.push((
 				version_id,
 				format!("{} can no longer ask an Agent", manifest.name),
 				format!(
-					"\"{}\" asks the Agent {name}, which is no longer approved{}. Its button stays disabled until the Agent is approved again.",
-					place.purpose,
-					if elsewhere {
-						format!(" on Node {node}")
-					} else {
-						String::new()
-					}
+					"\"{}\" asks the Agent {name}, {why}. Its button stays disabled until that is approved again.",
+					place.purpose
 				),
 			));
 		}
@@ -335,7 +438,8 @@ fn calling_app(scope: &AppCallerScope) -> Result<&EntityRef> {
 /// Why a button that asks an Agent is disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, async_graphql::Enum)]
 pub enum AppAgentUnavailable {
-	/// The Node approves no version of the Agent. Tenant Administrators know.
+	/// The Node does not approve the Agent, or its model or a tool it needs.
+	/// Tenant Administrators know.
 	NotApproved,
 	/// This person may not use the Agent on the Node.
 	NotAllowed,
@@ -374,7 +478,7 @@ pub(crate) async fn app_agents(
 		for place in &manifest.agents {
 			let agent = manifest.agent_at(&place.id, &chosen);
 			let reason = match &agent {
-				Some(name) => unavailable(&mut access, node, name).await?,
+				Some(name) => unavailable(store, &mut access, node, name).await?,
 				None => Some(AppAgentUnavailable::NotApproved),
 			};
 			listed.push(AppAgentObject {
@@ -391,25 +495,69 @@ pub(crate) async fn app_agents(
 }
 
 async fn unavailable(
+	store: &Store,
 	access: &mut Access,
 	node: &NodeName,
 	name: &str,
 ) -> Result<Option<AppAgentUnavailable>> {
-	if !approved(access, Some(node), name).await? {
-		return Ok(Some(AppAgentUnavailable::NotApproved));
-	}
-	let Some(agent) = EntityRef::parse_short(name) else {
+	let Some(agent) = approved(access, Some(node), name).await? else {
 		return Ok(Some(AppAgentUnavailable::NotApproved));
 	};
-	match catalog::resolve(access, &agent, "agent", "agent.execute").await {
-		Ok(_) => Ok(None),
+	match startable(store, access, name).await {
+		Ok(()) => return Ok(None),
 		Err(
 			Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::AuthorityRefused(_)
 			| Error::Refused(_)
-			| Error::NotFound(_),
-		) => Ok(Some(AppAgentUnavailable::NotAllowed)),
-		Err(error) => Err(error),
+			| Error::NotFound(_)
+			| Error::Invalid(_)
+			| Error::Conflict(_)
+			| Error::TaskModel(_),
+		) => {}
+		Err(error) => return Err(error),
 	}
+	for (needed, entry) in needs(access, &agent).await? {
+		let exempt = entry
+			.as_ref()
+			.is_some_and(system::can_admit_without_catalog_approval);
+		if !exempt
+			&& !approved_versions(access, Some(node), &needed.id)
+				.await?
+				.contains(&needed.version)
+		{
+			return Ok(Some(AppAgentUnavailable::NotApproved));
+		}
+	}
+	Ok(Some(AppAgentUnavailable::NotAllowed))
+}
+
+/// Refuses as `startAgent` would before it starts the Agent `name`: the Agent
+/// itself, then its model and everything bound to it, which the Agent uses as
+/// its own subject.
+async fn startable(store: &Store, access: &mut Access, name: &str) -> Result<()> {
+	let agent = EntityRef::parse_short(name)
+		.ok_or_else(|| Error::Invalid("invalid Agent reference".into()))?;
+	let entry = catalog::resolve(access, &agent, "agent", "agent.execute").await?;
+	let address = access.catalog_address().await?;
+	let subject = qualified_agent(&address, &entry.id, &entry.version);
+	require_agent(&access.snapshot.bundle, &subject)?;
+	access.subjects.push(subject);
+	let checked = async {
+		let entry = catalog::entry(access, &EntityRef::from(&entry), "agent.execute").await?;
+		if !crate::marketplace::active(access, &entry).await? {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CapabilityUnapproved,
+			));
+		}
+		marketplace_recalls::check(&mut **access.tx, &entry).await?;
+		crate::marketplace::check_pinned(access, &entry).await?;
+		let configured = store.provider_credentials.is_some();
+		let snapshot = bindings::authorized(None, access, &entry, false, configured).await?;
+		AgentConfig::from_snapshot(&snapshot)?.required_model()?;
+		Ok(())
+	}
+	.await;
+	access.subjects.pop();
+	checked
 }
