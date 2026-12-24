@@ -36,14 +36,26 @@ async fn racing_decisions_are_immutable_and_audited_once(
 		.await
 		.unwrap();
 	let (commit, abort) = tokio::join!(
-		test_root(async |outside| coordinator_records::transition(
-			outside,
-			&pool,
-			original.id,
-			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Commit),
-			""
-		)
-		.await),
+		async {
+			tokio::spawn({
+				let (pool, id) = (pool.clone(), original.id);
+				async move {
+					test_root(async |outside| {
+						coordinator_records::transition(
+							outside,
+							&pool,
+							id,
+							CoordinatorTransition::Decide(AtomicCoordinatorDecision::Commit),
+							"",
+						)
+						.await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| coordinator_records::transition(
 			outside,
 			&pool,

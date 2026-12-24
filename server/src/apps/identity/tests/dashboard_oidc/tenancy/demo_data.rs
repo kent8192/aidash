@@ -766,16 +766,26 @@ async fn concurrent_bootstrap_reuses_one_tenant_and_reservations(
 	let pool = &d.federation.store.pool;
 	let config = &d.federation.config;
 	let (a, b) = tokio::join!(
-		test_root(async |outside| {
-			aidash_server::apps::identity::services::bootstrap_command::bootstrap(
-				outside,
-				pool,
-				config,
-				"race@example.com",
-				"Race",
-			)
+		async {
+			tokio::spawn({
+				let (pool, config) = (pool.clone(), config.clone());
+				async move {
+					test_root(async |outside| {
+						aidash_server::apps::identity::services::bootstrap_command::bootstrap(
+							outside,
+							&pool,
+							&config,
+							"race@example.com",
+							"Race",
+						)
+						.await
+					})
+					.await
+				}
+			})
 			.await
-		}),
+			.unwrap()
+		},
 		test_root(async |outside| {
 			aidash_server::apps::identity::services::bootstrap_command::bootstrap(
 				outside,

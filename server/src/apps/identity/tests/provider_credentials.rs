@@ -2603,13 +2603,19 @@ async fn postgres_store_key_registry_handles_concurrent_boot_rotation_wrong_key_
 	let old = "33".repeat(32);
 	let new = "44".repeat(32);
 	let (a, b) = tokio::join!(
-		test_root(async |outside| PostgresStore::new(
-			outside,
-			pool.clone(),
-			old.clone().into(),
-			vec![]
-		)
-		.await),
+		async {
+			tokio::spawn({
+				let (pool, old) = (pool.clone(), old.clone());
+				async move {
+					test_root(async |outside| {
+						PostgresStore::new(outside, pool.clone(), old.clone().into(), vec![]).await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| PostgresStore::new(
 			outside,
 			pool.clone(),

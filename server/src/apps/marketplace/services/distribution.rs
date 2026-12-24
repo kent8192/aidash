@@ -283,7 +283,19 @@ mod tests {
 		let mut restarted = store.clone();
 		restarted.pool = db.pool().await;
 		let (one, two) = tokio::join!(
-			crate::database::test_root(async |outside| deliver(outside, &restarted, &ticket).await),
+			async {
+				tokio::spawn({
+					let (restarted, ticket) = (restarted.clone(), ticket.clone());
+					async move {
+						crate::database::test_root(async |outside| {
+							deliver(outside, &restarted, &ticket).await
+						})
+						.await
+					}
+				})
+				.await
+				.unwrap()
+			},
 			crate::database::test_root(async |outside| deliver(outside, &store, &ticket).await)
 		);
 		assert_ne!(one.unwrap(), two.unwrap());

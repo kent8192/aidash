@@ -397,9 +397,25 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 		)
 		.unwrap();
 	let (one, two) = tokio::join!(
-		test_root(async |outside| f
-			.advance_keys(outside, &owner, initial.keys_revision, 1, &candidate)
-			.await),
+		async {
+			tokio::spawn({
+				let (f, owner, revision, candidate) = (
+					f.clone(),
+					owner.clone(),
+					initial.keys_revision,
+					candidate.clone(),
+				);
+				async move {
+					test_root(async |outside| {
+						f.advance_keys(outside, &owner, revision, 1, &candidate)
+							.await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| f
 			.advance_keys(outside, &owner, initial.keys_revision, 1, &candidate)
 			.await)

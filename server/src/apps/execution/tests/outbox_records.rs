@@ -53,7 +53,14 @@ async fn concurrent_publishers_claim_disjoint_bounded_batches(
 	let pool = fixture.database.pool().await;
 	// Act
 	let (first, second) = tokio::join!(
-		test_root(async |outside| Event::claim_outbox(outside, &pool).await),
+		async {
+			tokio::spawn({
+				let pool = pool.clone();
+				async move { test_root(async |outside| Event::claim_outbox(outside, &pool).await).await }
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
 	);
 	let first = first.unwrap();
@@ -218,7 +225,14 @@ async fn concurrent_duplicate_receipts_have_one_durable_winner(
 	let id = Uuid::new_v4();
 	// Act
 	let (first, second) = tokio::join!(
-		test_root(async |outside| Inbox::receive(outside, &pool, id).await),
+		async {
+			tokio::spawn({
+				let pool = pool.clone();
+				async move { test_root(async |outside| Inbox::receive(outside, &pool, id).await).await }
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| Inbox::receive(outside, &pool, id).await)
 	);
 	// Assert

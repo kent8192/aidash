@@ -536,7 +536,21 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		.unwrap();
 	assert_eq!(repository.load(id).await.unwrap(), op);
 	let (left, right) = tokio::join!(
-		test_root(async |outside| repository.defer_placement(outside, &op, rig.space).await),
+		async {
+			tokio::spawn({
+				let (store, op, space) = (rig.store.clone(), op.clone(), rig.space);
+				async move {
+					test_root(async |outside| {
+						Repository { store: &store }
+							.defer_placement(outside, &op, space)
+							.await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| repository.defer_placement(outside, &op, rig.space).await)
 	);
 	left.unwrap();

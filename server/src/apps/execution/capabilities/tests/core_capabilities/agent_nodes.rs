@@ -1018,7 +1018,16 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 		tokio::join!(
 			async {
 				tokio::join!(
-					test_root(async |outside| notice_pass(outside, &c.f).await),
+					async {
+						tokio::spawn({
+							let f = c.f.clone();
+							async move {
+								test_root(async |outside| notice_pass(outside, &f).await).await
+							}
+						})
+						.await
+						.unwrap()
+					},
 					test_root(async |outside| notice_pass(outside, &c.f).await)
 				)
 			},

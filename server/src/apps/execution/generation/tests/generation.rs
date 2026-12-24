@@ -623,9 +623,19 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		200
 	);
 	let (a, b) = tokio::join!(
-		test_root(async |outside| {
-			aidash_server::generation::provision::reconcile(outside, &f).await
-		}),
+		async {
+			tokio::spawn({
+				let f = f.clone();
+				async move {
+					test_root(async |outside| {
+						aidash_server::generation::provision::reconcile(outside, &f).await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| {
 			aidash_server::generation::provision::reconcile(outside, &f).await
 		})

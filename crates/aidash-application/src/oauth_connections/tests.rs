@@ -790,7 +790,7 @@ impl DefinitionLookup for Lookup {
 	}
 }
 struct Fixture {
-	service: Service,
+	service: Arc<Service>,
 	repo: Arc<Repo>,
 	secrets: Arc<Secrets>,
 	oauth: Arc<OAuth>,
@@ -957,10 +957,19 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 		.unwrap()
 		.access_expires_at = Some(Utc::now() + Duration::seconds(60));
 	let (first, second) = tokio::join!(
-		crate::OutsideTx::test_root(async |outside| f
-			.service
-			.bearer(outside, &f.owner, resource)
-			.await),
+		async {
+			tokio::spawn({
+				let (service, owner) = (Arc::clone(&f.service), f.owner.clone());
+				async move {
+					crate::OutsideTx::test_root(async |outside| {
+						service.bearer(outside, &owner, resource).await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		crate::OutsideTx::test_root(async |outside| f
 			.service
 			.bearer(outside, &f.owner, resource)

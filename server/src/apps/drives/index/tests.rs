@@ -753,36 +753,50 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let request = f.publish("contended", 1).await;
 	let entry = f.entry(&request).await;
 	let owner = f.claim(&request).await.claim.owner;
-	let barrier = tokio::sync::Barrier::new(2);
-	let sent = std::sync::atomic::AtomicUsize::new(0);
-	let barrier = &barrier;
-	let sent = &sent;
-	let invoke = move |dispatch: paid::Dispatch| async move {
-		barrier.wait().await;
-		dispatch.begin(None).await?;
-		sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-		Err(aidash_application::Error::Unavailable("reply lost".into()))
+	let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+	let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let invoke = || {
+		let (barrier, sent) = (barrier.clone(), sent.clone());
+		move |dispatch: paid::Dispatch| async move {
+			barrier.wait().await;
+			dispatch.begin(None).await?;
+			sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Err(aidash_application::Error::Unavailable("reply lost".into()))
+		}
 	};
 	let build = paid::Build::Drive(request.id);
 	let race = || async {
 		// Both preflights have passed when the barrier opens.
 		let (left, right) = tokio::join!(
+			async {
+				tokio::spawn({
+					let (store, entry, owner, invoke) =
+						(f.store.clone(), entry.clone(), owner.clone(), invoke());
+					async move {
+						test_root(async |outside| {
+							paid::run(
+								outside,
+								&store,
+								TENANT,
+								build,
+								part(&entry, &owner, 0),
+								invoke,
+							)
+							.await
+						})
+						.await
+					}
+				})
+				.await
+				.unwrap()
+			},
 			test_root(async |outside| paid::run(
 				outside,
 				&f.store,
 				TENANT,
 				build,
 				part(&entry, &owner, 0),
-				invoke
-			)
-			.await),
-			test_root(async |outside| paid::run(
-				outside,
-				&f.store,
-				TENANT,
-				build,
-				part(&entry, &owner, 0),
-				invoke
+				invoke()
 			)
 			.await)
 		);

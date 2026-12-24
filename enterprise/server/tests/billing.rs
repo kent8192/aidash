@@ -3586,7 +3586,21 @@ async fn attribution_samples_freeze_successor_zero_and_exempt_facts_across_repli
 		bytes: 0,
 	}];
 	let (a, z) = tokio::join!(
-		test_root(async |outside| meter.storage_sampled(outside, samples.clone()).await),
+		async {
+			tokio::spawn({
+				let (meter, samples) = (
+					Meter {
+						pool: d.control().clone(),
+					},
+					samples.clone(),
+				);
+				async move {
+					test_root(async |outside| meter.storage_sampled(outside, samples).await).await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		test_root(async |outside| meter.storage_sampled(outside, samples).await)
 	);
 	a.unwrap();

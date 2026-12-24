@@ -155,7 +155,17 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	// Act: two replicas run their scheduler pass at the same moment.
 	let now = Utc::now();
 	let (first, second) = tokio::join!(
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await),
+		async {
+			tokio::spawn({
+				let f = c.f.clone();
+				async move {
+					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
+						.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
 	);
 	// Assert: the tick started exactly one Task, recorded once.
@@ -1405,7 +1415,17 @@ async fn a_duty_wakes_after_its_completion_delivery_was_interrupted(
 	restore_event_delivery(owner).await;
 	let now = Utc::now();
 	let (left, right) = tokio::join!(
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await),
+		async {
+			tokio::spawn({
+				let f = c.f.clone();
+				async move {
+					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
+						.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
 	);
 	assert_eq!(left.unwrap().settled + right.unwrap().settled, 0);
@@ -2214,7 +2234,17 @@ async fn a_watcher_delivers_events_after_its_delivery_was_interrupted(
 	restore_event_delivery(owner).await;
 	let now = Utc::now();
 	let (left, right) = tokio::join!(
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await),
+		async {
+			tokio::spawn({
+				let f = c.f.clone();
+				async move {
+					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
+						.await
+				}
+			})
+			.await
+			.unwrap()
+		},
 		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
 	);
 	assert_eq!(
