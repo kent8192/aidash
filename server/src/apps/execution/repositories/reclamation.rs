@@ -234,8 +234,8 @@ let ids: Vec<Uuid> = {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn journal(&self, cursor: &mut Uuid) -> Result<()> {
-		super::journal_query::reap(self.store, cursor).await
+	async fn journal(&self, outside: &mut OutsideTx, cursor: &mut Uuid) -> Result<()> {
+		super::journal_query::reap(self.store, outside, cursor).await
 	}
 	async fn orphans(&self, outside: &mut OutsideTx) -> Result<()> {
 		let mut cursor = self.orphan_cursor.lock().await;

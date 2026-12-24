@@ -778,7 +778,11 @@ pub(crate) async fn acknowledge(
 
 /// Retry discarded outputs and reclaim terminal Runs without relying on their
 /// former Subject's authority.
-pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
+pub(crate) async fn reap(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	cursor: &mut Uuid,
+) -> Result<()> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -815,18 +819,14 @@ pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 				|| snapshot.state == DISCARD_PENDING
 				|| snapshot.data["receipt_pending"] == true
 			{
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| {
-						recover(store, outside, &transport, snapshot.id, run, terminal).await
-					},
-				))
-				.await?;
+				recover(store, outside, &transport, snapshot.id, run, terminal).await?;
 			}
 			Ok(())
 		}
 		.await;
 		if let Err(error) = result {
 			tracing::warn!(%error, record = %snapshot.id, "Journal kernel cleanup pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

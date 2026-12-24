@@ -2302,16 +2302,11 @@ async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
 		provider: "openrouter".into(),
 	};
 	let mut writer = f.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust(
-				"pg_advisory_xact_lock(hashtextextended('alpha', 71003236))",
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *writer)
-	.await
-	.unwrap();
+	// A credential read takes no lock of its own, so only the table holds it up.
+	sqlx::query("LOCK TABLE provider_credentials IN ACCESS EXCLUSIVE MODE")
+		.execute(&mut *writer)
+		.await
+		.unwrap();
 	let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
 	let release = {
 		let released = released.clone();

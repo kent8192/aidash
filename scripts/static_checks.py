@@ -5126,7 +5126,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held pg_try_advisory_xact_lock": 1,
     "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held FORUPDATE": 1,
     "server/src/apps/identity/tests/plan_connections/serialization.rs oidc_http_refresh_runs_with_no_open_database_transaction FORUPDATE": 2,
-    "server/src/apps/identity/tests/provider_credentials.rs a_deadline_waits_for_the_credential_read_and_keeps_its_owner pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/secret_readiness.rs agent_readiness_reports_every_status_and_repair pg_advisory_xact_lock": 1,
     "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs fence_inputs UPDATEtask_executions": 1,
     # String assertions / pg_stat_activity LIKE patterns in tests.
