@@ -66,6 +66,9 @@ pub enum QuoteAuthor {
 	/// An Agent of Aidash, this one or another: words it wrote. An external Agent called as a
 	/// tool is a [`Tool`](Self::Tool). Which Participant it was is named beside the quote.
 	Agent,
+	/// Nobody recorded who wrote the words, or they can come from more than one writer, an
+	/// Agent among them.
+	Unrecorded,
 }
 
 /// Words that are not Aidash's, kept apart from the message and never rewritten.

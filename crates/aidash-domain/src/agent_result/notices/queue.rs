@@ -335,7 +335,7 @@ impl Notify for QueueNotice {
 				statement!("A Pilot item changed its status; the finding is quoted here."),
 				json!({"queue": queue, "item_id": item, "status": status}),
 			)
-			.quoting(Quote::new(QuoteAuthor::Node, detail)),
+			.quoting(Quote::new(QuoteAuthor::Unrecorded, detail)),
 			Self::PilotIntervention {
 				queue,
 				team,
@@ -362,7 +362,7 @@ impl Notify for QueueNotice {
 					json!({"queue": queue}),
 				);
 				match last_failure {
-					Some(failure) => notice.quoting(Quote::new(QuoteAuthor::Node, failure)),
+					Some(failure) => notice.quoting(Quote::new(QuoteAuthor::Unrecorded, failure)),
 					None => notice,
 				}
 			}
@@ -627,7 +627,7 @@ impl Notify for QueueNotice {
 				),
 				json!({"participant": participant, "queue": queue, "item_id": item}),
 			)
-			.quoting(Quote::new(QuoteAuthor::Node, reason)),
+			.quoting(Quote::new(QuoteAuthor::Unrecorded, reason)),
 			Self::WorkArrivesAsInputs => AgentNotice::new(
 				agent_code!("work_arrives_as_inputs"),
 				statement!("The work for this seat arrives as inputs of its own."),

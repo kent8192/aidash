@@ -180,7 +180,7 @@ impl Notify for TeamNotice {
 				),
 				json!({"participant_id": participant}),
 			)
-			.quoting(Quote::new(QuoteAuthor::Node, document)),
+			.quoting(Quote::new(QuoteAuthor::Unrecorded, document)),
 			Self::TopologyRevised { revision, document } => AgentNotice::new(
 				agent_code!("topology_revised"),
 				statement!(
@@ -188,7 +188,7 @@ impl Notify for TeamNotice {
 					revision = *revision
 				),
 			)
-			.quoting(Quote::new(QuoteAuthor::Node, document)),
+			.quoting(Quote::new(QuoteAuthor::Unrecorded, document)),
 			Self::PlaybookInstruction { seat } => about(
 				agent_code!("playbook_instruction"),
 				statement!("The Playbook instruction of this seat follows this notice."),
