@@ -47,6 +47,16 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 	{
 		return Ok(false);
 	}
+	reads_thread(access, thread, subject).await
+}
+
+/// Whether this subject can open the Thread itself, whatever the calling Run or
+/// Agent may do.
+pub(crate) async fn reads_thread(
+	access: &mut Access,
+	thread: Uuid,
+	subject: String,
+) -> Result<bool> {
 	match crate::authorization::identity::require_live_subject(
 		&mut **access.tx,
 		&access.snapshot,

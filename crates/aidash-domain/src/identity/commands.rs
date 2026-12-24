@@ -19,7 +19,6 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "task_assign"
 			| "connection_request"
 			| "outbound_request"
-			| "memory_mutate"
 			| "memory_amend"
 			| "goal_verdict"
 	) && data["key"].as_str().is_none()
@@ -44,7 +43,6 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "task_assign"
 			| "connection_request"
 			| "outbound_request"
-			| "memory_mutate"
 			| "memory_amend"
 	);
 	let digest = if operation == "run_message_complete" {
@@ -118,10 +116,7 @@ pub fn builtin(operation: &str) -> Option<&'static str> {
 		"memory_list" => Some("memory_list"),
 		"memory_read" => Some("memory_read"),
 		"memory_grep" => Some("memory_grep"),
-		"memory_recall" => Some("memory_recall"),
-		"memory_reflect" => Some("memory_reflect"),
 		"memory_amend" => Some("memory_amend"),
-		"memory_mutate" => Some("memory_mutate"),
 		_ => None,
 	}
 }
@@ -147,9 +142,6 @@ pub fn requested(operation: &str) -> bool {
 			| "memory_list"
 			| "memory_grep"
 			| "memory_read"
-			| "memory_recall"
-			| "memory_reflect"
-			| "memory_mutate"
 			| "memory_amend"
 	)
 }

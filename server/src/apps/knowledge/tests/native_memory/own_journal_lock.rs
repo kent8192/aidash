@@ -1,7 +1,6 @@
-//! #1121: a Run that recalls a fact learned from its own Journal must not lock
-//! its own Run row. Its Journal writes and lease renewal take that row for
-//! update on other connections while the recall waits on them, so the lock
-//! hung the Run. A library test, because the evidence check is crate-private.
+//! #1121: checking Journal evidence must not block the updates that a Run makes
+//! to its own row on other connections, or the Run hangs. A library test,
+//! because the evidence check is crate-private.
 use super::fixture::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::knowledge::repositories::{access::Lease, units};
@@ -170,27 +169,16 @@ async fn try_lock_run(
 	.await
 }
 
-/// The reading Run's own row stays unlocked. Another Run's row is kept from
+/// The row of the Run is kept from
 /// removal (`FOR UPDATE` waits) but its ordinary updates (`FOR NO KEY UPDATE`,
 /// as lease renewal and step saves take) do not wait.
 #[rstest]
-#[case::own_run_update(true, aidash_server::database::lock_order::LockMode::Update, false)]
-#[case::own_run_no_key_update(
-	true,
-	aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-	false
-)]
-#[case::another_run_update(false, aidash_server::database::lock_order::LockMode::Update, true)]
-#[case::another_run_no_key_update(
-	false,
-	aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-	false
-)]
+#[case::update(aidash_server::database::lock_order::LockMode::Update, true)]
+#[case::no_key_update(aidash_server::database::lock_order::LockMode::NoKeyUpdate, false)]
 #[tokio::test]
 async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
-	#[case] own: bool,
 	#[case] mode: aidash_server::database::lock_order::LockMode,
 	#[case] locked: bool,
 ) {
@@ -203,19 +191,12 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 		from_seq: 1,
 		through_seq: 1,
 	};
-	let reader = if own { run } else { Uuid::now_v7() };
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
-			// Act: check the evidence and keep the transaction open, as a recall does.
-			units::current_for_run(
-				lease,
-				thread,
-				std::slice::from_ref(&proof),
-				64,
-				Some(reader),
-			)
-			.await
-			.unwrap();
+			// Act: check the evidence and keep the transaction open.
+			units::current(lease, thread, std::slice::from_ref(&proof), 64)
+				.await
+				.unwrap();
 			let mut other = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 			let update = try_lock_run(&mut other, run, mode).await;
 
@@ -272,9 +253,7 @@ async fn background_journal_evidence_allows_worker_journal_inference_and_save_wr
 				through_seq: 1,
 			};
 			// A background evidence check has no reading Run and keeps KEY SHARE.
-			units::current_for_run(lease, thread, &[proof], 64, None)
-				.await
-				.unwrap();
+			units::current(lease, thread, &[proof], 64).await.unwrap();
 			let mut probe = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 			let blocked = try_lock_run(
 				&mut probe,

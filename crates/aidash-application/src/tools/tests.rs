@@ -280,38 +280,6 @@ impl ToolOperations for Operations {
 		self.record("lookup");
 		Err(Error::Invalid("private backend content".into()))
 	}
-	async fn memory_mutate(
-		&self,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>> {
-		self.record("memory.mutate");
-		self.inputs
-			.lock()
-			.unwrap()
-			.push((key.into(), json!(changes)));
-		Ok(Vec::new())
-	}
-	async fn memory_recall(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_query: &aidash_domain::memory::RecallQuery,
-		_reflect: bool,
-	) -> Result<Value> {
-		self.record("memory.recall");
-		Err(Error::SemanticUnavailable)
-	}
-	async fn memory_query(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		query: &aidash_domain::memory::SourceQuery,
-		_mode: crate::memory::SourceQueryMode,
-	) -> Result<Value> {
-		self.record("memory.query");
-		Ok(json!(query))
-	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
 		self.inputs.lock().unwrap().push((
@@ -413,93 +381,8 @@ impl ToolOperations for Operations {
 }
 
 #[rstest]
-#[tokio::test]
-async fn builtin_retention_records_a_fact_without_an_unreviewed_marker(mut fixture: Fixture) {
-	let node = "aidash://fixture";
-	let root = crate::test_support::agent("agent");
-	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
-		node,
-		&root,
-		false,
-		crate::test_support::builtin_entries(node),
-	)));
-	invoke_builtin(&super::builtins()["memory_mutate"], &ToolContext { operations: &fixture.operations, run: &fixture.run }, json!({"changes":[{"operation":"add","id":Uuid::new_v4(),"content":{"text":"Recorded fact","kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[],"links":[]}}]}), "retain").await.unwrap();
-	assert_eq!(
-		fixture.operations.inputs.lock().unwrap()[0].1[0]["content"]["verification"],
-		"recorded"
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
-	let node = "aidash://fixture";
-	let root = crate::test_support::agent("agent");
-	let builtin = crate::test_support::resolve(
-		node,
-		&root,
-		false,
-		crate::test_support::builtin_entries(node),
-	);
-	fixture.run.context.binding_snapshot = Some(Box::new(builtin));
-	let tool = &super::builtins()["memory_recall"];
-	let query = json!({"text":"question","time":null,"kinds":[],"max_tokens":100});
-	let result = invoke_builtin(
-		tool,
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		query,
-		"recall",
-	)
-	.await
-	.unwrap();
-	assert_eq!(result["error"]["kind"], "memory_unavailable");
-}
-
-#[rstest]
-#[case("memory_repl", json!({"code":"list()", "max_tokens":100}))]
-#[case("memory_semantic_search", json!({"text":"question", "max_tokens":100}))]
-#[tokio::test]
-async fn memory_queries_resolve_nodes_on_the_executing_deployment(
-	mut fixture: Fixture,
-	#[case] tool: &str,
-	#[case] mut input: Value,
-) {
-	fixture.run.home_node = "aidash://other/silent-owl-0civ1vjb".into();
-	let ctx = ToolContext {
-		operations: &fixture.operations,
-		run: &fixture.run,
-	};
-	input["node"] = json!(fixture.run.home_node);
-	let error = invoke_builtin(&builtins()[tool], &ctx, input.clone(), "foreign")
-		.await
-		.unwrap_err();
-	assert!(
-		error
-			.to_string()
-			.contains("only use Nodes of this Deployment")
-	);
-	assert!(fixture.operations.calls.lock().unwrap().is_empty());
-	input["node"] = json!("aidash://fixture/silent-owl-0civ1vjb");
-	let query = invoke_builtin(&builtins()[tool], &ctx, input, "local")
-		.await
-		.unwrap();
-	assert_eq!(query["node"], "silent-owl-0civ1vjb");
-}
-
-#[rstest]
 #[case("memory_grep",json!({"scope":"tenant","query":r"(a)\1","regex":true}),"unsupported POSIX ERE")]
 #[case("memory_read",json!({"scope":"personal","path":"../x"}),"invalid memory lookup")]
-#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil()}]}), "expected_revision")]
-#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":false}]}), "/changes/0/expected_revision")]
-#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":1.0}]}), "/changes/0/expected_revision")]
-#[case("memory_mutate", json!({"changes":[{"operation":false,"id":Uuid::nil(),"expected_revision":1}]}), "/changes/0/operation")]
-#[case("memory_recall", json!({"text":"question","kinds":[],"max_tokens":100.0}), "/max_tokens")]
-#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":false,"end":"2026-11-30T00:00:00Z"}}), "/time/start")]
-#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":"invalid-date","end":"2026-11-30T00:00:00Z"}}), "/time/start")]
-#[case("memory_repl", json!({"code":"list(); delete()", "max_tokens":100}), "memory_repl accepts")]
 #[tokio::test]
 async fn memory_argument_errors_are_rejected_before_dispatch(
 	mut fixture: Fixture,
@@ -1741,57 +1624,6 @@ async fn legacy_skill_pages_reconstruct_with_scalar_positions(
 		offset = next as usize;
 	}
 	assert_eq!(combined, text);
-}
-
-#[rstest::rstest]
-#[case("add", None)]
-#[case("correct", Some(1))]
-#[case("delete", Some(1))]
-fn native_memory_tool_schema_resolves_nested_content_at_the_root(
-	#[case] operation: &str,
-	#[case] revision: Option<i64>,
-) {
-	let mut change = json!({"operation":operation,"id":uuid::Uuid::new_v4()});
-	if let Some(revision) = revision {
-		change["expected_revision"] = json!(revision);
-	}
-	if operation != "delete" {
-		change["content"] = json!({"text":"東京 Tokyo", "kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]});
-	}
-	let schema = &super::builtins()["memory_mutate"].schema;
-	super::validate_arguments(schema, &json!({"changes":[change]})).unwrap();
-}
-
-#[rstest]
-#[case("add", "supported")]
-#[case("add", "contradicted")]
-#[case("correct", "supported")]
-#[case("correct", "contradicted")]
-#[tokio::test]
-async fn native_memory_model_tool_cannot_attest_claim_verification(
-	fixture: Fixture,
-	#[case] operation: &str,
-	#[case] verification: &str,
-) {
-	let mut change = json!({"operation":operation,"id":Uuid::new_v4(),"content":{"text":"Unverified model claim / 未検証のモデル出力","kind":"world","learning":"fact","verification":verification,"occurred":null,"entities":[],"evidence":[],"links":[]}});
-	if operation == "correct" {
-		change["expected_revision"] = json!(1);
-	}
-	let result = invoke_builtin(
-		&super::builtins()["memory_mutate"],
-		&ToolContext {
-			operations: &fixture.operations,
-			run: &fixture.run,
-		},
-		json!({"changes":[change]}),
-		"model-verification",
-	)
-	.await;
-	assert!(matches!(result, Err(Error::Invalid(_))));
-	assert!(
-		fixture.operations.calls.lock().unwrap().is_empty(),
-		"reject before canonical mutation or admission"
-	);
 }
 
 fn secret_tool(secret: Option<&str>) -> Plugin {
@@ -3134,13 +2966,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	for (name, input) in [
-		("memory_list", input),
-		(
-			"memory_semantic_search",
-			json!({"text":"x","max_tokens":100}),
-		),
-	] {
+	for (name, input) in [("memory_list", input)] {
 		assert!(matches!(
 			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 				|_| {},

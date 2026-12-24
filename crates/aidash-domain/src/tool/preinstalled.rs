@@ -38,6 +38,14 @@ impl MemoryGroup {
 		}
 	}
 
+	/// The name that `remove_default` uses for the whole group.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Lookup => "memory_lookup",
+			Self::Edit => "memory_edit",
+		}
+	}
+
 	pub fn operations(self) -> &'static [&'static str] {
 		match self {
 			Self::Lookup => MEMORY_LOOKUP,
@@ -61,15 +69,10 @@ impl MemoryGroup {
 		}
 	}
 
-	/// The legacy read/write adapter also closes the optional semantic route.
+	/// Resolve a Tenant switch or operation name to its Internal Preinstalled
+	/// Memory group (legacy Hindsight adapters are retired under ADR 0241/0242).
 	pub fn for_tool(name: &str) -> Option<Self> {
-		match name.strip_prefix("aidash.").unwrap_or(name) {
-			"memory_recall" | "memory_reflect" | "memory_repl" | "memory_semantic_search" => {
-				Some(Self::Lookup)
-			}
-			"memory_mutate" => Some(Self::Edit),
-			_ => Self::switch(name),
-		}
+		Self::switch(name)
 	}
 
 	/// Lookup gates L0 and optional semantic search. Edit never gates Dreaming.

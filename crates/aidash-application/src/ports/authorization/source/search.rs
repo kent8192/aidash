@@ -90,26 +90,6 @@ pub trait SemanticSearchRepository: Send + Sync {
 		node: &str,
 		grant: Uuid,
 	) -> Result<(Self::Scope<'a>, Description)>;
-	/// Recall native Home memory outside any database transaction (ADR 0234).
-	/// `cycle` is the claimed attempt's Retry Cycle (ADR 0057).
-	#[allow(clippy::too_many_arguments)]
-	async fn native_context(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_node: &str,
-		_grant: Uuid,
-		binding: &aidash_domain::semantic::remote::Binding,
-		_operation: &Operation,
-		_cycle: i32,
-		_budget: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		if binding.native().is_some() {
-			return Err(crate::Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::Configuration,
-			));
-		}
-		Ok(None)
-	}
 	/// Preserve the current peer check and typed bounded response under the same source lease.
 	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool>;
 	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>>;

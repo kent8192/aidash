@@ -1115,80 +1115,6 @@ async fn overview_lists_item_scoped_credential_targets_without_policy_read(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn memory_scope_is_tenant_admin_only_and_revision_checked(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
-) {
-	let team = Team::new(runtime).await;
-	let path = format!("/api/tenants/{}/memory-scope", team.tenant);
-	let (status, current) = team
-		.d
-		.as_person(
-			&team.alice,
-			"GET",
-			&path,
-			Some(&team.alice_context),
-			Value::Null,
-		)
-		.await;
-	assert_eq!(status, 200, "{current}");
-	assert_eq!(current, json!({"scope":"tenant_agent","revision":0}));
-	let update = json!({"scope":"tenant_agent","expected_revision":0});
-	let (status, denied) = team
-		.d
-		.as_person(
-			&team.bob,
-			"PUT",
-			&path,
-			Some(&team.bob_context),
-			update.clone(),
-		)
-		.await;
-	assert_eq!(status, 403, "{denied}");
-	let (status, saved) = team
-		.d
-		.as_person(
-			&team.alice,
-			"PUT",
-			&path,
-			Some(&team.alice_context),
-			update.clone(),
-		)
-		.await;
-	assert_eq!(status, 200, "{saved}");
-	assert_eq!(saved, json!({"scope":"tenant_agent","revision":1}));
-	let (status, _) = team
-		.d
-		.as_person(&team.alice, "PUT", &path, Some(&team.alice_context), update)
-		.await;
-	assert_eq!(status, 409);
-	let (status, restored) = team
-		.d
-		.as_person(
-			&team.alice,
-			"PUT",
-			&path,
-			Some(&team.alice_context),
-			json!({"scope":"thread","expected_revision":1}),
-		)
-		.await;
-	assert_eq!(status, 200, "{restored}");
-	assert_eq!(restored, json!({"scope":"thread","revision":2}));
-	let (status, _) = team
-		.d
-		.as_person(
-			&team.alice,
-			"GET",
-			"/api/tenants/other/memory-scope",
-			Some(&team.alice_context),
-			Value::Null,
-		)
-		.await;
-	assert_eq!(status, 403);
-	team.finish().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
 async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_next_send(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -2108,7 +2034,7 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 	for id in ["aidash.memory_lookup", "aidash.memory_edit"] {
 		assert_eq!(options.iter().filter(|tool| tool["id"] == id).count(), 1);
 	}
-	let legacy = "/api/registry/aidash.memory_recall/1.0.0";
+	let list = "/api/registry/aidash.memory_list/1.0.0";
 	let read = "/api/registry/aidash.memory_read/1.0.0";
 	let edit = "/api/registry/aidash.memory_amend/1.0.0";
 	for (revision, disabled, lookup_status, edit_status) in [
@@ -2117,7 +2043,7 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 		(2, json!([]), 200, 200),
 	] {
 		if revision == 0 {
-			assert_eq!(get(legacy).await.0, 200);
+			assert_eq!(get(list).await.0, 200);
 			assert_eq!(get(read).await.0, 200);
 		}
 		let (status, saved) = t.d.as_person(&t.alice,"PUT",&settings,Some(&t.alice_context),
@@ -2135,12 +2061,9 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 				.unwrap();
 		}
 		for (path, expected) in [
-			(legacy, lookup_status),
+			(list, lookup_status),
 			(read, lookup_status),
-			(
-				"/api/registry/aidash.memory_semantic_search/1.0.0",
-				lookup_status,
-			),
+			("/api/registry/aidash.memory_grep/1.0.0", lookup_status),
 			(edit, edit_status),
 		] {
 			let (status, body) = get(path).await;
@@ -2152,8 +2075,6 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 			"aidash.memory_list",
 			"aidash.memory_grep",
 			"aidash.memory_read",
-			"aidash.memory_recall",
-			"aidash.memory_semantic_search",
 			"aidash.memory_amend",
 		] {
 			let expected = if id == "aidash.memory_amend" {

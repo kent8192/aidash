@@ -23,7 +23,7 @@ async fn setup(db: &DatabaseFixture) -> (Pool, TenancyScope) {
 	let tenant = db.tenant("acme").await;
 	let directory = db.recovery_directory.path().join("memory-edit");
 	let external = FileRecovery::new(directory, "aidash://home".into()).unwrap();
-	external.initialize(&[]).await.unwrap();
+	external.initialize().await.unwrap();
 	let pool = db.pool().await;
 	(pool.with_memory_recovery(Some(Arc::new(external))), tenant)
 }
