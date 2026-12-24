@@ -73,14 +73,9 @@ impl CapabilityCommand for Command {
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
 			let pool = connection.into_postgres().ok_or(Error::Forbidden)?;
 			let store = Store::from_pool(pool, config.deployment.clone()).await?;
-			let result = run(
-				&store,
-				&config.scratch_policy,
-				space,
-				*args.get_one::<Uuid>("task").ok_or(Error::Forbidden)?,
-				args.get_one::<u64>("layer-bytes").copied(),
-			)
-			.await;
+			let task = *args.get_one::<Uuid>("task").ok_or(Error::Forbidden)?;
+			let bytes = args.get_one::<u64>("layer-bytes").copied();
+			let result = run(&store, &config.scratch_policy, space, task, bytes).await;
 			store.pool.close().await;
 			store.control_pool.close().await;
 			store.restoration_pool.close().await;
@@ -93,7 +88,6 @@ impl CapabilityCommand for Command {
 }
 
 async fn run(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	id: Uuid,
@@ -102,7 +96,7 @@ async fn run(
 ) -> Result<&'static str> {
 	let mut waiting = false;
 	loop {
-		match try_place(outside, store, policy, id, task, bytes).await? {
+		match try_place(store, policy, id, task, bytes).await? {
 			Ok(result) => return Ok(result),
 			Err(pending) => {
 				if !waiting {
@@ -116,28 +110,27 @@ async fn run(
 }
 
 async fn try_place(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	id: Uuid,
 	task: Uuid,
 	bytes: Option<u64>,
 ) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
-	let tenant = scratch::tenant_by_id(outside, &store.pool, id).await?;
-	let scope = TenancyScope::tenant(&tenant)?;
-	let space = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			store
+	let (tenant, scope, space) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let tenant = scratch::tenant_by_id(outside, &store.pool, id).await?;
+			let scope = TenancyScope::tenant(&tenant)?;
+			let space = store
 				.pool
 				.scoped_with(outside, &scope, async |tx| {
 					scratch::read(&mut **tx, &tenant, id)
 						.await?
 						.ok_or_else(|| Error::NotFound("Scratch Space".into()))
 				})
-				.await
-		},
-	))
-	.await?;
+				.await?;
+			Ok::<_, Error>((tenant, scope, space))
+		}))
+		.await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	// Recheck current state and Tenant/Node deletion using the gateway's authority.
 	authority

@@ -158,20 +158,15 @@ impl PlanConnections {
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
 		let install_id = state_hash.clone();
-		let listening = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async move |outside| {
-				loopback::install(
-					outside,
-					key,
-					install_id,
-					listener,
-					deadline,
-					dashboard,
-					move |key, id| key.check_pending(outside, pool.clone(), id),
-				)
-			}),
-		)
-		.await;
+		let listening = loopback::install(
+			outside,
+			key,
+			install_id,
+			listener,
+			deadline,
+			dashboard,
+			move |key, id| key.check_pending(outside, pool.clone(), id),
+		);
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,
 			expires_at,

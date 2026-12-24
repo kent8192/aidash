@@ -59,10 +59,7 @@ pub(crate) async fn search(
 	let repo = crate::bootstrap::source_semantic_search_repository(&f, &admitted.receiver, scope);
 	// The search commits its description lease for the query embedding and
 	// reads its candidates again afterwards (ADR 0224).
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async move |outside| search_boxed(outside, &repo, &node, operation).await,
-	))
-	.await
+	search_boxed(outside, &repo, &node, operation).await
 }
 
 /// Keep the concrete `Repository` borrow inside a `Send` future so

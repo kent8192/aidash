@@ -232,7 +232,11 @@ impl Store {
 		mut stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
 		while !*stopping.borrow() {
-			if let Err(error) = self.sweep_context_journals().await {
+			let swept = crate::database::run_owner(crate::database::run_root(async |outside| {
+				self.sweep_context_journals(outside).await
+			}))
+			.await;
+			if let Err(error) = swept {
 				tracing::warn!(%error, "Context Journal sweep failed");
 			}
 			let _ = tokio::time::timeout(PASS, stopping.changed()).await;

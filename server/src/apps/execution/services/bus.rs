@@ -40,10 +40,11 @@ impl EventBus {
 							group.spawn(child, async move {
 								publisher_bus.publisher(publisher_f).await
 							});
-							group.spawn(
-								child,
-								async move { consumer_bus.consumer(consumer_f).await },
-							);
+							group.spawn_root(child, move |outside| {
+								Box::pin(crate::database::disposal::run_owner(async move {
+									consumer_bus.consumer(outside, consumer_f).await
+								}))
+							});
 							let outcome = group.join_first().await;
 							outcome.apply_refusal_note();
 							outcome.value

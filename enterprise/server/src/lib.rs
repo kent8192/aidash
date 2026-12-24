@@ -115,7 +115,11 @@ impl Extension for Adapters {
 		};
 		vec![(
 			"billing.meter",
-			Box::pin(billing::meter::maintain(store, billing, stopping)),
+			Box::pin(aidash_server::database::run_owner(
+				aidash_server::database::run_root(async move |outside| {
+					billing::meter::maintain(outside, store, billing, stopping).await
+				}),
+			)),
 		)]
 	}
 

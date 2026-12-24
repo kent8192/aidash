@@ -99,7 +99,7 @@ pub async fn maintain(
 		{
 			tracing::warn!(%error, "the usage retention sweep failed");
 		}
-		if let Err(error) = billing.reconcile_tier_changes().await {
+		if let Err(error) = billing.reconcile_tier_changes(outside).await {
 			tracing::warn!(%error, "reconciling the Tier changes failed");
 		}
 		let _ = tokio::time::timeout(TICK, stopping.changed()).await;

@@ -160,10 +160,10 @@ pub(crate) async fn call(
 ) -> Result<Outcome> {
 	let (f, route, body) = (f.clone(), route.clone(), body.cloned());
 	let (method, path) = (method.to_owned(), path.to_owned());
-	// The answer runs on a task of its own, with its own token: the caller may
-	// hold a transaction, as over the wire.
-	let answered = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move { answer(outside, &f, &route, &method, &path, body.as_ref()).await })
+	// The answer runs on a task of its own: the caller may hold a transaction,
+	// as over the wire. Each arm lends the token as its route's view does.
+	let answered = crate::database::provider_io::try_isolated_task_scoped(async move {
+		answer(&f, &route, &method, &path, body.as_ref()).await
 	})
 	.await
 	.map_err(|error| Error::Conflict(error.to_string()))?;
@@ -172,7 +172,6 @@ pub(crate) async fn call(
 }
 
 async fn answer(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -208,13 +207,15 @@ async fn answer(
 	let _visibility = if super::inbound::is_transaction_protocol(&request) {
 		None
 	} else {
-		match VisibilityEpoch::begin_for(outside, &f.store, "peer").await {
+		match rooted(async |outside| VisibilityEpoch::begin_for(outside, &f.store, "peer").await)
+			.await
+		{
 			Ok(visibility) => Some(visibility),
 			Err(error) => return Ok(error.into()),
 		}
 	};
 	let dispatch_path = path.split_once('?').map_or(path, |(path, _)| path);
-	Ok(dispatch(outside, f, admitted, method, dispatch_path, body, &request).await)
+	Ok(dispatch(f, admitted, method, dispatch_path, body, &request).await)
 }
 
 /// Build a route's future on this function's frame and move it to the heap.
@@ -228,9 +229,13 @@ fn boxed<'a, F: Future + Send + 'a>(
 	Box::pin(future())
 }
 
+/// What a route's view does around a service that takes the token.
+async fn rooted<T>(work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> T) -> T {
+	crate::database::run_owner(crate::database::run_root(work)).await
+}
+
 /// One arm per peer route, calling what the route's view calls.
 async fn dispatch(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Admitted,
 	method: &str,
@@ -260,7 +265,12 @@ async fn dispatch(
 			let id = id!(id);
 			let input = checked!(body, peer_admission::Input);
 			respond(
-				boxed(|| identity_peer::admission::activate(outside, f, admitted, id, input)).await,
+				boxed(|| {
+					rooted(async move |outside| {
+						identity_peer::admission::activate(outside, f, admitted, id, input).await
+					})
+				})
+				.await,
 			)
 		}
 		("POST", ["scoped", "execution", "admissions", id, "control"]) => {
@@ -268,7 +278,10 @@ async fn dispatch(
 			let input = checked!(body, peer_admission::RemoteExecutionControlInput);
 			respond(
 				boxed(|| {
-					identity_peer::admission::control(outside, f, admitted, id, input, request)
+					rooted(async move |outside| {
+						identity_peer::admission::control(outside, f, admitted, id, input, request)
+							.await
+					})
 				})
 				.await,
 			)
@@ -403,7 +416,14 @@ async fn dispatch(
 			let input = input!(body, VerifyInput);
 			let service = crate::apps::identity::remote::RemoteGrants { runtime: f };
 			match *operation {
-				"describe" => respond(boxed(|| service.describe(outside, admitted, input)).await),
+				"describe" => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							service.describe(outside, admitted, input).await
+						})
+					})
+					.await,
+				),
 				"verify" => respond(boxed(|| service.verify(admitted, input)).await),
 				_ => respond(boxed(|| service.snapshot(admitted, input)).await),
 			}
@@ -436,7 +456,10 @@ async fn dispatch(
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(
 				boxed(|| {
-					crate::authorization::remote::semantic::search(outside, f, admitted, input)
+					rooted(async move |outside| {
+						crate::authorization::remote::semantic::search(outside, f, admitted, input)
+							.await
+					})
 				})
 				.await,
 			)
@@ -444,8 +467,12 @@ async fn dispatch(
 		("POST", ["scoped", "semantic", "verify-operation"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(
-				boxed(|| identity_peer::semantic::verify_operation(outside, f, admitted, input))
-					.await,
+				boxed(|| {
+					rooted(async move |outside| {
+						identity_peer::semantic::verify_operation(outside, f, admitted, input).await
+					})
+				})
+				.await,
 			)
 		}
 		// An event for a Duty's `node_event` trigger from another Node of this
@@ -457,14 +484,17 @@ async fn dispatch(
 			let input = input!(body, NodeEventInput);
 			respond(
 				boxed(|| {
-					receive_from_node(
-						outside,
-						&f,
-						admitted,
-						input.trigger_id,
-						input.payload,
-						input.cause,
-					)
+					rooted(async move |outside| {
+						receive_from_node(
+							outside,
+							&f,
+							admitted,
+							input.trigger_id,
+							input.payload,
+							input.cause,
+						)
+						.await
+					})
 				})
 				.await,
 			)
@@ -481,24 +511,18 @@ async fn dispatch(
 			let input = input!(body, foreign::Reference);
 			match *operation {
 				"cancel" => respond(
-					boxed(|| async {
-						crate::database::provider_io::run_owner(
-							crate::database::provider_io::run_root(async |outside| {
-								foreign::cancel_at(outside, f, admitted, input).await
-							}),
-						)
-						.await
+					boxed(|| {
+						rooted(async move |outside| {
+							foreign::cancel_at(outside, f, admitted, input).await
+						})
 					})
 					.await,
 				),
 				"describe" => respond(
-					boxed(|| async {
-						crate::database::provider_io::run_owner(
-							crate::database::provider_io::run_root(async |outside| {
-								foreign::describe(outside, f, admitted, input).await
-							}),
-						)
-						.await
+					boxed(|| {
+						rooted(async move |outside| {
+							foreign::describe(outside, f, admitted, input).await
+						})
 					})
 					.await,
 				),
@@ -508,14 +532,28 @@ async fn dispatch(
 		("POST", ["scoped", "usage", "finalize"]) => {
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::FinalizeInput);
-			respond(boxed(|| protocol::finalize(outside, f, admitted, input)).await)
+			respond(
+				boxed(|| {
+					rooted(async move |outside| {
+						protocol::finalize(outside, f, admitted, input).await
+					})
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "usage", operation @ ("reserve" | "verify")]) => {
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::Input);
 			match *operation {
 				"reserve" => respond(boxed(|| protocol::reserve(f, admitted, input)).await),
-				_ => respond(boxed(|| protocol::verify(outside, f, admitted, input)).await),
+				_ => respond(
+					boxed(|| {
+						rooted(async move |outside| {
+							protocol::verify(outside, f, admitted, input).await
+						})
+					})
+					.await,
+				),
 			}
 		}
 		(

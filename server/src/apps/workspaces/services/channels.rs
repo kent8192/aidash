@@ -295,96 +295,87 @@ impl Channels {
 			input.upload_id,
 		)
 		.await?;
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				enum FirstStep {
-					Attached(ChannelAttachment),
-					Decoding(Box<attachments::PngRead>),
-				}
-				let step = self
-					.with_open(
-						outside,
+		enum FirstStep {
+			Attached(ChannelAttachment),
+			Decoding(Box<attachments::PngRead>),
+		}
+		let step = self
+			.with_open(
+				outside,
+				thread,
+				"message.create",
+				true,
+				async |runtime, lease, guard| {
+					let mut source = if let Some(store) = guard.upload_source {
+						// The channel lease already holds the credential on its owner.
+						// The upload source may have no credential row for this subject.
+						Some(Access::under_lease_on(lease.access_mut(), &store.pool).await?)
+					} else {
+						None
+					};
+					let result = match attachments::from_upload(
+						&runtime.store,
+						lease,
+						source.as_mut(),
 						thread,
-						"message.create",
-						true,
-						async |runtime, lease, guard| {
-							let mut source = if let Some(store) = guard.upload_source {
-								// The channel lease already holds the credential on its owner.
-								// The upload source may have no credential row for this subject.
-								Some(Access::under_lease_on(lease.access_mut(), &store.pool).await?)
-							} else {
-								None
-							};
-							let result = match attachments::from_upload(
-								&runtime.store,
+						&input,
+						guard.original_home,
+					)
+					.await
+					{
+						Ok(attachments::UploadStep::Attached(mut attachment)) => {
+							super::readability::annotate(
 								lease,
-								source.as_mut(),
 								thread,
-								&input,
-								guard.original_home,
+								runtime.config.deployment.as_str(),
+								&mut [&mut attachment],
 							)
 							.await
-							{
-								Ok(attachments::UploadStep::Attached(mut attachment)) => {
-									super::readability::annotate(
-										lease,
-										thread,
-										runtime.config.deployment.as_str(),
-										&mut [&mut attachment],
-									)
-									.await
-									.map(|()| FirstStep::Attached(attachment))
-								}
-								Ok(attachments::UploadStep::Decoding(job)) => {
-									Ok(FirstStep::Decoding(job))
-								}
-								Err(error) => Err(error),
-							};
-							// Publish the exclusive home claim first. A lost Node commit can then
-							// be retried by this owner on this Thread, even after another move.
-							match source {
-								Some(access) => access.finish(result).await,
-								None => result,
-							}
-						},
-					)
-					.await?;
-				match step {
-					FirstStep::Attached(attachment) => Ok(attachment),
-					FirstStep::Decoding(job) => {
-						// Only a single local owner can hand off private work. Reopen
-						// from the same immutable request actor, including its session.
-						let decoded = job.measure().await?;
-						self.with_open(
-							outside,
-							thread,
-							"message.create",
-							true,
-							async |current, lease, guard| {
-								if !guard.original_home {
-									return Err(Error::Conflict(
-										"attachment authority changed".into(),
-									));
-								}
-								let mut attachment = decoded
-									.attach(&current.store, lease, thread, &input)
-									.await?;
-								super::readability::annotate(
-									lease,
-									thread,
-									current.config.deployment.as_str(),
-									&mut [&mut attachment],
-								)
-								.await?;
-								Ok(attachment)
-							},
-						)
-						.await
+							.map(|()| FirstStep::Attached(attachment))
+						}
+						Ok(attachments::UploadStep::Decoding(job)) => Ok(FirstStep::Decoding(job)),
+						Err(error) => Err(error),
+					};
+					// Publish the exclusive home claim first. A lost Node commit can then
+					// be retried by this owner on this Thread, even after another move.
+					match source {
+						Some(access) => access.finish(result).await,
+						None => result,
 					}
-				}
-			},
-		))
-		.await
+				},
+			)
+			.await?;
+		match step {
+			FirstStep::Attached(attachment) => Ok(attachment),
+			FirstStep::Decoding(job) => {
+				// Only a single local owner can hand off private work. Reopen
+				// from the same immutable request actor, including its session.
+				let decoded = job.measure().await?;
+				self.with_open(
+					outside,
+					thread,
+					"message.create",
+					true,
+					async |current, lease, guard| {
+						if !guard.original_home {
+							return Err(Error::Conflict("attachment authority changed".into()));
+						}
+						let mut attachment = decoded
+							.attach(&current.store, lease, thread, &input)
+							.await?;
+						super::readability::annotate(
+							lease,
+							thread,
+							current.config.deployment.as_str(),
+							&mut [&mut attachment],
+						)
+						.await?;
+						Ok(attachment)
+					},
+				)
+				.await
+			}
+		}
 	}
 	pub async fn describe(
 		&self,

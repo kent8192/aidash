@@ -273,7 +273,10 @@ async fn initialize_as(
 		.with_provider_credentials(store.provider_credentials.is_some())
 		.with_plan_connections(store.plan_connections.is_some())
 		.with_tenant_secrets(store.tenant_secrets.is_some());
-	registry.seed_system(outside).await?;
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		registry.seed_system(outside).await
+	}))
+	.await?;
 	let client = reqwest::Client::builder()
 		.timeout(Duration::from_secs(120))
 		.connect_timeout(Duration::from_secs(10))
@@ -294,19 +297,21 @@ async fn initialize_as(
 				outside,
 				&federation.store,
 			)
-			.await
+			.await?;
+			// Persist removed restrictions even for inactive Identities before this
+			// policy can serve requests or start workers. Provider IO is unnecessary.
+			crate::apps::identity::services::sign_in::check_restrictions(outside, &federation)
+				.await?;
+			dashboard_authority(&federation)
+				.reconcile_policy(outside)
+				.await?;
+			if let Some(sign_in) = &federation.config.sign_in {
+				sign_in.reconcile(outside, &federation).await?;
+			}
+			Ok::<_, Error>(())
 		},
 	))
 	.await?;
-	// Persist removed restrictions even for inactive Identities before this
-	// policy can serve requests or start workers. Provider IO is unnecessary.
-	crate::apps::identity::services::sign_in::check_restrictions(outside, &federation).await?;
-	dashboard_authority(&federation)
-		.reconcile_policy(outside)
-		.await?;
-	if let Some(sign_in) = &federation.config.sign_in {
-		sign_in.reconcile(outside, &federation).await?;
-	}
 	context.set_singleton(settings.clone());
 	context.set_singleton(federation.clone());
 	context.set_singleton(reinhardt::di::KeyedFactoryOutput::<
@@ -536,9 +541,11 @@ impl RuntimeTasks {
 			aidash_runtime::generation::run(move || {
 				let runtime = generation_runtime.clone();
 				async move {
-					crate::generation::provision::reconcile(&runtime)
-						.await
-						.map_err(aidash_application::Error::from)
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						crate::generation::provision::reconcile(outside, &runtime).await
+					}))
+					.await
+					.map_err(aidash_application::Error::from)
 				}
 			}),
 		);
@@ -562,10 +569,16 @@ impl RuntimeTasks {
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
 			tasks.spawn_service(
 				"marketplace audience delivery",
-				runtime_task(crate::marketplace::resume_deliveries(
-					federation.store.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(crate::database::run_owner(crate::database::run_root(
+					async move |outside| {
+						crate::marketplace::resume_deliveries(
+							outside,
+							federation.store.clone(),
+							receiver.clone(),
+						)
+						.await
+					},
+				))),
 			);
 		}
 		tasks.spawn_service(
@@ -663,11 +676,16 @@ impl RuntimeTasks {
 		if !federation.config.marketplace.connections.is_empty() {
 			tasks.spawn_service(
 				"marketplace recalls",
-				runtime_task(crate::apps::registry::services::marketplace_recalls::run(
-					outside,
-					federation.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(crate::database::run_owner(crate::database::run_root(
+					async move |outside| {
+						crate::apps::registry::services::marketplace_recalls::run(
+							outside,
+							federation.clone(),
+							receiver.clone(),
+						)
+						.await
+					},
+				))),
 			);
 		}
 		for (name, service) in build::current()
@@ -772,11 +790,16 @@ impl RuntimeTasks {
 		} else {
 			tasks.spawn_service(
 				"dashboard display retention",
-				runtime_task(crate::dashboard_auth::enforce_display_retention(
-					outside,
-					recovery_runtime.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(crate::database::run_owner(crate::database::run_root(
+					async move |outside| {
+						crate::dashboard_auth::enforce_display_retention(
+							outside,
+							recovery_runtime.clone(),
+							receiver.clone(),
+						)
+						.await
+					},
+				))),
 			);
 		}
 		if federation.config.common_auth.is_some() {
@@ -789,8 +812,13 @@ impl RuntimeTasks {
 					move |_| {
 						let runtime = runtime.clone();
 						async move {
-							match crate::dashboard_auth::settle_restorations(outside, &runtime)
-								.await
+							match crate::database::run_owner(crate::database::run_root(
+								async |outside| {
+									crate::dashboard_auth::settle_restorations(outside, &runtime)
+										.await
+								},
+							))
+							.await
 							{
 								Ok(0) => {}
 								Ok(left) => {
@@ -816,11 +844,16 @@ impl RuntimeTasks {
 				move |_| {
 					let scheduler = scheduler.clone();
 					async move {
-						match crate::apps::workspaces::services::duties::pass(
-							outside,
-							&scheduler,
-							chrono::Utc::now(),
-						)
+						match crate::database::run_owner(crate::database::run_root(
+							async |outside| {
+								crate::apps::workspaces::services::duties::pass(
+									outside,
+									&scheduler,
+									chrono::Utc::now(),
+								)
+								.await
+							},
+						))
 						.await
 						{
 							Ok(pass) if !pass.started.is_empty() || !pass.stopped.is_empty() => {
@@ -836,10 +869,14 @@ impl RuntimeTasks {
 							Err(error) => tracing::warn!(%error, "schedules pass failed"),
 						}
 						// Soft Limit mail of Budgets rides the same loop (#1012).
-						if let Err(error) = crate::apps::identity::services::budgets::notice_pass(
-							outside, &scheduler,
-						)
-						.await
+						if let Err(error) =
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								crate::apps::identity::services::budgets::notice_pass(
+									outside, &scheduler,
+								)
+								.await
+							}))
+							.await
 						{
 							tracing::warn!(%error, "budget notice pass failed");
 						}
@@ -858,9 +895,14 @@ impl RuntimeTasks {
 				move |_| {
 					let renewals = renewals.clone();
 					async move {
-						match crate::apps::identity::services::remote_renewal::sweep(
-							outside, &renewals,
-						)
+						match crate::database::run_owner(crate::database::run_root(
+							async |outside| {
+								crate::apps::identity::services::remote_renewal::sweep(
+									outside, &renewals,
+								)
+								.await
+							},
+						))
 						.await
 						{
 							Ok(pass) if pass.renewed + pass.chain_broken + pass.failed > 0 => {
@@ -890,8 +932,13 @@ impl RuntimeTasks {
 					let runtime = reopening.clone();
 					async move {
 						if let Err(error) =
-							crate::apps::workspaces::services::reopening::sweep(outside, &runtime)
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								crate::apps::workspaces::services::reopening::sweep(
+									outside, &runtime,
+								)
 								.await
+							}))
+							.await
 						{
 							tracing::warn!(%error, "Thread reopening sweep failed");
 						}
@@ -933,12 +980,16 @@ impl RuntimeTasks {
 					_ = stop_wakes.changed() => break,
 					() = crate::apps::execution::repositories::external_agent_profiles::card_wake() => {}
 				}
-				if let Err(error) = work_queues::drain_external_agent_profile_wakes(
-					outside,
-					&wakes,
-					chrono::Utc::now(),
-				)
-				.await
+				if let Err(error) =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						work_queues::drain_external_agent_profile_wakes(
+							outside,
+							&wakes,
+							chrono::Utc::now(),
+						)
+						.await
+					}))
+					.await
 				{
 					tracing::warn!(%error, "External Agent Card wake failed");
 				}
@@ -955,9 +1006,11 @@ impl RuntimeTasks {
 					let runtime = journal_reconcile.clone();
 					async move {
 						if let Err(error) =
-							crate::authorization::execution::conductor::journal::reconcile::reconcile(outside,
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								crate::authorization::execution::conductor::journal::reconcile::reconcile(outside,
 								&runtime,
-							)
+							).await
+							}))
 							.await
 						{
 							tracing::warn!(%error, "Subnode Journal reconcile failed");
@@ -971,9 +1024,12 @@ impl RuntimeTasks {
 			let (observer, shutdown) = (store.clone(), stopping.clone());
 			let commits = recovery_runtime.notify.clone();
 			tasks.spawn_service("Task Pod placement", async move {
-				crate::apps::execution::repositories::placement::watch_releases(
-					outside, &observer, commits, shutdown,
-				)
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					crate::apps::execution::repositories::placement::watch_releases(
+						outside, &observer, commits, shutdown,
+					)
+					.await
+				}))
 				.await
 			});
 			tasks.spawn_service("Task Pod leases", async move {
@@ -1078,13 +1134,17 @@ impl RuntimeTasks {
 						if ticks.is_multiple_of(60) {
 							// Deleted Tenants past their grace period, and the audit
 							// history that outlived an earlier purge (ADR 0061).
-							if let Err(error) =
-								crate::apps::identity::services::tenant_purge::sweep(
-									outside,
-									&retention,
-									audit_retention_days,
-								)
-								.await
+							if let Err(error) = crate::database::run_owner(
+								crate::database::run_root(async |outside| {
+									crate::apps::identity::services::tenant_purge::sweep(
+										outside,
+										&retention,
+										audit_retention_days,
+									)
+									.await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
 							}
@@ -1100,9 +1160,15 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
-							if let Err(error) =
-								crate::apps::collections::maintenance::sweep(outside, &retention)
+							if let Err(error) = crate::database::run_owner(
+								crate::database::run_root(async |outside| {
+									crate::apps::collections::maintenance::sweep(
+										outside, &retention,
+									)
 									.await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error, "Collection retention sweep failed");
 							}
@@ -1120,8 +1186,12 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error, "Node purge sweep failed");
 							}
-							if let Err(error) =
-								crate::workbench::purge_expired(&retention.pool).await
+							if let Err(error) = crate::database::run_owner(
+								crate::database::run_root(async |outside| {
+									crate::workbench::purge_expired(outside, &retention.pool).await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error, "agent test retention cleanup failed");
 							}

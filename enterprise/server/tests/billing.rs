@@ -1841,7 +1841,11 @@ async fn a_sent_tier_change_limits_the_account_until_the_processor_settles_it(
 		"{unknown:?}"
 	);
 	expire_tier_change(driver, account).await;
-	service.reconcile_tier_changes().await.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		service.reconcile_tier_changes(outside).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(pending().await.as_deref(), Some("small"));
 	let next = service.change_tier(alice.identity, account, "team").await;
 	assert!(

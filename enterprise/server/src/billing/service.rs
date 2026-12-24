@@ -334,23 +334,20 @@ impl Billing {
 
 	/// Settles every Tier change whose outcome stayed unknown. One account's
 	/// failure leaves its smaller limits in place and does not stop the others.
-	pub async fn reconcile_tier_changes(&self) -> Result<()> {
-		run_owner(aidash_server::database::run_root(async |outside| {
-			let rows = self
-				.pool
-				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-					let now = store::database_now(tx).await?;
-					store::unsettled_accounts(tx, now).await
-				})
-				.await?;
-			for row in rows {
-				if let Err(error) = self.settle_tier_change(outside, &row).await {
-					tracing::warn!(account = %row.id, %error, "a Tier change stays unsettled");
-				}
+	pub async fn reconcile_tier_changes(&self, outside: &mut OutsideTx) -> Result<()> {
+		let rows = self
+			.pool
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+				let now = store::database_now(tx).await?;
+				store::unsettled_accounts(tx, now).await
+			})
+			.await?;
+		for row in rows {
+			if let Err(error) = self.settle_tier_change(outside, &row).await {
+				tracing::warn!(account = %row.id, %error, "a Tier change stays unsettled");
 			}
-			Ok(())
-		}))
-		.await
+		}
+		Ok(())
 	}
 
 	/// Checks a recorded Tier change against what the account covers now.

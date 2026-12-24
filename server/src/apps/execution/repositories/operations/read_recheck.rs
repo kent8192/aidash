@@ -111,7 +111,11 @@ impl Repository<'_> {
 			let store = self.store.clone();
 			tasks.push(Box::pin(async move {
 				let result: Result<()> = async {
-					let snapshot = Repository { store: &store }.snapshot(id).await?;
+					let snapshot =
+						crate::database::run_owner(crate::database::run_root(async |outside| {
+							Repository { store: &store }.snapshot(outside, id).await
+						}))
+						.await?;
 					retire_ended_background(&store, &snapshot).await?;
 					Ok(())
 				}
