@@ -30,6 +30,20 @@ enum Target {
 		schema_digest: Option<String>,
 	},
 }
+impl Target {
+	/// Whether the tool may be called again after its answer was lost or withheld.
+	fn replay_safe(&self) -> bool {
+		match self {
+			Self::Registry { config, .. } => matches!(
+				config,
+				ToolConfig::Http { replay, .. } | ToolConfig::Mcp { replay, .. }
+					if matches!(replay.as_str(), "read_only" | "idempotent")
+			),
+			// No Agent Plugin tool is replayed (ADR 0073).
+			Self::Plugin { .. } => false,
+		}
+	}
+}
 fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Result<Target> {
 	let target = match &call.tool_key {
 		ToolKey::Registry {
@@ -370,7 +384,7 @@ fn secret_call(target: &Target, admission: Uuid) -> Result<SecretCall> {
 }
 /// What a failed Home-side call answers the other Node. Adapter errors may contain HTTP details,
 /// so only the cause Aidash names crosses, beside the legacy `error` code.
-fn error_value(error: &Error, resource: &str) -> Value {
+fn error_value(error: &Error, resource: &str, replay_safe: bool) -> Value {
 	let unavailable = |code: &str| json!({"error":code,"resource":resource});
 	let connection_unavailable = || {
 		OutsideRefusal::ConnectionUnavailable {
@@ -420,14 +434,24 @@ fn error_value(error: &Error, resource: &str) -> Value {
 			json!({"error":failure.code(),"message":failure.to_string()}),
 		);
 	}
+	// A call whose answer was lost may have run. A brokered call that got no answer reads
+	// as an unavailable broker whether or not the broker had forwarded it.
+	let ended = if error.answer_may_be_lost() || matches!(error, Error::BrokerUnavailable { .. }) {
+		Ended::sent(replay_safe)
+	} else {
+		Ended::Failed
+	};
 	OutsideRefusal::RemoteConnectionFailed
-		.mark(Ended::Failed, json!({"error":"mcp_connection_call_failed"}))
+		.mark(ended, json!({"error":"mcp_connection_call_failed"}))
 }
 
-/// A server that asks for input during a call made through this Home's connection.
-fn remote_refused() -> Value {
-	OutsideRefusal::RemoteConnectionRefused
-		.mark(Ended::Failed, json!({"error":"connection_remote_refused"}))
+/// A server that asks for input during a call made through this Home's connection. The call
+/// was sent by then.
+fn remote_refused(replay_safe: bool) -> Value {
+	OutsideRefusal::RemoteConnectionRefused.mark(
+		Ended::sent(replay_safe),
+		json!({"error":"connection_remote_refused"}),
+	)
 }
 
 pub(super) async fn execute(
@@ -440,6 +464,8 @@ pub(super) async fn execute(
 	list: bool,
 ) -> Result<Value> {
 	let target = target(snapshot, call, list)?;
+	// Listing changes nothing.
+	let replay_safe = list || target.replay_safe();
 	let journal = if list {
 		None
 	} else {
@@ -513,11 +539,11 @@ pub(super) async fn execute(
 							.await
 						{
 							Ok(ToolRound::Complete(value)) => Ok(value),
-							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused()),
+							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
 							Err(error) => Err(error),
 						};
 						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-							Ok(remote_refused())
+							Ok(remote_refused(replay_safe))
 						} else {
 							result
 						}
@@ -568,7 +594,7 @@ pub(super) async fn execute(
 			}
 			return Err(Error::Port(error));
 		}
-		Err(error) => (error_value(&error, &call.resource), true),
+		Err(error) => (error_value(&error, &call.resource, replay_safe), true),
 	};
 	if let Some(id) = journal {
 		journal::finish(store, owner, id, &value, failed).await?;

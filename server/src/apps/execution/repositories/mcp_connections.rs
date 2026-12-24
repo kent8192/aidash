@@ -581,7 +581,8 @@ impl PluginSessions for Sessions {
 		{
 			return Ok(ToolRound::Complete(
 				aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionRefused.mark(
-					aidash_domain::tool::outside::Ended::Failed,
+					// An earlier round of this call reached the server.
+					aidash_domain::tool::outside::Ended::sent(replay_safe),
 					serde_json::json!({"error":"connection_remote_refused"}),
 				),
 			));

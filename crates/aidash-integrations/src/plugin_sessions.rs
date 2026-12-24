@@ -587,7 +587,8 @@ impl McpPluginSessions {
 			}
 			Ok(_) => Ok(after_send(McpFailure::TasksUnsupported, replay_safe)),
 			Err(ServiceError::McpError(error)) => {
-				crate::tools::mcp_protocol_result(&error.message).map(ToolRound::Complete)
+				crate::tools::mcp_protocol_result(error.code.0, &error.message, replay_safe)
+					.map(ToolRound::Complete)
 			}
 			Err(error) => {
 				self.state().forget(&key, &service);

@@ -82,7 +82,7 @@ impl PatchClaims for Claims {
 		digest: &str,
 		claim: Uuid,
 		volume: VolumeIdentity,
-	) -> Result<VolumeIdentity> {
+	) -> Result<ClaimVolume> {
 		let mut row = self.0.lock().unwrap();
 		let (_, _, value) = row
 			.as_mut()
@@ -90,9 +90,12 @@ impl PatchClaims for Claims {
 			.expect("the claim is cached before it is dispatched");
 		let mut pending = PendingPatch::from_row(value)?.expect("a pending claim");
 		assert_eq!(pending.claim, claim);
-		let recorded = pending.volume.get_or_insert(volume).clone();
+		if let Some(found) = pending.volume.clone() {
+			return Ok(ClaimVolume::Found(found));
+		}
+		pending.volume = Some(volume.clone());
 		*value = pending.row();
-		Ok(recorded)
+		Ok(ClaimVolume::Recorded(volume))
 	}
 }
 
@@ -1880,8 +1883,11 @@ async fn a_scratch_read_distinguishes_policy_changes_from_denials(
 	assert_eq!(found, code, "{refused:?}");
 }
 
+#[rstest::rstest]
+#[case::working_area(false)]
+#[case::tenant_policy(true)]
 #[tokio::test]
-async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
+async fn a_scratch_patch_warns_that_the_write_may_have_happened(#[case] policy_moved: bool) {
 	let (mut scope, run, completed) = completed_scratch_call(
 		"apply_patch",
 		json!({
@@ -1890,7 +1896,11 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 		}),
 	)
 	.await;
-	scope.area.as_mut().unwrap().epoch += 1;
+	if policy_moved {
+		scope.policy_revision += 1;
+	} else {
+		scope.area.as_mut().unwrap().epoch += 1;
+	}
 	let envelope = completed
 		.settle(&mut scope, &run, "apply_patch", "test")
 		.await
@@ -1937,6 +1947,42 @@ async fn a_retried_patch_applies_again_under_the_same_claim() {
 	assert!(requests[0].apply && requests[1].apply);
 	assert_eq!(requests[0].claim_uid, "volume-1");
 	assert_eq!(requests[1].claim_uid, "volume-1");
+}
+
+/// Two dispatches of one key, both planned before either recorded a volume. The one that
+/// finds the other's volume cannot know that nothing ran (#2199).
+#[tokio::test]
+async fn a_dispatch_that_finds_a_recorded_volume_counts_the_patch_as_sent() {
+	let runtime = Arc::new(Runtime::default());
+	let (mut scope, run, _) = invoke_fixture("apply_patch", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({
+		"idempotency_key": Uuid::new_v4(),
+		"patch": "*** Begin Patch\n*** Add File: a.txt\n+changed\n*** End Patch",
+	});
+	let mut calls = Vec::new();
+	for _ in 0..2 {
+		let Invocation::Pod(call) =
+			super::invoke(&mut scope, &run, "apply_patch", input.clone(), "test")
+				.await
+				.unwrap()
+		else {
+			panic!("expected Pod file operation");
+		};
+		calls.push(call);
+	}
+	let second = calls.pop().expect("two calls");
+	let first = calls.pop().expect("two calls");
+	run_outside(first, &run, &scope.cache_entry).await.unwrap();
+	// The volume is wiped between the two sends.
+	*runtime.patch_refusal.lock().unwrap() = Some("layer_gone");
+	let completed = run_outside(second, &run, &scope.cache_entry)
+		.await
+		.expect("the first dispatch may have applied, so this is not a refusal");
+	assert_eq!(
+		unsettled(&completed),
+		Some(&PodEnd::VolumeChangedAfterPatch)
+	);
 }
 
 /// The retry names the volume the patch was first sent to, not the one the

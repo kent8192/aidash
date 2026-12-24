@@ -270,6 +270,15 @@ impl Bound {
 		request: &impl serde::Serialize,
 	) -> Reply<T> {
 		let target = self.target().await?;
+		self.files_in(&target, operation, request).await
+	}
+	/// [`Self::files`] in a Pod the caller already checked, so the call reaches no other.
+	async fn files_in<T: DeserializeOwned>(
+		&self,
+		target: &Target<'_>,
+		operation: &str,
+		request: &impl serde::Serialize,
+	) -> Reply<T> {
 		let mut request = json!(request);
 		request["scratch_space_id"] = json!(self.allocation);
 		let response = target
@@ -753,7 +762,14 @@ impl GuestControl for Controller {
 		{
 			return Err(failure(Code::LayerGone));
 		}
-		at.agent_files("patch", &request).await
+		// The check above answers early. A wipe that lands after it is refused by the
+		// helper under its receipt lock, so no lock of the Runner spans the call, and the
+		// call goes to the Pod that was checked (#2199).
+		{
+			let _lock = at.scope.execution_lock.lock().await;
+			at.scope.touch(&target.pod, &target.uid)?;
+		}
+		at.files_in(&target, "patch", &request).await
 	}
 	async fn search_files(
 		&self,

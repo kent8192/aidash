@@ -24,6 +24,12 @@ pub(crate) fn thread_clears(claim: &PersistentVolumeClaim) -> Reply<u64> {
 		.map_or(Ok(0), |count| count.parse().map_err(|_| unavailable()))
 }
 
+/// What the helper is told: the Thread, and the count this wipe brought the volume to.
+/// The helper keeps the count and refuses every patch claimed under a lower one.
+fn wipe_call(thread: Uuid, counted: &PersistentVolumeClaim) -> Reply<V> {
+	Ok(json!({"thread_id":thread,"clears":thread_clears(counted)?}))
+}
+
 /// The ticket of the last wipe of this Thread on the volume.
 fn receipt(claim: &PersistentVolumeClaim, thread: Uuid) -> Option<String> {
 	let annotations = claim.metadata.annotations.as_ref()?;
@@ -152,13 +158,13 @@ impl Controller {
 			.get_claim(&name)
 			.await
 			.map_err(|_| unavailable())?;
-		let thread = json!({"thread_id":request.thread_id});
 		let Some(wipe) = request.wipe_ticket else {
 			let Some(claim) = claim else {
 				return Ok(Cleared { cleared: true });
 			};
-			self.count_wipe(&claim).await?;
-			return at.files("clear_thread", &thread).await;
+			let counted = self.count_wipe(&claim).await?;
+			let call = wipe_call(request.thread_id, &counted)?;
+			return at.files("clear_thread", &call).await;
 		};
 		let claim = claim
 			.filter(|claim| claim.metadata.uid.as_ref() == Some(&wipe.expected.claim_uid))
@@ -172,7 +178,8 @@ impl Controller {
 			return Err(stale());
 		}
 		let counted = self.count_wipe(&claim).await?;
-		let cleared: Cleared = at.files("clear_thread", &thread).await?;
+		let call = wipe_call(request.thread_id, &counted)?;
+		let cleared: Cleared = at.files("clear_thread", &call).await?;
 		if cleared.cleared {
 			let receipt = annotation(request.thread_id);
 			self.annotate(&counted, &receipt, &wipe.ticket).await?;

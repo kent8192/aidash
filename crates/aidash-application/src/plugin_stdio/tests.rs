@@ -8,7 +8,7 @@ use crate::ports::capabilities::execution_pod::{
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
-use aidash_domain::agent_result::{AgentResult, outside_body};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
 use aidash_domain::tool::outside::OutsideRefusal;
 use std::collections::VecDeque;
 use tokio::time::Instant;
@@ -571,7 +571,9 @@ async fn call_of(
 		|_| {},
 		async |outside| {
 			sessions
-				.call(outside, run, server, config, tool, digest, arguments, key)
+				.call(
+					outside, run, server, config, tool, digest, false, arguments, key,
+				)
 				.await
 		},
 	))
@@ -1593,19 +1595,26 @@ fn assert_refused(result: &Result<Value>, expected: &OutsideRefusal) {
 }
 
 #[rstest::rstest]
-#[case::error_member(json!({"error": {"code": -1, "message": "boom"}}), "boom")]
-#[case::no_message(json!({"error": {"code": -1}}), "MCP error")]
-fn a_server_error_answer_is_a_failed_call_that_quotes_the_server(
+#[case::internal_error(json!({"error": {"code": -32603, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::other_error(json!({"error": {"code": -1, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_code(json!({"error": {"message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_message(json!({"error": {"code": -1}}), false, AgentStatus::Uncertain, "MCP error")]
+#[case::repeatable(json!({"error": {"code": -32603, "message": "boom"}}), true, AgentStatus::Failed, "boom")]
+#[case::invalid_params(json!({"error": {"code": -32602, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+#[case::parse_error(json!({"error": {"code": -32700, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+fn a_server_error_answer_quotes_the_server_and_says_whether_the_call_may_have_run(
 	#[case] message: Value,
+	#[case] replay_safe: bool,
+	#[case] status: AgentStatus,
 	#[case] words: &str,
 ) {
 	// Act
-	let receipt = call_result(message).unwrap();
+	let receipt = call_result(message, replay_safe).unwrap();
 
 	// Assert
-	let AgentResult::Failed { error, .. } = AgentResult::from_transport(receipt) else {
-		panic!("expected a failed call");
-	};
+	let result = AgentResult::from_transport(receipt);
+	assert_eq!(result.status(), status);
+	let error = result.explanation().expect("an error result");
 	assert_eq!(error.code().as_str(), "tool_protocol_error");
 	assert_eq!(error.quotes()[0].text(), words);
 }

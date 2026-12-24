@@ -121,6 +121,16 @@ impl Ended {
 		}
 	}
 
+	/// How a call ends that the MCP server answered with a JSON-RPC error of `code`. Parse
+	/// error, invalid request, method not found and invalid params say by definition that
+	/// the request was not run; any other error may follow what the tool already did (#2199).
+	pub fn protocol_error(code: Option<i64>, replay_safe: bool) -> Self {
+		match code {
+			Some(-32700 | -32602..=-32600) => Self::Failed,
+			_ => Self::sent(replay_safe),
+		}
+	}
+
 	fn status(self) -> &'static str {
 		match self {
 			Self::Refused => "refused",

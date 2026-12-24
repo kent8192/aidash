@@ -8,7 +8,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::{self, ManifestFile},
-		files::{Action, FileScopePort, PatchClaims, PendingPatch, ScratchSource},
+		files::{Action, ClaimVolume, FileScopePort, PatchClaims, PendingPatch, ScratchSource},
 		pod_operations::{PodAdmission, PodContext},
 	},
 };
@@ -591,14 +591,17 @@ impl DeferredPodFile {
 			} => {
 				// The volume is recorded before the first send, so a retry can
 				// tell a missing receipt from a volume that was replaced.
-				let sent_before = pending.volume.is_some();
-				let volume = match pending.volume.take() {
-					Some(volume) => volume,
+				let (volume, sent_before) = match pending.volume.take() {
+					Some(volume) => (volume, true),
 					None => {
 						let volume = pod_files::volume(outside, pod).await?;
-						claims
+						match claims
 							.record_volume(key, &digest, pending.claim, volume)
 							.await?
+						{
+							ClaimVolume::Recorded(volume) => (volume, false),
+							ClaimVolume::Found(volume) => (volume, true),
+						}
 					}
 				};
 				pending.volume = Some(volume.clone());
