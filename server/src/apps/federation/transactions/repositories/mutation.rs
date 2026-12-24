@@ -134,7 +134,9 @@ async fn require_subnode_writable(
 ) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::QueryRow;
-	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
 	let mut subnode = Query::select();
 	subnode
 		.column(Alias::new("id"))
