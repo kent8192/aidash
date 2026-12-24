@@ -83,6 +83,7 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 
 impl Pool {
 	#[track_caller]
+	#[deprecated]
 	pub(crate) fn begin_audit<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -102,6 +103,7 @@ impl Pool {
 	}
 
 	#[track_caller]
+	#[deprecated]
 	pub(crate) fn begin_under_lease<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -113,6 +115,7 @@ impl Pool {
 	}
 
 	#[track_caller]
+	#[deprecated]
 	pub(crate) fn begin_in_cell<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -123,6 +126,7 @@ impl Pool {
 	/// A short read in its own transaction that takes no token, for a port that
 	/// answers a caller whose transaction may still be open. It keeps to the
 	/// bounds of [`beside`].
+	#[deprecated]
 	pub async fn scoped_beside<T>(
 		&self,
 		site: &'static str,
@@ -132,6 +136,7 @@ impl Pool {
 		beside(site, self.scoped(scope, work)).await
 	}
 
+	#[deprecated]
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
 		in_other_cell(self.begin_serializable(scope)).await
 	}

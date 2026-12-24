@@ -1358,11 +1358,13 @@ impl Access {
 		(completed.map(|value| (Some(value), starts)), disposed)
 	}
 
+	#[deprecated]
 	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		Self::begin_with_lock(store, identity, false).await
 	}
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
+	#[deprecated]
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		identity
 			.check_binding_read_only_opening(&store.pool)
@@ -1387,6 +1389,7 @@ impl Access {
 	/// A new transaction for `identity` that proves nothing yet: it holds no
 	/// policy or credential lock, and its empty policy allows nothing.
 	/// [`Self::refresh_execution`] takes the locks and loads the policy.
+	#[deprecated]
 	pub(in crate::apps::identity) async fn begin_unproven(
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1423,6 +1426,7 @@ impl Access {
 	/// actions after all, and a change that holds the policy only shared would
 	/// replace it with no flag and no limit, so that is answered like a stale
 	/// revision: send the change again.
+	#[deprecated]
 	async fn begin_change(
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1444,6 +1448,7 @@ impl Access {
 		Ok(access)
 	}
 
+	#[deprecated]
 	async fn begin_with_lock(
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1479,6 +1484,7 @@ impl Access {
 	/// (ADR 0064). Its policy snapshot is locked like any authority's; code
 	/// that needs a credential, such as a durable Run identity, fails closed on
 	/// the nil credential.
+	#[deprecated]
 	pub(crate) async fn begin_subject(
 		store: &Store,
 		tenant: &str,
@@ -1512,6 +1518,7 @@ impl Access {
 	}
 
 	/// Revalidate another saved disclosure authority using existing pool capacity.
+	#[deprecated]
 	pub(crate) fn begin_on<'a>(
 		pool: &'a Pool,
 		node: &'a str,
@@ -1815,9 +1822,11 @@ impl Access {
 
 	// The caller retains the outer Access until this mutation commits. Reusing
 	// its locks avoids queuing a second shared lock behind a waiting revoker.
+	#[deprecated]
 	pub async fn under_lease(lease: &Self) -> Result<Self> {
 		Self::under_lease_on(lease, &lease.pool).await
 	}
+	#[deprecated]
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
 		lease.tx.ensure_usable()?;
 		let tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
@@ -1825,6 +1834,7 @@ impl Access {
 	}
 	/// [`Self::under_lease_on`] with a transaction of `pool` that the caller's
 	/// Cross-Cell plan opened before the lease was taken.
+	#[deprecated]
 	pub(crate) fn under_lease_with(
 		lease: &Self,
 		pool: &Pool,

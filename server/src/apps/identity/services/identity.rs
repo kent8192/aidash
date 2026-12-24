@@ -317,6 +317,7 @@ impl SubjectIdentity {
 	}
 	/// [`Self::check_binding`] for a function that opens a transaction, which its
 	/// caller already runs on the token.
+	#[deprecated]
 	pub(super) async fn check_binding_opening(
 		&self,
 		pool: &crate::database::native::Pool,
@@ -328,6 +329,7 @@ impl SubjectIdentity {
 		Self::refuse_missing(missing)
 	}
 	/// Maintenance proofs deny a removed Binding without changing live Identity or Run state.
+	#[deprecated]
 	pub(super) async fn check_binding_read_only_opening(
 		&self,
 		pool: &crate::database::native::Pool,
@@ -430,6 +432,7 @@ impl SubjectIdentity {
 	}
 	/// [`Self::retire_binding`] for a function that opens a transaction, which its
 	/// caller already runs on the token.
+	#[deprecated]
 	pub(super) async fn retire_binding_opening(
 		pool: &crate::database::native::Pool,
 		id: Uuid,

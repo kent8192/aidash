@@ -216,6 +216,7 @@ impl Pool {
 	/// The caller's location names the transaction in `pg_stat_activity`, so a
 	/// lock refusal can be traced to the transaction that held the row (#1847).
 	#[track_caller]
+	#[deprecated]
 	pub fn begin<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -224,6 +225,7 @@ impl Pool {
 	}
 	/// Like [`Self::begin`], at the serializable isolation level.
 	#[track_caller]
+	#[deprecated]
 	pub fn begin_serializable<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -234,6 +236,7 @@ impl Pool {
 	/// Returns [`ReadOnlyTx`], which exposes neither writes, row locks, savepoints,
 	/// nor advisory locks.
 	#[track_caller]
+	#[deprecated]
 	pub fn begin_read_only<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -447,6 +450,7 @@ impl Pool {
 	/// Run `work` in a transaction opened in `scope`, committing when it
 	/// succeeds. An error rolls the transaction back.
 	#[track_caller]
+	#[deprecated]
 	pub fn scoped<'a, T: 'a>(
 		&'a self,
 		scope: &'a TenancyScope,
@@ -498,6 +502,7 @@ impl Pool {
 	}
 	/// Run `work` in a Reinhardt ORM transaction opened in `scope`.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
+	#[deprecated]
 	pub async fn atomic<T>(
 		&self,
 		scope: &TenancyScope,
@@ -524,6 +529,7 @@ impl Pool {
 	}
 	/// Like [`Self::atomic`], acquiring write intent before the first read.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
+	#[deprecated]
 	pub async fn atomic_write<T>(
 		&self,
 		scope: &TenancyScope,
@@ -550,6 +556,7 @@ impl Pool {
 	}
 	/// An executor that runs each statement in its own transaction opened in
 	/// `scope`, for a single statement that needs no surrounding transaction.
+	#[deprecated]
 	pub fn in_scope<'a>(&'a self, scope: &'a TenancyScope) -> InScope<'a> {
 		InScope {
 			pool: self,
