@@ -485,9 +485,6 @@ pub(crate) struct Access {
 	/// a Node alone for a while after it did not answer (#770). A single read, a
 	/// Read Recheck and an inference stream always ask.
 	pub(crate) lists: bool,
-	/// Items a native read loop left out because a Node did not answer, until its
-	/// caller takes them (#770). Loops in the application crate count their own.
-	pub(crate) unconfirmed: aidash_domain::unconfirmed::Tally,
 	/// Whether a `require` of this authority has denied. Such a denial is a
 	/// real refusal, so it is never reported as a Node that could not answer.
 	pub(super) denied: bool,
@@ -1545,7 +1542,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1813,7 +1809,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -3080,19 +3075,6 @@ impl Access {
 			&& self
 				.silence_memory()
 				.is_some_and(|silent| silent.recent(&self.identity.tenant, node))
-	}
-	/// A native read loop leaves one item out because `node` did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		self.unconfirmed.record(node, kind, thread);
-	}
-	/// What native read loops have left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		std::mem::take(&mut self.unconfirmed)
 	}
 	/// A list loop's row begins.
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {

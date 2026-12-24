@@ -62,7 +62,6 @@ pub(crate) struct SavedLease {
 	pub posture: Option<Posture>,
 	/// The browser sign-in of the caller. Every phase needs it to be current.
 	session: Option<HttpSession>,
-	unconfirmed: std::sync::Mutex<aidash_domain::unconfirmed::Tally>,
 }
 
 impl SavedLease {
@@ -74,7 +73,6 @@ impl SavedLease {
 			session: lease
 				.access()
 				.and_then(|access| access.identity.http_session.clone()),
-			unconfirmed: std::sync::Mutex::new(aidash_domain::unconfirmed::Tally::new()),
 		})
 	}
 
@@ -102,9 +100,7 @@ impl SavedLease {
 	) -> Result<T> {
 		let work = async |lease: &mut Lease<'_>| {
 			self.resume(lease).await?;
-			let result = work(lease).await;
-			self.drain(lease);
-			result
+			work(lease).await
 		};
 		Lease::scoped_resume(
 			outside,
@@ -140,23 +136,10 @@ impl SavedLease {
 			move |lease, within| {
 				Box::pin(async move {
 					self.resume(lease).await?;
-					let result = work(lease, within).await;
-					self.drain(lease);
-					result
+					work(lease, within).await
 				})
 			},
 		)
-	}
-
-	pub(crate) fn drain(&self, lease: &mut Lease<'_>) {
-		let tally = lease.take_unconfirmed();
-		if !tally.is_empty() {
-			self.unconfirmed.lock().unwrap().merge(tally);
-		}
-	}
-
-	pub(crate) fn take_unconfirmed(&self) -> aidash_domain::unconfirmed::Tally {
-		std::mem::take(&mut *self.unconfirmed.lock().unwrap())
 	}
 }
 

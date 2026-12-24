@@ -202,7 +202,6 @@ fn access() -> Access {
 		unavailable_peers: Default::default(),
 		row_silence: None,
 		lists: false,
-		unconfirmed: Default::default(),
 		denied: false,
 		silent_events: 0,
 		silent_last: None,

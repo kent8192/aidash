@@ -260,17 +260,18 @@ pub async fn resolve_with_model(
 			}
 		};
 		if kind == BindingKind::Memory {
-			if target.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-				|| target.version != aidash_domain::registry::bindings::memory_defaults::VERSION
-			{
-				if aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config) {
-					return Err(Error::Invalid(
-						"non-built-in memory provider bindings are retired".into(),
-					));
-				}
-			}
-			memory_provider |=
+			let provider =
 				aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config);
+			if provider
+				&& (target.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+					|| target.version
+						!= aidash_domain::registry::bindings::memory_defaults::VERSION)
+			{
+				return Err(Error::Invalid(
+					"non-built-in memory provider bindings are retired".into(),
+				));
+			}
+			memory_provider |= provider;
 		} else {
 			source_skill_support |= sources::validate_definition(&entry)?
 				.is_some_and(|source| source.requires_skill_support());

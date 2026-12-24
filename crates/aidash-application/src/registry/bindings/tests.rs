@@ -319,14 +319,13 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 			.binding_normalization,
 		original
 	);
-	for id in ["aidash.subnode_task"] {
-		assert!(
-			resolved
-				.bindings
-				.iter()
-				.any(|binding| binding.identity.id == id && binding.identity.version == "1.0.0")
-		);
-	}
+	assert!(
+		resolved
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.subnode_task"
+				&& binding.identity.version == "1.0.0")
+	);
 }
 
 #[tokio::test]

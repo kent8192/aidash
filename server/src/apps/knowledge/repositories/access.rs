@@ -298,23 +298,6 @@ impl Lease<'_> {
 	pub(crate) fn take_row_silence(&mut self) -> Option<String> {
 		self.access().and_then(|access| access.take_row_silence())
 	}
-	/// A native read loop leaves one item out because a Node did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		if let Some(access) = self.access() {
-			access.leave_out(node, kind, thread);
-		}
-	}
-	/// What native read loops left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		self.access()
-			.map(|access| access.take_unconfirmed())
-			.unwrap_or_default()
-	}
 	pub(crate) fn proof(&self) -> bool {
 		match self {
 			Self::BorrowedProofWithoutSubject(_) => true,
