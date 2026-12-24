@@ -9,10 +9,10 @@ use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
 	GatewayLock, execute_built_row_update, execute_checked_insert_for,
-	execute_fresh_row_returning_optional, execute_insert_for, execute_insert_returning_optional,
+	execute_fresh_row_returning_optional, execute_insert_returning_optional,
 	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
-	execute_update_returning_optional, gateway_found, gateway_found_late, gateway_rows,
-	lock_event_keys, locked_ids, query_all_models, query_optional_columns,
+	execute_update_returning_optional, gateway_found_late, gateway_rows, lock_event_keys,
+	locked_ids, query_all_models, query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -120,18 +120,13 @@ entities!(CardHeads => "card_id", Threads => "id", AuthorizationThreads => "thre
     TaskExecutions => "id", Subnodes => "id", Messages => "id", HumanRequests => "id",
     Drives => "id", DriveEntries => "id", DriveIndexRequests => "id",
     DriveIndexBuilds => "id", DriveIndexInputs => "id",
-    MemoryBankSettings => "bank_id", MemoryBanks => "id", MemoryReceipts => "operation_id",
-    MemoryBankDecay => "bank_id", MemoryTaskParticipants => "task_id",
+    MemoryBanks => "id", MemoryTaskParticipants => "task_id",
     MemoryRunBindings => "run_id", MemoryParticipants => "id",
     SemanticIndexes => "thread_id", SemanticEntries => "id", SemanticPoints => "id",
-    SemanticVectors => "id", MemoryUnits => "id", MemoryUnitRetention => "unit_id",
-    MemoryPublications => "id", MemoryJournalProofs => "id",
-    MemoryRunReadGates => "run_id", MemoryRemoteReadGates => "grant_id",
-    MemoryRunReads => "run_id", MemoryRemoteReads => "grant_id",
-    MemoryReceiverCaches => "run_id", MemoryCandidates => "id",
+    SemanticVectors => "id", MemoryJournalProofs => "id", MemoryRemoteReadGates => "grant_id",
     MemoryLearningEnrollments => "id", MemoryModelOperations => "id",
-    MemoryModelAttempts => "id", MemoryPurgeJobs => "unit_id",
-    SemanticRemoteOperations => "id", MemoryEngineJobs => "id", RunInboxHeads => "run_id");
+    MemoryModelAttempts => "id", SemanticRemoteOperations => "id", MemoryEngineJobs => "id",
+    RunInboxHeads => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SortedIds<T>(Vec<T>);

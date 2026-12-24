@@ -313,7 +313,7 @@ export function TrustOverview({
                   ],
                   [
                     text("Memory write", "メモリ書き込み"),
-                    !agent.config.remove_default.includes("memory_mutate"),
+                    !agent.config.remove_default.includes("memory_edit"),
                   ],
                   [
                     text("Memory bindings", "MemoryのBinding"),

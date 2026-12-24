@@ -56,7 +56,7 @@ Replace `memory_repl` and legacy `memory_mutate` / `memory_recall` / `memory_ref
 | Authorization                                  | Scope read authority                                                        | Scope write authority + uniform source-scope non-escalation                                                               |
 | Conductor default                              | Allowed (non-Personal unless narrowed)                                      | Disabled by default                                                                                                       |
 
-Disabling a tool takes effect before the next dispatch even if the tool was already loaded in a running session. Because `exposure.rs` rejects Preinstalled bindings on `legacy@1`, saved `legacy@1` Agents keep a transitional read/write compatibility adapter during Stages 2–3 (mapping legacy `remove_default` entries: removing `memory_mutate` excludes `Memory Edit`; removing `memory_recall`/`memory_reflect` excludes `Memory Lookup` and L0) and migrate to `deferred@1` before Stage 4 removes the legacy exposure path.
+Disabling a tool takes effect before the next dispatch even if the tool was already loaded in a running session. Because `exposure.rs` rejects Preinstalled bindings on `legacy@1`, saved `legacy@1` Agents kept a transitional read/write compatibility adapter during Stages 2–3. Stage 4 removed that adapter (#1981). Its migration maps the stored `remove_default` entries: removing `memory_mutate` excludes `Memory Edit`, and removing `memory_recall`/`memory_reflect` excludes `Memory Lookup` and L0. A `legacy@1` Agent has no Memory tool until it moves to `deferred@1`.
 
 ### `Memory Lookup` specification
 

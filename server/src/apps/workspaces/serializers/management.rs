@@ -42,7 +42,7 @@ pub(crate) struct ThreadInput {
 	pub(crate) node: Option<aidash_domain::nodes::NodeName>,
 	#[serde(default)]
 	pub(crate) scratch_space_id: Option<Uuid>,
-	/// Start in share-intended mode without Personal L0 injection (ADR 0217).
+	/// Start in share-intended mode without Personal L0 injection (ADR 0241).
 	#[serde(default)]
 	pub(crate) share_intended: bool,
 }

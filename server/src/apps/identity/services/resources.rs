@@ -112,7 +112,7 @@ impl Access {
 				.await?
 				.contains(definition)
 			}
-			ReadBlock::RemoteRead | ReadBlock::SemanticRead | ReadBlock::Memory { .. } => false,
+			ReadBlock::RemoteRead | ReadBlock::SemanticRead => false,
 		})
 	}
 	pub(crate) async fn task_thread(&mut self, task: Uuid) -> Result<Option<Uuid>> {
@@ -308,41 +308,6 @@ impl Access {
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn track_registry(
-		&mut self,
-		entries: &[crate::registry::Entry],
-	) -> Result<()> {
-		aidash_application::authorization::journals::track_registry(
-			&mut crate::bootstrap::run_visibility_scope(self),
-			entries,
-		)
-		.await
-		.map_err(Into::into)
-	}
-
-	/// Fixed built-in memory algorithms are internal to that exact provider;
-	/// custom providers and other Registry reads retain their full provenance.
-	pub(crate) async fn track_memory_registry(
-		&mut self,
-		entries: &[crate::registry::Entry],
-	) -> Result<()> {
-		let built_in = entries
-			.iter()
-			.any(aidash_domain::registry::bindings::memory_defaults::is_builtin_memory)
-			&& !entries.iter().any(|entry| {
-				entry.kind == "memory"
-					&& !aidash_domain::registry::bindings::memory_defaults::is_builtin_memory(entry)
-			});
-		let visible: Vec<_> = entries
-			.iter()
-			.filter(|entry| {
-				!built_in
-					|| !aidash_domain::registry::bindings::memory_defaults::is_internal_role(entry)
-			})
-			.cloned()
-			.collect();
-		self.track_registry(&visible).await
-	}
 
 	/// See [`ReadProvenanceScope::open_run_reads`]. An authority that is not
 	/// inherited has no Thread boundary to open.
@@ -376,12 +341,6 @@ impl Access {
 			return Err(error);
 		}
 		Ok(true)
-	}
-	pub(crate) fn open_recheck_thread(&mut self, thread: Uuid) {
-		self.recheck_threads
-			.push(std::sync::Arc::new(std::collections::BTreeSet::from([
-				thread,
-			])));
 	}
 	pub(crate) fn close_run_reads(&mut self) {
 		self.recheck_threads.pop();

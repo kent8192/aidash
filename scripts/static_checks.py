@@ -2570,7 +2570,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
-    ("server/src/apps/knowledge/services/native_memory.rs", "operate"): 1,
     ("server/src/apps/knowledge/services/service.rs", "search"): 1,
     ("server/src/apps/knowledge/services/worker.rs", "run"): 1,
     ("server/src/apps/knowledge/services/worker.rs", "sweep"): 1,
@@ -2671,7 +2670,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/services/peer/execution.rs", "inspect"): 1,
     ("server/src/apps/identity/services/peer/reads.rs", "verify"): 1,
     ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
-    ("server/src/apps/knowledge/services/memory_recovery.rs", "execute"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "configure"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "delete"): 1,
@@ -2682,9 +2680,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/entries.rs", "reindex"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "assign"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "assignment"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "impact"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "learning"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "mutate"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_acknowledge"): 1,
@@ -2692,7 +2688,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/memory.rs", "reconciliation_pin_clear"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersession_undo"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersessions_list"): 1,
-    ("server/src/apps/knowledge/views/memory.rs", "units"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
     ("server/src/apps/knowledge/views/provenance.rs", "run_receipt"): 1,
@@ -5045,11 +5040,11 @@ def check_transient_retries(root):
 # an existing repository is a new lock site. Delete entries as callers migrate.
 CORE_TABLES = (
     r"card_heads|subnodes|threads|tasks|task_executions|memory_banks|"
-    r"memory_bank_settings|memory_participants|memory_units|run_inbox_heads"
+    r"memory_participants|run_inbox_heads"
 )
 CORE_MODELS = (
     r"CardHead|Subnode(?:Record)?|Thread(?:Record)?|Task(?:Record)?|Run(?:Record)?|"
-    r"MemoryBank(?:Settings)?|MemoryParticipant|MemoryUnit|RunInbox"
+    r"MemoryBank|MemoryParticipant|RunInbox"
 )
 ORM_WRITE = (
     r"::(?:objects\(\)[^;]*?\.)?"
@@ -5087,7 +5082,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
     "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
-    "server/src/database/native/poison/tests.rs a_busy_recovery_ledger_returns_the_database_owner_before_release pg_try_advisory_xact_lock": 1,
     # Deliberate mid-check Share -> Update upgrade simulation in test.
     "server/src/apps/identity/services/access/read_recheck_tests.rs a_write_a_subnode_fences_is_checked_afresh_inside_a_check UPDATEsubnodes": 1,
     # Tests that change a live fact inside the transaction under test. The change is not one of its locks.
@@ -5197,7 +5191,6 @@ RUNTIME_TABLE_ALLOWLIST = {
     "server/src/apps/identity/services/node_purge/copy/stage.rs": 1,
     "server/src/apps/identity/services/node_purge/rows.rs": 1,
     "server/src/apps/identity/services/node_purge.rs": 1,
-    "server/src/apps/knowledge/repositories/deletion_marks.rs": 3,
     "server/src/apps/knowledge/repositories/memory_lookup.rs": 2,
     "server/src/apps/knowledge/repositories/paid/admission.rs": 5,
     "server/src/apps/marketplace/repositories/storage.rs": 2,
@@ -5616,7 +5609,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2893
+FORBIDDEN_BASELINE = 2629
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

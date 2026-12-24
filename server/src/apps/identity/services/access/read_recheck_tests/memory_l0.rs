@@ -386,15 +386,10 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	assert_eq!(collab_scopes, vec!["tenant", "node"]);
 	assert!(!collab.content.to_string().contains("personal-secret"));
 
-	// Conductor never auto-injects Personal L0 even on a single-user Thread. Its
-	// default definition removes the legacy tools and still gets the shared scopes.
+	// Conductor never auto-injects Personal L0 even on a single-user Thread. It
+	// still gets the shared scopes.
 	set_private_thread_policy(&f, 2).await;
-	let conductor_run = run_with_snapshot(
-		&f,
-		conductor::ID,
-		vec!["memory_mutate", "memory_recall", "memory_reflect"],
-	)
-	.await;
+	let conductor_run = run_with_snapshot(&f, conductor::ID, vec![]).await;
 	let cond = start_l0(&f.store, &conductor_run, &task_for(&f, false))
 		.await
 		.unwrap()
@@ -1025,10 +1020,16 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 	)
 	.unwrap();
 	assert!(local(&f.store, &active, read_req, ere).await.is_err());
-	assert!(aidash_domain::tool::preinstalled::disabled(
-		"aidash.memory_semantic_search",
-		&["aidash.memory_lookup".into()],
-	));
+	for tool in [
+		"aidash.memory_list",
+		"aidash.memory_grep",
+		"aidash.memory_read",
+	] {
+		assert!(aidash_domain::tool::preinstalled::disabled(
+			tool,
+			&["aidash.memory_lookup".into()],
+		));
+	}
 	assert_eq!(
 		hydrate_l0(&f.store, &active, &l0.documents).await.unwrap()["status"],
 		"disabled"

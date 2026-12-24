@@ -393,10 +393,10 @@ async fn verify_search(
 ) -> Result<()> {
 	use reinhardt::query::Order;
 	let (sql, values) = Query::select()
-		.column(Alias::new("text"))
-		.from(Alias::new("memory_units"))
-		.and_where(owner.predicate("memory_units")?)
-		.and_where(Expr::cust("length(btrim(text)) > 0"))
+		.column(Alias::new("body"))
+		.from(Alias::new("memory_documents"))
+		.and_where(owner.predicate("memory_documents")?)
+		.and_where(Expr::cust("length(btrim(body)) > 0"))
 		.order_by("id", Order::Asc)
 		.limit(1)
 		.build(PostgresQueryBuilder);
@@ -404,7 +404,7 @@ async fn verify_search(
 		return Ok(());
 	};
 	let text = row
-		.get::<String>("text")
+		.get::<String>("body")
 		.map_err(reinhardt::core::exception::Error::from)?;
 	let term: String = text
 		.split_whitespace()
@@ -423,12 +423,12 @@ async fn verify_search(
 				.build(PostgresQueryBuilder);
 			tx.execute(&sql, convert_values(values)).await?;
 			let predicate = owners
-				.predicate("memory_units")?
+				.predicate("memory_documents")?
 				.and(Expr::cust_with_values(
-					"text &@ ?",
+					"body &@ ?",
 					[Expr::value(term.clone())],
 				));
-			digest(tx, "memory_units", predicate).await
+			digest(tx, "memory_documents", predicate).await
 		};
 	let expected = matches(source, owner).await?;
 	if expected.rows == 0 || expected != matches(target, copy).await? {

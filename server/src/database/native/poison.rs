@@ -14,15 +14,10 @@ use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
 use reinhardt::db::backends::{DatabaseType, QueryResult, QueryValue, Row, TransactionExecutor};
-use std::{
-	collections::BTreeMap,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	},
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
 };
-
-type Fences = BTreeMap<uuid::Uuid, aidash_domain::memory::Unit>;
 
 /// A pending change made outside the executor can follow the lifetime of
 /// its database savepoint, even through erased executor calls. Changes at
@@ -40,7 +35,6 @@ impl SavepointMark {
 
 struct Checkpoint {
 	name: String,
-	memory: Arc<Fences>,
 	first_mark: usize,
 	order: History,
 }
@@ -98,8 +92,6 @@ pub(in crate::database) struct Remembering {
 	pub(super) order: Tracker,
 	pub(super) locks: Locks,
 	pub(super) epoch: u64,
-	pub(super) recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
-	pub(super) memory: Arc<Fences>,
 	checkpoints: Vec<Checkpoint>,
 	marks: Vec<Arc<AtomicBool>>,
 	/// Tracks transaction lifetime and emits `"dropped"` on implicit rollback (#1847).
@@ -229,10 +221,8 @@ impl Remembering {
 			order: Default::default(),
 			locks: Default::default(),
 			epoch: 0,
-			memory: Default::default(),
 			checkpoints: Vec::new(),
 			marks: Vec::new(),
-			recovery: None,
 			lifetime: LifetimeGuard::start(),
 			_held: crate::database::held::Held::open(),
 		}
@@ -428,13 +418,6 @@ impl Remembering {
 
 	async fn prepare(&self) -> crate::Result<()> {
 		self.ensure_usable()?;
-		if !self.memory.is_empty()
-			&& let Some(recovery) = &self.recovery
-		{
-			recovery
-				.observe_many(&self.memory.values().cloned().collect::<Vec<_>>())
-				.await?;
-		}
 		Ok(())
 	}
 }
@@ -764,7 +747,6 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)?;
 		self.checkpoints.push(Checkpoint {
 			name: name.into(),
-			memory: self.memory.clone(),
 			first_mark: self.marks.len(),
 			order: self.order.history.clone(),
 		});
@@ -801,7 +783,6 @@ impl TransactionExecutor for Remembering {
 			.rposition(|checkpoint| checkpoint.name == name)
 		{
 			let checkpoint = &self.checkpoints[index];
-			self.memory = checkpoint.memory.clone();
 			self.order.history = checkpoint.order.clone();
 			for flag in self.marks.drain(checkpoint.first_mark..) {
 				flag.store(false, Ordering::Release);

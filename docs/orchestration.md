@@ -102,7 +102,7 @@ exposed through either Service.
 
 ## State and dependencies
 
-Aidash Pods run with a read-only root filesystem. Native memory additionally
+Aidash Pods run with a read-only root filesystem. Built-in Memory additionally
 requires an independently initialized and retained Home recovery ledger through
 `memoryRecovery.existingClaim`. Server and worker share that ReadWriteOnce claim;
 it must not be restored from a PostgreSQL backup. PostgreSQL
@@ -153,7 +153,7 @@ Semantic memory (contract (b) in [architecture](architecture.md#memory-contracts
 stores vectors and keyword indexes in PostgreSQL using pgvector and PGroonga. Provision the extensions from `deploy/postgres/Dockerfile`, persist
 the PostgreSQL data directory, and select an exact embedding provider version in
 the thread semantic index. PostgreSQL also holds canonical content and durable
-retry/deletion records. Native memory's PGroonga crash-safe worker settings are
+retry/deletion records. PGroonga's crash-safe worker settings are
 included in the database image; recovery and index reconciliation run after a
 database outage.
 The default chart connects to externally managed dependencies. The optional
@@ -310,7 +310,7 @@ for browser inspection. The all-six integrated release scenario is separate.
 Scoped remote execution across Nodes is covered by `scripts/test-acceptance.sh`;
 the platform journey does not use the removed implicit peer delegation protocol.
 
-The `transactions`, `remote-memory` and `native-memory` profiles write Node
+The `transactions` and `remote-memory` profiles write Node
 Registrations and Peer Mappings, which only a Tenant Administrator acting through
 a browser Mapping may do. Their runners start the test OIDC issuer from
 `scripts/oidc_fixture.py` as a Pod in the namespace. Each server Pod gets a

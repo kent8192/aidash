@@ -18,63 +18,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
 		PromotionPreviewRequest, PromotionResult, UnshareResult,
 	};
-	use super::super::services::memory_reconciliation::{
-		AcknowledgeCounterEvidenceResponse, ClearPinResponse, CounterEvidenceListResponse,
-		ListCounterEvidenceQuery, ListSupersessionsQuery, SupersessionListResponse,
-		UndoSupersessionResponse,
+	use super::super::services::native_memory::{
+		CreateParticipant, Participant, UpgradeParticipant,
 	};
-	use super::super::services::native_memory::{CreateParticipant, Participant, ReadBank};
-	use super::super::services::native_memory::{Operation, Outcome, UpgradeParticipant};
-	use aidash_domain::memory::Mutation;
-	contracts.query::<_, ListSupersessionsQuery>(
-		document,
-		views::memory::reconciliation_supersessions_list,
-	)?;
-	contracts.response::<_, SupersessionListResponse>(
-		document,
-		views::memory::reconciliation_supersessions_list,
-		200,
-		"application/json",
-	)?;
-	contracts.path(
-		document,
-		views::memory::reconciliation_supersession_undo,
-		&["Uuid"],
-	)?;
-	contracts.response::<_, UndoSupersessionResponse>(
-		document,
-		views::memory::reconciliation_supersession_undo,
-		200,
-		"application/json",
-	)?;
-	contracts.path(document, views::memory::reconciliation_pin_clear, &["Uuid"])?;
-	contracts.response::<_, ClearPinResponse>(
-		document,
-		views::memory::reconciliation_pin_clear,
-		200,
-		"application/json",
-	)?;
-	contracts.query::<_, ListCounterEvidenceQuery>(
-		document,
-		views::memory::reconciliation_counter_evidence_list,
-	)?;
-	contracts.response::<_, CounterEvidenceListResponse>(
-		document,
-		views::memory::reconciliation_counter_evidence_list,
-		200,
-		"application/json",
-	)?;
-	contracts.path(
-		document,
-		views::memory::reconciliation_counter_evidence_acknowledge,
-		&["Uuid"],
-	)?;
-	contracts.response::<_, AcknowledgeCounterEvidenceResponse>(
-		document,
-		views::memory::reconciliation_counter_evidence_acknowledge,
-		200,
-		"application/json",
-	)?;
 	contracts.path(document, views::memory::promotion_preview, &["Uuid"])?;
 	contracts.request::<_, PromotionPreviewRequest>(document, views::memory::promotion_preview)?;
 	contracts.response::<_, PromotionPreview>(
@@ -149,9 +95,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.path(document, views::memory::assignment, &["Uuid", "Uuid"])?;
 
-	contracts.response::<_, Outcome>(document, views::memory::operate, 200, "application/json")?;
-	contracts.request::<_, Operation>(document, views::memory::operate)?;
-	contracts.path(document, views::memory::operate, &["Uuid"])?;
 	contracts.response::<_, Participant>(
 		document,
 		views::memory::upgrade,
@@ -160,33 +103,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, UpgradeParticipant>(document, views::memory::upgrade)?;
 	contracts.path(document, views::memory::upgrade, &["Uuid", "Uuid"])?;
-	contracts.response::<_, super::super::services::native_memory::UnitList>(
-		document,
-		views::memory::units,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, ReadBank>(document, views::memory::units)?;
-	contracts.path(document, views::memory::units, &["Uuid"])?;
-	contracts.response::<_, Vec<aidash_domain::memory::Mutated>>(
-		document,
-		views::memory::mutate,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, Mutation>(document, views::memory::mutate)?;
-	contracts.path(document, views::memory::mutate, &["Uuid"])?;
-	contracts.response::<_, aidash_domain::memory::impact::Impact>(
-		document,
-		views::memory::impact,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, aidash_domain::memory::impact::ImpactQuery>(
-		document,
-		views::memory::impact,
-	)?;
-	contracts.path(document, views::memory::impact, &["Uuid"])?;
 	contracts.response::<_, Participant>(
 		document,
 		views::memory::participant,
