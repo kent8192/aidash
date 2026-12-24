@@ -486,18 +486,6 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn memory_mutate(
-		&self,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>>;
-	async fn memory_recall(
-		&self,
-		outside: &mut crate::OutsideTx,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value>;
 	async fn ask_participant(
 		&self,
 		_participant: &str,
@@ -512,15 +500,6 @@ pub trait ToolOperations: Send + Sync {
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::CapabilityUnapproved,
 		))
-	}
-	async fn memory_query(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_key: &str,
-		_query: &aidash_domain::memory::SourceQuery,
-		_mode: crate::memory::SourceQueryMode,
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,

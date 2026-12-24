@@ -20,12 +20,12 @@ use uuid::Uuid;
 
 /// Whether `identity` can use trial `id` now.
 async fn usable(env: &TestEnv, identity: &SubjectIdentity, id: Uuid) -> bool {
-	provider_io::run_root(async |outside| {
+	provider_io::run_owner(provider_io::run_root(async |outside| {
 		Access::scoped(outside, &env.federation.store, identity, async |access| {
 			trials::load(access, id).await
 		})
 		.await
-	})
+	}))
 	.await
 	.unwrap()
 	.is_some()
@@ -275,7 +275,7 @@ async fn a_person_who_may_not_approve_opens_no_trial(#[from(database)] database:
 	env.replace_policy(&auth, TENANT, policy).await;
 	let (status, body) = call(&env, &carol, reqwest::Method::POST, &path, input).await;
 	assert_eq!(status, 403, "{body}");
-	let refused = provider_io::run_root(async |outside| {
+	let refused = provider_io::run_owner(provider_io::run_root(async |outside| {
 		Access::scoped(
 			outside,
 			&env.federation.store,
@@ -283,7 +283,7 @@ async fn a_person_who_may_not_approve_opens_no_trial(#[from(database)] database:
 			async |access| trials::load(access, id).await,
 		)
 		.await
-	})
+	}))
 	.await;
 	assert!(refused.is_err());
 }
@@ -403,7 +403,7 @@ async fn a_trial_calls_the_reading_tools_of_its_unapproved_version(
 		sqlx::query(
 			"INSERT INTO script_tool_tests \
 			 (tenant, tool_id, tool_version, name, passed, image_digest, ran_at) \
-			 VALUES ($1, $2, '1.0.0', $3, true, 'sha256:test', now())",
+			 VALUES ($1, $2, '1.0.0', $3, true, 'sha256:' || repeat('0', 64), now())",
 		)
 		.bind(TENANT)
 		.bind(format!("{APP}.{tool}"))

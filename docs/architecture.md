@@ -127,12 +127,9 @@ source constraints apply to both HTTP and worker entry points.
 
 Authoritative state and derived memory search projections live in PostgreSQL.
 pgvector performs semantic ranking; PGroonga provides multilingual keyword retrieval.
-The native memory provider (Issue #125, merged through PR #130) is a Rust Hindsight
-implementation on this backend. Qdrant is no longer an adapter or deployment service.
-Existing JSON memory was discarded, with no legacy migration workflow. The
-architecture decision for this backend is proposed under Issue #126 and awaits
-the user's approval; the [traceability matrix](memory-traceability.md) records
-the status of each memory requirement.
+Built-in Memory keeps versioned Markdown documents in the same database (ADR 0241,
+ADR 0242). The earlier Hindsight-based engine and its Memory units were removed
+in #1981, and its stored units were not converted.
 
 Reinhardt owns the single migration graph under `server/migrations/`. Its frozen
 baseline retains PostgreSQL functions, triggers, generated columns, constraints,
@@ -213,26 +210,18 @@ mechanism needs regression and acceptance work in every contract that uses it.
   retrieval reuse from #172 and PR #186. It covers Source ingestion, the semantic
   index on PostgreSQL with pgvector and PGroonga, and two retrieval paths that keep
   provenance, scope, lifecycle and authorization. Thread Source retrieval searches
-  the pgvector index (FR-MEM-001). Native memory recall is separate and ranks the
-  authorized units of a Bank with four rankings (semantic, keyword, graph and
-  temporal). A reranker is a required policy role: either a registered model or the
-  explicit `Rrf` passthrough. A provider failure is an error, never a fallback to `Rrf`.
-- **(c) Extraction, review and consolidation of reusable knowledge.** Owned by #118,
-  with autonomous admission in #141 (open) and the reviewed native memory path in PR #130.
-  It covers candidates from completed Runs, provenance-bound review, and promotion to
-  canonical memory units.
-
-The mutation rules and managed recovery of memory units (#125, PR #130) apply to
-the units in contracts (b) and (c). Their status for each requirement, and the
-evidence behind it, is in the [traceability matrix](memory-traceability.md).
+  the pgvector index (FR-MEM-001). Built-in Memory is separate: `Memory Lookup`
+  lists, searches and reads documents without a vector index.
+- **(c) Extraction and consolidation of reusable knowledge.** Dreaming (ADR 0242)
+  extracts Memory Episodes from completed Runs and other sources, and builds Memory
+  Topics for the Personal, Node and Tenant scopes. Revoking a source hides the
+  documents that carry its provenance.
 
 ### Registry boundary
 
 A Registry descriptor (#110) is discoverable metadata for a capability, not its
-content. For a native memory provider, the descriptor configuration holds only the
-engine and policy. Supported operations, exact-version pinning, disclosure and
-Bindings are separate Registry and admission controls (see
-[Native Memory providers](operations/registry-capabilities.md#native-memory-providers)).
+content. Supported operations, exact-version pinning, disclosure and Bindings are
+separate Registry and admission controls.
 Private memory bodies and credentials are not part of a descriptor. Memory bodies
 stay in the authorized provider storage of the Home, and credentials stay in the
 Secret Store. Catalog metadata never exposes either.

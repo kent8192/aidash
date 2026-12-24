@@ -184,27 +184,32 @@ pub(crate) async fn execute(
 	};
 	caller
 		.during(provider_io::run_owner(provider_io::run_root(
-			async |outside| match name {
-				"app_find" => handle_app_find(outside, f, &subject_identity, builtins, input).await,
-				"app_request" => {
-					handle_app_request(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_place" => {
-					handle_app_place(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_scaffold" => {
-					handle_app_scaffold(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_validate" => handle_app_validate(input),
-				"app_register" => {
-					handle_app_register(outside, f, &subject_identity, builtins, input).await
-				}
-				other => Err(aidash_application::Error::Invalid(format!(
-					"unknown Tenant App tool '{other}'"
-				))),
-			},
+			async |outside| perform(outside, f, &subject_identity, builtins, name, input).await,
 		)))
 		.await
+}
+
+/// Does the work of tool `name` for `identity`. [`execute`] first checks that
+/// the caller is the Configurator.
+pub(crate) async fn perform(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	name: &str,
+	input: Value,
+) -> aidash_application::Result<Value> {
+	match name {
+		"app_find" => handle_app_find(outside, f, identity, builtins, input).await,
+		"app_request" => handle_app_request(outside, f, identity, builtins, input).await,
+		"app_place" => handle_app_place(outside, f, identity, builtins, input).await,
+		"app_scaffold" => handle_app_scaffold(outside, f, identity, builtins, input).await,
+		"app_validate" => handle_app_validate(input),
+		"app_register" => handle_app_register(outside, f, identity, builtins, input).await,
+		other => Err(aidash_application::Error::Invalid(format!(
+			"unknown Tenant App tool '{other}'"
+		))),
+	}
 }
 
 async fn handle_app_find(

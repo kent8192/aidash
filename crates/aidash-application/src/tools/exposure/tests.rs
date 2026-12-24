@@ -94,22 +94,6 @@ impl ToolOperations for Operations {
 	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
 		panic!("unexpected tool effect: read_record_chunk")
 	}
-	async fn memory_mutate(
-		&self,
-		_: &str,
-		_: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>> {
-		panic!("unexpected tool effect: memory_mutate")
-	}
-	async fn memory_recall(
-		&self,
-		_: &mut crate::OutsideTx,
-		_: &str,
-		_: &aidash_domain::memory::RecallQuery,
-		_: bool,
-	) -> Result<Value> {
-		panic!("unexpected tool effect: memory_recall")
-	}
 	async fn human_request(&self, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
 		panic!("unexpected tool effect: human_request")
 	}
@@ -232,6 +216,7 @@ fn fixture() -> Fixture {
 		policy
 			.default_tools()
 			.into_iter()
+			.chain(["memory_lookup", "memory_edit"])
 			.filter(|name| *name != SKILL_ASSET_READ)
 			.collect::<Vec<_>>()
 	);
@@ -669,6 +654,7 @@ async fn the_capability_tools_describe_and_load_a_tool_the_run_pinned_from_a_plu
 				policy
 					.default_tools()
 					.into_iter()
+					.chain(["memory_lookup", "memory_edit"])
 					.filter(|name| *name != SKILL_ASSET_READ)
 					.collect::<Vec<_>>()
 			);

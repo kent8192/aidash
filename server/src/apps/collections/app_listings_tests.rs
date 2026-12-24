@@ -9,6 +9,7 @@ use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::tenant_apps::{builtins, repository, tools};
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::provider_io;
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -93,6 +94,28 @@ async fn version_of(env: &TestEnv, person: &BrowserPerson, app: &str, version: &
 		.clone()
 }
 
+/// What tool `name` answers the Configurator who acts for `person`.
+async fn configurator(
+	env: &TestEnv,
+	person: &BrowserPerson,
+	name: &str,
+	input: Value,
+) -> aidash_application::Result<Value> {
+	let shipped = builtins::shipped().unwrap();
+	provider_io::run_owner(provider_io::run_root(async |outside| {
+		tools::perform(
+			outside,
+			&env.federation,
+			&person.identity,
+			shipped,
+			name,
+			input,
+		)
+		.await
+	}))
+	.await
+}
+
 /// The person as the Deployment Administrator.
 async fn administrator(env: &TestEnv, person: &BrowserPerson) -> BrowserPerson {
 	sqlx::query(
@@ -125,7 +148,7 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
 		.await;
 	let alice = env.browser_person(&acme, "acme", "alice").await;
-	let (node, globex) = env
+	let (_, globex) = env
 		.seed_tenant_with_policy("globex", full_policy("globex", &["gina"]))
 		.await;
 	let gina = env.browser_person(&globex, "globex", "gina").await;
@@ -190,12 +213,9 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 
 	// The Configurator's merge takes what only the original changed and keeps
 	// what only this Tenant changed; it stores nothing.
-	let (_, run) = env.seed_run("globex", &node, &gina).await;
-	let shipped = builtins::shipped().unwrap();
-	let merged = tools::execute(
-		&env.federation,
-		&run,
-		shipped,
+	let merged = configurator(
+		&env,
+		&gina,
 		"app_scaffold",
 		json!({ "source": "upstream", "app_id": CUSTOM }),
 	)
@@ -211,10 +231,9 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 			.contains("Globex")
 	);
 	assert_eq!(merged["manifest"]["version"], "1.0.1");
-	tools::execute(
-		&env.federation,
-		&run,
-		shipped,
+	configurator(
+		&env,
+		&gina,
 		"app_register",
 		json!({
 			"manifest": merged["manifest"], "files": merged["files"],
@@ -320,21 +339,21 @@ async fn approve(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum From {
+enum Origin {
 	File(&'static str),
 	Listing,
 }
 
 #[rstest]
-#[case::one_version_twice(From::File("1.0.0"), From::File("1.0.0"), Some("VERSION_EXISTS"))]
-#[case::two_versions_of_one_place(From::File("1.0.0"), From::File("1.1.0"), None)]
-#[case::a_file_and_a_listing(From::File("2.0.0"), From::Listing, Some("APP_ID_TAKEN"))]
-#[case::a_listing_and_a_file(From::Listing, From::File("2.0.0"), Some("APP_ID_TAKEN"))]
+#[case::one_version_twice(Origin::File("1.0.0"), Origin::File("1.0.0"), Some("VERSION_EXISTS"))]
+#[case::two_versions_of_one_place(Origin::File("1.0.0"), Origin::File("1.1.0"), None)]
+#[case::a_file_and_a_listing(Origin::File("2.0.0"), Origin::Listing, Some("APP_ID_TAKEN"))]
+#[case::a_listing_and_a_file(Origin::Listing, Origin::File("2.0.0"), Some("APP_ID_TAKEN"))]
 #[tokio::test]
 async fn versions_registered_at_once_keep_one_origin(
 	#[from(database)] database: DatabaseFuture,
-	#[case] first: From,
-	#[case] second: From,
+	#[case] first: Origin,
+	#[case] second: Origin,
 	#[case] refused: Option<&str>,
 ) {
 	let env = TestEnv::new(database.await).await;
@@ -354,14 +373,14 @@ async fn versions_registered_at_once_keep_one_origin(
 	repository::lock_app(&mut *barrier, "globex", APP)
 		.await
 		.unwrap();
-	let register = async |from: From, text: &str, before: i64| {
+	let register = async |from: Origin, text: &str, before: i64| {
 		until_waiting(&env, before).await;
 		match from {
-			From::File(version) => {
+			Origin::File(version) => {
 				let bundle = app(APP, version, text);
 				post(&env, &gina, "/api/tenant-apps/install", bundle).await
 			}
-			From::Listing => take_in(&env, &gina, &listing).await,
+			Origin::Listing => take_in(&env, &gina, &listing).await,
 		}
 	};
 	let (won, lost, ()) = tokio::join!(
@@ -388,7 +407,7 @@ async fn versions_registered_at_once_keep_one_origin(
 	let [(version, _, metadata)] = kept.as_slice() else {
 		panic!("one version is stored: {kept:?}");
 	};
-	let listed = matches!(first, From::Listing);
+	let listed = matches!(first, Origin::Listing);
 	assert!(metadata.contains(if listed { "// listed" } else { "// first" }));
 	assert!(!metadata.contains("// second"));
 
@@ -420,6 +439,21 @@ async fn versions_registered_at_once_keep_one_origin(
 
 /// Puts an ordinary definition into the Registry of `globex`.
 async fn define(env: &TestEnv, id: &str, kind: &str) {
+	let config = match kind {
+		"tool" => json!({
+			"registry_deployment": env.federation.config.deployment,
+			"provider": "integration.http@1", "operation": "invoke",
+			"default_alias": "mine", "tier": "integration", "narrow": {},
+			"transport": {
+				"transport": "http", "endpoint": "https://tools.example/mine",
+				"replay": "read_only",
+			},
+		}),
+		_ => json!({
+			"schema_version": 1, "model": { "id": "mine-model", "version": "1.0.0" },
+			"instructions": "Wait", "bindings": [], "remove_default": [],
+		}),
+	};
 	sqlx::query(
 		"INSERT INTO registry (tenant, id, version, kind, metadata) \
 		 VALUES ('globex', $1, '1.0.0', $2, $3)",
@@ -429,7 +463,7 @@ async fn define(env: &TestEnv, id: &str, kind: &str) {
 	.bind(json!({
 		"id": id, "version": "1.0.0", "kind": kind, "name": { "en": "Mine" },
 		"description": { "en": "Mine" }, "capabilities": [], "tags": [],
-		"languages": [], "schema": {}, "config": {},
+		"languages": [], "schema": {}, "config": config,
 	}))
 	.execute(env.driver())
 	.await
@@ -517,7 +551,7 @@ async fn a_version_withdrawn_here_does_not_hide_the_one_before_it(
 		"subjects": { "ids": ["gil"] }, "actions": ["policy.update"],
 		"resources": { "kinds": ["*"] },
 	}));
-	let (node, globex) = env.seed_tenant_with_policy("globex", policy).await;
+	let (_, globex) = env.seed_tenant_with_policy("globex", policy).await;
 	let gina = env.browser_person(&globex, "globex", "gina").await;
 	let gil = env.browser_person(&globex, "globex", "gil").await;
 	let mut listings = Vec::new();
@@ -555,12 +589,9 @@ async fn a_version_withdrawn_here_does_not_hide_the_one_before_it(
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["upstream_update"], Value::Null, "{body}");
 
-	let (_, run) = env.seed_run("globex", &node, &gina).await;
-	let shipped = builtins::shipped().unwrap();
-	let merged = tools::execute(
-		&env.federation,
-		&run,
-		shipped,
+	let merged = configurator(
+		&env,
+		&gina,
 		"app_scaffold",
 		json!({ "source": "upstream", "app_id": CUSTOM }),
 	)
@@ -573,10 +604,9 @@ async fn a_version_withdrawn_here_does_not_hide_the_one_before_it(
 			.unwrap()
 			.contains("// 2.0.0")
 	);
-	tools::execute(
-		&env.federation,
-		&run,
-		shipped,
+	configurator(
+		&env,
+		&gina,
 		"app_register",
 		json!({
 			"manifest": merged["manifest"], "files": merged["files"],

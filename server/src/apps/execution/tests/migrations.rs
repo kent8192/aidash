@@ -1184,6 +1184,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0085_memory_hint_sources"),
 	("knowledge", "0086_memory_reconciliation"),
 	("knowledge", "0087_memory_reconciliation_state"),
+	("knowledge", "0088_retire_legacy_hindsight"),
+	("knowledge", "0089_retire_legacy_hindsight_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1276,16 +1278,16 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0141_app_kind_state"]);
+	assert_eq!(head("registry"), ["0142_app_kind_state"]);
 	assert!(
-		ancestors[&("registry".to_owned(), "0139_script_tools_state".to_owned())].contains(&(
+		ancestors[&("registry".to_owned(), "0140_script_tools_state".to_owned())].contains(&(
 			"registry".to_owned(),
 			"0131_merge_registry_tools_and_keyless_output".to_owned()
 		))
 	);
 	assert_eq!(head("identity"), ["0201_journal_retention"]);
 	assert_eq!(head("execution"), ["0337_app_previews_state"]);
-	assert_eq!(head("knowledge"), ["0087_memory_reconciliation_state"]);
+	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
 	assert_eq!(head("workspaces"), ["0162_app_trials"]);
 	assert_eq!(head("marketplace"), ["0014_app_packages"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -1299,7 +1301,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		205
+		206
 	);
 	let tables = migrations
 		.iter()
@@ -1816,7 +1818,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	.unwrap();
 	aidash_server::database::lock_order::execute_fresh_row(
 		&mut *tx,
-		aidash_server::database::lock_order::LockResource::MemoryUnits,
+		aidash_server::database::lock_order::LockResource::MemoryDocuments,
 		aidash_server::database::lock_order::LockKey::Uuid(unit),
 		None,
 		|insert| {
@@ -1824,37 +1826,37 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 				.columns([
 					"id",
 					"tenant",
-					"bank_id",
-					"revision",
-					"text",
-					"kind",
-					"learning",
+					"node",
+					"scope_kind",
+					"virtual_path",
+					"doc_kind",
+					"title",
+					"body",
+					"maturity",
 					"verification",
-					"entities",
-					"evidence",
-					"links",
-					"learned_at",
+					"revision",
+					"revoked",
+					"metadata",
+					"created_at",
 					"updated_at",
-					"deleted",
-					"stale",
 				])
 				.from_subquery(
 					Query::select()
 						.expr(Expr::value(unit))
 						.expr(Expr::value("acme"))
-						.expr(Expr::value(bank))
-						.expr(Expr::value(1_i64))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("node"))
+						.expr(Expr::value("notes/cellverification.md"))
+						.expr(Expr::value("topic"))
 						.expr(Expr::value("cellverification"))
-						.expr(Expr::value("world"))
-						.expr(Expr::value("fact"))
-						.expr(Expr::value("supported"))
-						.expr(Expr::value(json!([])))
-						.expr(Expr::value(json!([])))
-						.expr(Expr::value(json!([])))
+						.expr(Expr::value("cellverification"))
+						.expr(Expr::value("established"))
+						.expr(Expr::value("recorded"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value(false))
+						.expr(Expr::value(json!({})))
 						.expr(Expr::cust("now()"))
 						.expr(Expr::cust("now()"))
-						.expr(Expr::value(false))
-						.expr(Expr::value(false))
 						.to_owned(),
 				);
 		},
@@ -1961,7 +1963,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			"task_executions",
 			"run_activations",
 			"thread_queue_limits",
-			"memory_units",
+			"memory_documents",
 		] {
 			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
 			assert_eq!(
@@ -1983,14 +1985,14 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let search = "SELECT id FROM memory_units WHERE text &@ 'cellverification'";
+	let search = "SELECT id FROM memory_documents WHERE body &@ 'cellverification' OR title &@ 'cellverification'";
 	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
 		.fetch_all(&mut *tx)
 		.await
 		.unwrap();
 	assert!(
 		plan.iter()
-			.any(|line| line.contains("memory_units_full_text")),
+			.any(|line| line.contains("memory_documents_full_text")),
 		"{plan:?}"
 	);
 	let found: Vec<Uuid> = sqlx::query_scalar(search)
@@ -3650,7 +3652,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		205
+		206
 	);
 }
 
@@ -8273,11 +8275,7 @@ async fn binding_memory_merge_preserves_native_packages_and_restores_legacy_desc
 		)
 		.await
 	);
-	let current = serde_json::to_value(
-		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_mutate")
-			.unwrap(),
-	)
-	.unwrap();
+	let current = retired_memory_descriptor("memory_mutate");
 	let mut legacy = current.clone();
 	legacy["operation"] = json!("memory_write");
 	legacy["default_alias"] = json!("memory_write");
@@ -10992,10 +10990,105 @@ async fn subnode_provider_migration_accepts_exact_builtin_descriptors_and_revers
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![connection]).await);
 }
 
-/// #1205: the server seeds `aidash.memory_repl` and
-/// `aidash.memory_semantic_search` on every start, including a fresh database.
-/// The descriptor validator must accept both, and reversing the migration must
-/// take the acceptance away again.
+/// A stored descriptor of a Built-in Memory tool that #1981 retired. Its
+/// Registry row stays, so the validators must still accept it.
+fn retired_memory_descriptor(operation: &str) -> Value {
+	json!({
+		"registry_deployment": "aidash://fixture",
+		"provider": "core.memory@1",
+		"operation": operation,
+		"default_alias": operation,
+		"tier": "builtin",
+		"narrow": {},
+	})
+}
+
+/// Retiring the legacy memory engine (#1981) removes the stored work that
+/// nothing can read any more, keeps the Dreaming work beside it, and carries an
+/// Agent's removed memory tools over to their successors.
+#[rstest]
+#[tokio::test]
+async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("knowledge", "0088_retire_legacy_hindsight"),
+			("registry", "0136_retire_memory_tools"),
+		])
+		.await;
+	fixture.tenant_root("acme").await;
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+	// Only the administrator of the Testcontainer may skip the foreign keys of
+	// rows this test does not look at.
+	sqlx::raw_sql(RETIRED_MEMORY_ROWS)
+		.execute(&pool)
+		.await
+		.unwrap();
+	fixture.migrate().await;
+
+	let jobs: Vec<Value> =
+		sqlx::query_scalar("SELECT input FROM memory_engine_jobs ORDER BY input->>'kind'")
+			.fetch_all(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		jobs,
+		[
+			json!({"kind":"closing_run","episode":{"kept":true}}),
+			json!({"kind":"versioned_source","episode":{"kept":true}}),
+		]
+	);
+	let entries: Vec<(String, bool, String, bool)> = sqlx::query_as(
+		"SELECT e.key, e.deleted, e.source->>'text', p.retired FROM semantic_entries e JOIN semantic_points p ON p.entry_id = e.id ORDER BY e.key",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		entries,
+		[
+			("memory-unit:1".to_owned(), true, String::new(), true),
+			("note".to_owned(), false, "keep".to_owned(), false),
+		]
+	);
+	let config: Value =
+		sqlx::query_scalar("SELECT metadata->'config' FROM registry WHERE id = 'agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		config["remove_default"],
+		json!(["memory_lookup", "task_create", "memory_edit"])
+	);
+	assert_eq!(config["bindings"], json!([]));
+	let installed: Value = sqlx::query_scalar(
+		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'mkt-agent'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(installed, json!(["memory_edit"]));
+	// The Conductor gave up only the retired tools. It still looks up documents.
+	let conductor: Value = sqlx::query_scalar(
+		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'aidash.conductor' AND version = '0.1.0'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(conductor, json!(["task_create"]));
+	let units: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_units')::text")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert_eq!(units, None);
+}
+const RETIRED_MEMORY_ROWS: &str = include_str!("migrations/retired_memory_rows.sql");
+
+/// #1205 added `aidash.memory_repl` and `aidash.memory_semantic_search`. Their
+/// rows outlive the tools, so the descriptor validator must accept both, and
+/// reversing the migration must take the acceptance away again.
 #[rstest]
 #[tokio::test]
 async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
@@ -11006,10 +11099,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let operations = ["memory_repl", "memory_semantic_search"];
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = retired_memory_descriptor(operation);
 		assert!(
 			contract_accepts(
 				&pool,
@@ -11026,11 +11116,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 			"{operation}"
 		);
 	}
-	let recall = serde_json::to_value(
-		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_recall")
-			.unwrap(),
-	)
-	.unwrap();
+	let recall = retired_memory_descriptor("memory_recall");
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
 	let migration =
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
@@ -11044,10 +11130,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 		.await
 		.unwrap();
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = retired_memory_descriptor(operation);
 		assert!(
 			!contract_accepts(
 				&pool,
@@ -11061,10 +11144,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
 	executor.apply_migrations(&[migration]).await.unwrap();
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = retired_memory_descriptor(operation);
 		assert!(
 			contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await,
 			"{operation} after re-applying its migration"
@@ -14181,11 +14261,12 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0133_conductor_decision_tools"),
 			("registry", "0134_request_reply"),
 			("registry", "0135_extraction_claims"),
-			("registry", "0136_script_tools_descriptor"),
-			("registry", "0137_script_tools"),
-			("registry", "0138_script_tools_rls"),
-			("registry", "0139_script_tools_state"),
-			("registry", "0140_app_kind_and_tools"),
+			("registry", "0136_retire_memory_tools"),
+			("registry", "0137_script_tools_descriptor"),
+			("registry", "0138_script_tools"),
+			("registry", "0139_script_tools_rls"),
+			("registry", "0140_script_tools_state"),
+			("registry", "0141_app_kind_and_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

@@ -117,8 +117,7 @@ fn snapshot_of(agent: &AgentBindings, agent_plugins: Vec<PinnedAgentPlugin>) -> 
 			serde_json::to_value(&descriptor).unwrap(),
 		);
 		tool.version.clone_from(&target.version);
-		let excluded_reason =
-			crate::tool::providers::memory_exclusion(normalized.origin, operation, true).unwrap();
+		let excluded_reason: Option<String> = None;
 		let promoted = agent.has_plugin_skills()
 			&& normalized.origin == BindingOrigin::Default
 			&& support.contains(&operation);

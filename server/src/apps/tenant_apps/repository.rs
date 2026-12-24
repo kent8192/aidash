@@ -21,8 +21,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden as _, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, IntoIden as _, IntoValue, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -30,15 +30,18 @@ pub fn reconciliation_call_budget(daily_limit: i64) -> i64 {
 }
 
 /// Deterministic host identity for one structured Episode Fact extracted from
-/// `(source_id, source_revision, scope, ordinal)`.
+/// `(source_id, source_revision, scope, ordinal, text)`. A source revision can be
+/// extracted again, so the text keeps a verdict on one fact from reaching another
+/// one that took its place.
 pub fn episode_fact_id(
 	source_id: Uuid,
 	source_revision: i64,
 	scope: &MemoryScope,
 	ordinal: usize,
+	text: &str,
 ) -> Uuid {
 	let scope_key = serde_json::to_string(scope).unwrap_or_default();
-	let name = format!("{source_id}:{source_revision}:{scope_key}:{ordinal}");
+	let name = format!("{source_id}:{source_revision}:{scope_key}:{ordinal}:{text}");
 	Uuid::new_v5(&FACT_ID_NAMESPACE, name.as_bytes())
 }
 

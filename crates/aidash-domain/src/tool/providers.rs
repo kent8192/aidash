@@ -84,11 +84,6 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		op if super::preinstalled::MemoryGroup::operation(op).is_some() => {
 			super::preinstalled::MEMORY_PROVIDER
 		}
-		"memory_mutate"
-		| "memory_recall"
-		| "memory_reflect"
-		| "memory_repl"
-		| "memory_semantic_search" => "core.memory@1",
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
 		"document_read" | "document_create" | "document_poll" | "document_cancel" => {
 			"core.documents@1"
@@ -520,27 +515,6 @@ pub fn remote_exclusion(
 	} else {
 		Err(Error::Invalid(
 			"explicit, required or support capability is unavailable remotely".into(),
-		))
-	}
-}
-
-/// Why a Run excludes a memory builtin: the Agent binds no memory provider,
-/// so every call would be refused and no change of authority could lift it.
-pub fn memory_exclusion(
-	origin: crate::registry::bindings::BindingOrigin,
-	operation: &str,
-	memory_provider: bool,
-) -> Result<Option<String>> {
-	use crate::registry::bindings::{EXPLICIT_MEMORY_TOOLS, MEMORY_TOOLS};
-	if memory_provider
-		|| !(MEMORY_TOOLS.contains(&operation) || EXPLICIT_MEMORY_TOOLS.contains(&operation))
-	{
-		Ok(None)
-	} else if origin == crate::registry::bindings::BindingOrigin::Default {
-		Ok(Some("memory tools need a memory provider".into()))
-	} else {
-		Err(Error::Invalid(
-			"memory tools require a memory provider".into(),
 		))
 	}
 }

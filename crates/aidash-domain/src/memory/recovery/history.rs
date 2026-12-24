@@ -1,5 +1,5 @@
 //! Ordered non-body history for independently durable memory floors.
-use super::{Fence, Ledger, Unit};
+use super::{Fence, Ledger};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -22,20 +22,6 @@ pub struct Floor {
 	pub id: Uuid,
 	pub fence: Fence,
 	pub visible: bool,
-}
-impl Floor {
-	pub fn from_unit(unit: &Unit) -> Result<Self> {
-		Ok(Self {
-			id: unit.id,
-			fence: Fence {
-				bank: unit.bank.clone(),
-				revision: unit.revision,
-				deleted: unit.deleted,
-				digest: super::digest(unit)?,
-			},
-			visible: unit.visible(),
-		})
-	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
