@@ -22,7 +22,6 @@ use uuid::Uuid;
 pub enum Mode {
 	Retain,
 	RunCandidate,
-	OffloadedRange,
 	VersionedSource,
 }
 

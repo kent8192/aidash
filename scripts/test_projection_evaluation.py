@@ -94,7 +94,7 @@ def zero_dispatch_control():
             observation(run_id=f"zero-control-{index}", phase="FAILED", error="Context window overflow during local fitting",
                         usage_records=[], steps=0, compactions=0), "deterministic", False))
     manifest = cli.assemble(value, experiment, runs, projection.evaluation.feature_availability(value),
-                            seed["memory_matrix"], True, None, [], None)
+                            True, None, [], None)
     export = {"schema_version": 1, "experiment_id": experiment["experiment_id"],
               "manifest_sha256": projection.canonical_sha256(manifest), "source": experiment["aidash"],
               "tenant_id": "evaluation", "planned_run_keys": [r["key"] for r in runs],

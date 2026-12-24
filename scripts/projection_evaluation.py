@@ -5,7 +5,7 @@ Tenant-scoped, prompt-free export, never a replacement for outcomes or a transpo
 API. No function in this module dispatches a Run or performs network I/O.
 
 Public contract:
-  load_evidence(result, export=None, *, corpus=None, memory_corpus=None)
+  load_evidence(result, export=None, *, corpus=None)
       accepts mappings or local JSON paths. Optional corpus arguments are the
       immutable corpus mappings/paths belonging to a historical result.
   analyze_campaign(imports, configuration) -> JSON-finite decision artifact
@@ -297,7 +297,7 @@ def _variant_harness_contract(variant):
             1: 1, 2: 2, 3: 3, 4: 4, 5: 5, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}.get(value, 1 if value is None else value)
 
 
-def load_evidence(manifest, export=None, *, corpus=None, memory_corpus=None):
+def load_evidence(manifest, export=None, *, corpus=None):
     """Associate an existing fixed-task result with a complete evidence export.
 
     Both arguments accept JSON mappings or local paths. The export envelope is
@@ -311,9 +311,7 @@ def load_evidence(manifest, export=None, *, corpus=None, memory_corpus=None):
     try:
         if isinstance(corpus, (str, Path)):
             corpus = evaluation.load_corpus(Path(corpus))
-        if isinstance(memory_corpus, (str, Path)):
-            memory_corpus = evaluation.load_memory_corpus(Path(memory_corpus))
-        evaluation.validate_result(manifest, corpus=corpus, memory_corpus=memory_corpus)
+        evaluation.validate_result(manifest, corpus=corpus)
     except (evaluation.CorpusError, KeyError, TypeError, AttributeError) as error:
         raise EvidenceError(f"invalid fixed-task manifest: {error}") from error
     experiment = manifest["experiment"]

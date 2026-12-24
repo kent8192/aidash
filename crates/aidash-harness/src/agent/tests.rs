@@ -1553,14 +1553,6 @@ impl ExecutionEnvironment for Backend {
 			content: content.clone(),
 		}))
 	}
-	async fn hydrate_start_memory(
-		&self,
-		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
-	) -> Result<Value> {
-		self.record("memory.hydrate");
-		self.0.start_memory.clone().ok_or(Error::Forbidden)
-	}
 	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,
@@ -3334,8 +3326,17 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 #[rstest]
 #[tokio::test]
 async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fixture) {
-	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory =
-		Some(json!({"fact":"initial memory"}));
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(json!({"fact":"initial memory"}));
+	state.start_memory_documents = vec![aidash_domain::memory::l0::DeliveredDocument {
+		document_id: uuid::Uuid::from_u128(11),
+		revision: 1,
+		scope: aidash_domain::memory::documents::MemoryScope::Tenant,
+		path: "INDEX.md".into(),
+		entry_indices: vec![0],
+		truncated: false,
+		omitted_count: 0,
+	}];
 	for _ in 0..3 {
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -3358,7 +3359,7 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 		calls.iter().filter(|&&call| call == "memory.start").count(),
 		1
 	);
-	assert!(calls.contains(&"memory.hydrate"));
+	assert!(calls.contains(&"memory.hydrate_l0"));
 	drop(calls);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(

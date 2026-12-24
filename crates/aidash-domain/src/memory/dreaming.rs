@@ -347,9 +347,18 @@ impl Episode {
 			.map(|e| &e.category)
 			.collect::<BTreeSet<_>>();
 		let fact_ids: Vec<Uuid> = match (source_id, source_revision) {
-			(Some(sid), Some(rev)) => (0..self.facts.len())
-				.map(|ordinal| {
-					super::reconciliation::episode_fact_id(sid, rev, &origin.scope, ordinal)
+			(Some(sid), Some(rev)) => self
+				.facts
+				.iter()
+				.enumerate()
+				.map(|(ordinal, fact)| {
+					super::reconciliation::episode_fact_id(
+						sid,
+						rev,
+						&origin.scope,
+						ordinal,
+						&fact.text,
+					)
 				})
 				.collect(),
 			_ => Vec::new(),

@@ -86,15 +86,14 @@ export const defaults = [
   "deliverable_note",
   "thread_message",
   "attachment_copy",
-  "memory_mutate",
-  "memory_recall",
-  "memory_reflect",
   // The core capability `schedules` (#557), on by default.
   "duty_create",
   "duty_list",
   "duty_update",
   "duty_delete",
 ];
+/** The Preinstalled Memory tools an Agent can remove (ADR 0241). */
+const memoryTools = ["memory_lookup", "memory_edit"];
 /** Saved Agents can name a removed tool as it was called before #1008. */
 const formerNames: Record<string, string> = {
   workspace_observe: "thread_observe",
@@ -398,7 +397,7 @@ export function AgentBindings({
             : "Every Agent starts with these tools. Clear one to remove it from this Agent. thread_read and human_request are always included. Grayed-out tools are required by the current setup."}
         </Hint>
         <div className="grid min-w-0 gap-x-4 gap-y-1.5 sm:grid-cols-2">
-          {defaults.map((name) => (
+          {[...defaults, ...memoryTools].map((name) => (
             <Check
               key={name}
               className="font-mono text-xs"
@@ -430,26 +429,10 @@ export function nativeMemoryProvider(
     kind: string;
     config: Record<string, unknown>;
   }[],
-  requireReads = false,
 ): { id: string; version: string } | undefined {
   const bindings = (config?.bindings ?? []) as Binding[];
   const removed = (config?.remove_default ?? []) as string[];
-  const reads = ["memory_recall", "memory_reflect"];
-  if (
-    requireReads &&
-    reads.every((operation) => removed.includes(operation)) &&
-    !bindings.some(
-      (binding) =>
-        binding.kind === "tool" &&
-        entries.some(
-          (entry) =>
-            entry.id === binding.target.id &&
-            entry.version === binding.target.version &&
-            reads.includes(String(entry.config.operation)),
-        ),
-    )
-  )
-    return undefined;
+  if (removed.includes("memory_lookup")) return undefined;
   const provider = bindings.find(
     (binding) =>
       binding.kind === "memory" &&
