@@ -12,6 +12,7 @@ import {
   RouterProvider,
   useLocation,
   useNavigate,
+  useRouter,
 } from "@tanstack/react-router";
 import {
   QueryClient,
@@ -131,9 +132,11 @@ import {
 import { tenantAppsCopy } from "./tenant-apps/copy";
 import { TenantAppHost } from "./tenant-apps/host";
 import {
+  buildAppPath,
   buildOpenTargetRoute,
   isPlacementAccessibleInNode,
   normalizeAppSubPath,
+  withAppQuery,
   type AppPlacement,
 } from "./tenant-apps/model";
 import { AuthCard } from "./shell/auth-card";
@@ -419,6 +422,7 @@ function Dashboard({
   const copy = collaborationCopy[locale];
   const location = useLocation();
   const navigate = useNavigate();
+  const router = useRouter();
   const route = resolveLocation(location.pathname, location.searchStr);
   const client = useQueryClient();
   const [authLoading, setAuthLoading] = useState(true);
@@ -1656,9 +1660,10 @@ function Dashboard({
                       </div>
                     );
                   }
-                  const querySubPath = location.searchStr
-                    ? `${targetApp.subPath}${location.searchStr}`
-                    : targetApp.subPath;
+                  const querySubPath = withAppQuery(
+                    targetApp.subPath,
+                    location.searchStr,
+                  );
                   return (
                     <TenantAppHost
                       placement={placement}
@@ -1669,32 +1674,13 @@ function Dashboard({
                       onNavigate={(subPath) => {
                         const normalized = normalizeAppSubPath(subPath);
                         if (!normalized) return;
-                        const queryIndex = normalized.indexOf("?");
-                        const rawPath =
-                          queryIndex >= 0
-                            ? normalized.slice(0, queryIndex)
-                            : normalized;
-                        const splat = rawPath.replace(/^\/+/, "");
-                        if (!splat) {
-                          void navigate({
-                            to: "/nodes/$node/apps/$placementId",
-                            params: {
-                              node: targetApp.node,
-                              placementId: targetApp.placementId,
-                            },
-                            search: {},
-                          });
-                        } else {
-                          void navigate({
-                            to: "/nodes/$node/apps/$placementId/$",
-                            params: {
-                              node: targetApp.node,
-                              placementId: targetApp.placementId,
-                              _splat: splat,
-                            },
-                            search: {},
-                          });
-                        }
+                        router.history.push(
+                          buildAppPath(
+                            targetApp.node,
+                            targetApp.placementId,
+                            normalized,
+                          ),
+                        );
                       }}
                       onOpenTarget={(message) => {
                         const target = new URL(
