@@ -17,7 +17,7 @@ use crate::{
 			models::subnode_journal::{JournalItem, Stream},
 			repositories::{external_agent_history, interventions},
 		},
-		knowledge::repositories::{closing_prefixes, memory_documents::phase2, purge},
+		knowledge::repositories::{closing_prefixes, memory_documents::phase2, model_results},
 	},
 	authorization::execution::conductor::{settlement, work_queues},
 	database::{
@@ -134,7 +134,11 @@ impl Store {
 				closing_prefixes::discard(&mut **tx, run).await
 			})
 			.await?;
-		purge::erase_run(outside, self, run).await?;
+		self.pool
+			.scoped_with(outside, &scope, async |tx| {
+				model_results::erase_run(tx, run).await
+			})
+			.await?;
 		self.pool
 			.scoped_with(outside, &scope, async |tx| {
 				// An operation can outlast its Run while its Runner stops it. The

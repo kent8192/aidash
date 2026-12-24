@@ -201,7 +201,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 		DEPLOYMENT.into(),
 	)
 	.unwrap();
-	ledger.initialize(&[]).await.unwrap();
+	ledger.initialize().await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
@@ -2273,7 +2273,7 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 			.await
 			.unwrap();
 			saved
-				.scoped(outside, store, thread, async |_| Ok(()))
+				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
 				.await
 				.expect("the sign-in is current");
 
@@ -2285,17 +2285,12 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 				.unwrap();
 
 			// Assert
-			let plain = saved.scoped(outside, store, thread, async |_| Ok(())).await;
-			assert!(
-				matches!(plain, Err(crate::Error::Unauthorized)),
-				"{plain:?}"
-			);
-			let boxed = saved
+			let refused = saved
 				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
 				.await;
 			assert!(
-				matches!(boxed, Err(crate::Error::Unauthorized)),
-				"{boxed:?}"
+				matches!(refused, Err(crate::Error::Unauthorized)),
+				"{refused:?}"
 			);
 			Lease::scoped_restore(
 				outside,
@@ -2433,7 +2428,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'fixture-memory','1.0.0',1)")
+	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'aidash.memory','1.0.0',1)")
 		.bind(fixture.run).bind(participant).execute(fixture.driver()).await.unwrap();
 	let run = fixture
 		.store
@@ -2462,13 +2457,6 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		.await
 		.unwrap();
 
-	let discovered: Uuid =
-		sqlx::query_scalar("SELECT cursor_id FROM memory_learning_discovery WHERE deployment=$1")
-			.bind(DEPLOYMENT)
-			.fetch_one(fixture.driver())
-			.await
-			.unwrap();
-	assert_eq!(discovered, fixture.run);
 	let scheduled: bool =
 		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE id=$1)")
 			.bind(fixture.run)
@@ -2476,6 +2464,13 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 			.await
 			.unwrap();
 	assert!(!scheduled);
+	let extracted: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_sources WHERE id=$1)")
+			.bind(fixture.run)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert!(!extracted);
 }
 
 #[rstest]

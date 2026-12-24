@@ -1,10 +1,14 @@
 //! Phase 1 receipts and publication share the worker's fenced transaction.
-use super::super::memory_documents::{Address, Audit, version};
+use super::super::{
+	memory_documents::{Address, Audit, snapshot},
+	memory_lookup,
+};
 use super::*;
 use crate::apps::{
 	drives::models::DriveVersionsRow,
 	execution::models::{HumanRequest, Invocation},
-	knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion},
+	identity::models::AuthorizationRunRead,
+	knowledge::models::memory_documents::MemoryDocument,
 	workspaces::models::Message,
 };
 use crate::semantic::services::memory_models::Models;
@@ -16,7 +20,7 @@ use aidash_domain::memory::{
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Topic slug, title and summary of one stored part.
 type PartMeta = (Option<String>, Option<String>, Option<String>);
@@ -350,6 +354,39 @@ impl Source {
 			MemoryScope::Tenant => "tenant",
 		}
 	}
+	/// The Threads that a person has to be able to open to keep reading what is
+	/// learned from this source, if it is theirs alone and rests on what others
+	/// control (ADR 0242).
+	///
+	/// A Duty's memory passes to whoever takes the Duty over (ADR 0142), and a
+	/// participant's is bound to its grant, so neither rests on one person's view
+	/// of a Thread. A Drive file that no Run wrote is restricted only as its
+	/// reader's own private file, whatever Thread it was read in.
+	async fn restricted_threads(
+		&self,
+		lease: &mut Lease<'_>,
+		bank: &Bank,
+	) -> Result<Option<BTreeSet<Uuid>>> {
+		let run = self.origin.origin_run_id;
+		if !self.origin.third_party_restricted
+			|| !matches!(
+				self.origin.scope,
+				MemoryScope::Personal(PersonalOwner::Subject(_))
+			) || (self.kind == "drive" && run.is_none())
+		{
+			return Ok(None);
+		}
+		let mut threads = BTreeSet::from([bank.thread]);
+		if let Some(run) = run {
+			threads.insert(memory_lookup::run_thread(&mut **lease.tx(), &bank.tenant, run).await?);
+			// The Run can repeat what it read in other Threads. What a Thread
+			// itself took from elsewhere stays readable there.
+			let read = AuthorizationRunRead::for_run(&mut **lease.tx(), run).await?;
+			threads.extend(read.into_iter().map(|(thread, ..)| thread));
+		}
+		Ok(Some(threads))
+	}
+
 	pub async fn pending(
 		&self,
 		lease: &mut Lease<'_>,
@@ -357,11 +394,12 @@ impl Source {
 		proof: Option<&Evidence>,
 	) -> Result<bool> {
 		let key = self.id.to_string();
+		let restricted_threads = self.restricted_threads(lease, bank).await?;
 		native::query(&Query::insert().into_table("memory_sources")
             .columns(["id","tenant","source_kind","source_key","source_revision","scope_kind","status","do_not_relearn","fence_epoch","canonical_source_key","effective_at","metadata"])
             .from_subquery(Query::select().expr(Expr::value(self.id)).expr(Expr::value(&bank.tenant)).expr(Expr::value(&self.kind)).expr(Expr::value(key)).expr(Expr::value(self.revision)).expr(Expr::value(self.scope())).expr(Expr::value("pending")).expr(Expr::value(false)).expr(Expr::value(0i64))
                 .expr(Expr::value(self.canonical_source_key.clone())).expr(Expr::value(self.effective_at))
-                .expr(Expr::value(json!({"origin":self.origin,"third_party_restricted":self.origin.third_party_restricted,"source":proof,"thread_id":bank.thread}))).to_owned())
+                .expr(Expr::value(json!({"origin":self.origin,"third_party_restricted":self.origin.third_party_restricted,"source":proof,"thread_id":bank.thread,"restricted_threads":restricted_threads}))).to_owned())
             .on_conflict(OnConflict::column("id").do_nothing().to_owned()).to_string(PostgresQueryBuilder)).execute(&mut **lease.tx()).await?;
 		Ok(self.open(lease).await?.is_some())
 	}
@@ -407,7 +445,9 @@ impl Source {
 			.copied()
 			.collect();
 		let all: Vec<_> = all.into_iter().collect();
-		let authority = Authority::load(lease.tx(), &models.bank.tenant, &all, true).await?;
+		let authority = LiveSources::default()
+			.authority(lease.require_access()?, &all)
+			.await?;
 		if !audience.may_read(&authority, &seen) {
 			return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
 		}
@@ -486,7 +526,8 @@ impl Source {
 	}
 
 	/// Store the answer for one of `total` parts, and the document once every part
-	/// has one. Returns the facts of each part as soon as all answers are
+	/// has one. A source whose extraction dropped a fact stays `partial`, and its
+	/// document holds the facts that were admitted. Returns the facts of each part as soon as all answers are
 	/// authorized. Nothing may be derived from them before.
 	pub async fn publish(
 		&self,
@@ -507,7 +548,7 @@ impl Source {
 		let mut refs = Sources::new();
 		let mut authorized = BTreeMap::new();
 		if total == 1 {
-			if episode.status() == "complete" {
+			if !episode.facts.is_empty() {
 				refs = self.inherited(lease, bank).await?;
 			}
 			self.check_hints(lease, models, &refs, &BTreeMap::new())
@@ -522,10 +563,7 @@ impl Source {
 			prior.insert(part, (episode.facts, episode.incomplete));
 			prior_meta.insert(part, (episode.topic_slug, episode.title, episode.summary));
 			let finishes = prior.len() == total;
-			if finishes
-				&& prior.values().all(|(_, incomplete)| !incomplete)
-				&& prior.values().any(|(facts, _)| !facts.is_empty())
-			{
+			if finishes && prior.values().any(|(facts, _)| !facts.is_empty()) {
 				refs = self.inherited(lease, bank).await?;
 			}
 			let checked = if finishes {
@@ -563,15 +601,16 @@ impl Source {
 				}
 			}
 		}
-		if episode.status() == "complete" {
+		// The merged facts stay empty until every part has answered.
+		if !episode.facts.is_empty() {
 			let path = DocumentPath::parse(&format!("episodes/{}.md", self.id))?;
 			let default_title = format!("{} episode", self.kind);
-			let mut doc = Address {
+			let address = Address {
 				tenant: &bank.tenant,
 				path: &path,
 				scope: &self.origin.scope,
-			}
-			.row(
+			};
+			let mut doc = address.row(
 				DocumentKind::Episode,
 				episode.title.as_deref().unwrap_or(&default_title),
 				&episode.markdown(),
@@ -608,14 +647,6 @@ impl Source {
 				.iter()
 				.filter_map(|f| f.occurred.as_ref().map(|r| r.end))
 				.max();
-			let snapshot = version(
-				&doc,
-				Audit {
-					editor_kind: "dreaming",
-					reason: "Phase 1 extraction",
-					idempotency_key: &self.id.to_string(),
-				},
-			);
 			let subject = lease
 				.access()
 				.ok_or(Error::Forbidden)?
@@ -625,14 +656,29 @@ impl Source {
 			if !phase2::admit(lease.tx(), &bank.tenant, &refs, Some(&subject), true).await? {
 				return Err(Error::Forbidden);
 			}
-			MemoryDocument::objects()
-				.insert_with_executor(&mut **lease.tx(), &doc)
-				.await
-				.map_err(FrameworkError::from)?;
-			MemoryDocumentVersion::objects()
-				.insert_with_executor(&mut **lease.tx(), &snapshot)
-				.await
-				.map_err(FrameworkError::from)?;
+			// A `partial` source can be extracted again. Its next answer replaces
+			// the document, in the topic that already used the first one.
+			if let Some(known) = address.find(&mut **lease.tx(), true).await? {
+				doc.id = known.id;
+				doc.revision = known.revision + 1;
+				doc.created_at = known.created_at;
+				doc.metadata.0["topic"] = known.metadata.0["topic"].clone();
+				MemoryDocument::objects()
+					.save_with_executor(&mut **lease.tx(), &doc)
+					.await
+					.map_err(FrameworkError::from)?;
+			} else {
+				MemoryDocument::objects()
+					.insert_with_executor(&mut **lease.tx(), &doc)
+					.await
+					.map_err(FrameworkError::from)?;
+			}
+			let audit = Audit {
+				editor_kind: "dreaming",
+				reason: "Phase 1 extraction",
+				idempotency_key: &format!("{}:{}", self.id, doc.revision),
+			};
+			snapshot(&mut **lease.tx(), &doc, audit).await?;
 			phase2::record(lease.tx(), &doc, None, &refs).await?;
 		}
 		native::query(

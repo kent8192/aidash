@@ -30,7 +30,7 @@ async fn finished_test(app: &common::TestApplication, token: &str, path: &str, i
 
 fn agent() -> Value {
 	// Exclude unrelated native-memory schemas from the external-Tool sandbox fixture.
-	json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Test agent"},"description":{"en":"Authoring fixture"},"capabilities":["summarize"],"tags":[],"languages":["en"],"schema":{},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize carefully","bindings":[],"remove_default":["memory_mutate","memory_recall","memory_reflect"]}})
+	json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Test agent"},"description":{"en":"Authoring fixture"},"capabilities":["summarize"],"tags":[],"languages":["en"],"schema":{},"config":{"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Summarize carefully","bindings":[],"remove_default":["memory_list","memory_grep","memory_read","memory_amend"]}})
 }
 
 #[rstest::rstest]

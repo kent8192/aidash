@@ -53,98 +53,6 @@ struct Cleanup<'a> {
 	transaction: &'a mut Transaction,
 }
 
-/// A Built-in Memory Unit's embedding with its memory role. The memory
-/// model operation reserves and settles itself; the call holds no lease
-/// (ADR 0224).
-struct UnitEmbedding {
-	store: Store,
-	replacement: Option<super::paid::Replacement>,
-	entry: Uuid,
-	models: crate::semantic::services::memory_models::PreparedModels,
-	role: aidash_domain::registry::EntityRef,
-	text: String,
-	allowance: aidash_application::ports::memory::Allowance,
-}
-#[async_trait]
-impl embedding::PendingEmbedding for UnitEmbedding {
-	async fn embed(
-		self: Box<Self>,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Vec<f32>> {
-		crate::database::held::check_released("embedding");
-		let Self {
-			store,
-			replacement,
-			entry,
-			models,
-			role,
-			text,
-			allowance,
-		} = *self;
-		let mut models = models.resolve_origins(outside).await?;
-		models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
-		// A switch replays a saved vector without asking the models, so refuse
-		// a revoked origin before it can replay one or record an attempt.
-		if replacement.is_some() {
-			models.require_origins(outside, None).await?;
-		}
-		super::paid::run_index(&store, replacement, |dispatch| async move {
-			models.embedding_dispatch = dispatch;
-			let produced = models.embed(outside, &role, &text, allowance).await?;
-			Ok(produced.output)
-		})
-		.await
-	}
-}
-
-/// A Unit embedded with its Thread's index embedding. The Tenant's budget
-/// admits it before the call reserves anything; the unpriced call is recorded
-/// after it, independently of vector publication.
-struct ChargedEmbedding {
-	store: Store,
-	tenant: String,
-	thread: Uuid,
-	call: service::EmbeddingCall,
-	/// A switch files the unpriced call itself before dispatch.
-	switching: bool,
-}
-#[async_trait]
-impl embedding::PendingEmbedding for ChargedEmbedding {
-	async fn embed(
-		self: Box<Self>,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Vec<f32>> {
-		use crate::apps::identity::repositories::budgets;
-		let Self {
-			store,
-			tenant,
-			thread,
-			call,
-			switching,
-		} = *self;
-		let scope = TenancyScope::tenant(&tenant)?;
-		let charge = store
-			.control_pool
-			.atomic_with(outside, &scope, async |tx| {
-				let charge = budgets::thread_charge(tx, &tenant, thread).await?;
-				let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
-				budgets::admit(gate)?;
-				Ok(charge)
-			})
-			.await?;
-		let vector = embedding::PendingEmbedding::embed(Box::new(call), outside).await?;
-		if !switching {
-			store
-				.control_pool
-				.atomic_with(outside, &scope, async |tx| {
-					budgets::record_charge(tx, &charge, None, chrono::Utc::now()).await
-				})
-				.await?;
-		}
-		Ok(vector)
-	}
-}
-
 fn snapshot(entry: &Entry) -> IndexingEntry {
 	IndexingEntry {
 		id: entry.id,
@@ -159,24 +67,8 @@ fn snapshot(entry: &Entry) -> IndexingEntry {
 #[async_trait]
 impl SemanticIndexingRepository for NativeIndexing {
 	async fn maintenance(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
-		super::receiver_caches::sweep(&self.store).await?;
-		if let Some(directory) = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
-			&& let Err(error) = crate::semantic::services::memory_recovery::prune_expired(
-				outside,
-				&self.store,
-				std::path::Path::new(&directory),
-			)
-			.await
-		{
-			outside.continue_after(error)?;
-			// Remote body expiry has an independent Job. A missing local disk
-			// must not prevent unrelated semantic cleanup in this sweep.
-			tracing::warn!("local memory archive pruning unavailable");
-		}
-		super::retention::sweep(outside, &self.store).await?;
-		super::purge::sweep(outside, &self.store).await?;
 		super::engine_jobs::sweep(outside, &self.store).await?;
-		super::memory_decay::sweep(outside, &self.store).await?;
+		super::model_results::sweep(outside, &self.store).await?;
 		Ok(())
 	}
 	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
@@ -759,110 +651,6 @@ impl SemanticIndexingSession for Session<'_, '_> {
 		text: &str,
 		entry: Uuid,
 	) -> Result<Box<dyn embedding::PendingEmbedding>> {
-		if let Some(row) = &self.entry
-			&& matches!(
-				serde_json::from_value::<Source>(row.source.clone())?,
-				Source::Unit { .. }
-			) {
-			use aidash_application::ports::memory::Allowance;
-			let provider = serde_json::from_value(row.metadata["provider"].clone())?;
-			let bank: aidash_domain::memory::Bank =
-				serde_json::from_value(row.metadata["bank"].clone())?;
-			let policy =
-				crate::semantic::native_memory::policy(&mut *self.lease, &bank.tenant, &provider)
-					.await?;
-			if policy.thread_index_embedding {
-				// Built-in Memory has no embedding role of its own: its Units
-				// are embedded like the Thread's other sources, with the
-				// index's embedding and ledger, under the projecting subject's
-				// saved authority (#1123). Only a Unit still visible at the
-				// projected revision is sent; a withdrawn or revoked one was
-				// already marked by its projection.
-				let origin = super::unit_origins::load(&mut *self.lease, entry)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let current = super::units::load(&mut *self.lease, entry, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if Some(origin.revision) != row.metadata["unit_revision"].as_i64()
-					|| Some(current.revision) != row.metadata["unit_revision"].as_i64()
-					|| current.bank != bank
-					|| !current.visible()
-				{
-					return Err(Error::Forbidden.into());
-				}
-				let switching = self.replacement.is_some();
-				let call = service::prepare_embedding_input(
-					&self.store,
-					&mut *self.lease,
-					thread,
-					config,
-					aidash_domain::semantic::EmbeddingInput::Text(text),
-					crate::generation::embedding::Origin::Index(entry),
-					self.replacement.take(),
-				)
-				.await?;
-				return Ok(Box::new(ChargedEmbedding {
-					store: self.store.clone(),
-					tenant: bank.tenant,
-					thread,
-					call,
-					switching,
-				}));
-			}
-			let role = policy
-				.embedding
-				.as_ref()
-				.ok_or(Error::SemanticUnavailable)?;
-			let pinned: EmbeddingConfig = serde_json::from_value(
-				crate::semantic::native_memory::definition(
-					&mut *self.lease,
-					&bank.tenant,
-					role,
-					"embedding",
-				)
-				.await?
-				.config,
-			)?;
-			if serde_json::to_value(config)? != serde_json::to_value(&pinned)? {
-				return Err(Error::Conflict(
-					"memory embedding generation requires explicit reindexing".into(),
-				)
-				.into());
-			}
-			let key = serde_json::to_string(
-				&serde_json::json!({"kind":"memory-index","unit":entry,"unit_revision":row.metadata["unit_revision"],"point":row.point_id,"index_revision":row.index_revision,"provider":provider,"text_digest":aidash_domain::semantic::indexing::content_digest(text)}),
-			)?;
-			let origin = super::unit_origins::load(&mut *self.lease, entry)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
-				return Err(Error::Forbidden.into());
-			}
-			let models = crate::semantic::services::memory_models::Models::resolve_index_origin(
-				&self.store,
-				&mut *self.lease,
-				provider,
-				bank,
-				policy.clone(),
-				crate::semantic::native_memory::request_id(entry, &key)?,
-				aidash_domain::semantic::indexing::content_digest(&key),
-				&origin.runs,
-			)
-			.await?;
-			return Ok(Box::new(UnitEmbedding {
-				store: self.store.clone(),
-				replacement: self.replacement.take(),
-				entry,
-				models,
-				role: role.clone(),
-				text: text.to_owned(),
-				allowance: Allowance {
-					calls: policy.bounds.max_model_calls,
-				},
-			}));
-		}
-
 		let call = service::prepare_embedding_input(
 			&self.store,
 			&mut *self.lease,
@@ -1130,32 +918,12 @@ impl SwitchSource {
 					.await?;
 				image_digest(&sha, description.as_deref())
 			}
-			_ => {
-				if let Source::Unit { id } = &source {
-					let revision = self.entry.metadata["unit_revision"].as_i64();
-					let origin = super::unit_origins::load(lease, *id)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					let unit = super::units::load(lease, *id, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					let bank: aidash_domain::memory::Bank =
-						serde_json::from_value(self.entry.metadata["bank"].clone())?;
-					if *id != self.entry.id
-						|| Some(origin.revision) != revision
-						|| Some(unit.revision) != revision
-						|| !unit.visible() || unit.bank != bank
-					{
-						return Err(Error::Forbidden);
-					}
-				}
-				content_digest(
-					&lease
-						.source(thread, &source)
-						.await?
-						.ok_or(Error::Forbidden)?,
-				)
-			}
+			_ => content_digest(
+				&lease
+					.source(thread, &source)
+					.await?
+					.ok_or(Error::Forbidden)?,
+			),
 		};
 		if digest != expected {
 			return Err(Error::Conflict(

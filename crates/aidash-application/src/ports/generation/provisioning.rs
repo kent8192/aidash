@@ -102,11 +102,6 @@ pub trait GenerationProvisioning: Send + Sync {
 		job: &'o Request,
 		work: GenerationActivationScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
-	/// Drain explicitly opted-in completion work under the original live allowance.
-	/// False defers natural retirement only; expiry and explicit controls still win.
-	async fn completion_ready(&self, _job: &Request) -> Result<bool> {
-		Ok(true)
-	}
 	/// Acquire the exclusive authority lock before reloading the request.
 	fn with_terminal<'o>(
 		&'o self,

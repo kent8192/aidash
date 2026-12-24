@@ -2034,7 +2034,10 @@ mod tests {
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::nil()),
-			app: None,
+			app: Some(EntityRef {
+				id: "aidash://apps/board".into(),
+				version: "1.0.0".into(),
+			}),
 			placement: Some(PlacementScope::Node {
 				placement_id: Some(Uuid::nil()),
 				node: NodeName::parse("calm-river-abcd1234").unwrap(),

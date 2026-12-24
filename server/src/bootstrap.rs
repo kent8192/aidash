@@ -485,7 +485,7 @@ impl RuntimeTasks {
 			let gateway = EgressGateway::bind(&federation.store, &federation.config, None).await?;
 			tasks.spawn_service(
 				"egress gateway",
-				runtime_task(gateway.run(receiver.clone())),
+				runtime_task(|| gateway.run(receiver.clone())),
 			);
 		}
 		if event_streams.is_some()
@@ -503,7 +503,7 @@ impl RuntimeTasks {
 			let stopping = receiver.clone();
 			tasks.spawn_service(
 				"preview gateway",
-				runtime_task(async move {
+				runtime_task(|| async move {
 					aidash_integrations::preview::serve(listener, authority, stopping)
 						.await
 						.map_err(Into::into)
@@ -513,23 +513,25 @@ impl RuntimeTasks {
 		tasks.spawn_worker("sandbox", federation.sandbox.clone().run(receiver.clone()));
 		tasks.spawn_service(
 			"metrics",
-			runtime_task(crate::apps::execution::services::metrics::run(
-				Some(federation.store.pool.clone()),
-				operation_runner(&federation.store).ok(),
-				coordinator.clone(),
-				[
-					Some(("work", federation.store.pool.clone())),
-					Some(("control", federation.store.control_pool.clone())),
-					federation
-						.store
-						.process_recovery_pool
-						.clone()
-						.map(|pool| ("recovery", pool)),
-				]
-				.into_iter()
-				.flatten()
-				.collect(),
-			)),
+			runtime_task(|| {
+				crate::apps::execution::services::metrics::run(
+					Some(federation.store.pool.clone()),
+					operation_runner(&federation.store).ok(),
+					coordinator.clone(),
+					[
+						Some(("work", federation.store.pool.clone())),
+						Some(("control", federation.store.control_pool.clone())),
+						federation
+							.store
+							.process_recovery_pool
+							.clone()
+							.map(|pool| ("recovery", pool)),
+					]
+					.into_iter()
+					.flatten()
+					.collect(),
+				)
+			}),
 		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
@@ -537,7 +539,7 @@ impl RuntimeTasks {
 			let stopping = receiver.clone();
 			tasks.spawn_service(
 				"event streams",
-				runtime_task(async move { service.run(&url, &node, stopping).await }),
+				runtime_task(|| async move { service.run(&url, &node, stopping).await }),
 			);
 		}
 		let recovery_runtime = federation.for_recovery().await?;
@@ -580,45 +582,52 @@ impl RuntimeTasks {
 		);
 		tasks.spawn_service(
 			"semantic worker",
-			runtime_task(crate::semantic::worker::run(worker_runtime.clone())),
+			runtime_task(|| crate::semantic::worker::run(worker_runtime.clone())),
 		);
 		tasks.spawn_service(
 			"tenant re-embedding",
-			runtime_task(crate::semantic::worker::run_reembedding(
-				worker_runtime.store.clone(),
-			)),
+			runtime_task(|| crate::semantic::worker::run_reembedding(worker_runtime.store.clone())),
 		);
 		if event_streams.is_some() {
 			if federation.store.cells.multiple() {
 				tasks.spawn_service(
 					"Cell policy refresh",
-					runtime_task(follow_cell_policy(federation.store.clone())),
+					runtime_task(|| follow_cell_policy(federation.store.clone())),
 				);
 			}
-			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			tasks.spawn_service(
+				"event bus",
+				runtime_task(|| EventBus::run(federation.clone())),
+			);
 			if crate::apps::tenant_apps::pod_runtime::available(&federation.store) {
 				tasks.spawn_service(
 					"app pods",
-					runtime_task(crate::apps::tenant_apps::pod_runtime::run(
-						federation.store.clone(),
-						receiver.clone(),
-					)),
+					runtime_task(|| {
+						crate::apps::tenant_apps::pod_runtime::run(
+							federation.store.clone(),
+							receiver.clone(),
+						)
+					}),
 				);
 			}
 			tasks.spawn_service(
 				"marketplace audience delivery",
-				runtime_task(crate::marketplace::resume_deliveries(
-					federation.store.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(|| {
+					crate::marketplace::resume_deliveries(
+						federation.store.clone(),
+						receiver.clone(),
+					)
+				}),
 			);
 		}
 		tasks.spawn_service(
 			"card writer sweep",
-			runtime_task(crate::apps::execution::repositories::settle::sweep(
-				federation.clone(),
-				receiver.clone(),
-			)),
+			runtime_task(|| {
+				crate::apps::execution::repositories::settle::sweep(
+					federation.clone(),
+					receiver.clone(),
+				)
+			}),
 		);
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
@@ -628,7 +637,7 @@ impl RuntimeTasks {
 			let store = federation.store.clone();
 			tasks.spawn_service(
 				"provider credential reconciliation",
-				runtime_task(async move {
+				runtime_task(|| async move {
 					let mut cursor = None;
 					let mut connection_cursor = None;
 					let mut client_cursor = None;
@@ -708,23 +717,25 @@ impl RuntimeTasks {
 		if !federation.config.marketplace.connections.is_empty() {
 			tasks.spawn_service(
 				"marketplace recalls",
-				runtime_task(crate::apps::registry::services::marketplace_recalls::run(
-					federation.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(|| {
+					crate::apps::registry::services::marketplace_recalls::run(
+						federation.clone(),
+						receiver.clone(),
+					)
+				}),
 			);
 		}
 		for (name, service) in build::current()
 			.extension
 			.services(&federation, receiver.clone())
 		{
-			tasks.spawn_service(name, runtime_task(service));
+			tasks.spawn_service(name, runtime_task(|| service));
 		}
 		if let Some(tenant_secrets) = federation.store.tenant_secrets.clone() {
 			let mut stopping = receiver.clone();
 			tasks.spawn_service(
 				"tenant secret reconciliation",
-				runtime_task(async move {
+				runtime_task(|| async move {
 					let mut cursor = None;
 					loop {
 						if *stopping.borrow() {
@@ -808,42 +819,51 @@ impl RuntimeTasks {
 		if federation.config.dashboard_session().is_some() {
 			tasks.spawn_service(
 				"dashboard session refresh",
-				runtime_task(crate::dashboard_auth::refresh_active(
-					recovery_runtime.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(|| {
+					crate::dashboard_auth::refresh_active(
+						recovery_runtime.clone(),
+						receiver.clone(),
+					)
+				}),
 			);
 		} else {
 			tasks.spawn_service(
 				"dashboard display retention",
-				runtime_task(crate::dashboard_auth::enforce_display_retention(
-					recovery_runtime.clone(),
-					receiver.clone(),
-				)),
+				runtime_task(|| {
+					crate::dashboard_auth::enforce_display_retention(
+						recovery_runtime.clone(),
+						receiver.clone(),
+					)
+				}),
 			);
 		}
 		if federation.config.common_auth.is_some() {
 			let runtime = federation.clone();
 			tasks.spawn_service(
 				"identity restorations",
-				runtime_task(watched_loop::run(
-					"identity restorations",
-					std::time::Duration::from_secs(30),
-					move |_| {
-						let runtime = runtime.clone();
-						async move {
-							match crate::dashboard_auth::settle_restorations(&runtime).await {
-								Ok(0) => {}
-								Ok(left) => {
-									tracing::warn!(left, "identity restorations are not withdrawn");
-								}
-								Err(error) => {
-									tracing::warn!(%error, "identity restorations were not read");
+				runtime_task(|| {
+					watched_loop::run(
+						"identity restorations",
+						std::time::Duration::from_secs(30),
+						move |_| {
+							let runtime = runtime.clone();
+							async move {
+								match crate::dashboard_auth::settle_restorations(&runtime).await {
+									Ok(0) => {}
+									Ok(left) => {
+										tracing::warn!(
+											left,
+											"identity restorations are not withdrawn"
+										);
+									}
+									Err(error) => {
+										tracing::warn!(%error, "identity restorations were not read");
+									}
 								}
 							}
-						}
-					},
-				)),
+						},
+					)
+				}),
 			);
 		}
 		// Every replica runs the Duty time triggers; SKIP LOCKED and the tick
@@ -851,10 +871,8 @@ impl RuntimeTasks {
 		let scheduler = federation.clone();
 		tasks.spawn_service(
 			"duties",
-			runtime_task(watched_loop::run(
-				"duties",
-				federation.store.duty_poll,
-				move |_| {
+			runtime_task(|| {
+				watched_loop::run("duties", federation.store.duty_poll, move |_| {
 					let scheduler = scheduler.clone();
 					async move {
 						match crate::apps::workspaces::services::duties::pass(
@@ -882,47 +900,47 @@ impl RuntimeTasks {
 							tracing::warn!(%error, "budget notice pass failed");
 						}
 					}
-				},
-			)),
+				})
+			}),
 		);
 		// Every replica runs the renewal; each extends a grant only from the expiry
 		// it read, so a grant is renewed once per window (ADR 0109).
 		let renewals = federation.clone();
 		tasks.spawn_service(
 			"remote-grant-renewal",
-			runtime_task(watched_loop::run(
-				"remote-grant-renewal",
-				Duration::from_secs(300),
-				move |_| {
-					let renewals = renewals.clone();
-					async move {
-						match crate::apps::identity::services::remote_renewal::sweep(&renewals)
-							.await
-						{
-							Ok(pass) if pass.renewed + pass.chain_broken + pass.failed > 0 => {
-								tracing::info!(
-									renewed = pass.renewed,
-									chain_broken = pass.chain_broken,
-									failed = pass.failed,
-									"Remote Grant renewal pass"
-								);
-							}
-							Ok(_) => {}
-							Err(error) => {
-								tracing::warn!(%error, "Remote Grant renewal pass failed");
+			runtime_task(|| {
+				watched_loop::run(
+					"remote-grant-renewal",
+					Duration::from_secs(300),
+					move |_| {
+						let renewals = renewals.clone();
+						async move {
+							match crate::apps::identity::services::remote_renewal::sweep(&renewals)
+								.await
+							{
+								Ok(pass) if pass.renewed + pass.chain_broken + pass.failed > 0 => {
+									tracing::info!(
+										renewed = pass.renewed,
+										chain_broken = pass.chain_broken,
+										failed = pass.failed,
+										"Remote Grant renewal pass"
+									);
+								}
+								Ok(_) => {}
+								Err(error) => {
+									tracing::warn!(%error, "Remote Grant renewal pass failed");
+								}
 							}
 						}
-					}
-				},
-			)),
+					},
+				)
+			}),
 		);
 		let reopening = recovery_runtime.clone();
 		tasks.spawn_service(
 			"thread-reopening",
-			runtime_task(watched_loop::run(
-				"thread-reopening",
-				Duration::from_secs(10),
-				move |_| {
+			runtime_task(|| {
+				watched_loop::run("thread-reopening", Duration::from_secs(10), move |_| {
 					let runtime = reopening.clone();
 					async move {
 						if let Err(error) =
@@ -931,21 +949,22 @@ impl RuntimeTasks {
 							tracing::warn!(%error, "Thread reopening sweep failed");
 						}
 					}
-				},
-			)),
+				})
+			}),
 		);
 		// Every replica scales Work Queues from the signals of their item Task
 		// trees; the Card lock skips a Card another replica holds (#1403).
 		let queues = recovery_runtime.clone();
 		tasks.spawn_service(
 			"work-queue-evaluation",
-			runtime_task(watched_loop::run(
-				"work-queue-evaluation",
-				crate::authorization::execution::conductor::work_queues::EVALUATION_INTERVAL,
-				move |_| {
-					let runtime = queues.clone();
-					async move {
-						if let Err(error) = Box::pin(
+			runtime_task(|| {
+				watched_loop::run(
+					"work-queue-evaluation",
+					crate::authorization::execution::conductor::work_queues::EVALUATION_INTERVAL,
+					move |_| {
+						let runtime = queues.clone();
+						async move {
+							if let Err(error) = Box::pin(
 							crate::authorization::execution::conductor::work_queues::evaluation_pass(
 								&runtime,
 							),
@@ -954,9 +973,10 @@ impl RuntimeTasks {
 						{
 							tracing::warn!(%error, "Work Queue evaluation pass failed");
 						}
-					}
-				},
-			)),
+						}
+					},
+				)
+			}),
 		);
 		// A finished sign-in, a new key or an answered account hands the Cards that
 		// waited for it to the Card Writer at once. The pass above is the fallback.
@@ -980,7 +1000,8 @@ impl RuntimeTasks {
 		let journal_reconcile = recovery_runtime.clone();
 		tasks.spawn_service(
 			"subnode-journal-reconcile",
-			runtime_task(watched_loop::run(
+			runtime_task(|| {
+				watched_loop::run(
 				"subnode-journal-reconcile",
 				crate::authorization::execution::conductor::journal::reconcile::RECONCILE_INTERVAL,
 				move |_| {
@@ -996,7 +1017,8 @@ impl RuntimeTasks {
 						}
 					}
 				},
-			)),
+			)
+			}),
 		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
@@ -1017,10 +1039,8 @@ impl RuntimeTasks {
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Layer storage",
-				runtime_task(watched_loop::run(
-					"task-layer-storage",
-					Duration::from_secs(10),
-					move |_| {
+				runtime_task(|| {
+					watched_loop::run("task-layer-storage", Duration::from_secs(10), move |_| {
 						let store = store.clone();
 						async move {
 							if let Err(error) =
@@ -1032,16 +1052,14 @@ impl RuntimeTasks {
 								tracing::warn!(%error,"Task Layer storage reconciliation failed");
 							}
 						}
-					},
-				)),
+					})
+				}),
 			);
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Pod warm pool",
-				runtime_task(watched_loop::run(
-					"task-pod-pool",
-					Duration::from_secs(2),
-					move |_| {
+				runtime_task(|| {
+					watched_loop::run("task-pod-pool", Duration::from_secs(2), move |_| {
 						let store = store.clone();
 						async move {
 							if let Err(error) = crate::database::provider_io::run_owner(
@@ -1057,8 +1075,8 @@ impl RuntimeTasks {
 								tracing::warn!(%error,"Task Pod warm pool reconciliation failed");
 							}
 						}
-					},
-				)),
+					})
+				}),
 			);
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Layer checkpoints", async move {
@@ -1101,10 +1119,8 @@ impl RuntimeTasks {
 			// Inference progress expires minutes after its outcome, so attempts
 			// orphaned on unscheduled Runs are closed first; hourly workbench
 			// and Tenant purges keep their cadence on the same loop.
-			runtime_task(watched_loop::run(
-				"retention",
-				Duration::from_secs(60),
-				move |ticks| {
+			runtime_task(|| {
+				watched_loop::run("retention", Duration::from_secs(60), move |ticks| {
 					let retention = retention.clone();
 					async move {
 						if ticks.is_multiple_of(60) {
@@ -1213,8 +1229,8 @@ impl RuntimeTasks {
 							tracing::warn!(%error, "Live preview sweep failed");
 						}
 					}
-				},
-			)),
+				})
+			}),
 		);
 		let mut drain_slots = vec![activation_drain];
 		if worker_count > 0 {
@@ -1222,7 +1238,7 @@ impl RuntimeTasks {
 			let mut stopping = receiver.clone();
 			tasks.spawn_service(
 				"shared outage sweep",
-				runtime_task(async move {
+				runtime_task(|| async move {
 					while !*stopping.borrow() {
 						// Workers of every node sweep; the jitter keeps them apart.
 						let delay = Duration::from_millis(
@@ -1260,7 +1276,7 @@ impl RuntimeTasks {
 			tasks.spawn_service(
 				"terminal message delivery",
 				runtime_task(
-					async move { harness.deliver_terminal_messages_until(receiver).await },
+					|| async move { harness.deliver_terminal_messages_until(receiver).await },
 				),
 			);
 		}
@@ -1361,7 +1377,7 @@ pub(crate) fn spawn_activation_service(
 	let slot = activation_drain.clone();
 	tasks.spawn_service(
 		"activation",
-		runtime_task(async move {
+		runtime_task(|| async move {
 			crate::database::run_owner(crate::database::run_root(async move |outside| {
 				aidash_application::task_group::run_loop_under_drain_slot(
 					outside,
@@ -1394,7 +1410,7 @@ pub(crate) fn spawn_activation_workers(
 		slots.push(slot_drain.clone());
 		tasks.spawn_worker(
 			"activation worker",
-			runtime_task(async move {
+			runtime_task(|| async move {
 				crate::database::run_owner(crate::database::run_root(async move |outside| {
 					aidash_application::task_group::run_loop_under_drain_slot(
 						outside,
@@ -1427,15 +1443,24 @@ pub(crate) async fn await_runtime_drains(
 	run_drains.drain_all().await;
 }
 
-async fn runtime_task(
-	work: impl std::future::Future<Output = Result<()>>,
-) -> aidash_application::Result<()> {
-	work.await.map_err(|error| {
-		if error.is_database() {
-			error.into()
-		} else {
-			aidash_application::Error::Internal(error.to_string())
-		}
+/// One background service. It takes the function that starts the work, not the
+/// work itself: a debug build otherwise keeps every service's future, up to
+/// megabytes each, in the stack frame of the function that starts them all.
+fn runtime_task<F>(
+	work: impl FnOnce() -> F,
+) -> futures_util::future::BoxFuture<'static, aidash_application::Result<()>>
+where
+	F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+	let work: futures_util::future::BoxFuture<'static, Result<()>> = Box::pin(work());
+	Box::pin(async move {
+		work.await.map_err(|error| {
+			if error.is_database() {
+				error.into()
+			} else {
+				aidash_application::Error::Internal(error.to_string())
+			}
+		})
 	})
 }
 
@@ -1476,12 +1501,13 @@ mod database_failure_tests {
 
 	#[tokio::test]
 	async fn runtime_service_preserves_database_outages() {
-		let result = runtime_task(async { Err(Error::Database(sqlx::Error::PoolTimedOut)) }).await;
+		let result =
+			runtime_task(|| async { Err(Error::Database(sqlx::Error::PoolTimedOut)) }).await;
 		assert!(matches!(
 			result,
 			Err(aidash_application::Error::TemporaryDatabase(_))
 		));
-		let result = runtime_task(async { Err(Error::Invalid("bad input".into())) }).await;
+		let result = runtime_task(|| async { Err(Error::Invalid("bad input".into())) }).await;
 		assert!(
 			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
 		);

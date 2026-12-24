@@ -196,16 +196,6 @@ pub async fn validate_references(
 			)));
 		}
 		validation.validate_stored(&referenced, true)?;
-		if entry.kind == "memory" && kind == "embedding" {
-			let provider: aidash_domain::memory::ProviderConfig =
-				serde_json::from_value(entry.config.clone())?;
-			let embedding: aidash_domain::semantic::EmbeddingConfig =
-				serde_json::from_value(referenced.config.clone())?;
-			aidash_domain::memory::graph::validate_capacity(
-				&provider.policy.bounds,
-				embedding.dimensions,
-			)?;
-		}
 		if entry.kind == "source" {
 			let source: aidash_domain::memory::SourceConfig =
 				serde_json::from_value(entry.config.clone())?;

@@ -443,3 +443,94 @@ async fn memory_lookup_and_recheck_refuse_sourced_memory_without_the_ledger(
 	assert_eq!(read().await.unwrap()["text"], "rule");
 	f.recheck().await.unwrap();
 }
+
+/// Losing a Thread by an ordinary policy change writes no withdrawal. What was
+/// learned from the Thread is hidden all the same, and comes back with access.
+#[rstest]
+#[tokio::test]
+async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let restricted = private_fixture_thread(&f).await;
+	for (n, path, metadata) in [
+		(
+			1,
+			"topics/restricted.md",
+			json!({"restricted_threads":[f.thread, restricted]}),
+		),
+		(
+			2,
+			"topics/open.md",
+			json!({"restricted_threads":null,"thread_id":restricted}),
+		),
+		(
+			3,
+			"topics/other.md",
+			json!({"restricted_threads":[f.thread]}),
+		),
+	] {
+		let document = f.document(n, path, "text").await;
+		sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1").bind(document).execute(f.driver()).await.unwrap();
+		let source = Uuid::new_v4();
+		sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,$3)")
+			.bind(source)
+			.bind(source.to_string())
+			.bind(metadata)
+			.execute(f.driver())
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+			.bind(Uuid::new_v4())
+			.bind(document)
+			.bind(source)
+			.execute(f.driver())
+			.await
+			.unwrap();
+	}
+	let read = json!({"scope":"personal","path":"topics/restricted.md"});
+	assert_eq!(
+		f.lookup("memory_read", read.clone()).await.unwrap()["text"],
+		"text"
+	);
+	f.recheck().await.unwrap();
+
+	let policy = async || -> (i64, Value) {
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(f.driver())
+			.await
+			.unwrap()
+	};
+	let (revision, allowed) = policy().await;
+	let mut denied = allowed.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "left-the-thread",
+		"effect": "deny",
+		"subjects": {"ids": ["reader"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [restricted]},
+	}));
+	f.replace_policy(revision, denied).await;
+	assert!(matches!(
+		f.lookup("memory_read", read.clone()).await,
+		Err(Error::Forbidden)
+	));
+	let list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let paths: Vec<_> = list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["topics/open.md", "topics/other.md"]);
+	// The Run already holds the text, so its Read Recheck stops it.
+	assert!(f.recheck().await.is_err());
+
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed).await;
+	f.lookup("memory_read", read).await.unwrap();
+	f.recheck().await.unwrap();
+}
