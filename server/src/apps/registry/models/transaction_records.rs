@@ -77,13 +77,7 @@ impl Definition {
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(Definition::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
-			.and_where(
-				Expr::col("kind").is_in(
-					aidash_domain::registry::rules::REGISTRY_KINDS
-						.iter()
-						.copied(),
-				),
-			)
+			.and_where(Expr::col("kind").is_in(aidash_domain::registry::rules::stored_kinds()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("version").eq(Expr::value(version)))
 			.build(PostgresQueryBuilder);
@@ -137,13 +131,7 @@ async fn definition_where(
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new(Definition::table_name()))
 		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(
-			Expr::col("kind").is_in(
-				aidash_domain::registry::rules::REGISTRY_KINDS
-					.iter()
-					.copied(),
-			),
-		)
+		.and_where(Expr::col("kind").is_in(aidash_domain::registry::rules::stored_kinds()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("version").eq(Expr::value(version)));
 	let row = if direct_lock {
