@@ -4137,18 +4137,26 @@ impl<'a> Executor<'a> {
 						&& wake.get("reason").is_some()
 						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
 					{
-						context.push(ContextEvent::tool(call.clone(), json!({
-							"reason":wake["reason"], "changes":wake["changes"],
-							"has_more":wake["has_more"].as_bool().unwrap_or(false)
-						})));
+						let page = AgentResult::Done {
+							data: json!({
+								"reason":wake["reason"], "changes":wake["changes"],
+								"has_more":wake["has_more"].as_bool().unwrap_or(false)
+							}),
+						};
+						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
-					} else if let Some(result) = &pending.wait_result
-						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_command())
+					} else if let Some(receipt) = &pending.wait_result
+						&& let Ok(header) = OperationHeader::deserialize(receipt)
+						&& header.settled_command()
+						&& let Some(kind) = header.kind.as_deref()
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
-						context.push(ContextEvent::tool(call.clone(), result.clone()));
+						let replay_safe = aidash_domain::tool::builtin_contract(kind)
+							.is_some_and(|contract| contract.replay_safe());
+						let result = aidash_domain::tool::builtin_result(kind, receipt.clone(), replay_safe);
+						context.push(ContextEvent::tool(call.clone(), boundary::sealed(result, false, boundary::waited(run))?));
 					}
 					deliver_declined_calls(run, &mut context)?;
 					let next_pending = stale_media_pending(
@@ -5103,24 +5111,18 @@ impl<'a> Executor<'a> {
 						return Ok(());
 					}
 				}
-				let refused_connection = |run: &Run| -> Result<Outcome> {
-					let cause = run.state.tool()?.connection.as_ref()
-						.and_then(|state| state.cause.as_ref())
-						.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
-					Ok(Outcome::Refused(boundary::connection_refused(cause, boundary::means(run, &tools, BuiltinTool::ConnectionRequest))))
-				};
 				let completed = |result: Option<Value>| InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result, uncertain_reason: None, retrying: false, unexecuted: false };
 				// Set when the outcome is not the journal row's own.
 				let mut adopted = None;
 				let invocation = if run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some()) {
-					adopted = Some(refused_connection(run)?);
+					adopted = Some(connections::checkpointed(run, &tools, guard).await?);
 					completed(None)
 				} else if tool.mcp_rounds() {
 					let Some(guard) = guard else { return self.refuse(run, token, call, at, CallError::AuthorityUnavailable).await; };
 					adopted = Some(match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
 						Ok(Some(outcome)) => outcome,
 						Ok(None) => return Ok(()),
-						Err(Error::Connection(_)) => refused_connection(run)?,
+						Err(Error::Connection(_)) => connections::checkpointed(run, &tools, Some(guard)).await?,
 						Err(error) => return Err(error),
 					});
 					completed(None)
@@ -5241,11 +5243,11 @@ impl<'a> Executor<'a> {
 						// After an earlier attempt there is no unexecuted call to wait
 						// with: the refusal is the result, and it offers the request.
 						Err(Error::Connection(cause)) if at.dispatched => {
-							Outcome::Refused(boundary::connection_refused(&cause, boundary::means(run, &tools, BuiltinTool::ConnectionRequest)))
+							connections::refused(run, &tools, guard, &cause).await?
 						},
 						Err(Error::Connection(cause)) => {
 							self.checkpoint_connection_refusal(run,token,connections::RefusedCall {call,tool:tool.as_ref(),guard,key:&key},cause).await?;
-							refused_connection(run)?
+							connections::checkpointed(run, &tools, guard).await?
 						},
 						other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}

@@ -271,7 +271,8 @@ pub(super) fn means(run: &Run, tools: &Tools, operation: BuiltinTool) -> Option<
 	Means::bound(name, tools)
 }
 
-/// A call refused for want of a connection, offering `connection_request` when the Run has it.
+/// A call refused for want of a connection, with the request the caller may offer for it.
+/// `connections::refused` decides whether there is one.
 pub(super) fn connection_refused(
 	cause: &aidash_domain::agent_plugin::ConnectionCause,
 	connection_request: Option<Means>,

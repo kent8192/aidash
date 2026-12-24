@@ -2397,6 +2397,20 @@ fn fixture() -> Fixture {
 }
 
 /// The words a stored error quotes, or else its own sentence.
+/// What the journal holds for a completed call that returned `data`.
+fn done(data: Value) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::from_transport(
+		data
+	))
+}
+/// What the Run records for a call the harness refused.
+fn not_run(error: &boundary::CallError) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::rejected(error))
+}
+fn refused_with(words: &str) -> Value {
+	not_run(&boundary::CallError::Refused(words.into()))
+}
+
 fn error_words(result: &Value) -> Option<String> {
 	let error = result.get("error")?;
 	error["quotes"][0]["text"]
@@ -7016,7 +7030,7 @@ async fn a_woken_operation_returns_its_completed_result_without_an_intervening_m
 			_ => None,
 		})
 		.collect();
-	assert_eq!(results, [("call-1", &completed)]);
+	assert_eq!(results, [("call-1", &done(completed.clone()))]);
 	assert_eq!(*shell.invocations.lock().unwrap(), 1);
 	assert_eq!(*poll.invocations.lock().unwrap(), 1);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
@@ -7111,7 +7125,7 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7185,7 +7199,7 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7230,8 +7244,10 @@ async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 		});
 	let (call, result) = results.next().expect("completed plan wait");
 	assert_eq!(call.id, "plan");
-	assert_eq!(result["changes"], changes);
-	assert_eq!(result["has_more"], true);
+	assert_eq!(
+		*result,
+		done(json!({"reason":"thread_event","changes":changes,"has_more":true}))
+	);
 	assert!(results.next().is_none());
 }
 
@@ -7405,6 +7421,8 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		})
 		.expect("team result in model context");
 	assert_eq!(tool.invocations(), 1);
+	assert_eq!(result["status"], "done", "{result}");
+	let result = &result["data"];
 	assert_eq!(
 		result["reason"],
 		if early { "duty_event" } else { "ceiling" }
@@ -7472,7 +7490,7 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"][0]["task_id"] == json!(task))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" && result["data"]["changes"][0]["task_id"] == json!(task))));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(42));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7518,9 +7536,9 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
 		|event| matches!(event, ContextEvent::Tool { result, .. }
-		if result["reason"] == "duty_event"
-			&& result["changes"][0]["kind"] == "duty_event"
-			&& result["changes"][0]["payload"]["conclusion"] == "success")
+		if result["data"]["reason"] == "duty_event"
+			&& result["data"]["changes"][0]["kind"] == "duty_event"
+			&& result["data"]["changes"][0]["payload"]["conclusion"] == "success")
 	));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(7));
 }
@@ -7759,8 +7777,8 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" => {
-				Some(result["task_plan"].clone())
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" => {
+				Some(result["data"]["task_plan"].clone())
 			}
 			_ => None,
 		})
@@ -7845,7 +7863,9 @@ async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: 
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } if result["reason"] == "input" => Some(result),
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "input" => {
+				Some(&result["data"])
+			}
 			_ => None,
 		})
 		.expect("the wait answers its call");
@@ -7923,7 +7943,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if *result == done(json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0})))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -8039,8 +8059,11 @@ async fn deferred_dispatch_rejects_a_capability_that_is_not_loaded(mut fixture: 
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_03 is not loaded; use capability_load"})
+		Some(ContextEvent::Tool { result, .. }) if *result == {
+			let mut refused = not_run(&boundary::CallError::NotLoaded("tool_03".into()));
+			refused["error"]["available"] = json!(["capability_load"]);
+			refused
+		}
 	));
 	assert_eq!(fixture.backend.0.custom["tool_03"].invocations(), 0);
 	assert!(
@@ -8085,7 +8108,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_05 was loaded in this response; call it after the next model request"})
+			if *result == not_run(&boundary::CallError::LoadedThisResponse("tool_05".into()))
 	));
 	assert_eq!(fixture.backend.0.custom["tool_05"].invocations(), 0);
 	assert!(saved.context.exposure.loaded.is_empty());
@@ -8306,7 +8329,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
 		format!("{}:0:0", fixture.run.id),
-		("COMPLETED".into(), Some(output)),
+		("COMPLETED".into(), Some(done(output))),
 	);
 	// Act: replay the completed invocation.
 	advance_sources(&mut fixture).await.unwrap();
@@ -8593,7 +8616,7 @@ async fn fitted_reads_return_the_argument_error(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(
 		original_tool_result(&fixture, &saved),
-		json!({"error":message})
+		refused_with(message)
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 }
@@ -10381,7 +10404,7 @@ fn starting_instructions_list_each_usable_external_service() {
 /// Reach never tool answers there, so the Home cannot tell a tool blocked after the tool map was
 /// built from one that never was (ADR 0139, decision 14). A local Run keeps naming the tool.
 #[rstest]
-#[case::local(false, "unavailable tool missing_tool")]
+#[case::local(false, "This Run has no tool named missing_tool.")]
 #[case::remote(true, aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL)]
 #[tokio::test]
 async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
@@ -10398,7 +10421,9 @@ async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. } if *result == json!({"status":"rejected","error":{
+				"code":"tool_unavailable","may_have_run":false,"same_call":"fails_again",
+				"message":expected}})
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -10443,7 +10468,8 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -10496,7 +10522,8 @@ async fn invalid_file_read_selectors_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()

@@ -117,9 +117,12 @@ async fn a_failed_http_call_reaches_the_next_model_request(mut fixture: Fixture)
 	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
+	// The context holds the typed result, which quotes the service's report.
+	let typed = json!(crate::agent::test_receipts::read(output, false));
+	assert_eq!(typed["status"], "uncertain");
 	assert!(contains(
 		&serde_json::to_value(&requests[0].context).unwrap(),
-		&output
+		&typed
 	));
 }
 
@@ -159,7 +162,7 @@ async fn an_approved_call_runs_once_under_its_ordinary_key(mut fixture: Fixture)
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if *result == json!({"status":"ok"})
+		Some(ContextEvent::Tool { result, .. }) if *result == done(json!({"status":"ok"}))
 	));
 }
 
@@ -411,7 +414,7 @@ async fn a_core_capability_bound_by_descriptor_resumes_the_call_after_its_approv
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if result["status"] == "running"
+		Some(ContextEvent::Tool { result, .. }) if result["data"]["status"] == "running"
 	));
 }
 

@@ -347,10 +347,16 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 		Some("The requested file is missing.")
 	);
 	let published = fixture.backend.0.published.lock().unwrap();
-	assert_eq!(published.len(), 1);
-	assert!(
-		published[0].contains("could not")
-			&& published[0].contains("The requested file is missing.")
+	// The message holds the Agent's words. Aidash's account of the failure travels on the
+	// completion, and the Home writes its report from that.
+	assert_eq!(*published, ["Completed task"]);
+	let mut completion = *fixture.run.context.final_completion.clone().unwrap();
+	completion.begin_report();
+	assert_eq!(
+		completion.report,
+		[aidash_domain::agent_result::CompletionNotice::CouldNot {
+			reason: "The requested file is missing.".into()
+		}]
 	);
 }
 

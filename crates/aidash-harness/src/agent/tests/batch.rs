@@ -1456,12 +1456,18 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 	assert_eq!(
 		bench.reports(),
 		[
-			(format!("{}:tool", key(&run, 0)), read("p0")),
-			(format!("{}:tool", key(&run, 1)), read("p1"))
+			(format!("{}:tool", key(&run, 0)), done(read("p0"))),
+			(format!("{}:tool", key(&run, 1)), done(read("p1")))
 		]
 	);
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 }
 
 #[tokio::test]
@@ -1476,7 +1482,8 @@ async fn resumed_batch_reuses_completed_calls_and_dispatches_started_ones_once()
 	);
 	run.state.tool_mut().unwrap().batch_end = Some(2);
 	let journaled = json!({"content":"read before the crash"});
-	bench.seed(&key(&run, 0), "COMPLETED", Some(journaled.clone()));
+	let stored = done(journaled.clone());
+	bench.seed(&key(&run, 0), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 1), "STARTED", None);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -1533,7 +1540,8 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 	let (bench, mut run) = bench(&lab, &names, 3, Some(ToolSlots::new(3)));
 	run.state.tool_mut().unwrap().batch_end = Some(3);
 	let journaled = json!({"content":"read before revocation"});
-	bench.seed(&key(&run, 0), "COMPLETED", Some(journaled.clone()));
+	let stored = done(journaled.clone());
+	bench.seed(&key(&run, 0), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 1), "STARTED", None);
 	bench.seed(&key(&run, 2), "STARTED", None);
 	bench.deny("call-0");
@@ -1543,13 +1551,13 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 	// Assert
 	assert_eq!(lab.events("admit"), ["p2"]);
 	assert_eq!(lab.events("dispatch"), keys(&run, [2]));
-	let denial = |index: usize| json!({"error": format!("call-{index} revoked")});
+	let denial = |index: usize| refused_with(&format!("call-{index} revoked"));
 	assert_eq!(
 		adopted(&run),
 		expected(&[(0, denial(0)), (1, denial(1)), (2, read("p2"))])
 	);
 	// The completed row keeps its journaled result; the started row records the denial.
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(journaled)));
+	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(stored)));
 	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(denial(1))));
 	let mut finished = bench.finished();
 	finished.sort();
@@ -1582,7 +1590,7 @@ async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_
 		adopted(&run),
 		expected(&[
 			(0, read("p0")),
-			(1, json!({"error":"call-1 names no definition"}))
+			(1, not_run(&boundary::CallError::NotFound))
 		])
 	);
 	assert_eq!(progress(&run), (2, None));
@@ -1608,7 +1616,7 @@ async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_di
 	// Assert
 	assert_eq!(lab.events("admit"), ["p1"]);
 	assert_eq!(lab.events("dispatch"), keys(&run, [1]));
-	let missing = json!({"error":"call-0 names no definition"});
+	let missing = not_run(&boundary::CallError::NotFound);
 	assert_eq!(
 		adopted(&run),
 		expected(&[(0, missing.clone()), (1, read("p1"))])
@@ -1650,7 +1658,7 @@ async fn fresh_plan_denied_at_its_second_call_runs_the_first_call_sequentially()
 	assert_eq!(bench.starts(), keys(&run, [0]));
 	assert_eq!(
 		adopted(&run),
-		expected(&[(0, read("p0")), (1, json!({"error":"call-1 revoked"}))])
+		expected(&[(0, read("p0")), (1, refused_with("call-1 revoked"))])
 	);
 	assert_eq!(progress(&run), (2, None));
 }
@@ -1750,7 +1758,10 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 	assert_eq!(lab.in_flight.load(SeqCst), 0);
 	assert_eq!(lab.events("dispatch"), keys(&run, 0..3));
 	assert_eq!(bench.finished(), keys(&run, [1]));
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 	for index in [0, 2, 3, 4] {
 		assert_eq!(bench.status(&key(&run, index)), ("STARTED", None));
 	}
@@ -1793,10 +1804,13 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 	advance(&bench, &mut resumed).await.unwrap();
 	assert_eq!(lab.events("dispatch"), keys(&run, [0, 1, 2, 4]));
 	assert!(lab.events("invoke").is_empty());
-	assert_eq!(bench.status(&key(&run, 1)), ("COMPLETED", Some(read("p1"))));
+	assert_eq!(
+		bench.status(&key(&run, 1)),
+		("COMPLETED", Some(done(read("p1"))))
+	);
 	let mut results = Vec::new();
 	for index in 0..4 {
-		let denial = json!({"error":format!("call-{index} revoked")});
+		let denial = refused_with(&format!("call-{index} revoked"));
 		if index != 1 {
 			assert_eq!(
 				bench.status(&key(&run, index)),
@@ -1813,7 +1827,11 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 		bench.reports(),
 		results
 			.into_iter()
-			.map(|(index, result)| (format!("{}:tool", key(&run, index)), result))
+			.map(|(index, result)| {
+				// Only the last call ran; the others report their refusal.
+				let result = if index == 4 { done(result) } else { result };
+				(format!("{}:tool", key(&run, index)), result)
+			})
 			.collect::<Vec<_>>()
 	);
 }
@@ -1940,7 +1958,21 @@ async fn sequential_tool_error_is_recorded_for_the_model() {
 	});
 	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(adopted(&run), expected(&[(0, expected_error)]));
+	// An `error` no refusal names is a failure that may have changed something,
+	// and the tool's own receipt is quoted.
+	let adopted = adopted(&run);
+	let [(call, result)] = adopted.as_slice() else {
+		panic!("{adopted:?}");
+	};
+	assert_eq!(call, "call-0");
+	assert_eq!(result["status"], "failed");
+	assert_eq!(result["error"]["code"], "test_tool_error");
+	assert_eq!(result["error"]["may_have_run"], true);
+	let quoted = result["error"]["quotes"][0]["text"].as_str().unwrap();
+	assert_eq!(
+		serde_json::from_str::<Value>(quoted).unwrap(),
+		expected_error
+	);
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2002,7 +2034,10 @@ async fn infrastructure_error_lets_siblings_finish_and_reuses_them_later() {
 	let result = advance(&bench, &mut run).await;
 	// Assert: the sibling finished and was journaled; nothing was adopted.
 	assert!(matches!(result, Err(Error::Unavailable(message)) if message == "disk unavailable"));
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(bench.status(&key(&run, 1)), ("STARTED", None));
 	assert!(bench.saved().is_empty());
 	assert!(bench.reports().is_empty());
@@ -2129,7 +2164,9 @@ async fn reads_loaded_in_this_response_wait_for_the_next_request() {
 	advance(&bench, &mut run).await.unwrap();
 	advance(&bench, &mut run).await.unwrap();
 	// Assert: each call records the sequential path's denial; nothing runs.
-	let denial = json!({"error": "capability file_search was loaded in this response; call it after the next model request"});
+	let denial = not_run(&boundary::CallError::LoadedThisResponse(
+		"file_search".into(),
+	));
 	assert!(bench.admitted().is_empty());
 	assert!(bench.starts().is_empty());
 	assert!(lab.events("dispatch").is_empty());
@@ -2150,7 +2187,7 @@ async fn unloaded_aliases_end_the_batch_and_record_the_exposure_denial() {
 		advance(&bench, &mut run).await.unwrap();
 	}
 	// Assert: only the exposed reads form a batch.
-	let denial = json!({"error": "capability file_search is not loaded; use capability_load"});
+	let denial = not_run(&boundary::CallError::NotLoaded("file_search".into()));
 	assert_eq!(bench.admitted(), [keys(&run, 0..2)]);
 	assert!(bench.starts().is_empty());
 	assert_eq!(lab.events("dispatch"), keys(&run, 0..2));
@@ -2481,7 +2518,7 @@ async fn a_refused_error_from_a_batched_call_is_a_call_error() {
 			(0, read("p0")),
 			(
 				1,
-				json!({"error":"task t was not found or is not visible to this Run"})
+				refused_with("task t was not found or is not visible to this Run")
 			)
 		])
 	);
@@ -2606,7 +2643,10 @@ async fn a_noted_refusal_in_a_batch_pauses_after_its_siblings_are_journaled_and_
 		panic!("expected a named pause, got {result:?}");
 	};
 	assert_eq!(refusal.action.as_deref(), Some("reference.read"));
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(bench.status(&key(&run, 1)).0, "REFUSED");
 	assert!(bench.saved().is_empty());
 	// Act: resuming opens the refused call again.
@@ -2941,8 +2981,14 @@ async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblin
 			.unwrap_err()
 			.is_placement_contention()
 	);
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
-	assert_eq!(bench.status(&key(&run, 2)), ("COMPLETED", Some(read("p2"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
+	assert_eq!(
+		bench.status(&key(&run, 2)),
+		("COMPLETED", Some(done(read("p2"))))
+	);
 	let mut resumed = bench.admitted_run();
 	bench.deny("call-0");
 	bench.deny("call-1");
@@ -2950,12 +2996,15 @@ async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblin
 	for i in 0..3 {
 		assert_eq!(lab.attempts(&key(&run, i)), 1);
 	}
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		bench.status(&key(&run, 0)),
+		("COMPLETED", Some(done(read("p0"))))
+	);
 	assert_eq!(
 		adopted(&resumed),
 		expected(&[
-			(0, json!({"error":"call-0 revoked"})),
-			(1, json!({"error":"call-1 revoked"})),
+			(0, refused_with("call-0 revoked")),
+			(1, refused_with("call-1 revoked")),
 			(2, read("p2")),
 		])
 	);

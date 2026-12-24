@@ -3,6 +3,43 @@ use super::*;
 use aidash_application::connection_wait::{Need, Policy};
 use aidash_domain::run_state::{ConnectionCallState, ConnectionWait};
 
+/// A call refused for want of a connection. It offers `connection_request` when the Run has it
+/// and has a person to ask; without one that call cannot succeed (ADR 0258).
+pub(super) async fn refused(
+	run: &Run,
+	tools: &Tools,
+	guard: Option<&dyn ExecutionAuthority>,
+	cause: &aidash_domain::agent_plugin::ConnectionCause,
+) -> Result<Outcome> {
+	let mut request = boundary::means(run, tools, BuiltinTool::ConnectionRequest);
+	if request.is_some() {
+		let person = match guard {
+			Some(guard) => guard.connection_mode(run).await?.is_some(),
+			None => false,
+		};
+		request = request.filter(|_| person);
+	}
+	Ok(Outcome::Refused(boundary::connection_refused(
+		cause, request,
+	)))
+}
+
+/// The refusal the journal row holds, read back from the checkpoint.
+pub(super) async fn checkpointed(
+	run: &Run,
+	tools: &Tools,
+	guard: Option<&dyn ExecutionAuthority>,
+) -> Result<Outcome> {
+	let cause = run
+		.state
+		.tool()?
+		.connection
+		.as_ref()
+		.and_then(|state| state.cause.as_ref())
+		.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
+	refused(run, tools, guard, cause).await
+}
+
 pub(super) struct RefusedCall<'a> {
 	pub call: &'a aidash_domain::provider::ToolCall,
 	pub tool: &'a dyn ExecutionTool,
@@ -301,8 +338,13 @@ impl Executor<'_> {
 			}
 		}
 		if let Some(call) = pending.call {
-			run.context
-				.push(ContextEvent::tool(call, json!({"connected":connected})));
+			let answer = AgentResult::Done {
+				data: json!({"connected":connected}),
+			};
+			run.context.push(ContextEvent::tool(
+				call,
+				boundary::sealed(answer, false, boundary::waited(run))?,
+			));
 		} else if !matches!(
 			waiting,
 			WaitingState::Human {
