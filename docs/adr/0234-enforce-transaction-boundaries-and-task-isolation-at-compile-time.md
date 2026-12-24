@@ -82,6 +82,11 @@ ends. `Opening` carries no lifetime, because a future that carries one is not
 The compiler therefore does not refuse code that stores or returns it; review
 does.
 
+A port that opens a transaction for the application either returns a scope
+with the token's lifetime, or the use case wraps it in `Held<'o, _>` at once.
+`Held::into_unheld` and `Open::detach` give the token back while the
+transaction is still open; `task-isolation` lists every caller.
+
 The owners that open beside a transaction their task already holds have names
 of their own (`begin_audit`, `begin_under_lease`, `begin_in_cell`, `beside`)
 and are listed in `scripts/task_isolation_allowlist.json`. Test fixtures open
