@@ -24,7 +24,14 @@ pub async fn credential_maximum(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.credential_maximum(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.credential_maximum(outside, actor, origin, tenant)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[put(
@@ -39,11 +46,14 @@ pub async fn set_credential_maximum(
 	Path(tenant): Path<String>,
 	Json(input): Json<crate::apps::identity::serializers::tenant_administration::CredentialMaximum>,
 ) -> ViewResult<Response> {
-	response(
-		service
-			.set_credential_maximum(actor, origin, tenant, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.set_credential_maximum(outside, actor, origin, tenant, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -58,11 +68,14 @@ pub async fn cache_diagnostics(
 	Path(tenant): Path<String>,
 	Query(filters): Query<crate::apps::execution::repositories::cache_report::Filters>,
 ) -> ViewResult<Response> {
-	response(
-		service
-			.cache_diagnostics(actor, origin, tenant, filters)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.cache_diagnostics(outside, actor, origin, tenant, filters)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -76,7 +89,10 @@ pub async fn overview(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.overview(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(service.overview(outside, actor, origin, tenant).await)
+	}))
+	.await
 }
 
 #[get(
@@ -90,7 +106,14 @@ pub async fn invitation_approvals(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.invitation_approvals(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.invitation_approvals(outside, actor, origin, tenant)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -104,7 +127,10 @@ pub async fn subnode_limits(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.subnode_limits(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(service.subnode_limits(outside, actor, origin, tenant).await)
+	}))
+	.await
 }
 
 #[put(
@@ -119,11 +145,14 @@ pub async fn set_subnode_limits(
 	Path(tenant): Path<String>,
 	Json(input): Json<aidash_domain::subnodes::SubnodeLimits>,
 ) -> ViewResult<Response> {
-	response(
-		service
-			.set_subnode_limits(actor, origin, tenant, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.set_subnode_limits(outside, actor, origin, tenant, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -138,11 +167,14 @@ pub async fn registrations(
 	Path(tenant): Path<String>,
 	Query(page): Query<AdminMappingPage>,
 ) -> ViewResult<Response> {
-	response(
-		service
-			.registrations(actor, origin, tenant, page.offset)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.registrations(outside, actor, origin, tenant, page.offset)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -157,7 +189,14 @@ pub async fn approve(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<TenantApproval>,
 ) -> ViewResult<Response> {
-	response(service.approve(actor, origin, tenant, id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.approve(outside, actor, origin, tenant, id, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -171,7 +210,10 @@ pub async fn reject(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	response(service.reject(actor, origin, tenant, id).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(service.reject(outside, actor, origin, tenant, id).await)
+	}))
+	.await
 }
 
 #[get(
@@ -186,7 +228,14 @@ pub async fn mappings(
 	Path(tenant): Path<String>,
 	Query(page): Query<AdminMappingPage>,
 ) -> ViewResult<Response> {
-	response(service.mappings(actor, origin, tenant, page.offset).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.mappings(outside, actor, origin, tenant, page.offset)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -201,12 +250,15 @@ pub async fn disable_mapping(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<MappingRevision>,
 ) -> ViewResult<Response> {
-	crate::http::status(
-		service
-			.disable_mapping(actor, origin, tenant, id, input)
-			.await,
-	)
-	.map(|r| r.with_header("Cache-Control", "no-store"))
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(
+			service
+				.disable_mapping(outside, actor, origin, tenant, id, input)
+				.await,
+		)
+		.map(|r| r.with_header("Cache-Control", "no-store"))
+	}))
+	.await
 }
 
 #[put(
@@ -221,11 +273,14 @@ pub async fn update_memberships(
 	Path((tenant, subject)): Path<(String, String)>,
 	Json(input): Json<MembershipUpdate>,
 ) -> ViewResult<Response> {
-	response(
-		service
-			.update_memberships(actor, origin, tenant, subject, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		response(
+			service
+				.update_memberships(outside, actor, origin, tenant, subject, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// Leaves the Tenant through the caller's own Mapping (ADR 0026, ADR 0060).
@@ -240,6 +295,9 @@ pub async fn leave(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::status(service.leave(actor, origin, tenant).await)
-		.map(|r| r.with_header("Cache-Control", "no-store"))
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(service.leave(outside, actor, origin, tenant).await)
+			.map(|r| r.with_header("Cache-Control", "no-store"))
+	}))
+	.await
 }

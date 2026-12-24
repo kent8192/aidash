@@ -57,21 +57,32 @@ impl AgentToolRepository for AgentTools<'_> {
 			run: self.run,
 		}))
 	}
-	async fn replace_remote_authority(&self) -> Result<bool> {
+	async fn replace_remote_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<bool> {
 		if self.authority.remote().is_none() {
 			return Ok(false);
 		}
-		self.authority.refresh_remote().await?;
+		self.authority.refresh_remote(outside).await?;
 		Ok(true)
 	}
-	async fn grant_output(&self, task: Uuid) -> Result<bool> {
+	async fn grant_output(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		task: Uuid,
+	) -> Result<bool> {
 		// Only the Home records what a Remote Grant's Run created there (#654).
 		let Some(federation) = self.authority.remote() else {
 			return Ok(false);
 		};
 		let home = crate::federation::Home::new(federation.clone(), self.run.clone());
 		let answer: Value = home
-			.command("created_task", serde_json::json!({"task_id": task}))
+			.command(
+				outside,
+				"created_task",
+				serde_json::json!({"task_id": task}),
+			)
 			.await?;
 		Ok(answer["created"] == Value::Bool(true))
 	}

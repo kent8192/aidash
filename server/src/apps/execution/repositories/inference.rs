@@ -865,23 +865,30 @@ impl crate::store::Store {
 
 	pub(crate) async fn inference_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		after: i64,
 		limit: u64,
 	) -> Result<Vec<ProgressRow>> {
-		page(self.pool.in_scope(scope), run, after, limit).await
+		page(self.pool.in_scope_with(outside, scope), run, after, limit).await
 	}
 
 	pub(crate) async fn inference_bounds(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 	) -> Result<(Option<i64>, bool)> {
-		bounds(self.pool.in_scope(scope), run).await
+		bounds(self.pool.in_scope_with(outside, scope), run).await
 	}
 
-	pub(crate) async fn inference_run(&self, scope: &TenancyScope, run: Uuid) -> Result<RunTarget> {
-		target(self.pool.in_scope(scope), run).await
+	pub(crate) async fn inference_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		run: Uuid,
+	) -> Result<RunTarget> {
+		target(self.pool.in_scope_with(outside, scope), run).await
 	}
 }

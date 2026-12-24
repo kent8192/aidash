@@ -107,13 +107,22 @@ pub struct PodOperation {
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
-	async fn pending(&self) -> Result<Vec<Uuid>>;
-	async fn load(&self, id: Uuid) -> Result<PodOperation>;
+	async fn pending(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>>;
+	async fn load(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<PodOperation>;
 	/// Admission is repeated against the original prepared operation.
-	async fn placement_ready(&self, _operation: &PodOperation) -> Result<bool> {
+	async fn placement_ready(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_operation: &PodOperation,
+	) -> Result<bool> {
 		Ok(true)
 	}
-	async fn defer_placement(&self, _operation: &PodOperation, _space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_operation: &PodOperation,
+		_space: Uuid,
+	) -> Result<()> {
 		Err(crate::Error::Invalid(
 			"prepared placement journal unavailable".into(),
 		))

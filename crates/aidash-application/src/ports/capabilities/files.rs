@@ -93,7 +93,11 @@ pub trait FileScopePort: Send {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()>;
-	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry>;
+	async fn effective(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		reference: &EntityRef,
+	) -> Result<Entry>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn for_run(&mut self, run: &RunMetadata) -> Result<Area>;
 	/// The Execution Pod of the Run's Scratch Space, when this Deployment runs

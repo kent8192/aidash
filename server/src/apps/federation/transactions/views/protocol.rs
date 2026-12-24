@@ -75,7 +75,10 @@ pub async fn reserve(
 	#[inject] peer: InboundCall,
 	Json(share): Json<Share>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.reserve(peer.0, share).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.reserve(outside, peer.0, share).await)
+	}))
+	.await
 }
 
 #[post(

@@ -17,7 +17,10 @@ pub async fn create(
 	#[inject] actor: Actor,
 	Json(input): Json<ScratchCreate>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Create(input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Create(input)).await)
+	}))
+	.await
 }
 #[get("/api/scratch-spaces", name = "scratch-list", auth = "protected")]
 pub async fn list(
@@ -25,7 +28,10 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Query(input): Query<ScratchList>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::List(input.node)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::List(input.node)).await)
+	}))
+	.await
 }
 #[get(
 	"/api/scratch-spaces/limits",
@@ -37,7 +43,10 @@ pub async fn limits(
 	#[inject] actor: Actor,
 	Query(input): Query<ScratchList>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Limits(input.node)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Limits(input.node)).await)
+	}))
+	.await
 }
 #[get("/api/scratch-spaces/{id}", name = "scratch-read", auth = "protected")]
 pub async fn read(
@@ -45,7 +54,10 @@ pub async fn read(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
+	}))
+	.await
 }
 /// The Cards that work in a named Scratch Space and that the caller may read (#724).
 #[get(
@@ -59,7 +71,10 @@ pub async fn threads(
 	Path(id): Path<Uuid>,
 	Query(input): Query<ScratchThreadsQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Threads(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Threads(id, input)).await)
+	}))
+	.await
 }
 /// The Duties that work in a named Scratch Space and that the caller may see;
 /// deleting the space stops them (#1377).
@@ -74,7 +89,10 @@ pub async fn duties(
 	Path(id): Path<Uuid>,
 	Query(input): Query<ScratchDutiesQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Duties(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Duties(id, input)).await)
+	}))
+	.await
 }
 #[get(
 	"/api/scratch-spaces/{id}/system-changes",
@@ -130,7 +148,10 @@ pub async fn settings(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ScratchSettingsUpdate>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Settings(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Settings(id, input)).await)
+	}))
+	.await
 }
 #[post(
 	"/api/scratch-spaces/{id}/members",
@@ -143,7 +164,10 @@ pub async fn add_member(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ScratchMember>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::AddMember(id, input.subject)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::AddMember(id, input.subject)).await)
+	}))
+	.await
 }
 #[post(
 	"/api/scratch-spaces/{id}/members/remove",
@@ -156,7 +180,12 @@ pub async fn remove_member(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ScratchMember>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::RemoveMember(id, input.subject)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			execute(&runtime, actor, Operation::RemoveMember(id, input.subject)).await,
+		)
+	}))
+	.await
 }
 #[post(
 	"/api/scratch-spaces/{id}/clear",
@@ -169,7 +198,10 @@ pub async fn clear(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ScratchClear>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Clear(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Clear(id, input)).await)
+	}))
+	.await
 }
 #[post(
 	"/api/threads/{id}/scratch/clear",
@@ -181,7 +213,10 @@ pub async fn clear_thread(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::ClearThread(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::ClearThread(id)).await)
+	}))
+	.await
 }
 
 #[delete(
@@ -195,7 +230,10 @@ pub async fn remove(
 	Path(id): Path<Uuid>,
 	Query(input): Query<ScratchDeleteQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Delete(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Delete(id, input)).await)
+	}))
+	.await
 }
 
 #[get(
@@ -208,7 +246,10 @@ pub async fn layers(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Layers(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Layers(id)).await)
+	}))
+	.await
 }
 #[get(
 	"/api/scratch-spaces/{id}/layers/{task}/system-changes",
@@ -220,7 +261,10 @@ pub async fn system_changes(
 	#[inject] actor: Actor,
 	Path((id, task)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::SystemChanges(id, task)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::SystemChanges(id, task)).await)
+	}))
+	.await
 }
 #[delete(
 	"/api/scratch-spaces/{id}/layers/{task}",
@@ -232,7 +276,10 @@ pub async fn clear_layer(
 	#[inject] actor: Actor,
 	Path((id, task)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::ClearLayer(id, task)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::ClearLayer(id, task)).await)
+	}))
+	.await
 }
 #[delete(
 	"/api/scratch-spaces/{id}/task-layers/{layer}",
@@ -244,7 +291,10 @@ pub async fn discard_layer(
 	#[inject] actor: Actor,
 	Path((id, layer)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::DiscardLayer(id, layer)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::DiscardLayer(id, layer)).await)
+	}))
+	.await
 }
 #[post(
 	"/api/scratch-spaces/{id}/task-layers/{layer}/save-again",
@@ -256,5 +306,8 @@ pub async fn save_layer_again(
 	#[inject] actor: Actor,
 	Path((id, layer)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::SaveLayerAgain(id, layer)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::SaveLayerAgain(id, layer)).await)
+	}))
+	.await
 }

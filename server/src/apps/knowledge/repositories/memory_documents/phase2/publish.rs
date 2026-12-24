@@ -153,6 +153,7 @@ fn next(
 }
 
 pub(super) async fn commit(
+	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	job: &Job,
 	input: Input,
@@ -377,9 +378,15 @@ pub(super) async fn commit(
 			if qualifying_pages.len() > 1 {
 				combined_doc.body = agg_bodies.join("\n");
 			}
-			let status =
-				candidates::maybe_draft(tx, &job.tenant, &combined_doc, &agg_sources, &assessment)
-					.await?;
+			let status = candidates::maybe_draft(
+				outside,
+				tx,
+				&job.tenant,
+				&combined_doc,
+				&agg_sources,
+				&assessment,
+			)
+			.await?;
 			if matches!(
 				status,
 				candidates::DraftStatus::Drafted | candidates::DraftStatus::Reused
@@ -397,7 +404,7 @@ pub(super) async fn commit(
 			save_locked(tx, &old).await?;
 		}
 	}
-	index(tx, job).await?;
+	index(outside, tx, job).await?;
 	Ok((Attempt::Published, draft_status))
 }
 
@@ -410,7 +417,11 @@ fn parse_maturity(raw: &str) -> KnowledgeMaturity {
 	}
 }
 
-pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
+pub(super) async fn index(
+	outside: &mut aidash_application::OutsideTx,
+	tx: &mut Tx,
+	job: &Job,
+) -> Result<()> {
 	lock(tx, job, "").await?;
 	let mut q = scoped_query(job);
 	q.and_where(Expr::col("revoked").eq(false))

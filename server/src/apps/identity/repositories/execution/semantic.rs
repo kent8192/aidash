@@ -47,8 +47,11 @@ impl RunSemanticRepository for ContextRepository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn refresh_remote(&self) -> Result<()> {
-		self.authority.refresh_remote().await.map_err(Into::into)
+	async fn refresh_remote(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.authority
+			.refresh_remote(outside)
+			.await
+			.map_err(Into::into)
 	}
 	async fn local_scope(&self) -> Result<Box<dyn RunSemanticScope + '_>> {
 		Ok(Box::new(Scope {
@@ -86,7 +89,7 @@ impl RunSemanticScope for Scope<'_> {
 		.await;
 		if held {
 			self.authority
-				.restored(held, result)
+				.restored(outside, held, result)
 				.await
 				.map_err(Into::into)
 		} else {
@@ -126,7 +129,7 @@ impl RunSemanticScope for Scope<'_> {
 			Err(error) => Err(lease.discard(error).await),
 		};
 		self.authority
-			.restore(&mut lease, journaled)
+			.restore(outside, &mut lease, journaled)
 			.await
 			.map_err(Into::into)
 	}

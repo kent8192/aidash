@@ -20,7 +20,10 @@ pub async fn thread_list(
 	#[inject] actor: Actor,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::List(Listing::Thread(thread))).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::List(Listing::Thread(thread))).await)
+	}))
+	.await
 }
 #[post(
 	"/api/threads/{thread}/duties",
@@ -33,7 +36,10 @@ pub async fn create(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<Definition>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Create(thread, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Create(thread, input)).await)
+	}))
+	.await
 }
 #[get("/api/duties", name = "duty-list", auth = "protected")]
 pub async fn list(
@@ -41,18 +47,24 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Query(input): Query<DutyListQuery>,
 ) -> ViewResult<Response> {
-	let listing = match input.scope {
-		ListScope::Mine => Listing::Mine,
-		ListScope::Tenant => Listing::Tenant,
-	};
-	crate::http::json(execute(&runtime, actor, Operation::List(listing)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let listing = match input.scope {
+			ListScope::Mine => Listing::Mine,
+			ListScope::Tenant => Listing::Tenant,
+		};
+		crate::http::json(execute(&runtime, actor, Operation::List(listing)).await)
+	}))
+	.await
 }
 #[get("/api/duties/notices", name = "duty-notices", auth = "protected")]
 pub async fn notices(
 	#[inject] runtime: Federation,
 	#[inject] actor: Actor,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Notices).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Notices).await)
+	}))
+	.await
 }
 #[get("/api/duties/{id}", name = "duty-read", auth = "protected")]
 pub async fn read(
@@ -60,7 +72,10 @@ pub async fn read(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
+	}))
+	.await
 }
 #[patch("/api/duties/{id}", name = "duty-update", auth = "protected")]
 pub async fn update(
@@ -69,7 +84,10 @@ pub async fn update(
 	Path(id): Path<Uuid>,
 	Json(input): Json<Patch>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Update(id, input)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Update(id, input)).await)
+	}))
+	.await
 }
 #[post("/api/duties/{id}/pause", name = "duty-pause", auth = "protected")]
 pub async fn pause(
@@ -77,7 +95,10 @@ pub async fn pause(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Pause(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Pause(id)).await)
+	}))
+	.await
 }
 #[post("/api/duties/{id}/resume", name = "duty-resume", auth = "protected")]
 pub async fn resume(
@@ -85,7 +106,10 @@ pub async fn resume(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Resume(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Resume(id)).await)
+	}))
+	.await
 }
 #[post(
 	"/api/duties/{id}/successor",
@@ -98,7 +122,10 @@ pub async fn successor(
 	Path(id): Path<Uuid>,
 	Json(input): Json<SuccessorInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Successor(id, input.subject)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Successor(id, input.subject)).await)
+	}))
+	.await
 }
 /// The named successor takes over a Duty whose Requester left; it stays
 /// stopped until they resume it (#991, ADR 0145).
@@ -112,7 +139,10 @@ pub async fn take_over(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::TakeOver(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::TakeOver(id)).await)
+	}))
+	.await
 }
 #[post("/api/duties/{id}/run-now", name = "duty-run-now", auth = "protected")]
 pub async fn run_now(
@@ -120,7 +150,10 @@ pub async fn run_now(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::RunNow(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::RunNow(id)).await)
+	}))
+	.await
 }
 #[delete("/api/duties/{id}", name = "duty-delete", auth = "protected")]
 pub async fn remove(
@@ -128,5 +161,8 @@ pub async fn remove(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(execute(&runtime, actor, Operation::Delete(id)).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(execute(&runtime, actor, Operation::Delete(id)).await)
+	}))
+	.await
 }

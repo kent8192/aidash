@@ -34,6 +34,7 @@ pub struct Outcome {
 /// Tenant cannot be recovered (#966); the Tenant's error is then returned with
 /// the grant's outcome appended.
 pub async fn bootstrap(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	config: &Config,
 	email: &str,
@@ -52,12 +53,13 @@ pub async fn bootstrap(
 	}
 	let selector = selector.trim();
 	let policy = config.dashboard_policy();
-	let recovered = recover_tenant(pool, config, policy.as_ref(), &email, selector).await;
+	let recovered = recover_tenant(outside, pool, config, policy.as_ref(), &email, selector).await;
 	let target = match &recovered {
 		Ok(tenant) => GrantTarget::TenantHolder(tenant.identity),
 		Err(_) => GrantTarget::FindHolder,
 	};
 	let deployment_administrator = BootstrapDeploymentAdministratorReservation::grant_or_hold(
+		outside,
 		pool,
 		policy.as_ref(),
 		&email,
@@ -104,6 +106,7 @@ fn not_recovered(error: Error, selector: &str, deployment_administrator: &str) -
 /// Names or creates the Tenant, then reserves `email` as its Tenant
 /// Administrator and maps the identity holding it when there is one.
 async fn recover_tenant(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	config: &Config,
 	policy: Option<&AccountPolicy>,
@@ -113,7 +116,7 @@ async fn recover_tenant(
 	let selector = tenancy::label(selector)?;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Bootstrap);
 	let (tenant, created) = pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			// Serialize all bootstrap selectors, including a name and its label.
 			crate::database::lock_order::advisory_xact(
 				tx,
@@ -156,7 +159,7 @@ async fn recover_tenant(
 		})
 		.await?;
 	let (identity, administrator, subject) = pool
-		.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 			lock_email(tx, email).await?;
 			if crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, &tenant)
 				.await?
@@ -319,6 +322,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
 		let result: Result<()> = async {
 			let email = matches
 				.get_one::<String>("email")
@@ -341,7 +345,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
 			let pool = Pool::from(connection.into_postgres().ok_or(Error::Forbidden)?)
 				.with_dashboard_policy(config.dashboard_policy());
-			let outcome = bootstrap(&pool, &config, email, tenant).await;
+			let outcome = bootstrap(outside, &pool, &config, email, tenant).await;
 			pool.close().await;
 			let outcome = outcome?;
 			println!(
@@ -367,5 +371,6 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		}
 		.await;
 		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
+	 })).await
 	}
 }

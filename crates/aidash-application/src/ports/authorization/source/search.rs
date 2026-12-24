@@ -44,7 +44,11 @@ pub trait SemanticSearchScope: Send {
 		input: &Search,
 		controls: &AgentConfig,
 	) -> Result<PreparedSearch>;
-	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
+	async fn reserve_home(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		usage: &Usage,
+	) -> Result<Vec<Reserved>>;
 	async fn finish_search(
 		&mut self,
 		prepared: PreparedSearch,
@@ -91,6 +95,16 @@ pub trait SemanticSearchRepository: Send + Sync {
 		grant: Uuid,
 	) -> Result<(Self::Scope<'a>, Description)>;
 	/// Preserve the current peer check and typed bounded response under the same source lease.
-	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool>;
-	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>>;
+	async fn verify_operation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		operation: &Operation,
+	) -> Result<bool>;
+	async fn receiver_reservations(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>>;
 }

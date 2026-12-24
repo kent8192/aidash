@@ -27,6 +27,7 @@ pub trait AdmissionScope: Send {
 	async fn node_tenant(&mut self, node: &str) -> Result<Option<String>>;
 	async fn trusted(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		coordinator: &str,
 		node: &str,
 		origin: Option<&Origin>,

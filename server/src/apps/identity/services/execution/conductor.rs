@@ -955,13 +955,14 @@ impl WorkerAuthority {
 
 	pub(crate) async fn complete_receiving_card(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<()> {
-		let mut call = self.call().await?;
+		let mut call = self.call(outside).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let completed = batch::retry!(async {
 			let access = call.access_mut()?;
@@ -995,7 +996,7 @@ impl WorkerAuthority {
 				if let Some(old) = call.take().await {
 					old.rollback_attempt().await?;
 				}
-				self.retake(&mut call).await?;
+				self.retake(outside, &mut call).await?;
 				return result.map(|_| ());
 			}
 			if result.as_ref().is_err_and(Error::is_transient_database) {
@@ -1014,7 +1015,7 @@ impl WorkerAuthority {
 		if completed.is_err() || call.opened() {
 			return call.end(completed).await;
 		}
-		self.retake(&mut call)
+		self.retake(outside, &mut call)
 			.await
 			.map_err(super::authority_gone_after_effect)
 	}
@@ -1135,7 +1136,7 @@ impl WorkerAuthority {
 			outside, f, run, op, &input,
 		))
 		.await?;
-		let mut call = self.call().await?;
+		let mut call = self.call(outside).await?;
 		let lease = call.access_mut()?;
 		lease.set_node(run.node.clone());
 		// As for task_assign, pin the requester-visible Catalog before the
@@ -1205,7 +1206,7 @@ impl WorkerAuthority {
 		if let Some(coordination) = coordination {
 			call.end(Ok(())).await?;
 			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
-			call = self.call().await?;
+			call = self.call(outside).await?;
 			call.access_mut()?.set_node(run.node.clone());
 		}
 		let mut output = match result {
@@ -1261,10 +1262,10 @@ impl WorkerAuthority {
 					// confirmed a result in a different Thread.
 					let conductor = f
 						.store
-						.run(&tenant, serde_json::from_value(conductor.clone())?)
+						.run(outside, &tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
 					// Its own authority proves it, so this Run's lease waits.
-					self.outside_transaction(async {
+					self.outside_transaction(outside, async {
 						WorkerAuthority::of_run(outside, &f.store, &conductor.metadata())
 							.await?
 							.delegate_selected(
@@ -1302,7 +1303,7 @@ impl WorkerAuthority {
 						other?;
 					}
 				}
-				call = self.call().await?;
+				call = self.call(outside).await?;
 			} else {
 				let (actor, chain) = {
 					let lease = call.access()?;
@@ -1327,7 +1328,7 @@ impl WorkerAuthority {
 					model.as_ref(),
 				)
 				.await;
-				self.retake(&mut call)
+				self.retake(outside, &mut call)
 					.await
 					.map_err(super::authority_gone_after_effect)?;
 				result?;
@@ -1363,7 +1364,7 @@ impl WorkerAuthority {
 			call.end(Ok(())).await?;
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
-			self.outside_transaction(async {
+			self.outside_transaction(outside, async {
 				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
 					outside, f, &scope, thread_id,
 				))

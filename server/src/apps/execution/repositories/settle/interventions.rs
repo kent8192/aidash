@@ -28,7 +28,12 @@ pub(super) fn recipient_run(
 		.to_owned()
 }
 
-pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
+pub(super) async fn turn(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> Result<()> {
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(tenant) = scope.tenant_name() else {
 		return Err(Error::Forbidden);

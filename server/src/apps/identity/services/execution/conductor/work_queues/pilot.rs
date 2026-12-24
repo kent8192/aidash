@@ -860,9 +860,13 @@ async fn advance_in(
 }
 
 /// What the consumer's access shows, and what the gate makes of it.
-async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutcome {
+async fn inspect(
+	outside: &mut aidash_application::OutsideTx,
+	sample: &Sample,
+	reader: &dyn ConsumerReader,
+) -> PilotReadOutcome {
 	match &sample.consumer {
-		Consumer::Reads { run, .. } => reader.read(sample, *run).await,
+		Consumer::Reads { run, .. } => reader.read(outside, sample, *run).await,
 		Consumer::Accepted { .. } => match &sample.result {
 			Some(result) => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
@@ -944,6 +948,7 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 /// the live gate in a short write transaction (ADR 0219, ADR 0234, ADR 0253
 /// Section 4).
 pub(crate) async fn step(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
@@ -953,7 +958,7 @@ pub(crate) async fn step(
 	let Some(sample) = advance(f, host, at, reader).await? else {
 		return Ok(PilotVerificationStepResult::Stale);
 	};
-	let outcome = inspect(&sample, reader).await;
+	let outcome = inspect(outside, &sample, reader).await;
 	let found = finding(&sample, outcome)?;
 	let result: Result<Option<PilotVerificationStepResult>> =
 		journaled!(f, host, at, |access, state| conclude_in(
@@ -1294,13 +1299,14 @@ pub(crate) fn live_gates(state: &Saved) -> Vec<String> {
 /// The evaluation pass of a Card's Pilot Gates. A queue that fails here does not
 /// keep the others from their step; the next pass repeats it.
 pub(crate) async fn verify_samples(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let creator = match f.store.run(scope, creator_run_id).await {
+	let creator = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),
@@ -1318,7 +1324,8 @@ pub(crate) async fn verify_samples(
 			queue_name,
 			now,
 		};
-		if let Err(error) = Box::pin(step(f, Host::Creator(&creator), &at, &reader)).await {
+		if let Err(error) = Box::pin(step(outside, f, Host::Creator(&creator), &at, &reader)).await
+		{
 			tracing::warn!(card = %root_thread_id, queue = at.queue_name, %error, "Pilot Gate step failed this tick");
 		}
 	}

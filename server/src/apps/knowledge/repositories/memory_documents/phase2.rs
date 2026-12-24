@@ -288,6 +288,7 @@ pub(crate) async fn topic_parts(tx: &mut Tx, doc: &Document) -> Result<Vec<Docum
 /// the text of the part itself. The caller holds the sources of `proposed` and the
 /// locks of [`lock_topic`] with the index, so this never waits for a source.
 pub(crate) async fn refresh_canonical(
+	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	doc: &Document,
 	proposed: Option<(&str, &Sources)>,
@@ -410,13 +411,18 @@ const LEGACY_PART: &str = "virtual_path ~ '^parts/[0-9a-f]{32}-[0-9]+[.]md$'";
 
 /// Synchronously regenerate the scope's deterministic `INDEX.md` inside an
 /// existing tenant-scoped transaction (used by Phase 2 and `memory_amend`).
-pub(crate) async fn rebuild_index(tx: &mut Tx, tenant: &str, scope: &MemoryScope) -> Result<()> {
+pub(crate) async fn rebuild_index(
+	outside: &mut aidash_application::OutsideTx,
+	tx: &mut Tx,
+	tenant: &str,
+	scope: &MemoryScope,
+) -> Result<()> {
 	let job = Job {
 		tenant: tenant.to_owned(),
 		scope: scope.clone(),
 		path: String::new(),
 	};
-	publish::index(tx, &job).await
+	publish::index(outside, tx, &job).await
 }
 fn root(doc: &Document) -> String {
 	if let Some(path) = doc.metadata.0["topic"].as_str() {
@@ -504,7 +510,11 @@ fn dirty_query() -> reinhardt::query::SelectStatement {
 		.limit(128)
 		.to_owned()
 }
-async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
+async fn run_dirty(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	rows: Vec<native::Row>,
+) -> Result<usize> {
 	let mut by_tenant = BTreeMap::<String, Vec<Uuid>>::new();
 	for row in rows {
 		by_tenant
@@ -555,35 +565,52 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 	let pool = pool.clone();
 	parallel(jobs.into_values().collect(), move |job| {
 		let pool = pool.clone();
-		Box::pin(async move { run(&pool, job).await })
+		Box::pin(async move { run(outside, &pool, job).await })
 	})
 	.await
 }
 /// Orient using only changed inputs. The marker is written with the derived
 /// revision, never as an acknowledgement before processing.
-pub(crate) async fn sweep(pool: &Pool) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<usize> {
 	let maintenance = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let rows = native::query(&dirty_query().to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&maintenance))
+		.fetch_all(pool.in_scope_with(outside, &maintenance))
 		.await?;
-	run_dirty(pool, rows).await
+	run_dirty(outside, pool, rows).await
 }
 /// Run differential synthesis/rebuilds strictly within one Tenant (used after
 /// opt-in Episode Promotion and deterministic Unshare so unaffected Tenants are
 /// not touched).
-pub(crate) async fn sweep_tenant(pool: &Pool, tenant: &str) -> Result<usize> {
+pub(crate) async fn sweep_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+) -> Result<usize> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut query = dirty_query();
 	query.and_where(Expr::col("tenant").eq(tenant));
 	let rows = native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
-	run_dirty(pool, rows).await
+	run_dirty(outside, pool, rows).await
 }
-async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
-	run_job(pool, job).await.map(|(attempt, _)| attempt)
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: Job,
+) -> Result<Attempt> {
+	run_job(outside, pool, job)
+		.await
+		.map(|(attempt, _)| attempt)
 }
-async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftStatus)> {
+async fn run_job(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: Job,
+) -> Result<(Attempt, candidates::DraftStatus)> {
 	let tenant = TenancyScope::tenant(&job.tenant)?;
 	let mut tx = pool.begin(&tenant).await?;
 	let mut input = gather(&mut tx, &job).await?;
@@ -601,7 +628,7 @@ async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftSta
 	// own exactly its own write transaction.
 	#[cfg(all(test, debug_assertions))]
 	assert_eq!(crate::database::provider_io::open(), 1);
-	let result = publish::commit(&mut tx, &job, input, pages).await?;
+	let result = publish::commit(outside, &mut tx, &job, input, pages).await?;
 	if matches!(result.0, Attempt::Published) {
 		tx.commit().await?
 	}

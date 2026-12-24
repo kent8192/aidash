@@ -6,10 +6,15 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 
 pub(crate) use aidash_domain::generation::dispatch::{FinalizeInput, Input};
 
-pub(crate) async fn finish(f: &Federation, input: &Input, result: Finalization) -> Result<()> {
+pub(crate) async fn finish(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	input: &Input,
+	result: Finalization,
+) -> Result<()> {
 	let scope = f
 		.store
-		.remote_tenancy(input.usage.admission_id, input.usage.grant_id)
+		.remote_tenancy(outside, input.usage.admission_id, input.usage.grant_id)
 		.await?;
 	dispatch::finish(
 		&crate::bootstrap::generation_dispatch_repository(&f.store, scope),

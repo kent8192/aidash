@@ -13,9 +13,14 @@ use uuid::Uuid;
 /// Creates the identity's Personal Tenant unless it ever had one. The link is
 /// written once at sign-in, so a disabled Mapping, a changed policy or a
 /// deleted Personal Tenant is never repaired by signing in.
-pub(crate) async fn provision(db: &Pool, node: &str, identity: Uuid) -> Result<()> {
+pub(crate) async fn provision(
+	outside: &mut aidash_application::OutsideTx,
+	db: &Pool,
+	node: &str,
+	identity: Uuid,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::TenantCreation);
-	db.atomic(&scope, async |tx| {
+	db.atomic_with(outside, &scope, async |tx| {
 		lock(tx, identity).await?;
 		if PersonalTenantLink::objects()
 			.filter(PersonalTenantLink::field_identity_id().eq(identity))
@@ -33,13 +38,14 @@ pub(crate) async fn provision(db: &Pool, node: &str, identity: Uuid) -> Result<(
 /// Personal Tenant was deleted. The new one replaces the link and counts
 /// toward no limit; the deleted one, if restored later, is no longer linked.
 pub(crate) async fn recreate(
+	outside: &mut aidash_application::OutsideTx,
 	db: &Pool,
 	node: &str,
 	identity: Uuid,
 	session: &crate::authorization::identity::HttpSession,
 ) -> Result<Created> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::TenantCreation);
-	db.atomic(&scope, async |tx| {
+	db.atomic_with(outside, &scope, async |tx| {
 		lock(tx, identity).await?;
 		let link = PersonalTenantLink::objects()
 			.filter(PersonalTenantLink::field_identity_id().eq(identity))

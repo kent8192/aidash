@@ -48,7 +48,7 @@ impl Harness {
 			// Charge the step's working memory to the claimed Run's Tenant, so fair
 			// admission compares Tenants rather than one shared slot label (ADR 0246).
 			if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
-				self.federation.store.run_tenancy(run.id).await
+				self.federation.store.run_tenancy(outside, run.id).await
 			{
 				admitted.assign_tenant(tenant.to_string());
 			}
@@ -72,7 +72,7 @@ impl Harness {
 		let tenancy = self
 			.federation
 			.store
-			.run_tenancy(run.id)
+			.run_tenancy(outside, run.id)
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
 		// Admit strictly monotonic committed claim revisions once at the outer
@@ -192,6 +192,7 @@ impl Harness {
 /// the request's included input is committed. Reads happen outside the worker's
 /// authority transaction, and a failed observation never interrupts inference.
 pub(crate) async fn wait_for_inference_interruption(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	scope: &aidash_application::tenancy::TenancyScope,
 	id: Uuid,
@@ -233,6 +234,7 @@ pub(crate) async fn wait_for_inference_interruption(
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 async fn inference_interruption(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	scope: &aidash_application::tenancy::TenancyScope,
 	id: Uuid,
@@ -241,7 +243,7 @@ async fn inference_interruption(
 	use crate::apps::execution::models::{Run as RunRecord, RunInput};
 	store
 		.pool
-		.atomic(scope, async |tx| {
+		.atomic_with(outside, scope, async |tx| {
 			if RunRecord::committed_control(tx, id).await? == RunControl::Cancelled {
 				return Ok(Some(InferenceInterruption::Cancelled));
 			}

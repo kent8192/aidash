@@ -57,38 +57,49 @@ fn scope() -> TenancyScope {
 /// Purges every Tenant whose grace period has ended, then deletes the audit
 /// history whose period has ended. A Tenant whose purge fails is logged and
 /// left for the next sweep, so one Tenant never holds up the others.
-pub async fn sweep(store: &Store, audit_retention_days: u32) -> Result<()> {
-	for deletion in claim(store).await? {
+pub async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	audit_retention_days: u32,
+) -> Result<()> {
+	for deletion in claim(outside, store).await? {
 		let tenant = deletion.tenant.clone();
-		if let Err(error) = purge_tenant(store, deletion).await {
+		if let Err(error) = purge_tenant(outside, store, deletion).await {
 			tracing::warn!(%tenant, %error, "a Tenant purge failed and will resume at its failed step");
 		}
 	}
-	erase_audit(store, audit_retention_days).await
+	erase_audit(outside, store, audit_retention_days).await
 }
 
 /// Leases the deletions that are due to this caller. Whoever holds the lease
 /// purges; the others skip the Tenant until the lease runs out.
-pub async fn claim(store: &Store) -> Result<Vec<TenantDeletion>> {
+pub async fn claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<TenantDeletion>> {
 	store
 		.pool
-		.atomic(&scope(), async |tx| tenant_purge::claim(tx).await)
+		.atomic_with(outside, &scope(), async |tx| tenant_purge::claim(tx).await)
 		.await
 }
 
 /// Runs the remaining steps of one claimed purge. A failure is recorded on the
 /// deletion, with the step, before it is returned.
-pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()> {
+pub async fn purge_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: TenantDeletion,
+) -> Result<()> {
 	let mut step = match deletion.purge_step.as_deref() {
 		Some(step) => PurgeStep::parse(step)?,
 		None => PurgeStep::FIRST,
 	};
 	loop {
-		if let Err(error) = run(store, &deletion, step).await {
+		if let Err(error) = run(outside, store, &deletion, step).await {
 			let message = error.to_string();
 			store
 				.pool
-				.atomic(&scope(), async |tx| {
+				.atomic_with(outside, &scope(), async |tx| {
 					tenant_purge::fail(tx, &deletion, step, &message).await
 				})
 				.await?;
@@ -99,7 +110,7 @@ pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()>
 		};
 		store
 			.pool
-			.atomic(&scope(), async |tx| {
+			.atomic_with(outside, &scope(), async |tx| {
 				tenant_purge::advance(tx, &deletion, next).await
 			})
 			.await?;
@@ -113,15 +124,20 @@ pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()>
 /// those calls: [`own`] checks and renews the purge's lease before each of them,
 /// and a restore is refused while that lease runs. A restored, purged or taken
 /// over Tenant therefore makes every step refuse before it deletes anything.
-async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Result<()> {
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &TenantDeletion,
+	step: PurgeStep,
+) -> Result<()> {
 	match step {
 		PurgeStep::ProviderCredentials => provider_credentials(store, deletion).await,
 		PurgeStep::CapabilityObjects => capability_objects(store, deletion).await,
-		PurgeStep::Rows => rows(store, deletion).await,
+		PurgeStep::Rows => rows(outside, store, deletion).await,
 		PurgeStep::Finish => {
 			store
 				.pool
-				.atomic(&scope(), async |tx| {
+				.atomic_with(outside, &scope(), async |tx| {
 					tenant_purge::hold(tx, deletion).await?;
 					tenant_purge::finish(tx, deletion).await
 				})
@@ -132,10 +148,14 @@ async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Resul
 
 /// Checks in a transaction of its own that this purge still owns the Tenant,
 /// and renews its lease for the external work that follows.
-async fn own(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+async fn own(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &TenantDeletion,
+) -> Result<()> {
 	store
 		.pool
-		.atomic(&scope(), async |tx| {
+		.atomic_with(outside, &scope(), async |tx| {
 			tenant_purge::hold(tx, deletion).await?;
 			tenant_purge::renew(tx, deletion).await
 		})
@@ -146,11 +166,11 @@ async fn own(store: &Store, deletion: &TenantDeletion) -> Result<()> {
 /// deletes its Provider Credentials with their stored Key Material.
 async fn provider_credentials(store: &Store, deletion: &TenantDeletion) -> Result<()> {
 	let tenant = deletion.tenant.as_str();
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	if let Some(service) = &store.oauth_connections {
 		service.retire_tenant(tenant).await?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	{
 		let store = store.clone();
 		let tenant = tenant.to_owned();
@@ -167,19 +187,19 @@ async fn provider_credentials(store: &Store, deletion: &TenantDeletion) -> Resul
 		output.apply_refusal_note();
 		output.value?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	if let Some(service) = &store.plan_connections {
 		service.retire_tenant(tenant, ACTOR).await?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	if let Some(service) = &store.provider_credentials {
 		service.purge_tenant(tenant, ACTOR).await?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	if let Some(service) = &store.tenant_secrets {
 		service.purge_tenant(tenant).await?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	if let Some(service) = &store.site_signins {
 		service.delete_tenant(tenant).await?;
 	}
@@ -200,7 +220,7 @@ enum Released {
 /// Erases the Tenant's capability object files and the `core_objects` rows
 /// that name them.
 async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<()> {
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	// Wait for pre-deletion upload transactions before deleting their blobs.
 	store
 		.capabilities
@@ -217,7 +237,7 @@ async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<
 		output.apply_refusal_note();
 		output.value?;
 	}
-	own(store, deletion).await?;
+	own(outside, store, deletion).await?;
 	store
 		.capabilities
 		.purge_tenant_intents(&store.pool, &deletion.tenant)
@@ -374,10 +394,14 @@ async fn release_batch(
 }
 
 /// Deletes the Tenant's rows of every purged table, children before parents.
-async fn rows(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+async fn rows(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &TenantDeletion,
+) -> Result<()> {
 	let tables = store
 		.pool
-		.atomic(&scope(), async |tx| {
+		.atomic_with(outside, &scope(), async |tx| {
 			let references = purge::references(tx).await?;
 			purge::deletion_order(
 				classification::purged(),
@@ -388,7 +412,7 @@ async fn rows(store: &Store, deletion: &TenantDeletion) -> Result<()> {
 		.await?;
 	store
 		.pool
-		.atomic(&scope(), async |tx| {
+		.atomic_with(outside, &scope(), async |tx| {
 			tenant_purge::hold(tx, deletion).await?;
 			purge::unlink(tx, classification::UNLINKED, &deletion.tenant).await
 		})
@@ -396,7 +420,7 @@ async fn rows(store: &Store, deletion: &TenantDeletion) -> Result<()> {
 	for table in tables {
 		store
 			.pool
-			.atomic(&scope(), async |tx| {
+			.atomic_with(outside, &scope(), async |tx| {
 				tenant_purge::hold(tx, deletion).await?;
 				purge::delete_tenant_rows(tx, table, &deletion.tenant).await?;
 				tenant_purge::renew(tx, deletion).await
@@ -407,10 +431,14 @@ async fn rows(store: &Store, deletion: &TenantDeletion) -> Result<()> {
 }
 
 /// Deletes the audit history of Tenants purged more than `retention_days` ago.
-pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
+pub async fn erase_audit(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	retention_days: u32,
+) -> Result<()> {
 	let due = store
 		.pool
-		.atomic(&scope(), async |tx| {
+		.atomic_with(outside, &scope(), async |tx| {
 			let now = database_time(tx).await?;
 			tenant_purge::audit_due(tx, now, retention_days).await
 		})
@@ -418,7 +446,7 @@ pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 	for deletion in due {
 		store
 			.pool
-			.atomic(&scope(), async |tx| {
+			.atomic_with(outside, &scope(), async |tx| {
 				let references = purge::references(tx).await?;
 				for table in
 					purge::deletion_order(classification::audit_history(), &references, &[])?

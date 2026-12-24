@@ -39,15 +39,29 @@ pub trait InboundRepository: Send + Sync {
 	fn now(&self) -> u64;
 	/// The Tenant that holds `node`, from the Deployment-wide record of Node
 	/// names. Opens no Tenant scope.
-	async fn node_tenant(&self, node: &NodeName) -> Result<Option<TenantName>>;
+	async fn node_tenant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &NodeName,
+	) -> Result<Option<TenantName>>;
 	/// Whether `tenant` has no deletion record.
-	async fn tenant_live(&self, tenant: &TenantName) -> Result<bool>;
+	async fn tenant_live(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+	) -> Result<bool>;
 	/// Permanent name ownership is not live admission.
-	async fn node_live(&self, tenant: &TenantName, node: &NodeName) -> Result<bool>;
+	async fn node_live(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+		node: &NodeName,
+	) -> Result<bool>;
 	/// An authenticated request may finish only an exact durable obligation.
 	/// Implementations bind the original caller, receiver and immutable work.
 	async fn closed_node_request(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeAddress,
 		sender: &NodeAddress,
@@ -57,6 +71,7 @@ pub trait InboundRepository: Send + Sync {
 	/// The registration at `receiver` for `sender`, read in `tenant`'s scope.
 	async fn registration(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -73,13 +88,18 @@ pub trait InboundRepository: Send + Sync {
 	/// `node.use` the receiving Node.
 	async fn subject_may_use(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		subject: &str,
 	) -> Result<bool>;
 	/// Authentication material only. This read does not establish enabled
 	/// authority; admission must separately check the registration.
-	async fn receiving_keys(&self, owner: &ReceivingKeyOwner) -> Result<Option<ReceivingKeys>>;
+	async fn receiving_keys(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &ReceivingKeyOwner,
+	) -> Result<Option<ReceivingKeys>>;
 	/// Records the `jti` of a token from `sender` that verified at `receiver`
 	/// in `tenant`, until `expires_at` (seconds since the epoch). `false` means
 	/// the key `(tenant, receiver, sender, jti)` was already recorded: a replay.
@@ -87,6 +107,7 @@ pub trait InboundRepository: Send + Sync {
 	/// Implementations also delete the Node's expired records.
 	async fn record_token(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &DeploymentId,
@@ -101,6 +122,7 @@ pub trait InboundRepository: Send + Sync {
 	/// a stale snapshot must never be written unconditionally after a conflict.
 	async fn advance_keys(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,
@@ -113,6 +135,7 @@ pub trait InboundRepository: Send + Sync {
 	/// Pass the actual signed subject and request unchanged to the proof owner.
 	async fn advance_recovery_keys(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,

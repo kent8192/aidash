@@ -405,7 +405,7 @@ impl MarketplaceManagement {
 		)
 		.await?;
 		if let Some(ticket) = ticket
-			&& let Err(error) = super::deliver(&f.store, &ticket).await
+			&& let Err(error) = super::deliver(outside, &f.store, &ticket).await
 		{
 			tracing::info!(%error, "audience committed with a pending Marketplace delivery");
 		}
@@ -727,6 +727,7 @@ impl MarketplaceManagement {
 			async |outside| {
 				with_handoff(outside, &f.store, identity, false, async |access| {
 					aidash_application::marketplace::publication::preview(
+						outside,
 						&mut crate::bootstrap::marketplace_publication_scope(&f.store, access),
 						&crate::bootstrap::registry_validation_for(&self.runtime.store),
 						&distribution::command(&input),

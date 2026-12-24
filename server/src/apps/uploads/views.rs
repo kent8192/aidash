@@ -74,6 +74,7 @@ fn answer(result: Result<Response>) -> ViewResult<Response> {
 /// Uploads stay on the original database. Hold the policy at Tenant home
 /// and the credential on its serving Node until the upload operation ends.
 async fn with_upload<T>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	actor: &Actor,
 	operation: impl AsyncFnOnce(Access) -> Result<T>,
@@ -84,7 +85,7 @@ async fn with_upload<T>(
 	let routes = Routes::load(f, actor, &identity.tenant).await?;
 	// `issuer` keeps the credential's own Cell open until the operation ends. When
 	// that Cell is the original database, the upload's transaction holds it.
-	let mut issuer = routes.issuer(identity, Beside::Directory).await?;
+	let mut issuer = routes.issuer(outside, identity, Beside::Directory).await?;
 	if routes.home_is_default() {
 		let Issuer { access, cells, .. } = issuer;
 		let result = operation(access).await;
@@ -123,63 +124,67 @@ pub async fn create(
 	#[inject] actor: Actor,
 	request: Request,
 ) -> ViewResult<Response> {
-	if let Err(response) = version(&request) {
-		return Ok(response);
-	}
-	if header(&request, "Upload-Defer-Length").is_some() {
-		return Ok(refusal(
-			StatusCode::BAD_REQUEST,
-			"UPLOAD_LENGTH_REQUIRED: creation-defer-length is not supported",
-		));
-	}
-	let Some(length) =
-		header(&request, "Upload-Length").and_then(|value| value.parse::<u64>().ok())
-	else {
-		return Ok(refusal(
-			StatusCode::BAD_REQUEST,
-			"UPLOAD_LENGTH_REQUIRED: Upload-Length must be a non-negative integer",
-		));
-	};
-	// The length is stored as a signed 64-bit integer; no storage holds more.
-	if i64::try_from(length).is_err() {
-		return Ok(refusal(
-			StatusCode::PAYLOAD_TOO_LARGE,
-			"UPLOAD_LENGTH_TOO_LARGE: Upload-Length passes what can be stored",
-		));
-	}
-	if !request.body().is_empty() {
-		return Ok(refusal(
-			StatusCode::BAD_REQUEST,
-			"UPLOAD_BODY_UNSUPPORTED: send the bytes with PATCH after creation",
-		));
-	}
-	let metadata = match multipart::metadata(header(&request, "Upload-Metadata").unwrap_or("")) {
-		Ok(metadata) => metadata,
-		Err(error) => return answer(Err(error.into())),
-	};
-	let expiry = f.config.upload_expiry_seconds;
-	answer(
-		with_upload(&f, &actor, async |mut access| {
-			let result = service::create(&mut access, length, metadata, expiry).await;
-			let mut upload = access.finish(result).await?;
-			// An empty upload is assembled at once; one still assembling
-			// after the wait is created all the same, and the client's
-			// empty PATCH at the end waits for it. Failing here would make
-			// a retried POST create a second upload.
-			if length == 0 {
-				match assemble(&f, &actor, upload.id).await {
-					Ok(assembled) => upload = assembled,
-					Err(Error::Conflict(code)) if code.starts_with("UPLOAD_ASSEMBLING") => {}
-					Err(error) => return Err(error),
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(response) = version(&request) {
+			return Ok(response);
+		}
+		if header(&request, "Upload-Defer-Length").is_some() {
+			return Ok(refusal(
+				StatusCode::BAD_REQUEST,
+				"UPLOAD_LENGTH_REQUIRED: creation-defer-length is not supported",
+			));
+		}
+		let Some(length) =
+			header(&request, "Upload-Length").and_then(|value| value.parse::<u64>().ok())
+		else {
+			return Ok(refusal(
+				StatusCode::BAD_REQUEST,
+				"UPLOAD_LENGTH_REQUIRED: Upload-Length must be a non-negative integer",
+			));
+		};
+		// The length is stored as a signed 64-bit integer; no storage holds more.
+		if i64::try_from(length).is_err() {
+			return Ok(refusal(
+				StatusCode::PAYLOAD_TOO_LARGE,
+				"UPLOAD_LENGTH_TOO_LARGE: Upload-Length passes what can be stored",
+			));
+		}
+		if !request.body().is_empty() {
+			return Ok(refusal(
+				StatusCode::BAD_REQUEST,
+				"UPLOAD_BODY_UNSUPPORTED: send the bytes with PATCH after creation",
+			));
+		}
+		let metadata = match multipart::metadata(header(&request, "Upload-Metadata").unwrap_or(""))
+		{
+			Ok(metadata) => metadata,
+			Err(error) => return answer(Err(error.into())),
+		};
+		let expiry = f.config.upload_expiry_seconds;
+		answer(
+			with_upload(outside, &f, &actor, async |mut access| {
+				let result = service::create(&mut access, length, metadata, expiry).await;
+				let mut upload = access.finish(result).await?;
+				// An empty upload is assembled at once; one still assembling
+				// after the wait is created all the same, and the client's
+				// empty PATCH at the end waits for it. Failing here would make
+				// a retried POST create a second upload.
+				if length == 0 {
+					match assemble(&f, &actor, upload.id).await {
+						Ok(assembled) => upload = assembled,
+						Err(Error::Conflict(code)) if code.starts_with("UPLOAD_ASSEMBLING") => {}
+						Err(error) => return Err(error),
+					}
 				}
-			}
-			Ok(Response::new(StatusCode::CREATED)
-				.with_header("Location", &location(upload.id))
-				.with_header("Upload-Offset", "0")
-				.with_header("Upload-Expires", &http_date(upload.expires_at)))
-		})
-		.await,
-	)
+				Ok(Response::new(StatusCode::CREATED)
+					.with_header("Location", &location(upload.id))
+					.with_header("Upload-Offset", "0")
+					.with_header("Upload-Expires", &http_date(upload.expires_at)))
+			})
+			.await,
+		)
+	}))
+	.await
 }
 
 /// `HEAD` reaches this handler through [`status_head`], and is answered
@@ -191,17 +196,20 @@ pub async fn status(
 	Path(id): Path<Uuid>,
 	request: Request,
 ) -> ViewResult<Response> {
-	if let Err(response) = version(&request) {
-		return Ok(response);
-	}
-	answer(
-		with_upload(&f, &actor, async |mut access| {
-			let result = service::status(&mut access, id).await;
-			let upload = access.finish(result).await?;
-			Ok(progress(&upload, StatusCode::OK).with_header("Cache-Control", "no-store"))
-		})
-		.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(response) = version(&request) {
+			return Ok(response);
+		}
+		answer(
+			with_upload(outside, &f, &actor, async |mut access| {
+				let result = service::status(&mut access, id).await;
+				let upload = access.finish(result).await?;
+				Ok(progress(&upload, StatusCode::OK).with_header("Cache-Control", "no-store"))
+			})
+			.await,
+		)
+	}))
+	.await
 }
 
 /// `HEAD /api/uploads/{id}`, the request tus clients resume with. It is
@@ -240,63 +248,69 @@ pub async fn append(
 	Path(id): Path<Uuid>,
 	request: Request,
 ) -> ViewResult<Response> {
-	if let Err(response) = version(&request) {
-		return Ok(response);
-	}
-	if header(&request, "Content-Type") != Some("application/offset+octet-stream") {
-		return Ok(refusal(
-			StatusCode::UNSUPPORTED_MEDIA_TYPE,
-			"UPLOAD_CONTENT_TYPE: PATCH bodies are application/offset+octet-stream",
-		));
-	}
-	let Some(offset) =
-		header(&request, "Upload-Offset").and_then(|value| value.parse::<u64>().ok())
-	else {
-		return Ok(refusal(
-			StatusCode::BAD_REQUEST,
-			"UPLOAD_OFFSET_REQUIRED: Upload-Offset must be a non-negative integer",
-		));
-	};
-	let expiry = f.config.upload_expiry_seconds;
-	answer(
-		async {
-			let body = request.body().clone();
-			let (mut upload, plan) = with_upload(&f, &actor, async |mut access| {
-				let result = service::begin_append(&f.store, &mut access, id, offset, body).await;
-				access.finish(result).await
-			})
-			.await?;
-			if let Some(plan) = plan {
-				// Sending user data requires a live issuer lease. Reopen the
-				// normal route for adoption, including when the issuer moved.
-				let started = std::time::Instant::now();
-				let (stored, transport) = with_upload(&f, &actor, async |mut access| {
-					let result = plan.transfer(&f.store, &mut access).await;
-					access.finish(result).await
-				})
-				.await?;
-				let authorized_transfer = started.elapsed();
-				let publication = std::time::Instant::now();
-				let (committed, locked) = with_upload(&f, &actor, async |mut access| {
-					let result = plan.publish(&mut access, stored, expiry).await;
-					access.finish(result).await
-				})
-				.await?;
-				upload = committed;
-				plan.committed();
-				tracing::debug!(
-					%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
-					row_held = ?locked.elapsed(), "upload part committed"
-				);
-			}
-			// The final PATCH waits for assembly with no request transaction.
-			if upload.received == upload.length && !upload.assembled {
-				upload = assemble(&f, &actor, id).await?;
-			}
-			Ok(progress(&upload, StatusCode::NO_CONTENT))
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(response) = version(&request) {
+			return Ok(response);
 		}
-		.await,
-	)
+		if header(&request, "Content-Type") != Some("application/offset+octet-stream") {
+			return Ok(refusal(
+				StatusCode::UNSUPPORTED_MEDIA_TYPE,
+				"UPLOAD_CONTENT_TYPE: PATCH bodies are application/offset+octet-stream",
+			));
+		}
+		let Some(offset) =
+			header(&request, "Upload-Offset").and_then(|value| value.parse::<u64>().ok())
+		else {
+			return Ok(refusal(
+				StatusCode::BAD_REQUEST,
+				"UPLOAD_OFFSET_REQUIRED: Upload-Offset must be a non-negative integer",
+			));
+		};
+		let expiry = f.config.upload_expiry_seconds;
+		answer(
+			async {
+				let body = request.body().clone();
+				let (mut upload, plan) = with_upload(outside, &f, &actor, async |mut access| {
+					let result =
+						service::begin_append(&f.store, &mut access, id, offset, body).await;
+					access.finish(result).await
+				})
+				.await?;
+				if let Some(plan) = plan {
+					// Sending user data requires a live issuer lease. Reopen the
+					// normal route for adoption, including when the issuer moved.
+					let started = std::time::Instant::now();
+					let (stored, transport) =
+						with_upload(outside, &f, &actor, async |mut access| {
+							let result = plan.transfer(&f.store, &mut access).await;
+							access.finish(result).await
+						})
+						.await?;
+					let authorized_transfer = started.elapsed();
+					let publication = std::time::Instant::now();
+					let (committed, locked) =
+						with_upload(outside, &f, &actor, async |mut access| {
+							let result = plan.publish(&mut access, stored, expiry).await;
+							access.finish(result).await
+						})
+						.await?;
+					upload = committed;
+					plan.committed();
+					tracing::debug!(
+						%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
+						row_held = ?locked.elapsed(), "upload part committed"
+					);
+				}
+				// The final PATCH waits for assembly with no request transaction.
+				if upload.received == upload.length && !upload.assembled {
+					upload = assemble(&f, &actor, id).await?;
+				}
+				Ok(progress(&upload, StatusCode::NO_CONTENT))
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 #[delete("/api/uploads/{id}", name = "upload-terminate", auth = "protected")]
@@ -306,17 +320,20 @@ pub async fn terminate(
 	Path(id): Path<Uuid>,
 	request: Request,
 ) -> ViewResult<Response> {
-	if let Err(response) = version(&request) {
-		return Ok(response);
-	}
-	answer(
-		with_upload(&f, &actor, async |mut access| {
-			let result = service::terminate(&mut access, id).await;
-			access.finish(result).await?;
-			Ok(Response::new(StatusCode::NO_CONTENT))
-		})
-		.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(response) = version(&request) {
+			return Ok(response);
+		}
+		answer(
+			with_upload(outside, &f, &actor, async |mut access| {
+				let result = service::terminate(&mut access, id).await;
+				access.finish(result).await?;
+				Ok(Response::new(StatusCode::NO_CONTENT))
+			})
+			.await,
+		)
+	}))
+	.await
 }
 
 /// `OPTIONS /api/uploads`: what this server supports (tus discovery). It
@@ -335,8 +352,13 @@ impl Handler for Discovery {
 /// Takes a finished upload for a consumer: assembles it first if its last
 /// PATCH could not, so a client that saw its upload complete never has to
 /// send it again. An assembly still running answers `UPLOAD_ASSEMBLING`.
-pub(crate) async fn ensure_assembled(f: &Federation, actor: Actor, id: Uuid) -> Result<()> {
-	with_upload(f, &actor, async |mut access| {
+pub(crate) async fn ensure_assembled(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<()> {
+	with_upload(outside, f, &actor, async |mut access| {
 		let result = service::status(&mut access, id).await;
 		let upload = access.finish(result).await?;
 		if upload.assembled {

@@ -26,7 +26,11 @@ pub async fn verify(
 	#[inject] peer: InboundCall,
 	Json(input): Json<Operation>,
 ) -> ViewResult<Response> {
-	crate::http::json(
-		crate::authorization::peer::semantic::verify_operation(runtime, peer.0, input).await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			crate::authorization::peer::semantic::verify_operation(outside, runtime, peer.0, input)
+				.await,
+		)
+	}))
+	.await
 }

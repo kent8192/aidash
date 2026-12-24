@@ -775,6 +775,7 @@ pub(crate) struct PersistedCounts {
 
 /// Fenced write transaction for a completed reconciliation batch (ADR 0224, ADR 0262).
 pub(crate) async fn persist_outcome(
+	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,

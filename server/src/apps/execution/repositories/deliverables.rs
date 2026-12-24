@@ -95,6 +95,7 @@ impl Store {
 
 	pub(crate) async fn outside_versions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task: Uuid,
 	) -> Result<Vec<OutsideVersion>> {
@@ -107,7 +108,7 @@ impl Store {
 				.order_by(Alias::new("id"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		let mut versions = Vec::new();
 		for row in rows {

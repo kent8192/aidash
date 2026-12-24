@@ -152,6 +152,7 @@ macro_rules! id {
 /// Answer `method path` at the Node `route.target` for the sender `route`
 /// names. A refusal is the same status the wire would answer.
 pub(crate) async fn call(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -161,7 +162,7 @@ pub(crate) async fn call(
 	let (f, route, body) = (f.clone(), route.clone(), body.cloned());
 	let (method, path) = (method.to_owned(), path.to_owned());
 	let answer: Pin<Box<dyn Future<Output = Result<Outcome>> + Send>> =
-		Box::pin(async move { answer(&f, &route, &method, &path, body.as_ref()).await });
+		Box::pin(async move { answer(outside, &f, &route, &method, &path, body.as_ref()).await });
 	let answered = crate::database::provider_io::try_isolated_task_scoped(answer)
 		.await
 		.map_err(|error| Error::Conflict(error.to_string()))?;
@@ -170,6 +171,7 @@ pub(crate) async fn call(
 }
 
 async fn answer(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -431,7 +433,10 @@ async fn dispatch(
 		}
 		("POST", ["scoped", "semantic", "verify-operation"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
-			respond(boxed(|| identity_peer::semantic::verify_operation(f, admitted, input)).await)
+			respond(
+				boxed(|| identity_peer::semantic::verify_operation(outside, f, admitted, input))
+					.await,
+			)
 		}
 		// An event for a Duty's `node_event` trigger from another Node of this
 		// Deployment (#1013), as the `duty-node-event` view handles it.
@@ -486,14 +491,16 @@ async fn dispatch(
 		("POST", ["scoped", "usage", "finalize"]) => {
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::FinalizeInput);
-			respond(boxed(|| protocol::finalize(f, admitted, input)).await)
+			respond(boxed(|| protocol::finalize(outside, f, admitted, input)).await)
 		}
 		("POST", ["scoped", "usage", operation @ ("reserve" | "verify")]) => {
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::Input);
 			match *operation {
-				"reserve" => respond(boxed(|| protocol::reserve(f, admitted, input)).await),
-				_ => respond(boxed(|| protocol::verify(f, admitted, input)).await),
+				"reserve" => {
+					respond(boxed(|| protocol::reserve(outside, f, admitted, input)).await)
+				}
+				_ => respond(boxed(|| protocol::verify(outside, f, admitted, input)).await),
 			}
 		}
 		(

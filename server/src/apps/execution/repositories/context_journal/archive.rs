@@ -310,7 +310,7 @@ impl Store {
 			.to_string(PostgresQueryBuilder);
 		let jobs: Vec<(String, Uuid)> = native::query_as(&sql)
 			.columns(&["tenant", "run_id"])
-			.fetch_all(self.pool.in_scope(&scope))
+			.fetch_all(self.pool.in_scope_with(outside, &scope))
 			.await?;
 		let results = provider_io::map_isolated_roots(jobs, WIDTH, |(tenant, run)| {
 			let store = self.clone();

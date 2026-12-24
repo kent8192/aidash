@@ -1345,11 +1345,13 @@ pub(crate) async fn load_grant_for_update(
 }
 
 pub(crate) async fn unshare_in_tx(
+	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	tenant: &str,
 	grant: &MemorySharingGrant,
 ) -> Result<DateTime<Utc>> {
 	fences::withdraw(
+		outside,
 		tx,
 		tenant,
 		grant.source_id,

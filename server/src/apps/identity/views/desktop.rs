@@ -32,7 +32,12 @@ pub async fn authorize(
 	request: Request,
 	Query(input): Query<AuthorizationRequest>,
 ) -> ViewResult<Response> {
-	crate::http::response(desktop::authorize(&service.runtime, request.headers, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			desktop::authorize(outside, &service.runtime, request.headers, input).await,
+		)
+	}))
+	.await
 }
 #[post("/auth/desktop/authorize", name = "desktop-consent", auth = "public")]
 pub async fn consent(

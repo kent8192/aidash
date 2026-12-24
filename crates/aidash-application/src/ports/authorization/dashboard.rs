@@ -94,24 +94,46 @@ pub trait AccountStatus: Send + Sync {
 #[async_trait]
 pub trait LoginAccounts: Send {
 	async fn find(&mut self, sign_in: &SignIn) -> Result<Option<Account>>;
-	async fn register(&mut self, sign_in: &SignIn) -> Result<Account>;
+	async fn register(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Account>;
 	/// Fulfil eligible Demo and Host Access reservations for a verified email.
 	/// Tenant reservations add Mappings; Host Access may also grant Deployment
 	/// Administrator independently. Unavailable Tenant reservations are skipped.
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()>;
+	async fn fulfil_demo_reservations(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()>;
 	/// Create a Personal Tenant once; never restore withdrawn authority.
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()>;
+	async fn provision_personal(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()>;
 }
 
 /// Retain one native connection lease through the complete recovery pass.
 #[async_trait]
 pub trait StatusRecovery: Send {
-	async fn account(&mut self, identity: Uuid) -> Result<Account>;
-	async fn waiting(&mut self, identity: Uuid) -> Result<Vec<Uuid>>;
+	async fn account(&mut self, outside: &mut crate::OutsideTx, identity: Uuid) -> Result<Account>;
+	async fn waiting(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<Vec<Uuid>>;
 	/// Missing or revoked original credentials skip this run. A successful resume
 	/// keeps the fresh original Subject authority until its update commits.
 	async fn resume_original(&mut self, identity: Uuid, run: Uuid) -> Result<bool>;
-	async fn restore(&mut self, identity: Uuid, started: DateTime<Utc>) -> Result<()>;
+	async fn restore(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		started: DateTime<Utc>,
+	) -> Result<()>;
 	fn notify(&self);
 }
 
@@ -120,21 +142,27 @@ pub trait Accounts: Send + Sync {
 	fn policy(&self) -> Option<AccountPolicy>;
 	fn now(&self) -> DateTime<Utc>;
 	/// Every enabled Identity, including those without live sessions or runs.
-	async fn identities(&self) -> Result<Vec<Account>>;
-	async fn active(&self) -> Result<Vec<Account>>;
+	async fn identities(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Account>>;
+	async fn active(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Account>>;
 	/// Record freshness and revoke older sessions atomically; admitted work is untouched.
 	async fn record_valid(
 		&self,
+		outside: &mut crate::OutsideTx,
 		identity: Uuid,
 		started: DateTime<Utc>,
 		valid_since: Option<DateTime<Utc>>,
 	) -> Result<()>;
 	async fn disable_if_current(
 		&self,
+		outside: &mut crate::OutsideTx,
 		identity: Uuid,
 		started: Option<DateTime<Utc>>,
 	) -> Result<bool>;
-	async fn mark_waiting_disabled(&self, identity: Uuid) -> Result<()>;
+	async fn mark_waiting_disabled(
+		&self,
+		outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()>;
 	async fn recovery(&self) -> Result<Box<dyn StatusRecovery>>;
 }
 
@@ -143,6 +171,9 @@ pub trait BackchannelLogout: Send + Sync {
 	fn now(&self) -> DateTime<Utc>;
 	async fn verified_claims(&self, token: &str) -> Result<serde_json::Value>;
 	/// Store the replay identity and revoke its sessions in the same transaction.
-	async fn revoke(&self, claims: &aidash_domain::identity::dashboard::LogoutClaims)
-	-> Result<()>;
+	async fn revoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		claims: &aidash_domain::identity::dashboard::LogoutClaims,
+	) -> Result<()>;
 }

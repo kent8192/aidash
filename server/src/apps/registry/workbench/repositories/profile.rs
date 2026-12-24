@@ -66,7 +66,7 @@ impl ProfileRepository for Repository<'_> {
 		let node = self.runtime.config.deployment.to_string();
 		let actions = self.tenant_actions();
 		Box::pin(async move {
-			actions.check_binding(pool).await?;
+			actions.check_binding(outside, pool).await?;
 			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
@@ -85,22 +85,31 @@ impl ProfileRepository for Repository<'_> {
 			.map_err(Into::into)
 		})
 	}
-	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
+	async fn page(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> Result<Vec<TestProfile>> {
 		self.runtime
 			.store
 			.pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				AgentTestProfile::page(tx, tenant).await
 			})
 			.await
 			.map_err(Into::into)
 	}
-	async fn administered(&self, tenant: &str, after: Option<&str>) -> Result<Vec<TestProfile>> {
+	async fn administered(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		after: Option<&str>,
+	) -> Result<Vec<TestProfile>> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		actions.check_binding(outside, pool).await?;
 		let result = pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				actions
 					.require(
 						&mut *tx,
@@ -119,7 +128,7 @@ impl ProfileRepository for Repository<'_> {
 	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
 		let pool = self.runtime.store.pool.clone();
 		let actions = self.tenant_actions();
-		actions.check_binding(&pool).await?;
+		actions.check_binding(outside, &pool).await?;
 		let scope = TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let id = id.to_owned();
@@ -154,14 +163,19 @@ impl ProfileRepository for Repository<'_> {
 		actions.record_denial(&pool).await?;
 		output.value.map_err(Into::into)
 	}
-	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
+	async fn tenant_secret_hosts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		name: &str,
+	) -> Result<Option<Vec<String>>> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		actions.check_binding(outside, pool).await?;
 		// A Subject names a Tenant Secret only with `secret.use`, which is
 		// separate from the `secret.manage` that chose its hosts (ADR 0051).
 		let result = pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				actions
 					.require(
 						&mut *tx,
@@ -179,10 +193,16 @@ impl ProfileRepository for Repository<'_> {
 		actions.record_denial(pool).await?;
 		result.map_err(Into::into)
 	}
-	async fn definition(&self, tenant: &str, reference: &EntityRef) -> Result<Entry> {
+	async fn definition(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		reference: &EntityRef,
+	) -> Result<Entry> {
 		self.runtime
 			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new(tenant)?,
 				&reference.id,
 				&reference.version,
@@ -190,12 +210,18 @@ impl ProfileRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile> {
+	async fn save(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: &str,
+		input: &ProfileInput,
+	) -> Result<TestProfile> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		actions.check_binding(outside, pool).await?;
 		let result = pool
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				actions
 					.require(
 						&mut *tx,

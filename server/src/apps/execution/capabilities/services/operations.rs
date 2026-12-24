@@ -70,6 +70,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			}),
 			Box::pin(async move {
 				crate::apps::execution::repositories::placement::watch_releases(
+					outside,
 					&placement_store,
 					// No Run worker of this composition listens for local commits.
 					std::sync::Arc::default(),
@@ -79,12 +80,12 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 				.map_err(crate::Error::from)
 			}),
 			Box::pin(async move {
-				task_pod_leases(&leases_store, leases_stopping)
+				task_pod_leases(outside, &leases_store, leases_stopping)
 					.await
 					.map_err(crate::Error::from)
 			}),
 			Box::pin(async move {
-				task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
+				task_layer_checkpoints(outside, &checkpoints_store, checkpoints_stopping)
 					.await
 					.map_err(crate::Error::from)
 			}),
@@ -189,6 +190,7 @@ pub(crate) async fn read_recheck_maintenance(
 }
 
 pub(crate) async fn task_pod_leases(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
@@ -224,6 +226,7 @@ pub(crate) async fn task_pod_leases(
 }
 
 pub(crate) async fn task_layer_checkpoints(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {

@@ -699,7 +699,11 @@ impl Gateway {
 		}
 	}
 
-	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+	) -> NativeResult<Resolved> {
 		let label = label_of(host, &self.domain).ok_or(NativeError::Forbidden)?;
 		let label = PreviewLabel::parse(label)?;
 		// File previews were retired with the Working Area; only Live preview
@@ -736,7 +740,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)),
+				.in_scope_with(outside, &TenancyScope::Deployment(PREVIEW_SCOPE)),
 		)
 		.await?;
 		let row = row.ok_or(NativeError::Forbidden)?;
@@ -757,7 +761,7 @@ impl Gateway {
 		host: &str,
 		ticket: &str,
 	) -> NativeResult<Exchange> {
-		let preview = self.resolve(host).await?;
+		let preview = self.resolve(outside, host).await?;
 		let secret = PreviewSecret::parse(ticket)?;
 		let scope = TenancyScope::tenant(&preview.tenant)?;
 		self.store
@@ -863,7 +867,13 @@ impl Gateway {
 			.await
 	}
 
-	async fn served_native(&self, tenant: &str, session: Uuid, bytes: u64) -> NativeResult<()> {
+	async fn served_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		session: Uuid,
+		bytes: u64,
+	) -> NativeResult<()> {
 		if bytes == 0 {
 			return Ok(());
 		}
@@ -877,7 +887,11 @@ impl Gateway {
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(session)))
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
-			.execute(self.store.pool.in_scope(&TenancyScope::tenant(tenant)?))
+			.execute(
+				self.store
+					.pool
+					.in_scope_with(outside, &TenancyScope::tenant(tenant)?),
+			)
 			.await?;
 		Ok(())
 	}
@@ -891,7 +905,7 @@ impl Gateway {
 		cookie: &str,
 		activity: bool,
 	) -> NativeResult<Option<application::Proxy>> {
-		let resolved = match self.resolve(host).await {
+		let resolved = match self.resolve(outside, host).await {
 			Ok(resolved) => resolved,
 			Err(NativeError::Forbidden | NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
@@ -940,7 +954,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
 		let Some(PreviewSessionRow {
@@ -1118,7 +1132,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
 		let Some(PreviewSessionRow {
@@ -1229,11 +1243,12 @@ impl application::Authority for Gateway {
 	}
 	async fn served(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		session: Uuid,
 		bytes: u64,
 	) -> aidash_application::Result<()> {
-		self.served_native(tenant, session, bytes)
+		self.served_native(outside, tenant, session, bytes)
 			.await
 			.map_err(Into::into)
 	}

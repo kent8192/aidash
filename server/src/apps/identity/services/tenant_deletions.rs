@@ -84,11 +84,15 @@ impl Steward {
 
 	/// Whether this steward could be allowed to delete the Tenant, read before
 	/// the deletion waits for the Tenant's running work.
-	async fn may_delete(&self, pool: &crate::database::native::Pool) -> Result<bool> {
+	async fn may_delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+	) -> Result<bool> {
 		match self {
 			Self::DeploymentAdministrator(_) => Ok(true),
 			Self::TenantAdministrator(administrator) => {
-				administrator.may_change(pool, TENANT_DELETE).await
+				administrator.may_change(outside, pool, TENANT_DELETE).await
 			}
 		}
 	}
@@ -170,6 +174,7 @@ impl TenantDeletions {
 	/// revoked. Its Plan Connections are then retired at OpenAI.
 	pub(crate) async fn delete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -183,18 +188,20 @@ impl TenantDeletions {
 				Steward::DeploymentAdministrator(origin)
 			}
 			(Actor::Subject(identity), Some(origin)) => {
-				identity.check_binding(&self.runtime.store.pool).await?;
+				identity
+					.check_binding(outside, &self.runtime.store.pool)
+					.await?;
 				Steward::TenantAdministrator(self.tenant_administrator(identity, &origin, &tenant)?)
 			}
 			_ => return Err(Error::Forbidden),
 		};
 		let f = &self.runtime;
 		let grace_days = f.config.tenancy.deletion_grace_days;
-		let exclusive = steward.may_delete(&f.store.pool).await?;
+		let exclusive = steward.may_delete(outside, &f.store.pool).await?;
 		let result = f
 			.store
 			.pool
-			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 				steward.authorize(tx, &tenant, false, exclusive).await?;
 				let deletion =
 					tenant_deletions::record(tx, &tenant, steward.actor(), grace_days).await?;
@@ -219,7 +226,7 @@ impl TenantDeletions {
 		tenant: String,
 	) -> Result<TenantDeletionView> {
 		aidash_domain::policy::identifier(&tenant)?;
-		let steward = self.restorer(&headers, &tenant).await?;
+		let steward = self.restorer(outside, &headers, &tenant).await?;
 		let f = &self.runtime;
 		let scope = TenancyScope::tenant(&tenant)?;
 		// The serialization claim borrows Work capacity. Retirement keeps its
@@ -359,6 +366,7 @@ impl TenantDeletions {
 	/// retention loop, and is started here without waiting for the next sweep.
 	pub(crate) async fn purge_now(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -373,7 +381,7 @@ impl TenantDeletions {
 		let result = f
 			.store
 			.pool
-			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 				// A purge that already started, or a deadline already past, is
 				// what this asks for; only a finished purge is refused.
 				if tenant_deletions::ended(tx, &tenant).await? == Some("tenant_purged") {
@@ -410,15 +418,20 @@ impl TenantDeletions {
 	/// The Deployment Administrator bearer token, a browser session in the
 	/// `deployment_administrator` context, or a browser session naming its
 	/// Mapping in the deleted Tenant. Subject Credentials never restore.
-	async fn restorer(&self, headers: &HeaderMap, tenant: &str) -> Result<Steward> {
+	async fn restorer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: &HeaderMap,
+		tenant: &str,
+	) -> Result<Steward> {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			let origin = super::deployment_administrator_token::origin(outside, f, token).await?;
 			return Ok(Steward::DeploymentAdministrator(origin));
 		}
 		let config = required_config(f)?;
-		let session = session_from_headers(f, headers).await?;
+		let session = session_from_headers(outside, f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
@@ -439,7 +452,7 @@ impl TenantDeletions {
 		let mapping =
 			f.store
 				.pool
-				.atomic(&TenancyScope::Tenant(named), async |tx| {
+				.atomic_with(outside, &TenancyScope::Tenant(named), async |tx| {
 					DashboardMapping::find(tx, id).await
 				})
 				.await?
@@ -459,7 +472,7 @@ impl TenantDeletions {
 			tenant: mapping.tenant,
 			subject: mapping.subject,
 		};
-		identity.check_binding(&f.store.pool).await?;
+		identity.check_binding(outside, &f.store.pool).await?;
 		Ok(Steward::TenantAdministrator(
 			self.tenant_administrator(identity, &origin, tenant)?,
 		))

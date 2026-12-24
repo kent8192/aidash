@@ -82,7 +82,7 @@ async fn check_stdio(
 	store: &Store,
 	run: Uuid,
 ) -> NativeResult<()> {
-	let Some(session) = pod_sessions::stdio(store, run).await? else {
+	let Some(session) = pod_sessions::stdio(outside, store, run).await? else {
 		return Ok(());
 	};
 	check_run(
@@ -102,7 +102,7 @@ impl Repository<'_> {
 	pub(crate) async fn maintain_read_recheck_targets(&self) -> Result<()> {
 		use std::{future::Future, pin::Pin};
 		const CONCURRENT_CALLS: usize = 4;
-		let background = background_runs(self.store).await?;
+		let background = background_runs(outside, self.store).await?;
 		let mut tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
 		for id in background {
 			let store = self.store.clone();
@@ -119,7 +119,7 @@ impl Repository<'_> {
 			}));
 		}
 		let mut sessions = BTreeSet::new();
-		for id in pod_sessions::python_targets(self.store).await? {
+		for id in pod_sessions::python_targets(outside, self.store).await? {
 			match self.snapshot(id).await {
 				Ok(snapshot) => {
 					if let Some(space) = snapshot.input["scratch_space_id"].as_str() {
@@ -129,8 +129,8 @@ impl Repository<'_> {
 				Err(error) => tracing::warn!(%id, %error, "Python session lookup pending"),
 			}
 		}
-		for run in pod_sessions::stdio_targets(self.store).await? {
-			match pod_sessions::stdio(self.store, run).await {
+		for run in pod_sessions::stdio_targets(outside, self.store).await? {
+			match pod_sessions::stdio(outside, self.store, run).await {
 				Ok(Some(session)) => {
 					sessions.insert((session.tenant, run, session.space));
 				}
@@ -212,13 +212,16 @@ async fn retire_ended_background(
 	.execute(
 		store
 			.pool
-			.in_scope(&TenancyScope::tenant(&snapshot.tenant)?),
+			.in_scope_with(outside, &TenancyScope::tenant(&snapshot.tenant)?),
 	)
 	.await?;
 	Ok(())
 }
 
-async fn running_commands(store: &Store) -> NativeResult<Vec<Uuid>> {
+async fn running_commands(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -226,9 +229,10 @@ async fn running_commands(store: &Store) -> NativeResult<Vec<Uuid>> {
 			.and_where(Expr::col(Alias::new("state")).is_in(["prepared", "submitted", "running"]))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(store.pool.in_scope(&TenancyScope::Deployment(
-		DeploymentScopeReason::CapabilityMaintenance,
-	)))
+	.scalar_all(store.pool.in_scope_with(
+		outside,
+		&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+	))
 	.await
 }
 
@@ -272,11 +276,15 @@ fn background_runs_query() -> String {
 /// Runs not yet refused. Background processes outlive their command and the
 /// Run, and use its credential, so their Run's reads are rechecked like a
 /// running command's (ADR 0136). A refusal marks the Run, which ends the target.
-async fn background_runs(store: &Store) -> NativeResult<Vec<Uuid>> {
+async fn background_runs(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	crate::database::native::query_scalar(&background_runs_query())
-		.scalar_all(store.pool.in_scope(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		)))
+		.scalar_all(store.pool.in_scope_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+		))
 		.await
 }
 
@@ -409,15 +417,15 @@ pub(crate) async fn stop_pending_run_with_runner(
 #[async_trait]
 impl ReadRecheckRepository for Repository<'_> {
 	async fn targets(&self) -> Result<Vec<Target>> {
-		let operations: BTreeSet<_> = running_commands(self.store)
+		let operations: BTreeSet<_> = running_commands(outside, self.store)
 			.await?
 			.into_iter()
-			.chain(background_runs(self.store).await?)
-			.chain(pod_sessions::python_targets(self.store).await?)
+			.chain(background_runs(outside, self.store).await?)
+			.chain(pod_sessions::python_targets(outside, self.store).await?)
 			.collect();
 		let mut targets: Vec<_> = operations.into_iter().map(Target::Operation).collect();
 		targets.extend(
-			pod_sessions::stdio_targets(self.store)
+			pod_sessions::stdio_targets(outside, self.store)
 				.await?
 				.into_iter()
 				.map(Target::StdioSession),
@@ -437,9 +445,10 @@ impl ReadRecheckRepository for Repository<'_> {
 				.and_where(Expr::col("stopped_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(self.store.pool.in_scope(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		)))
+		.scalar_all(self.store.pool.in_scope_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+		))
 		.await?;
 		targets.extend(pending.into_iter().map(Target::RevokedRun));
 		Ok(targets)
@@ -500,9 +509,10 @@ impl ReadRecheckRepository for Repository<'_> {
 							.and_where(Expr::col("stopped_at").is_null())
 							.to_string(PostgresQueryBuilder),
 					)
-					.scalar_optional(self.store.pool.in_scope(&TenancyScope::Deployment(
-						DeploymentScopeReason::CapabilityMaintenance,
-					)))
+					.scalar_optional(self.store.pool.in_scope_with(
+						outside,
+						&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+					))
 					.await?;
 					match tenant {
 						Some(tenant) => stop_pod_run(outside, self.store, &tenant, id).await,
@@ -510,7 +520,7 @@ impl ReadRecheckRepository for Repository<'_> {
 					}
 				}
 				Target::StdioSession(id) => {
-					if let Some(session) = pod_sessions::stdio(self.store, id).await? {
+					if let Some(session) = pod_sessions::stdio(outside, self.store, id).await? {
 						stop_pod_run(outside, self.store, &session.tenant, id).await?;
 					}
 					Ok(())

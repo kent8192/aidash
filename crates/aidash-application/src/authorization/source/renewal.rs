@@ -81,19 +81,29 @@ pub enum Renewal {
 #[async_trait]
 pub trait RenewalRepository: Send + Sync {
 	/// The grant's life now, or `None` when there is no such grant.
-	async fn life(&self, id: Uuid) -> Result<Option<GrantLife>>;
+	async fn life(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<GrantLife>>;
 	/// Whether the delegation chain still holds, evaluated as preparation does.
 	/// A grant that cannot be evaluated now (an unreachable receiver) is `false`.
 	async fn chain_holds(&self, id: Uuid) -> Result<bool>;
 	/// Sets the expiry to `ttl_seconds` from now, only while the grant is still
 	/// live and still expires at `seen`, so concurrent callers renew it once.
 	/// Returns whether this call changed it.
-	async fn extend(&self, id: Uuid, seen: DateTime<Utc>, ttl_seconds: i64) -> Result<bool>;
+	async fn extend(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		seen: DateTime<Utc>,
+		ttl_seconds: i64,
+	) -> Result<bool>;
 }
 
 /// Renew `id` if it is due and its chain holds.
-pub async fn renew<R: RenewalRepository>(repository: &R, id: Uuid) -> Result<Renewal> {
-	let Some(life) = repository.life(id).await? else {
+pub async fn renew<R: RenewalRepository>(
+	outside: &mut crate::OutsideTx,
+	repository: &R,
+	id: Uuid,
+) -> Result<Renewal> {
+	let Some(life) = repository.life(outside, id).await? else {
 		return Ok(Renewal::Ineligible);
 	};
 	match life.standing() {
@@ -104,30 +114,35 @@ pub async fn renew<R: RenewalRepository>(repository: &R, id: Uuid) -> Result<Ren
 	if !repository.chain_holds(id).await? {
 		return Ok(Renewal::ChainBroken);
 	}
-	extend(repository, id, &life).await
+	extend(outside, repository, id, &life).await
 }
 
 /// Renew `id` after the Home has just served a description or verification of
 /// it, which re-evaluated the chain, so the chain is not evaluated again.
-pub async fn renew_after_use<R: RenewalRepository>(repository: &R, id: Uuid) -> Result<Renewal> {
-	let Some(life) = repository.life(id).await? else {
+pub async fn renew_after_use<R: RenewalRepository>(
+	outside: &mut crate::OutsideTx,
+	repository: &R,
+	id: Uuid,
+) -> Result<Renewal> {
+	let Some(life) = repository.life(outside, id).await? else {
 		return Ok(Renewal::Ineligible);
 	};
 	match life.standing() {
 		Standing::Lapsed | Standing::NoLiveRun => Ok(Renewal::Ineligible),
 		Standing::NotDue => Ok(Renewal::NotDue),
-		Standing::Due => extend(repository, id, &life).await,
+		Standing::Due => extend(outside, repository, id, &life).await,
 	}
 }
 
 async fn extend<R: RenewalRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	id: Uuid,
 	life: &GrantLife,
 ) -> Result<Renewal> {
 	Ok(
 		if repository
-			.extend(id, life.expires_at, RENEWED_TTL_SECONDS)
+			.extend(outside, id, life.expires_at, RENEWED_TTL_SECONDS)
 			.await?
 		{
 			Renewal::Renewed

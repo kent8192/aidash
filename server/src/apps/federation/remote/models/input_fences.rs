@@ -56,6 +56,7 @@ impl RemoteRunMessageFence {
 	}
 
 	pub(crate) async fn reserve(
+		outside: &mut aidash_application::OutsideTx,
 		tx: &mut AtomicTransaction,
 		task_id: Uuid,
 		run: Uuid,
@@ -108,7 +109,7 @@ impl RemoteRunMessageFence {
 			}
 			let tenant = crate::database::scope::parent_tenant(tx, "tasks", "id", task_id).await?;
 			let record = Self::build()
-				.tenant(tenant)
+				.tenant(outside, tenant)
 				.task_id(task_id)
 				.run_id(run)
 				.idempotency_key(key.to_owned())

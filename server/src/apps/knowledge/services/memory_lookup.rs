@@ -64,6 +64,7 @@ async fn switches<'a>(
 }
 
 pub(crate) async fn local(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &Run,
 	request: Lookup,

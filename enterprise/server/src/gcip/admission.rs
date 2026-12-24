@@ -38,6 +38,7 @@ pub struct GcipAdmission {
 /// Record the first admission only: an identity remembers the pool status it
 /// was created under, so a later change can disable it.
 pub async fn record(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: Uuid,
 	gcip_tenant: &str,
@@ -60,7 +61,7 @@ pub async fn record(
 		.build(PostgresQueryBuilder);
 	f.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
 			Ok(())
 		})
@@ -73,6 +74,7 @@ pub async fn record(
 /// Administrator restore lets it sign in again, under the new status. A GCIP Tenant that admits nobody is the shared
 /// authority's to retire. Returns whether `only` (or any identity) was disabled.
 pub async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	only: Option<Uuid>,
 	status: impl Fn(&str) -> Option<super::settings::PoolStatus>,
@@ -80,7 +82,7 @@ pub async fn reconcile(
 	let admissions = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let admissions = GcipAdmission::objects();
 			let admissions = match only {
 				Some(identity) => {
@@ -108,7 +110,7 @@ pub async fn reconcile(
 			.build(PostgresQueryBuilder);
 		f.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
 				Ok(())
 			})

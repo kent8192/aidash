@@ -61,12 +61,12 @@ pub struct Pass {
 
 /// Renews the Remote Grants near expiry whose Runs live. A grant that fails is
 /// logged and left for the next pass, which still falls inside the window.
-pub async fn sweep(f: &Federation) -> Result<Pass> {
+pub async fn sweep(outside: &mut aidash_application::OutsideTx, f: &Federation) -> Result<Pass> {
 	let window = RENEW_WITHIN.num_seconds();
 	let candidates = f
 		.store
 		.pool
-		.atomic(&DISCOVERY, async |tx| {
+		.atomic_with(outside, &DISCOVERY, async |tx| {
 			let (sql, values) = Query::select()
 				.column(Alias::new("tenant"))
 				.column(Alias::new("id"))
@@ -101,7 +101,7 @@ pub async fn sweep(f: &Federation) -> Result<Pass> {
 			tenant,
 			node_id,
 		};
-		match renew(&repository, id).await {
+		match renew(outside, &repository, id).await {
 			Ok(Renewal::Renewed) => pass.renewed += 1,
 			Ok(Renewal::ChainBroken) => pass.chain_broken += 1,
 			Ok(_) => {}
@@ -117,13 +117,19 @@ pub async fn sweep(f: &Federation) -> Result<Pass> {
 /// Renews a grant the Home has just described or verified, which re-evaluated
 /// its chain. Never fails the caller: a grant that is not renewed expires as it
 /// would have.
-pub async fn after_use(f: &Federation, tenant: &str, node_id: &str, id: Uuid) {
+pub async fn after_use(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	node_id: &str,
+	id: Uuid,
+) {
 	let repository = Grants {
 		federation: f.clone(),
 		tenant: tenant.to_owned(),
 		node_id: node_id.to_owned(),
 	};
-	if let Err(error) = renew_after_use(&repository, id).await {
+	if let Err(error) = renew_after_use(outside, &repository, id).await {
 		tracing::warn!(%error, grant = %id, "Remote Grant renewal on use failed");
 	}
 }
@@ -138,12 +144,16 @@ struct Grants {
 
 #[async_trait]
 impl RenewalRepository for Grants {
-	async fn life(&self, id: Uuid) -> aidash_application::Result<Option<GrantLife>> {
+	async fn life(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> aidash_application::Result<Option<GrantLife>> {
 		let scope = TenancyScope::tenant(&self.tenant)?;
 		self.federation
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let (sql, values) = Query::select()
 					.column(Alias::new("revoked"))
 					.column(Alias::new("expires_at"))
@@ -198,6 +208,7 @@ impl RenewalRepository for Grants {
 
 	async fn extend(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		seen: DateTime<Utc>,
 		ttl_seconds: i64,
@@ -206,7 +217,7 @@ impl RenewalRepository for Grants {
 		self.federation
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				// Conditioned on the expiry that was read, so of several replicas
 				// (or the loop and a description) only one changes the row.
 				let (sql, values) = Query::update()

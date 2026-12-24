@@ -82,11 +82,16 @@ pub(super) async fn prepare(
 /// Deliver a specific revision after handoff or resume one outstanding
 /// revision. Never replay the publisher's operation. If COMMIT went through,
 /// its request disappeared together with publication of all eligible copies.
-pub(crate) async fn deliver(store: &Store, ticket: &Ticket) -> Result<bool> {
-	attempt(store, Some(ticket), &mut None).await
+pub(crate) async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	ticket: &Ticket,
+) -> Result<bool> {
+	attempt(outside, store, Some(ticket), &mut None).await
 }
 
 async fn attempt(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	ticket: Option<&Ticket>,
 	cursor: &mut Option<Ticket>,
@@ -94,7 +99,7 @@ async fn attempt(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::MarketplaceDistribution);
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			let Some((request, pending)) = announcements::take(tx, ticket, cursor).await? else {
 				return Ok(false);
 			};
@@ -127,6 +132,7 @@ async fn attempt(
 /// A caller can disappear after the audience commit. The API process already
 /// has the Deployment permissions for the cross-Tenant continuation.
 pub(crate) async fn resume_deliveries(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -135,7 +141,7 @@ pub(crate) async fn resume_deliveries(
 	let mut cursor = None;
 	while !*stopping.borrow() {
 		let in_pass = cursor.is_some();
-		let delay = match attempt(&store, None, &mut cursor).await {
+		let delay = match attempt(outside, &store, None, &mut cursor).await {
 			Ok(delivered) => {
 				failures.recover("marketplace delivery");
 				if delivered {

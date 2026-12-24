@@ -193,6 +193,7 @@ struct Party {
 impl PeerTransport for HttpTransport {
 	async fn request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		route: &Route,
 		method: &str,
 		path: &str,

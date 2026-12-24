@@ -117,13 +117,20 @@ impl CapabilityCommand for Command {
 		Vec::new()
 	}
 	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
-		check(args, self)
-			.await
-			.map_err(|error| CommandError::ExecutionError(error.to_string()))
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			check(outside, args, self)
+				.await
+				.map_err(|error| CommandError::ExecutionError(error.to_string()))
+		}))
+		.await
 	}
 }
 
-async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
+async fn check(
+	outside: &mut aidash_application::OutsideTx,
+	args: &clap::ArgMatches,
+	command: &Command,
+) -> Result<()> {
 	let stage = !matches!(command, Command::Check);
 	let moving = matches!(command, Command::Move);
 	let arg = |name| {

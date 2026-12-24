@@ -135,6 +135,7 @@ impl MappingRepository for Repository<'_> {
 	}
 	async fn resolved(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		node: &NodeName,
 		source: &NodeAddress,
@@ -144,7 +145,7 @@ impl MappingRepository for Repository<'_> {
 			self.runtime
 				.store
 				.pool
-				.in_scope(&TenancyScope::Tenant(tenant.clone())),
+				.in_scope_with(outside, &TenancyScope::Tenant(tenant.clone())),
 			tenant,
 			node,
 			source,
@@ -153,12 +154,16 @@ impl MappingRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>> {
+	async fn credential_subject(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		mapping: &Mapping,
+	) -> Result<Option<String>> {
 		credential_subject_in(
 			self.runtime
 				.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&mapping.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&mapping.tenant)?),
 			mapping,
 		)
 		.await

@@ -1035,6 +1035,7 @@ impl Access {
 	/// Open an ordinary or exclusive `Access` transaction on a peer's mapped
 	/// credential under an already-held outer `Access` lease (ADR 0234 Under-lease).
 	pub(crate) async fn scoped_on_under_lease<T>(
+		outside: &mut aidash_application::OutsideTx,
 		lease: &mut Self,
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1042,7 +1043,7 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		identity.check_binding(&store.pool).await?;
+		identity.check_binding(outside, &store.pool).await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {

@@ -105,7 +105,11 @@ fn native(operation: &Snapshot) -> Operation {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository<'_> {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Snapshot> {
 		let result: NativeResult<Snapshot> = async {
 			let snapshot: Operation = {
 				let query_bind_1 = id;
@@ -121,9 +125,10 @@ impl OperationReconciliationRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_one(self.store.pool.in_scope(&TenancyScope::Deployment(
-					DeploymentScopeReason::CapabilityMaintenance,
-				)))
+				.fetch_one(self.store.pool.in_scope_with(
+					outside,
+					&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+				))
 				.await?
 			};
 			Ok(domain(&snapshot))
@@ -457,7 +462,12 @@ impl OperationReconciliationScope for Scope<'_> {
 			maximum_seconds: profile.maximum_seconds,
 		}
 	}
-	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded> {
+	async fn load(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		run: Uuid,
+	) -> Result<Loaded> {
 		// The Read Recheck runs on its own 30 second loop (`read_recheck`), so this
 		// pass does not walk what the Run has read. Loading is this pass's
 		// Continuation Check, whose repeated allows add no row (ADR 0116). What the
@@ -471,7 +481,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		)
 		.await?;
 		let area = sessions::for_run(&mut check, &run).await?;
-		let operation = super::get(&mut check, id).await?;
+		let operation = super::get(outside, &mut check, id).await?;
 		drop(check);
 		let result = Loaded {
 			run: run.metadata(),

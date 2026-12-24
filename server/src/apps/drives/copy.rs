@@ -100,7 +100,12 @@ trait CopyPhases: Send {
 	) -> Result<u64>;
 	/// Phase 3, in a second short transaction: admit the copy again and record
 	/// its result.
-	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
+	async fn complete(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+		written: u64,
+	) -> Result<Value>;
 	/// Leave the destination empty.
 	async fn empty(
 		&mut self,
@@ -222,8 +227,14 @@ impl CopyPhases for Phases<'_> {
 		.await
 		.map_err(Error::from)
 	}
-	async fn complete(&mut self, admitted: &Box<Admitted>, written: u64) -> Result<Value> {
+	async fn complete(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Box<Admitted>,
+		written: u64,
+	) -> Result<Value> {
 		finish(
+			outside,
 			self.store,
 			&self.tenant,
 			self.run,
@@ -246,6 +257,7 @@ impl CopyPhases for Phases<'_> {
 /// Admit the finished copy again in a new transaction, on the Run as it is
 /// now rather than as it was when the copy began.
 async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	run: &Run,
@@ -254,7 +266,9 @@ async fn finish(
 	copied: &Admitted,
 	written: u64,
 ) -> Result<Value> {
-	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
+	let current = store
+		.run(outside, &TenancyScope::tenant(tenant)?, run.id)
+		.await?;
 	let mut access = crate::apps::identity::services::execution::required_access_for_run(
 		store,
 		&current.metadata(),

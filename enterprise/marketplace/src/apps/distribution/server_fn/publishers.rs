@@ -15,15 +15,19 @@ pub async fn marketplace_publishers(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Publishers, ServerFnError> {
-	runtime
-		.call(
-			&request,
-			http::Method::GET,
-			"/api/marketplace/publishers",
-			None,
-			None,
-		)
-		.await
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runtime
+			.call(
+				outside,
+				&request,
+				http::Method::GET,
+				"/api/marketplace/publishers",
+				None,
+				None,
+			)
+			.await
+	}))
+	.await
 }
 
 #[server_fn]
@@ -32,19 +36,23 @@ pub async fn marketplace_publisher_plugins(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Catalog, ServerFnError> {
-	runtime
-		.call(
-			&request,
-			http::Method::GET,
-			&(format!(
-				"/api/marketplace/publishers/{}/plugins",
-				uuid::Uuid::parse_str(&publisher_id)
-					.map_err(|_| ServerFnError::server(400, "invalid Publisher"))?
-			)),
-			None,
-			None,
-		)
-		.await
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runtime
+			.call(
+				outside,
+				&request,
+				http::Method::GET,
+				&(format!(
+					"/api/marketplace/publishers/{}/plugins",
+					uuid::Uuid::parse_str(&publisher_id)
+						.map_err(|_| ServerFnError::server(400, "invalid Publisher"))?
+				)),
+				None,
+				None,
+			)
+			.await
+	}))
+	.await
 }
 
 #[server_fn]
@@ -54,15 +62,19 @@ pub async fn marketplace_create_publisher(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<CreatedPublisher, ServerFnError> {
-	runtime
-		.call(
-			&request,
-			http::Method::POST,
-			"/api/marketplace/publishers",
-			Some(serde_json::json!({"name":name})),
-			Some(&csrf),
-		)
-		.await
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runtime
+			.call(
+				outside,
+				&request,
+				http::Method::POST,
+				"/api/marketplace/publishers",
+				Some(serde_json::json!({"name":name})),
+				Some(&csrf),
+			)
+			.await
+	}))
+	.await
 }
 
 #[server_fn]
@@ -72,18 +84,22 @@ pub async fn marketplace_create_plugin(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<CreatedPlugin, ServerFnError> {
-	runtime
-		.call(
-			&request,
-			http::Method::POST,
-			"/api/marketplace/plugins",
-			Some(
-				serde_json::to_value(draft)
-					.map_err(|_| ServerFnError::server(400, "invalid plugin"))?,
-			),
-			Some(&csrf),
-		)
-		.await
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runtime
+			.call(
+				outside,
+				&request,
+				http::Method::POST,
+				"/api/marketplace/plugins",
+				Some(
+					serde_json::to_value(draft)
+						.map_err(|_| ServerFnError::server(400, "invalid plugin"))?,
+				),
+				Some(&csrf),
+			)
+			.await
+	}))
+	.await
 }
 
 #[server_fn]
@@ -94,20 +110,24 @@ pub async fn marketplace_publish(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<PublishedVersion, ServerFnError> {
-	runtime
-		.call(
-			&request,
-			http::Method::POST,
-			&(format!(
-				"/api/marketplace/plugins/{}/versions",
-				uuid::Uuid::parse_str(&plugin_id)
-					.map_err(|_| ServerFnError::server(400, "invalid plugin"))?
-			)),
-			Some(
-				serde_json::to_value(publication)
-					.map_err(|_| ServerFnError::server(400, "invalid publication"))?,
-			),
-			Some(&csrf),
-		)
-		.await
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runtime
+			.call(
+				outside,
+				&request,
+				http::Method::POST,
+				&(format!(
+					"/api/marketplace/plugins/{}/versions",
+					uuid::Uuid::parse_str(&plugin_id)
+						.map_err(|_| ServerFnError::server(400, "invalid plugin"))?
+				)),
+				Some(
+					serde_json::to_value(publication)
+						.map_err(|_| ServerFnError::server(400, "invalid publication"))?,
+				),
+				Some(&csrf),
+			)
+			.await
+	}))
+	.await
 }

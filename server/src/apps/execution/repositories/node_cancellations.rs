@@ -315,12 +315,15 @@ async fn require_work_open(tx: &mut dyn TransactionExecutor, kind: &str, id: Uui
 /// Each tick visits at most 32 due jobs. Reserving retry_at before effects is a
 /// persistent cursor: a broken first job cannot starve the next page, and restart
 /// needs no in-memory progress. Owners serialize concurrent retry after expiry.
-pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
 	let jobs = f
 		.store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			// Selection and reservation use the database clock, so host clock
 			// drift cannot postpone a due stop indefinitely after restart.
 			let now: chrono::DateTime<chrono::Utc> = crate::database::native::query_scalar(
@@ -356,7 +359,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 				)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(f.store.pool.in_scope(&scope))
+		.execute(f.store.pool.in_scope_with(outside, &scope))
 		.await?
 		.rows_affected();
 		if reserved == 0 {
@@ -370,7 +373,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 						.and_where(Expr::col("id").eq(Expr::value(job.id)))
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(f.store.pool.in_scope(&scope))
+				.execute(f.store.pool.in_scope_with(outside, &scope))
 				.await?;
 			}
 			Ok(false) => {}
@@ -460,7 +463,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					.to_string(PostgresQueryBuilder),
 			)
 			.columns(&["cancel_delivered", "binding"])
-			.fetch_optional(f.store.pool.in_scope(&scope))
+			.fetch_optional(f.store.pool.in_scope_with(outside, &scope))
 			.await?;
 			let Some((delivered, binding)) = row else {
 				return Err(Error::Conflict(
@@ -485,7 +488,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(f.store.pool.in_scope(&scope))
+			.scalar_one(f.store.pool.in_scope_with(outside, &scope))
 			.await?;
 			Ok(delivered)
 		}
@@ -999,7 +1002,7 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 			.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(f.store.pool.in_scope(&scope))
+	.fetch_one(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -1027,7 +1030,7 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["state", "result", "runner_instance"])
-	.fetch_one(f.store.pool.in_scope(&scope))
+	.fetch_one(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(
 		aidash_domain::capabilities::operations::withdrawal::safe_to_erase(

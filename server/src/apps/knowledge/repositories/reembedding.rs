@@ -41,7 +41,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		.to_string(PostgresQueryBuilder);
 	let tenants: Vec<(String, i64)> = native::query_as(&sql)
 		.columns(&["tenant", "revision"])
-		.fetch_all(store.pool.in_scope(&scope))
+		.fetch_all(store.pool.in_scope_with(outside, &scope))
 		.await?;
 	// Claim inside each slot on its own isolated task so concurrent Tenants
 	// never share an OutsideTx root or hold up local activations behind a slow reply.
@@ -80,7 +80,7 @@ async fn rebuild_with_outside(
 	revision: i64,
 ) -> Result<()> {
 	if let Some(build) = prepare_with_outside(store, outside, tenant, revision).await? {
-		build.activate(store).await?;
+		build.activate(outside, store).await?;
 	}
 	Ok(())
 }
@@ -91,11 +91,15 @@ struct PreparedSwitch {
 }
 
 impl PreparedSwitch {
-	async fn activate(self, store: &Store) -> Result<()> {
+	async fn activate(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<()> {
 		let scope = TenancyScope::tenant(&self.claim.tenant)?;
 		store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				Box::pin(activate(store, tx, &self.claim, self.generations)).await
 			})
 			.await
@@ -121,7 +125,7 @@ async fn prepare_with_outside(
 	// registry, a blocked build and cancellation while awaiting a provider.
 	let Some(mut claim) = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			embedding_settings::claim(tx, tenant, revision).await
 		})
 		.await?
@@ -131,7 +135,7 @@ async fn prepare_with_outside(
 	let mut renewed = Instant::now();
 	let Some((embedding, indexes)) = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			claim.require(tx, false).await?;
 			if !ready(tx, &claim).await? {
 				return Ok(None);
@@ -151,7 +155,7 @@ async fn prepare_with_outside(
 		mutations::validate_index(store, &spec)?;
 		let entries = store
 			.pool
-			.atomic(&scope, async |tx| sources(tx, &index, false).await)
+			.atomic_with(outside, &scope, async |tx| sources(tx, &index, false).await)
 			.await?;
 		let mut points = Vec::with_capacity(entries.len());
 		for source in entries {
@@ -160,7 +164,7 @@ async fn prepare_with_outside(
 			if renewed.elapsed() >= Duration::from_secs(60) {
 				claim = store
 					.pool
-					.atomic(&scope, async |tx| claim.renew(tx).await)
+					.atomic_with(outside, &scope, async |tx| claim.renew(tx).await)
 					.await?;
 				renewed = Instant::now();
 			}

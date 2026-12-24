@@ -171,7 +171,11 @@ impl aidash_application::ports::InferenceProgressSink for ClosingReplay<'_> {
 impl Models {
 	/// When each evidence entry was written, in the order of `evidence`. Sources
 	/// without a stored time get none, so that the model does not date them.
-	async fn source_times(&self, evidence: &[Evidence]) -> Result<Vec<Option<DateTime<Utc>>>> {
+	async fn source_times(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		evidence: &[Evidence],
+	) -> Result<Vec<Option<DateTime<Utc>>>> {
 		let source = |evidence: &Evidence| match evidence {
 			Evidence::Message { id, .. } | Evidence::Deliverable { id, .. } => {
 				Some(("messages", *id))
@@ -202,7 +206,7 @@ impl Models {
 					.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_all(self.store.pool.in_scope(&scope))
+			.fetch_all(self.store.pool.in_scope_with(outside, &scope))
 			.await?
 			{
 				times.insert(row.try_get("id")?, row.try_get("at")?);
@@ -216,7 +220,7 @@ impl Models {
 					from_seq,
 					through_seq,
 				} => {
-					self.range_time(&scope, *run_id, *from_seq, *through_seq)
+					self.range_time(outside, &scope, *run_id, *from_seq, *through_seq)
 						.await?
 				}
 				evidence => source(evidence).and_then(|(_, id)| times.get(&id).copied()),
@@ -229,6 +233,7 @@ impl Models {
 	/// single date, so its relative dates have to stay as they are.
 	async fn range_time(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &aidash_application::tenancy::TenancyScope,
 		run: Uuid,
 		from: u64,
@@ -244,7 +249,7 @@ impl Models {
 				.and_where(Expr::col("seq").lte(through as i64))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_one(self.store.pool.in_scope(scope))
+		.fetch_one(self.store.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(one_day(ends.try_get("first")?, ends.try_get("last")?))
 	}
@@ -1126,7 +1131,7 @@ impl MemoryModels for Models {
 			std::borrow::Cow::Borrowed(EXTRACTION_INSTRUCTION)
 		};
 		let times = self
-			.source_times(evidence)
+			.source_times(outside, evidence)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.model(

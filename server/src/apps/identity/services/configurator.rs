@@ -18,7 +18,11 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
-	pub(crate) async fn from_run(f: &Federation, run: &Run) -> Result<Self> {
+	pub(crate) async fn from_run(
+		outside: &mut aidash_application::OutsideTx,
+		f: &Federation,
+		run: &Run,
+	) -> Result<Self> {
 		if run.agent_id != ID
 			|| run.agent_version != VERSION
 			|| !run.is_local(f.config.deployment.as_str())
@@ -41,11 +45,11 @@ impl Caller {
 			tenant: grant.tenant,
 			subject: grant.root_subject,
 		};
-		identity.check_binding(&f.store.pool).await?;
+		identity.check_binding(outside, &f.store.pool).await?;
 		let (identity_id, mapping) = f
 			.store
 			.pool
-			.atomic(&identity.tenancy()?, async |tx| {
+			.atomic_with(outside, &identity.tenancy()?, async |tx| {
 				DashboardExecutionOrigin::require_current(
 					tx,
 					run.id,

@@ -34,6 +34,6 @@ pub trait RunSemanticRepository: Send + Sync {
 		query: &str,
 		budget: usize,
 	) -> Result<Option<Value>>;
-	async fn refresh_remote(&self) -> Result<()>;
+	async fn refresh_remote(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn local_scope(&self) -> Result<Box<dyn RunSemanticScope + '_>>;
 }

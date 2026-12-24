@@ -146,7 +146,13 @@ pub trait Authority: Send + Sync {
 	/// It stops the preview when authority is gone.
 	async fn live(&self, host: &str, cookie: &str, activity: bool) -> Result<Option<Proxy>>;
 	/// Adds the bytes actually sent to the viewing session's record.
-	async fn served(&self, tenant: &str, session: Uuid, bytes: u64) -> Result<()>;
+	async fn served(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		session: Uuid,
+		bytes: u64,
+	) -> Result<()>;
 }
 
 /// Issue a one-time ticket under the current Run's read authority.

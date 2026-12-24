@@ -10,7 +10,12 @@ use serde_json::json;
 use std::time::Duration;
 #[async_trait]
 impl RegistryTransport for HttpTransport {
-	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
+	async fn verify(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		references: &[Reference],
+	) -> Verification {
 		let response = tokio::time::timeout(
 			Duration::from_secs(10),
 			self.send(

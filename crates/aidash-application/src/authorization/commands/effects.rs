@@ -65,6 +65,7 @@ fn frozen_settlement(
 	Ok(Some(record))
 }
 pub async fn execute(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
 	agent: &Entry,
@@ -804,6 +805,7 @@ fn delegated_model(
 }
 
 pub async fn onward(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
 ) -> Result<OnwardStep> {

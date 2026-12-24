@@ -11,7 +11,10 @@ use reinhardt::server::{HttpServer, ShutdownCoordinator, server::shutdown::shutd
 use reinhardt::{InjectionContext, SingletonScope};
 use std::{sync::Arc, time::Duration};
 
-pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
+pub async fn migrate(
+	outside: &mut aidash_application::OutsideTx,
+	settings: &ProjectSettings,
+) -> Result<()> {
 	let _issuer = super::workload::prepare_migration(settings).await?;
 	let config = Config::from_settings(settings)?;
 	let tree = super::migrations::Tree::stage(
@@ -25,7 +28,7 @@ pub async fn migrate(settings: &ProjectSettings) -> Result<()> {
 	);
 	for (alias, url) in cell_databases(settings, config.database_url)? {
 		context.set_option("database".into(), url);
-		super::migrations::run(&context)
+		super::migrations::run(outside, &context)
 			.await
 			.map_err(|error| Error::Unavailable(format!("migration on {alias}: {error}")))?;
 	}

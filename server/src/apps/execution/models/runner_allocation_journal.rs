@@ -24,8 +24,13 @@ pub struct RunnerAllocationJournal {
 	pub pinned_at: DateTime<Utc>,
 }
 
-pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uuid) -> Result<()> {
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+pub(crate) async fn confirm(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	deployment: &DeploymentId,
+	instance: Uuid,
+) -> Result<()> {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		// The primary key serializes competing first pins across native replicas.
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(RunnerAllocationJournal::table_name()))

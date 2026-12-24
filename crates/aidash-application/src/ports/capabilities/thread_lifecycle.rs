@@ -30,7 +30,11 @@ pub trait ThreadScope: DeletionAuthority {
 	/// from this transaction on.
 	async fn mark_deleted(&mut self, thread: Uuid) -> Result<()>;
 	/// Remove the deleted Thread's attachments in the tombstone transaction.
-	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()>;
+	async fn delete_attachments(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		thread: Uuid,
+	) -> Result<()>;
 	/// Stop the Duties whose own Thread this is (#557, #1011).
 	async fn stop_schedules(&mut self, _thread: Uuid) -> Result<()> {
 		Ok(())

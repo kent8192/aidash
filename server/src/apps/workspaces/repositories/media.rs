@@ -348,9 +348,12 @@ impl<'a> SelectedMedia<'a> {
 	}
 
 	/// The lease of this selection, taken when the first of it needs one.
-	async fn call(&mut self) -> Result<&mut crate::apps::identity::services::execution::CallLease> {
+	async fn call(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<&mut crate::apps::identity::services::execution::CallLease> {
 		if self.lease.is_none() {
-			self.lease = Some(self.authority.call().await?);
+			self.lease = Some(self.authority.call(outside).await?);
 		}
 		self.lease
 			.as_mut()
@@ -384,7 +387,7 @@ impl<'a> SelectedMedia<'a> {
 	) -> Result<aidash_application::ports::capabilities::pod_operations::PodContext> {
 		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
 		authority
-			.task_pod(outside, store, self.call().await?, run)
+			.task_pod(outside, store, self.call(outside).await?, run)
 			.await?
 			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))
 	}
@@ -418,13 +421,15 @@ impl<'a> SelectedMedia<'a> {
 	/// call reads it (ADR 0255 §4).
 	async fn read_scratch<T>(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
 		read: impl std::future::Future<Output = Result<T>>,
 	) -> Result<T> {
 		let (authority, store, run) = (self.authority.clone(), self.store, self.run);
-		let call = self.call().await?;
+		let call = self.call(outside).await?;
 		let (found, _visibility) = authority
 			.without_pod_file_authority(
+				outside,
 				call,
 				store,
 				|| crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
@@ -487,7 +492,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				use aidash_domain::media::PageImageOrigin;
 				let readable = match &page_sel.origin {
 					PageImageOrigin::ReferenceDocument { source, .. } => {
-						self.reference_document_readable(source, &page_sel.source_digest)
+						self.reference_document_readable(outside, source, &page_sel.source_digest)
 							.await?
 					}
 					PageImageOrigin::Drive { .. } | PageImageOrigin::ThreadAttachment { .. } => {
@@ -502,7 +507,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						"file unavailable".into(),
 					));
 				}
-				let access = self.call().await?.access_mut()?;
+				let access = self.call(outside).await?.access_mut()?;
 				if let PageImageOrigin::ThreadAttachment { attachment, .. } = &page_sel.origin {
 					if !self
 						.run
@@ -569,7 +574,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				if !self.run.is_local(self.store.deployment.as_str()) {
 					return Err(aidash_application::Error::Forbidden);
 				}
-				let access = self.call().await?.access_mut()?;
+				let access = self.call(outside).await?.access_mut()?;
 				if !crate::apps::drives::repository::source_visible(access, drive_sel.drive_entry)
 					.await?
 				{
@@ -601,6 +606,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				// bytes spool & verify SHA-256 before egress (ADR 0246).
 				let (file, head) = self
 					.read_scratch(
+						outside,
 						&pod,
 						aidash_application::capabilities::pod::files::read_header(
 							outside,
@@ -688,7 +694,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						},
 					));
 				}
-				let access = self.call().await?.access_mut()?;
+				let access = self.call(outside).await?.access_mut()?;
 				let thread = self.run.thread_id;
 				let row: Option<(Uuid, String, String, String, i64, Option<Uuid>)> =
 					crate::database::native::query_as(
@@ -799,7 +805,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					};
 					let (authority, store, run) = (self.authority.clone(), self.store, self.run);
 					loop {
-						let call = self.call().await?;
+						let call = self.call(outside).await?;
 						let mut render = None;
 						let handle = ScopedMedia {
 							access: call.access_mut()?,
@@ -845,8 +851,11 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			}
 		}
 	}
-	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
-		let access = self.call().await?.access_mut()?;
+	async fn current_files(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<SelectedFile>> {
+		let access = self.call(outside).await?.access_mut()?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
@@ -878,6 +887,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	) -> Result<(String, Vec<u8>)> {
 		let pod = self.scratch_pod(outside).await?;
 		self.read_scratch(
+			outside,
 			&pod,
 			aidash_application::capabilities::pod::files::read_snapshot(
 				outside, &pod, path, max_bytes,
@@ -887,6 +897,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	}
 	async fn reference_document_readable(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		source: &aidash_domain::media::ReferenceDocumentSource,
 		digest: &str,
 	) -> Result<bool> {
@@ -899,7 +910,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let Some(snapshot) = self.run.context.binding_snapshot.as_deref() else {
 			return Ok(false);
 		};
-		let access = self.call().await?.access_mut()?;
+		let access = self.call(outside).await?.access_mut()?;
 		crate::apps::execution::repositories::files::reference_documents::holds_original(
 			access, snapshot, digest,
 		)

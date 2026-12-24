@@ -63,7 +63,11 @@ impl Request<'_> {
 
 	/// Recompute the request under the Space lock. No settings or authorization
 	/// from the failed Tool are carried into this maintenance pass.
-	async fn need(&self, store: &Store) -> Result<Option<ExecutionPodSettings>> {
+	async fn need(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Option<ExecutionPodSettings>> {
 		let (Some(bound), Some(runner)) =
 			(store.in_process.get(), store.capabilities.0.runner.as_ref())
 		else {
@@ -159,7 +163,7 @@ impl Request<'_> {
 			},
 		))
 		.await;
-		let Some(settings) = self.need(store).await? else {
+		let Some(settings) = self.need(outside, store).await? else {
 			return Ok(());
 		};
 		let reason = if cluster_wide {

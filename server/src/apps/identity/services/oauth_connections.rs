@@ -242,7 +242,10 @@ impl Connections {
 		let canonical = aidash_domain::oauth_connections::canonical_resource(&resource)?;
 		let service = self.service()?;
 		let probe = service.probe(&resource).await?;
-		let scope_ceiling = service.policy.scope_ceiling(&tenant, &canonical).await?;
+		let scope_ceiling = service
+			.policy
+			.scope_ceiling(outside, &tenant, &canonical)
+			.await?;
 		Ok(Probe {
 			oauth: probe.oauth,
 			scopes_supported: probe.scopes_supported,
@@ -265,7 +268,7 @@ impl Connections {
 		let config = oidc::required_config(f)?;
 		self.personal_owner(outside, &actor, &tenant).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != origin.session()?.id {
 			return Err(Error::Forbidden);
 		}
@@ -386,13 +389,14 @@ impl Connections {
 			.state
 			.filter(|s| !s.is_empty() && s.len() <= 512)
 			.ok_or(Error::Unauthorized)?;
-		let pending = OAuthAuthorization::consume(&f.store.control_pool, digest(&state)).await?;
+		let pending =
+			OAuthAuthorization::consume(outside, &f.store.control_pool, digest(&state)).await?;
 		if pending.browser_hash != digest(browser)
 			|| pending.redirect_uri != format!("{}/auth/connections/callback", config.public_origin)
 		{
 			return Err(Error::Unauthorized);
 		}
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}

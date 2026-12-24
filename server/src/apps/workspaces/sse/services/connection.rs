@@ -126,10 +126,14 @@ trait Watch<T: Send + Sync + 'static>: Clone + Send + Sync + 'static {
 	/// Unlocked current authority, checked every `AUTH_INTERVAL`.
 	async fn idle_authority(&self) -> Result<()>;
 	/// Browser session and slower resource checks, every `BROWSER_INTERVAL`.
-	async fn periodic_authority(&self) -> std::result::Result<(), Closed>;
+	async fn periodic_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> std::result::Result<(), Closed>;
 	/// Authorize and render one item under a Visibility Epoch.
 	async fn frame(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		item: &T,
 		control: &Control<T>,
 	) -> std::result::Result<Option<Frame>, Closed>;
@@ -267,7 +271,10 @@ impl Watch<Event> for Context {
 	async fn idle_authority(&self) -> Result<()> {
 		self.authority(false).await
 	}
-	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
+	async fn periodic_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> std::result::Result<(), Closed> {
 		if self
 			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
 			.await
@@ -360,7 +367,12 @@ pub(crate) struct StreamRequest {
 }
 
 impl Service {
-	pub(crate) async fn open(&self, f: Federation, request: StreamRequest) -> Result<EventStream> {
+	pub(crate) async fn open(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: Federation,
+		request: StreamRequest,
+	) -> Result<EventStream> {
 		let StreamRequest {
 			actor,
 			browser,
@@ -399,7 +411,7 @@ impl Service {
 					.from(reinhardt::query::Alias::new("events"))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.scalar_one(context.f.store.pool.in_scope(&tenancy))
+			.scalar_one(context.f.store.pool.in_scope_with(outside, &tenancy))
 			.await?;
 		}
 		let control = Arc::new(Control::new(lease));

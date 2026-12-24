@@ -98,5 +98,11 @@ impl Check {
 /// and is never remembered as a denial.
 #[async_trait]
 pub trait DependencyTransport: Send + Sync {
-	async fn check(&self, route: &Route, input: &Input, remaining: Duration) -> Check;
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		route: &Route,
+		input: &Input,
+		remaining: Duration,
+	) -> Check;
 }

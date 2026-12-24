@@ -12,15 +12,19 @@ pub(crate) struct Repository {
 
 #[async_trait]
 impl FederationRepository for Repository {
-	async fn route(&self, node: &str) -> Result<Route> {
+	async fn route(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+	) -> Result<Route> {
 		self.federation
-			.route(&self.sender, node)
+			.route(outside, &self.sender, node)
 			.await
 			.map_err(Into::into)
 	}
-	async fn routes(&self) -> Result<Vec<Route>> {
+	async fn routes(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Route>> {
 		self.federation
-			.routes(&self.sender)
+			.routes(outside, &self.sender)
 			.await
 			.map_err(Into::into)
 	}
@@ -30,11 +34,12 @@ impl FederationRepository for Repository {
 impl aidash_application::ports::federation::authority::Peers for Repository {
 	async fn route(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		node: &str,
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,
 	) -> Result<Route> {
 		self.federation
-			.route_delivery(&self.sender, node, request)
+			.route_delivery(outside, &self.sender, node, request)
 			.await
 			.map_err(Into::into)
 	}

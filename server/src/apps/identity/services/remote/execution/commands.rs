@@ -226,7 +226,7 @@ async fn handle_once(
 			Replay(Value),
 			HandOn(effects::Onward, Vec<String>),
 		}
-		let next = match effects::onward(&mut command_scope, command)
+		let next = match effects::onward(outside, &mut command_scope, command)
 			.await
 			.map_err(crate::Error::from)
 		{
@@ -264,7 +264,7 @@ async fn handle_once(
 			}
 		};
 	}
-	let result = effects::execute(&mut command_scope, command, agent)
+	let result = effects::execute(outside, &mut command_scope, command, agent)
 		.await
 		.map_err(Into::into);
 	if let Err(error) = &result {

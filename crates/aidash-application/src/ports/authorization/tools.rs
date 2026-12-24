@@ -47,11 +47,11 @@ pub trait AgentToolRepository: Send + Sync {
 	/// Ask the Home of a remote Run for its current description, outside any
 	/// scope, and act on it from then on. `false` when the Home no longer
 	/// describes the Run.
-	async fn replace_remote_authority(&self) -> Result<bool>;
+	async fn replace_remote_authority(&self, outside: &mut crate::OutsideTx) -> Result<bool>;
 	/// Whether the Home records `task` as an output of the Remote Grant that
 	/// started this Run (#654): a Task the Run created there, which it may hand
 	/// on. Asked only for a Run started by a Remote Grant, outside any lease.
-	async fn grant_output(&self, task: Uuid) -> Result<bool>;
+	async fn grant_output(&self, outside: &mut crate::OutsideTx, task: Uuid) -> Result<bool>;
 }
 #[async_trait]
 pub trait AgentToolScope: Send {

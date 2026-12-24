@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 pub(crate) async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -21,7 +22,7 @@ pub(crate) async fn run(
 			tracing::warn!(%error, "Drive indexing sweep failed");
 		}
 		if tokio::time::Instant::now() >= sweep_at {
-			if let Err(error) = retention(&store).await {
+			if let Err(error) = retention(outside, &store).await {
 				tracing::warn!(%error, "Drive retention sweep failed");
 			}
 			sweep_at = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -36,7 +37,7 @@ struct Tenant {
 	tenant: String,
 }
 
-async fn retention(store: &Store) -> Result<()> {
+async fn retention(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let query = Query::select()
 		.column(Alias::new("tenant"))
 		.distinct()
@@ -44,12 +45,12 @@ async fn retention(store: &Store) -> Result<()> {
 		.to_owned();
 	let tenants = store
 		.pool
-		.atomic(&MAINTENANCE, async |tx| {
+		.atomic_with(outside, &MAINTENANCE, async |tx| {
 			db::rows::<Tenant>(tx, &query).await
 		})
 		.await?;
 	for Tenant { tenant } in tenants {
-		let result = retain_tenant(store, &tenant).await;
+		let result = retain_tenant(outside, store, &tenant).await;
 		if let Err(error) = result
 			&& !matches!(error, Error::TenantDeleted)
 		{
@@ -61,23 +62,29 @@ async fn retention(store: &Store) -> Result<()> {
 
 /// Each Drive is retained in its own transaction, so a Tenant's sweep holds one Drive's row lock
 /// at a time instead of every Drive's until the whole Tenant is done.
-async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
+async fn retain_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let drives = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			db::rows::<db::Drive>(tx, &db::select("drives", tenant)).await
 		})
 		.await?;
 	for drive in drives {
 		store
 			.pool
-			.scoped(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
+			.scoped_with(outside, &scope, async |tx| {
+				retain_drive(tx, tenant, drive.id).await
+			})
 			.await?;
 	}
 	store
 		.pool
-		.atomic(&scope, async |tx| retain_cache(tx, tenant).await)
+		.atomic_with(outside, &scope, async |tx| retain_cache(tx, tenant).await)
 		.await
 }
 

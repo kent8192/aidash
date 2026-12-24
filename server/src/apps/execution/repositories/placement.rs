@@ -33,6 +33,7 @@ pub(crate) const REASON: &str =
 /// Commit this proof before yielding the step, so even a crash before the wait
 /// write can resume an unsafe Tool. Never touch submitted or completed siblings.
 pub(super) async fn unsent(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	run: Uuid,
@@ -41,7 +42,7 @@ pub(super) async fn unsent(
 ) -> Result<()> {
 	store
 		.pool
-		.scoped(scope, async |tx| {
+		.scoped_with(outside, scope, async |tx| {
 			if !RunRecord::hold_worker_lease(tx.as_mut(), run, token).await? {
 				return Err(Error::Conflict(
 					"worker lease lost before placement journal".into(),
@@ -80,10 +81,16 @@ pub(crate) async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<U
 
 /// Re-read after rollback. In particular, a sibling may have committed results
 /// or a checkpoint since the worker loaded its original projection.
-pub(crate) async fn defer(store: &Store, id: Uuid, token: Uuid, space: Uuid) -> Result<()> {
+pub(crate) async fn defer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+	token: Uuid,
+	space: Uuid,
+) -> Result<()> {
 	let saved = store
 		.pool
-		.scoped(&claimed(), async |tx| {
+		.scoped_with(outside, &claimed(), async |tx| {
 			if !RunRecord::hold_worker_lease(tx.as_mut(), id, token).await? {
 				return Ok(None);
 			}
@@ -204,7 +211,12 @@ pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 
 /// Multiple reconcilers may have read the same prepared command. Only one
 /// can advance its exact observed result. A late attempt cannot re-arm it.
-pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid) -> Result<()> {
+pub(crate) async fn defer_command(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	op: &PodOperation,
+	space: Uuid,
+) -> Result<()> {
 	let previous = command_wait(&op.result)?;
 	if op.state != "prepared" || op.input["scratch_space_id"] != space.to_string() {
 		return Err(Error::Conflict(
@@ -213,7 +225,7 @@ pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid)
 	}
 	let saved = store
 		.pool
-		.scoped(&TenancyScope::tenant(&op.tenant)?, async |tx| {
+		.scoped_with(outside, &TenancyScope::tenant(&op.tenant)?, async |tx| {
 			let wait = PlacementWait::blocked(
 				previous.as_ref(),
 				format!("{}:{}", op.id, op.generation),
@@ -249,13 +261,17 @@ pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid)
 	Ok(())
 }
 
-pub(crate) async fn command_ready(store: &Store, op: &PodOperation) -> Result<bool> {
+pub(crate) async fn command_ready(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	op: &PodOperation,
+) -> Result<bool> {
 	let Some(wait) = command_wait(&op.result)? else {
 		return Ok(true);
 	};
 	store
 		.pool
-		.scoped(&TenancyScope::tenant(&op.tenant)?, async |tx| {
+		.scoped_with(outside, &TenancyScope::tenant(&op.tenant)?, async |tx| {
 			let now = clock(tx.as_mut()).await?;
 			if wait.due() > now
 				|| wait.operation != format!("{}:{}", op.id, op.generation)
