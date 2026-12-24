@@ -23,11 +23,17 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	fn resource(&self, id: Uuid) -> String {
 		format!("aidash-store/unused/{id}")
 	}
-	async fn create(&self, _tenant: &str, _id: Uuid) -> aidash_application::Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_id: Uuid,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_resource: &str,
 		_key: &SecretString,
@@ -41,13 +47,23 @@ impl provider_credentials::Store for UnusedPlanBackend {
 	) -> aidash_application::Result<Vec<String>> {
 		Err(unused_plan_error())
 	}
-	async fn disable(&self, _tenant: &str, _version: &str) -> aidash_application::Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_version: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 	async fn destroy(&self, _tenant: &str, _version: &str) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
-	async fn delete(&self, _tenant: &str, _resource: &str) -> aidash_application::Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_resource: &str,
+	) -> aidash_application::Result<()> {
 		Err(unused_plan_error())
 	}
 }

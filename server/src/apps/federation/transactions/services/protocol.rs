@@ -123,9 +123,21 @@ impl Transactions {
 		)
 		.await
 	}
-	pub async fn prepare(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
+	pub async fn prepare(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		manifest: Share,
+	) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::prepare(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::prepare(
+			outside,
+			&f,
+			Some(&admitted),
+			&admitted.sender.to_string(),
+			&manifest,
+		)
+		.await
 	}
 	pub async fn finish(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();

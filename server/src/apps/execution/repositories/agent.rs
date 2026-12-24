@@ -347,7 +347,7 @@ impl ExecutionStore for RunStore {
 	}
 	async fn wait_events(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		after: i64,
 		filter: &WaitFilter,
@@ -357,17 +357,20 @@ impl ExecutionStore for RunStore {
 		let run_id = run.id;
 		let continuation = run.recovery.wait_continuation.clone();
 		let filter = filter.clone();
-		crate::database::provider_io::try_isolated_task(async move {
-			// Read eligibility, payloads and current completion records from one snapshot.
-			let mut tx = store.pool.begin_serializable(&scope).await?;
-			match read_wait_events(tx.as_mut(), run_id, continuation.as_ref(), after, &filter).await
-			{
-				Ok(events) => {
-					tx.commit().await?;
-					Ok(events)
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				// Read eligibility, payloads and current completion records from one snapshot.
+				let mut tx = store.pool.begin_serializable_with(outside, &scope).await?;
+				match read_wait_events(tx.as_mut(), run_id, continuation.as_ref(), after, &filter)
+					.await
+				{
+					Ok(events) => {
+						tx.commit().await?;
+						Ok(events)
+					}
+					Err(error) => Err(tx.abandon(error.into()).await.into()),
 				}
-				Err(error) => Err(tx.abandon(error.into()).await.into()),
-			}
+			})
 		})
 		.await
 		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
@@ -2189,7 +2192,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		.value
 		.map_err(Into::into)
 	}
-	async fn delivery_credential(&self, model: &ModelConfig) -> Option<(Uuid, i64)> {
+	async fn delivery_credential(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		model: &ModelConfig,
+	) -> Option<(Uuid, i64)> {
 		if !model.is_openrouter()
 			|| !model
 				.media_routes
@@ -2200,6 +2207,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		let tenant = self.authority.as_ref()?.guard.tenancy().tenant_name()?;
 		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			outside,
 			&self.federation.store,
 			tenant.as_str(),
 			self.step_run.id,
@@ -2793,12 +2801,11 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption> {
 		super::super::services::runtime::wait_for_inference_interruption(
-			outside,
 			&self.federation.store,
 			&self.run_store.scope,
 			run,
@@ -2809,7 +2816,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	fn watch_inference_interruption(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<
@@ -2819,7 +2826,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		let scope = self.run_store.scope.clone();
 		Box::pin(async move {
 			super::super::services::runtime::wait_for_inference_interruption(
-				outside,
 				&store,
 				&scope,
 				run,

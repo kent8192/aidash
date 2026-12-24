@@ -16,16 +16,22 @@ pub async fn votes(f: &Federation, id: Uuid) -> Result<Vec<Vote>> {
 		.map(|votes| votes.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
 }
-pub async fn submit(f: &Federation, manifest: &Manifest) -> Result<Status> {
-	submit_bound(f, manifest, None).await
+pub async fn submit(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	manifest: &Manifest,
+) -> Result<Status> {
+	submit_bound(outside, f, manifest, None).await
 }
 pub(super) async fn submit_bound(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	manifest: &Manifest,
 	origin: Option<&super::authority::Origin>,
 ) -> Result<Status> {
 	let origin = origin.map(Into::into);
 	aidash_application::transactions::admission::submit(
+		outside,
 		&crate::bootstrap::transaction_admission_repository(f),
 		manifest,
 		origin.as_ref(),

@@ -71,28 +71,28 @@ pub(crate) fn execute(
 }
 
 async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
-	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
-	};
-	use crate::apps::execution::repositories::task_pods::inspection;
-	enum Response {
-		Ready(Value),
-		Limits(ScratchLimits),
-		Layers(Uuid, Vec<inspection::PreparedLayer>),
-		SystemChanges(inspection::SystemChangesPlan),
-	}
-	let mutation = !matches!(
-		&op,
-		Operation::Layers(_)
-			| Operation::SystemChanges(_, _)
-			| Operation::List(_)
-			| Operation::Read(_)
-			| Operation::Threads(_, _)
-			| Operation::Duties(_, _)
-			| Operation::Limits(_)
-	);
-	let response = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		use crate::apps::execution::repositories::task_pods::inspection;
+		enum Response {
+			Ready(Value),
+			Limits(ScratchLimits),
+			Layers(Uuid, Vec<inspection::PreparedLayer>),
+			SystemChanges(inspection::SystemChangesPlan),
+		}
+		let mutation = !matches!(
+			&op,
+			Operation::Layers(_)
+				| Operation::SystemChanges(_, _)
+				| Operation::List(_)
+				| Operation::Read(_)
+				| Operation::Threads(_, _)
+				| Operation::Duties(_, _)
+				| Operation::Limits(_)
+		);
+		let response = async {
 			Access::scoped(outside, &f.store, &identity, async |access| {
 				let mut services = NativeScratchServices {
 					policy: &f.config.scratch_policy,
@@ -386,33 +386,30 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				Ok(Response::Ready(value))
 			})
 			.await
-		},
-	))
-	.await?;
-	if mutation {
-		f.notify.notify_waiters();
-	}
-	match response {
-		Response::Ready(value) => Ok(value),
-		Response::Limits(mut limits) => {
-			limits.cluster_free_bytes = crate::database::provider_io::run_owner(
-				crate::database::provider_io::run_root(async |outside| {
+		}
+		.await?;
+		if mutation {
+			f.notify.notify_waiters();
+		}
+		match response {
+			Response::Ready(value) => Ok(value),
+			Response::Limits(mut limits) => {
+				limits.cluster_free_bytes =
 					crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
 						outside, &f.store,
 					)
-					.await
-				}),
-			)
-			.await;
-			Ok(serde_json::to_value(limits)?)
+					.await;
+				Ok(serde_json::to_value(limits)?)
+			}
+			Response::Layers(id, layers) => Ok(serde_json::to_value(
+				inspection::finish_list(&f.store, id, layers).await?,
+			)?),
+			Response::SystemChanges(plan) => Ok(serde_json::to_value(
+				inspection::finish_system_changes(outside, &f.store, plan).await?,
+			)?),
 		}
-		Response::Layers(id, layers) => Ok(serde_json::to_value(
-			inspection::finish_list(&f.store, id, layers).await?,
-		)?),
-		Response::SystemChanges(plan) => Ok(serde_json::to_value(
-			inspection::finish_system_changes(&f.store, plan).await?,
-		)?),
-	}
+	}))
+	.await
 }
 
 /// Check membership on both sides of the Runner read, closing each transaction before network I/O.

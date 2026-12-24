@@ -591,7 +591,11 @@ impl Cells {
 		!self.groups.is_empty()
 	}
 
-	async fn refresh(&self, directory: &Pool) -> Result<()> {
+	async fn refresh(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		directory: &Pool,
+	) -> Result<()> {
 		use aidash_application::tenancy::DeploymentScopeReason;
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::CellRefresh);
 		let sql = Query::select()
@@ -629,9 +633,12 @@ impl Cells {
 						cells.named(&home).await?.recovery.clone()
 					};
 					let to = cells.pool(&directory, &cell).await?;
-					crate::apps::identity::services::node_purge::copy::shared::refresh(
-						&from, &to, &tenant, &node,
-					)
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						crate::apps::identity::services::node_purge::copy::shared::refresh(
+							outside, &from, &to, &tenant, &node,
+						)
+						.await
+					}))
 					.await
 				};
 				match tokio::time::timeout(std::time::Duration::from_secs(2), update).await {

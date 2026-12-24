@@ -100,6 +100,7 @@ impl Participant {
 		if let Some(row) = self
 			.repository
 			.with_admission(
+				outside,
 				caller,
 				share,
 				Box::new(move |scope| {
@@ -300,7 +301,7 @@ impl Participant {
 	}
 
 	pub async fn recover_once(&self, outside: &mut crate::OutsideTx) -> Result<usize> {
-		let pending = self.repository.pending().await?;
+		let pending = self.repository.pending(outside).await?;
 		let mut completed = 0;
 		for row in pending.rows() {
 			let share: Share = serde_json::from_value(row.manifest.clone())?;

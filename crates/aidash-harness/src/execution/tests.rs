@@ -109,7 +109,11 @@ impl WorkerLeases for Leases {
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
+	async fn control(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<RunControl> {
 		assert_eq!(run, self.run);
 		self.trace.lock().unwrap().push("control");
 		self.controls

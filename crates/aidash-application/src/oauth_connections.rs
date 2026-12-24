@@ -573,7 +573,9 @@ impl Service {
 			None => {
 				let id = Uuid::now_v7();
 				let now = Utc::now();
-				self.store.create_connection(&owner.tenant, id).await?;
+				self.store
+					.create_connection(outside, &owner.tenant, id)
+					.await?;
 				let secret_resource = self.store.connection_resource(id);
 				let candidate = OAuthConnection {
 					id,
@@ -601,13 +603,20 @@ impl Service {
 					Err(error) => {
 						// A refused start leaves no resource that no row names.
 						if error.is_forbidden() {
-							let _ = self.store.delete(&owner.tenant, &secret_resource).await;
+							let _ = self
+								.store
+								.delete(outside, &owner.tenant, &secret_resource)
+								.await;
 						}
 						return Err(error);
 					}
 				};
 				if !inserted {
-					let _ = gone(self.store.delete(&owner.tenant, &secret_resource).await);
+					let _ = gone(
+						self.store
+							.delete(outside, &owner.tenant, &secret_resource)
+							.await,
+					);
 				}
 				winner
 			}
@@ -691,13 +700,16 @@ impl Service {
 			let id = Uuid::now_v7();
 			let resource = self.store.connection_resource(id);
 			let pin = if issued.client_secret.is_some() {
-				self.store.create_connection(&owner.tenant, id).await?;
+				self.store
+					.create_connection(outside, &owner.tenant, id)
+					.await?;
 				let payload = seal(
 					&serde_json::json!({"client_secret":issued.client_secret.as_ref().map(ExposeSecret::expose_secret)}),
 				)?;
 				let written = self
 					.store
 					.add_client_version(
+						outside,
 						&owner.tenant,
 						&resource,
 						ClientBinding {
@@ -711,7 +723,7 @@ impl Service {
 					.await;
 				if written.is_err() {
 					// No row names this resource yet.
-					let _ = self.store.delete(&owner.tenant, &resource).await;
+					let _ = self.store.delete(outside, &owner.tenant, &resource).await;
 				}
 				written?
 			} else {
@@ -737,7 +749,7 @@ impl Service {
 				Err(error) => {
 					match self.repository.settled_client(&candidate).await {
 						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
-							let _ = self.store.delete(&owner.tenant, &resource).await;
+							let _ = self.store.delete(outside, &owner.tenant, &resource).await;
 						}
 						_ => tracing::warn!(
 							"an unconfirmed OAuth registration keeps its client secret"
@@ -747,7 +759,7 @@ impl Service {
 				}
 			};
 			if winner.id != id {
-				gone(self.store.delete(&owner.tenant, &resource).await)?;
+				gone(self.store.delete(outside, &owner.tenant, &resource).await)?;
 			}
 			winner
 		};
@@ -1147,7 +1159,12 @@ impl Service {
 		let written = async {
 			let pin = self
 				.store
-				.add_version(&owner.tenant, &row.secret_resource, &seal(&stored)?)
+				.add_version(
+					outside,
+					&owner.tenant,
+					&row.secret_resource,
+					&seal(&stored)?,
+				)
 				.await?;
 			row.pinned_version = pin;
 			row.client = pending.client;
@@ -1578,6 +1595,7 @@ impl Service {
 		let intent_pin = match self
 			.store
 			.add_version(
+				outside,
 				&row.tenant,
 				&row.secret_resource,
 				&seal(&Journal::Intent {
@@ -1667,7 +1685,7 @@ impl Service {
 		};
 		let pin = match self
 			.store
-			.add_version(&row.tenant, &row.secret_resource, &seal(&stored)?)
+			.add_version(outside, &row.tenant, &row.secret_resource, &seal(&stored)?)
 			.await
 		{
 			Ok(pin) => pin,
@@ -1749,7 +1767,7 @@ impl Service {
 			}
 			gone(
 				self.store
-					.delete_emptied(&row.tenant, &row.secret_resource)
+					.delete_emptied(outside, &row.tenant, &row.secret_resource)
 					.await,
 			)?;
 			self.finish_disconnection(owner, &row).await?;
@@ -1785,7 +1803,7 @@ impl Service {
 		}
 		gone(
 			self.store
-				.delete_emptied(&row.tenant, &row.secret_resource)
+				.delete_emptied(outside, &row.tenant, &row.secret_resource)
 				.await,
 		)?;
 		self.finish_disconnection(owner, &row).await?;
@@ -1841,15 +1859,19 @@ impl Service {
 		}
 		Ok(())
 	}
-	pub async fn retire_tenant(&self, tenant: &str) -> Result<()> {
+	pub async fn retire_tenant(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<()> {
 		for owner in self.repository.owners(tenant).await? {
-			self.retire_subject(tenant, &owner.subject).await?;
+			self.retire_subject(outside, tenant, &owner.subject).await?;
 		}
 		for client in self.repository.dynamic_clients(tenant).await? {
 			for pin in self.store.versions(tenant, &client.secret_resource).await? {
 				gone(self.store.destroy(tenant, &pin).await)?;
 			}
-			gone(self.store.delete(tenant, &client.secret_resource).await)?;
+			gone(
+				self.store
+					.delete(outside, tenant, &client.secret_resource)
+					.await,
+			)?;
 			self.repository
 				.delete_dynamic_client(tenant, client.id)
 				.await?;

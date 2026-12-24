@@ -228,6 +228,7 @@ pub(crate) async fn prepare(
 	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::prepare(
+		outside,
 		&repository,
 		&node,
 		Identity {
@@ -265,6 +266,7 @@ pub(crate) async fn chunk(
 	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::chunk(
+		outside,
 		&repository,
 		&node,
 		Chunk {
@@ -319,7 +321,7 @@ pub(crate) async fn commit(
 		input_digest: digest,
 	};
 	if let Purpose::CompletionAttachments { message_id } = &input.purpose {
-		let staged = receiver::staged_parts(&repository, &node, identity.clone()).await?;
+		let staged = receiver::staged_parts(outside, &repository, &node, identity.clone()).await?;
 		let (description, files) = match staged {
 			receiver::Parts::Committed(view) => return Ok(view),
 			receiver::Parts::Ready { description, files } => (description, files),
@@ -334,7 +336,7 @@ pub(crate) async fn commit(
 			files,
 		)
 		.await?;
-		return receiver::settle(&repository, &node, identity, receipt)
+		return receiver::settle(outside, &repository, &node, identity, receipt)
 			.await
 			.map_err(Into::into);
 	}
@@ -346,7 +348,7 @@ pub(crate) async fn commit(
 		return Err(crate::Error::Forbidden);
 	};
 	let (description, files) =
-		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
+		match receiver::staged_parts(outside, &repository, &node, identity.clone()).await? {
 			receiver::Parts::Committed(view) => return Ok(view),
 			receiver::Parts::Ready { description, files } => (description, files),
 		};
@@ -361,7 +363,7 @@ pub(crate) async fn commit(
 		files,
 	)
 	.await?;
-	receiver::settle(&repository, &node, identity, receipt)
+	receiver::settle(outside, &repository, &node, identity, receipt)
 		.await
 		.map_err(Into::into)
 }
@@ -381,150 +383,153 @@ async fn post_message(
 	descriptions: &BTreeMap<String, String>,
 	parts: Vec<Vec<MountedFile>>,
 ) -> Result<Value> {
-	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
-	let id = description.transfer_id;
-	let (access, _) = crate::database::native::Open::lending(outside, async |outside| {
-		super::super::delivery_lease(outside, f, node, input.grant_id).await
-	})
-	.await?
-	.split();
-	let mut lease = crate::collaboration::access::Lease::from_access(access);
-	let result: Result<Value> = async {
-		let thread = admission.thread;
-		let resource = lease.access_mut().thread(thread).await?;
-		lease
-			.access_mut()
-			.require(&resource, "message.create")
-			.await?;
-		use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
-		use crate::collaboration::attachments::{StoredAttachment, attach_stored, measured};
-		let files = &description.files;
-		let mut attachments = Vec::with_capacity(files.len());
-		let mut stored = Vec::with_capacity(files.len());
-		// Each file is copied from its staged parts into the attachment's object
-		// one part at a time, so no file is held whole (#1168). The staged parts
-		// drew on the delivery's reservation, which the object converts.
-		let mut credit = 0_i64;
-		for (index, (file, file_parts)) in files.iter().zip(parts).enumerate() {
-			let upload = crate::collaboration::ChannelAttachmentUploadQuery {
-				filename: file.path.rsplit('/').next().unwrap_or("").to_owned(),
-				media_type: file.media_type.clone(),
-				idempotency_key: delivery::part_key(id, index),
-				description: descriptions.get(&file.path).cloned(),
-			};
-			aidash_domain::threads::channels::validate_attachment_metadata(
-				&upload.filename,
-				&upload.media_type,
-			)?;
-			if file.size == 0 {
-				return Err(crate::Error::Invalid("attachment must not be empty".into()));
-			}
-			credit += i64::try_from(file.size)
-				.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-			let keep = measured(&upload.media_type, file.size);
-			let mut kept = Vec::new();
-			let mut object = f
-				.store
-				.capabilities
-				.begin_object_converting(
-					lease.access_mut(),
-					None,
-					"thread_attachment",
-					file.size,
-					credit,
-				)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
+		let id = description.transfer_id;
+		let (access, _) = crate::database::native::Open::lending(outside, async |outside| {
+			super::super::delivery_lease(outside, f, node, input.grant_id).await
+		})
+		.await?
+		.split();
+		let mut lease = crate::collaboration::access::Lease::from_access(access);
+		let result: Result<Value> = async {
+			let thread = admission.thread;
+			let resource = lease.access_mut().thread(thread).await?;
+			lease
+				.access_mut()
+				.require(&resource, "message.create")
 				.await?;
-			for part in file_parts {
-				let bytes = f
+			use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
+			use crate::collaboration::attachments::{StoredAttachment, attach_stored, measured};
+			let files = &description.files;
+			let mut attachments = Vec::with_capacity(files.len());
+			let mut stored = Vec::with_capacity(files.len());
+			// Each file is copied from its staged parts into the attachment's object
+			// one part at a time, so no file is held whole (#1168). The staged parts
+			// drew on the delivery's reservation, which the object converts.
+			let mut credit = 0_i64;
+			for (index, (file, file_parts)) in files.iter().zip(parts).enumerate() {
+				let upload = crate::collaboration::ChannelAttachmentUploadQuery {
+					filename: file.path.rsplit('/').next().unwrap_or("").to_owned(),
+					media_type: file.media_type.clone(),
+					idempotency_key: delivery::part_key(id, index),
+					description: descriptions.get(&file.path).cloned(),
+				};
+				aidash_domain::threads::channels::validate_attachment_metadata(
+					&upload.filename,
+					&upload.media_type,
+				)?;
+				if file.size == 0 {
+					return Err(crate::Error::Invalid("attachment must not be empty".into()));
+				}
+				credit += i64::try_from(file.size)
+					.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+				let keep = measured(&upload.media_type, file.size);
+				let mut kept = Vec::new();
+				let mut object = f
 					.store
 					.capabilities
-					.read(lease.access_mut(), &FileEntry::from(part))
+					.begin_object_converting(
+						lease.access_mut(),
+						None,
+						"thread_attachment",
+						file.size,
+						credit,
+					)
 					.await?;
-				object.write_block(&bytes).await?;
-				if keep {
-					kept.extend_from_slice(&bytes);
+				for part in file_parts {
+					let bytes = f
+						.store
+						.capabilities
+						.read(lease.access_mut(), &FileEntry::from(part))
+						.await?;
+					object.write_block(&bytes).await?;
+					if keep {
+						kept.extend_from_slice(&bytes);
+					}
 				}
-			}
-			let (object_id, digest) = object
-				.finish(lease.access_mut(), Some(&file.digest))
-				.await?;
-			let attachment = attach_stored(
-				&f.store,
-				&mut lease,
-				thread,
-				upload,
-				StoredAttachment {
-					object_id,
-					digest,
-					size: file.size,
-					kept: keep.then_some(kept),
-				},
-				None,
-			)
-			.await?;
-			lineage::outputs::record_attached_in(
-				&mut **lease.access_mut().tx,
-				&admission.tenant,
-				&lineage::outputs::AttachedFile {
-					task: admission.task_id,
-					run: None,
-					path: &file.path,
-					digest: &file.digest,
-					bytes: file.size,
-					unchanged_in: None,
+				let (object_id, digest) = object
+					.finish(lease.access_mut(), Some(&file.digest))
+					.await?;
+				let attachment = attach_stored(
+					&f.store,
+					&mut lease,
 					thread,
-					attachment: attachment.id,
-				},
-			)
-			.await?;
-			attachments.push(attachment.id);
-			stored.push(json!({
-				"path":file.path,
-				"attachment_id":attachment.id,
-				"digest":file.digest,
-				"size":file.size,
-			}));
-		}
-		let message = {
-			let mut scope = crate::bootstrap::channel_scope(&f.store, &mut lease);
-			scope.agent = Some(admission.owner.clone());
-			scope.remote_post = Some(crate::store::RemotePost {
-				task: admission.task_id,
-				attachments: &attachments,
-			});
-			aidash_application::threads::channels::post(
-				&mut scope,
-				thread,
-				aidash_application::threads::channels::MessageSubmission {
-					content,
-					idempotency_key: delivery::part_key(id, files.len()),
-					attachment_ids: &attachments,
-					citations: &[],
-				},
-			)
-			.await?
-			.message
-			.id
-		};
-		// What the grant's Run wrote stays visible to its provenance after the lease closes.
-		let mut outputs = crate::bootstrap::remote_command_scope(f, lease.access_mut());
-		outputs
-			.record_output(input.grant_id, thread, "message", message)
-			.await?;
-		for attachment in &attachments {
-			outputs
-				.record_output(input.grant_id, thread, "attachment", *attachment)
+					upload,
+					StoredAttachment {
+						object_id,
+						digest,
+						size: file.size,
+						kept: keep.then_some(kept),
+					},
+					None,
+				)
 				.await?;
+				lineage::outputs::record_attached_in(
+					&mut **lease.access_mut().tx,
+					&admission.tenant,
+					&lineage::outputs::AttachedFile {
+						task: admission.task_id,
+						run: None,
+						path: &file.path,
+						digest: &file.digest,
+						bytes: file.size,
+						unchanged_in: None,
+						thread,
+						attachment: attachment.id,
+					},
+				)
+				.await?;
+				attachments.push(attachment.id);
+				stored.push(json!({
+					"path":file.path,
+					"attachment_id":attachment.id,
+					"digest":file.digest,
+					"size":file.size,
+				}));
+			}
+			let message = {
+				let mut scope = crate::bootstrap::channel_scope(&f.store, &mut lease);
+				scope.agent = Some(admission.owner.clone());
+				scope.remote_post = Some(crate::store::RemotePost {
+					task: admission.task_id,
+					attachments: &attachments,
+				});
+				aidash_application::threads::channels::post(
+					&mut scope,
+					thread,
+					aidash_application::threads::channels::MessageSubmission {
+						content,
+						idempotency_key: delivery::part_key(id, files.len()),
+						attachment_ids: &attachments,
+						citations: &[],
+					},
+				)
+				.await?
+				.message
+				.id
+			};
+			// What the grant's Run wrote stays visible to its provenance after the lease closes.
+			let mut outputs = crate::bootstrap::remote_command_scope(f, lease.access_mut());
+			outputs
+				.record_output(input.grant_id, thread, "message", message)
+				.await?;
+			for attachment in &attachments {
+				outputs
+					.record_output(input.grant_id, thread, "attachment", *attachment)
+					.await?;
+			}
+			Ok(json!({
+				"id":id,
+				"node_id":admission.target.node_id,
+				"message_id":message,
+				"files":stored,
+			}))
 		}
-		Ok(json!({
-			"id":id,
-			"node_id":admission.target.node_id,
-			"message_id":message,
-			"files":stored,
-		}))
-	}
-	.await;
-	lease.finish(result).await
+		.await;
+		lease.finish(result).await
+	}))
+	.await
 }
 
 async fn stage_completion(
@@ -536,6 +541,7 @@ async fn stage_completion(
 	message: Uuid,
 	parts: Vec<Vec<MountedFile>>,
 ) -> Result<Value> {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
 	use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
 	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
@@ -610,4 +616,5 @@ async fn stage_completion(
 		Ok(json!({"id":description.transfer_id,"node_id":admission.target.node_id,"message_id":message,"files":files}))
 	}.await;
 	access.finish(result).await
+})).await
 }

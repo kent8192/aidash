@@ -70,7 +70,13 @@ async fn bind_if_unbound(
 	Ok(true)
 }
 
-async fn run(tenant: &str, provider: &str, target: Target, key: SecretString) -> Result<Stored> {
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	provider: &str,
+	target: Target,
+	key: SecretString,
+) -> Result<Stored> {
 	if crate::bootstrap::build::offering() != Offering::SelfHosted {
 		return Err(Error::Invalid(
 			"only a Self-hosted Deployment stores provider keys from the host".into(),
@@ -99,7 +105,7 @@ async fn run(tenant: &str, provider: &str, target: Target, key: SecretString) ->
 			pool: pool.clone(),
 			node: config.deployment.to_string(),
 		}),
-		store: Arc::new(PostgresStore::new(pool.clone(), current, retired).await?),
+		store: Arc::new(PostgresStore::new(outside, pool.clone(), current, retired).await?),
 		validator: Arc::new(
 			aidash_integrations::provider_credentials::OpenRouterKeyValidator {
 				client: client.clone(),
@@ -112,12 +118,13 @@ async fn run(tenant: &str, provider: &str, target: Target, key: SecretString) ->
 		max_per_tenant: settings.provider_credentials.max_per_tenant,
 		supplied_keys: true,
 	};
-	let stored = store_key(&service, tenant, provider, target, key).await;
+	let stored = store_key(outside, &service, tenant, provider, target, key).await;
 	pool.close().await;
 	stored
 }
 
 async fn store_key(
+	outside: &mut aidash_application::OutsideTx,
 	service: &Service,
 	tenant: &str,
 	provider: Provider,
@@ -125,7 +132,15 @@ async fn store_key(
 	key: SecretString,
 ) -> Result<Stored> {
 	let validated = service
-		.supply(tenant, provider, target, key, KeyOrigin::HostAccess, ACTOR)
+		.supply(
+			outside,
+			tenant,
+			provider,
+			target,
+			key,
+			KeyOrigin::HostAccess,
+			ACTOR,
+		)
 		.await?;
 	let bound = match target {
 		Target::Connect { id } => bind_if_unbound(service, tenant, provider, id).await?,
@@ -142,6 +157,7 @@ async fn store_key(
 /// Runs the command's write and binding transaction sequence with the fixture's key validator.
 #[doc(hidden)]
 pub async fn store_key_for_test(
+	outside: &mut aidash_application::OutsideTx,
 	service: &Service,
 	tenant: &str,
 	provider: Provider,
@@ -149,7 +165,7 @@ pub async fn store_key_for_test(
 	key: SecretString,
 ) -> Result<serde_json::Value> {
 	Ok(serde_json::to_value(
-		store_key(service, tenant, provider, target, key).await?,
+		store_key(outside, service, tenant, provider, target, key).await?,
 	)?)
 }
 
@@ -211,6 +227,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 	}
 	async fn execute(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
@@ -231,7 +248,14 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				_ => Target::Connect { id: Uuid::now_v7() },
 			};
 			let key = read_key()?;
-			let stored = run(required("tenant")?, required("provider")?, target, key).await?;
+			let stored = run(
+				outside,
+				required("tenant")?,
+				required("provider")?,
+				target,
+				key,
+			)
+			.await?;
 			println!("{}", serde_json::to_string(&stored)?);
 			Ok(())
 		}

@@ -175,6 +175,7 @@ impl Management {
 		let authority = self.authority(&actor, &tenant, &name, action)?;
 		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.put_owned(
+				outside,
 				&tenant,
 				input.owner.subject(&subject),
 				&name,
@@ -218,6 +219,7 @@ impl Management {
 		let authority = self.authority(&actor, &tenant, &name, action)?;
 		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.delete_owned(
+				outside,
 				&tenant,
 				input.owner.subject(&subject),
 				&name,

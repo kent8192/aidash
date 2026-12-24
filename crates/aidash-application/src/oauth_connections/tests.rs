@@ -524,22 +524,28 @@ impl Store for LegacyStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.0.resource(id)
 	}
-	async fn create(&self, t: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
 		self.0.create(t, id).await
 	}
-	async fn add_version(&self, t: &str, r: &str, k: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+		k: &SecretString,
+	) -> Result<String> {
 		self.0.add_version(t, r, k).await
 	}
 	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
 		self.0.versions(t, r).await
 	}
-	async fn disable(&self, t: &str, v: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
 		self.0.disable(t, v).await
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
 		self.0.destroy(t, v).await
 	}
-	async fn delete(&self, t: &str, r: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
 		self.0.delete(t, r).await
 	}
 }
@@ -548,10 +554,15 @@ impl Store for Secrets {
 	fn resource(&self, id: Uuid) -> String {
 		self.connection_resource(id)
 	}
-	async fn create(&self, t: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, t: &str, id: Uuid) -> Result<()> {
 		self.create_connection(t, id).await
 	}
-	async fn create_connection(&self, t: &str, id: Uuid) -> Result<()> {
+	async fn create_connection(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		t: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -559,7 +570,13 @@ impl Store for Secrets {
 			.or_insert_with(|| (t.into(), BTreeMap::new()));
 		Ok(())
 	}
-	async fn add_version(&self, t: &str, r: &str, k: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		t: &str,
+		r: &str,
+		k: &SecretString,
+	) -> Result<String> {
 		let mut data = self.0.lock().unwrap();
 		let (tenant, values) = data.get_mut(r).ok_or_else(unavailable)?;
 		if tenant != t {
@@ -580,7 +597,7 @@ impl Store for Secrets {
 			.map(|(_, v)| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, t: &str, v: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, t: &str, v: &str) -> Result<()> {
 		self.destroy(t, v).await
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
@@ -594,7 +611,7 @@ impl Store for Secrets {
 		}
 		Ok(())
 	}
-	async fn delete(&self, t: &str, r: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, t: &str, r: &str) -> Result<()> {
 		let mut data = self.0.lock().unwrap();
 		if data.get(r).is_some_and(|(tenant, _)| tenant != t) {
 			return Err(Error::Forbidden);

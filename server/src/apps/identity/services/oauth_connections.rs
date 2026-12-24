@@ -484,6 +484,7 @@ fn popup_response(origin: &str, return_to: &str, outcome: Outcome) -> Result<Res
 }
 /// Retires grants only after the subject has no enabled Mapping left.
 pub(crate) async fn retire_unmapped(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	subject: &str,
@@ -497,7 +498,7 @@ pub(crate) async fn retire_unmapped(
 	let mapped = f
 		.store
 		.control_pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			Ok(DashboardMapping::objects()
 				.filter(DashboardMapping::field_tenant().eq(tenant))
 				.filter(DashboardMapping::field_subject().eq(subject))
@@ -508,7 +509,7 @@ pub(crate) async fn retire_unmapped(
 		})
 		.await?;
 	if mapped == 0 {
-		service.retire_subject(tenant, subject).await?;
+		service.retire_subject(outside, tenant, subject).await?;
 	}
 	Ok(())
 }

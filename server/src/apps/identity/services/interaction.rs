@@ -798,6 +798,7 @@ async fn answer_request(
 				&f.store, service, &authority,
 			)
 			.put_setting(
+				outside,
 				id,
 				&identity.tenant,
 				&name,

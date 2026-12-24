@@ -99,26 +99,38 @@ pub(super) async fn run_under(
 				))
 				.await
 			}) as IsolatedLoop,
-			Box::pin(crate::apps::drives::maintenance::run(
-				outside,
-				drives_store,
-				drives_stopping,
-			)),
-			Box::pin(crate::apps::uploads::maintenance::run(
-				outside,
-				uploads_store,
-				uploads_stopping,
-			)),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					crate::apps::drives::maintenance::run(outside, drives_store, drives_stopping)
+						.await
+				},
+			))),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					crate::apps::uploads::maintenance::run(outside, uploads_store, uploads_stopping)
+						.await
+				},
+			))),
 			// Apart from the upload sweeps, which must not wait for its deletes.
-			Box::pin(crate::apps::uploads::maintenance::release(
-				outside,
-				releases_store,
-				releases_stopping,
-			)),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					crate::apps::uploads::maintenance::release(
+						outside,
+						releases_store,
+						releases_stopping,
+					)
+					.await
+				},
+			))),
 			Box::pin(journals_store.run_journal_maintenance(journals_stopping)),
-			Box::pin(crate::apps::registry::services::reference_documents::run(
-				outside, store, stopping,
-			)),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					crate::apps::registry::services::reference_documents::run(
+						outside, store, stopping,
+					)
+					.await
+				},
+			))),
 		],
 	)
 	.await

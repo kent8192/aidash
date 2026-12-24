@@ -1281,6 +1281,7 @@ impl DashboardSessions {
 			crate::apps::identity::repositories::plan_connections::refused_shared_holder,
 		) {
 			crate::apps::identity::services::plan_connections::retire_unmapped(
+				outside,
 				&self.runtime,
 				&input.tenant,
 				&input.subject,

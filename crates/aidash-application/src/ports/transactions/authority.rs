@@ -57,8 +57,8 @@ pub trait AuthorityRepository: Send + Sync {
 	/// The seed that seals `manifest` (ADR 0151): the same for the same
 	/// manifest, so a resubmission matches the preflights already sent.
 	fn seed(&self, manifest: &Manifest) -> Result<String>;
-	async fn origin(&self, id: Uuid) -> Result<Option<Origin>>;
-	async fn binding(&self, id: Uuid) -> Result<Option<Binding>>;
+	async fn origin(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<Origin>>;
+	async fn binding(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<Binding>>;
 	/// Run `work` inside a closure-scoped source authority transaction.
 	async fn with_source(
 		&self,

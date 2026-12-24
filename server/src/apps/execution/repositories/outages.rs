@@ -769,8 +769,8 @@ impl PodAdmission for PodGates {
 					let pod_gate = pod_gate.clone();
 					let _ = crate::database::provider_io::try_isolated_root_scoped(move |child| {
 						Box::pin(async move {
-							runner_gate.renew(outside, child, runner_ticket).await;
-							pod_gate.renew(outside, child, pod_ticket).await;
+							runner_gate.renew(child, runner_ticket).await;
+							pod_gate.renew(child, pod_ticket).await;
 						})
 					})
 					.await;

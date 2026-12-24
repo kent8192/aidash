@@ -1480,7 +1480,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.
-	async fn delivery_credential(&self, _model: &ModelConfig) -> Option<(Uuid, i64)> {
+	async fn delivery_credential(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_model: &ModelConfig,
+	) -> Option<(Uuid, i64)> {
 		None
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;

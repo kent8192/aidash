@@ -1097,12 +1097,13 @@ pub(crate) async fn pinned_credential_id(
 /// Check the account approved for this Run, including key rotations. Never
 /// use a replacement binding or send credential metadata to another Node.
 pub(crate) async fn delivery_credential(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	tenant: &str,
 	run: Uuid,
 ) -> crate::Result<Option<(Uuid, i64)>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
 	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
 		Some(id) => {

@@ -34,12 +34,12 @@ impl Coordinator {
 		}
 	}
 
-	pub async fn status(&self, id: Uuid) -> Result<Status> {
-		self.repository.status(id).await
+	pub async fn status(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status> {
+		self.repository.status(outside, id).await
 	}
 
-	pub async fn votes(&self, id: Uuid) -> Result<Vec<Vote>> {
-		self.repository.votes(id).await
+	pub async fn votes(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Vec<Vote>> {
+		self.repository.votes(outside, id).await
 	}
 
 	/// The coordinator's decision for the participant holding `share`.
@@ -51,7 +51,7 @@ impl Coordinator {
 		let proof =
 			if aidash_domain::nodes::same_deployment(&share.coordinator, self.repository.node_id())
 			{
-				self.status(share.id).await?.decision()
+				self.status(outside, share.id).await?.decision()
 			} else {
 				self.transport.decision(outside, share).await?
 			};
@@ -74,7 +74,7 @@ impl Coordinator {
 				"Deployment Administrator requested abort",
 			)
 			.await?;
-		let existing = self.status(id).await?;
+		let existing = self.status(outside, id).await?;
 		if existing.decision.as_deref() == Some("COMMIT") {
 			return Err(Error::Conflict("commit is irrevocable".into()));
 		}
@@ -95,7 +95,7 @@ impl Coordinator {
 		scope: &mut dyn RecoveryScope,
 		id: Uuid,
 	) -> Result<Status> {
-		let state = self.status(id).await?;
+		let state = self.status(outside, id).await?;
 		if state.complete {
 			return Ok(state);
 		}
@@ -110,9 +110,9 @@ impl Coordinator {
 					"deadline elapsed before durable decision",
 				)
 				.await?;
-			return self.status(id).await;
+			return self.status(outside, id).await;
 		}
-		let votes = self.votes(id).await?;
+		let votes = self.votes(outside, id).await?;
 		if let Some((vote, operation)) = next_participant(&state, &votes)? {
 			let share = state.share(&vote.node_id)?;
 			match self.send(outside, &state, &share, operation).await {
@@ -157,7 +157,7 @@ impl Coordinator {
 				.transition(outside, id, change, detail)
 				.await?;
 		}
-		self.status(id).await
+		self.status(outside, id).await
 	}
 
 	/// Send one participant its own share, never the manifest (ADR 0151).
@@ -181,7 +181,7 @@ impl Coordinator {
 	}
 
 	pub async fn recover_kind(&self, outside: &mut crate::OutsideTx, aborted: bool) -> Result<()> {
-		let batch = self.repository.recovery_batch(aborted).await?;
+		let batch = self.repository.recovery_batch(outside, aborted).await?;
 		for id in batch.ids() {
 			if let Err(error) = self.advance(outside, *id).await {
 				tracing::warn!(%id, %error, "atomic transaction recovery pending");

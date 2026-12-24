@@ -62,10 +62,15 @@ pub(super) async fn swap(
 /// The current version of `space`, created empty when the Space has none.
 /// Runs outside any transaction, so placement and Fold find a base to read
 /// from the database alone.
-pub(super) async fn ensure(store: &Store, tenant: &str, space: Uuid) -> Result<SpaceBaseVersion> {
+pub(super) async fn ensure(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+) -> Result<SpaceBaseVersion> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	let found = current_version(&mut *tx, space).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
+	let found = current_version(&mut **tx, space).await?;
 	tx.commit().await?;
 	if let Some(version) = found {
 		return Ok(version);
@@ -76,10 +81,10 @@ pub(super) async fn ensure(store: &Store, tenant: &str, space: Uuid) -> Result<S
 		.stage(Purpose::SpaceBase, BTreeSet::new(), MISSING_MEMBER)
 		.await?;
 	let recorded: Result<_> = async {
-		let mut tx = store.control_pool.begin(&scope).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 		staged.lock(&mut tx).await?;
-		locks::space(&mut *tx, tenant, space).await?;
-		if let Some(version) = current_version(&mut *tx, space).await? {
+		locks::space(&mut **tx, tenant, space).await?;
+		if let Some(version) = current_version(&mut **tx, space).await? {
 			return Ok(version);
 		}
 		staged.promote(&mut tx).await?;
@@ -245,6 +250,7 @@ pub(super) async fn insert_members(
 impl SpaceBaseRepository for Store {
 	async fn publish(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 		expected: Option<Digest>,
@@ -253,13 +259,13 @@ impl SpaceBaseRepository for Store {
 		let scope = TenancyScope::tenant(tenant)?;
 		let expected = expected.map(|digest| digest.to_string());
 		let advanced = || aidash_application::Error::Conflict("Space Base advanced".into());
-		let mut tx = self.control_pool.begin(&scope).await?;
-		let prior = current_version(&mut *tx, space).await?;
+		let mut tx = self.control_pool.begin_with(outside, &scope).await?;
+		let prior = current_version(&mut **tx, space).await?;
 		if prior.as_ref().map(|row| &row.digest) != expected.as_ref() {
 			return Err(advanced());
 		}
 		let owned = match &prior {
-			Some(prior) => members(&mut *tx, prior.id).await?,
+			Some(prior) => members(&mut **tx, prior.id).await?,
 			None => BTreeSet::new(),
 		};
 		tx.commit().await?;
@@ -277,7 +283,7 @@ impl SpaceBaseRepository for Store {
 			.stage(Purpose::SpaceBase, pins, MISSING_MEMBER)
 			.await?;
 		let published: aidash_application::Result<_> = async {
-			let mut tx = self.control_pool.begin(&scope).await?;
+			let mut tx = self.control_pool.begin_with(outside, &scope).await?;
 			staged.lock(&mut tx).await?;
 			let mut locked = Locked::space(tx, tenant, space).await?;
 			let current = locked_version(
@@ -467,21 +473,25 @@ pub(super) async fn current(tx: &mut dyn TransactionExecutor, space: Uuid) -> Re
 
 /// Existing Layers keep their immutable base and receive the corresponding
 /// whiteout. The original version pins all retained members until the swap.
-pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Result<Current> {
+pub(super) async fn remove_thread(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	wipe: &ThreadWipe<'_>,
+) -> Result<Current> {
 	let tenant = wipe.tenant;
 	let space = wipe.space;
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	wipe.lock(&mut *tx, true).await?;
-	locks::space(&mut *tx, tenant, space).await?;
-	let observed = current(&mut *tx, space).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
+	wipe.lock(&mut **tx, true).await?;
+	locks::space(&mut **tx, tenant, space).await?;
+	let observed = current(&mut **tx, space).await?;
 	let Some((id, _)) = &observed else {
 		tx.commit().await?;
 		return Ok(None);
 	};
 	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(*id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
@@ -508,17 +518,17 @@ pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Resul
 		.stage(Purpose::SpaceBase, BTreeSet::new(), MISSING_MEMBER)
 		.await?;
 	let published: Result<_> = async {
-		let mut tx = store.control_pool.begin(&scope).await?;
-		wipe.lock(&mut *tx, true).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope).await?;
+		wipe.lock(&mut **tx, true).await?;
 		staged.lock(&mut tx).await?;
-		locks::space(&mut *tx, tenant, space).await?;
-		locks::versions(&mut *tx, space).await?;
-		if current(&mut *tx, space).await? != observed {
+		locks::space(&mut **tx, tenant, space).await?;
+		locks::versions(&mut **tx, space).await?;
+		if current(&mut **tx, space).await? != observed {
 			return Err(Error::TransactionPending);
 		}
 		staged.promote(&mut tx).await?;
 		swap(&mut tx, tenant, space, Some(version), &next).await?;
-		let published = current(&mut *tx, space).await?;
+		let published = current(&mut **tx, space).await?;
 		tx.commit().await?;
 		Ok(published)
 	}

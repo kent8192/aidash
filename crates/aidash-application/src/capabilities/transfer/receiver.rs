@@ -56,12 +56,13 @@ fn description<'a>(
 }
 
 async fn current<'a>(
+	outside: &mut crate::OutsideTx,
 	repository: &'a dyn ReceiverRepository,
 	source: &str,
 	input: &Identity,
 ) -> Result<(Box<dyn ReceiverScope + 'a>, Record, &'a Description)> {
 	let description = description(repository, source, input)?;
-	let mut scope = repository.begin(source).await?;
+	let mut scope = repository.begin(outside, source).await?;
 	let record = scope.record(input.transfer_id).await?;
 	if record.area_id.is_some()
 		|| record.data["mapped_credential"] != json!(scope.credential())
@@ -73,6 +74,7 @@ async fn current<'a>(
 }
 
 pub async fn prepare(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReceiverRepository,
 	source: &str,
 	input: Identity,
@@ -80,7 +82,7 @@ pub async fn prepare(
 	require_admission(repository)?;
 	let description = description(repository, source, &input)?;
 	let total = validate(description, &repository.limits(), Utc::now())?;
-	let mut scope = repository.begin(source).await?;
+	let mut scope = repository.begin(outside, source).await?;
 	let result = async {
 		match scope.record(input.transfer_id).await {
 			Ok(record) => {
@@ -131,6 +133,7 @@ async fn advertised(scope: &mut dyn ReceiverScope, mut reply: Value) -> Result<V
 }
 
 pub async fn chunk(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReceiverRepository,
 	source: &str,
 	input: Chunk,
@@ -140,7 +143,8 @@ pub async fn chunk(
 		transfer_id: input.transfer_id,
 		input_digest: input.input_digest,
 	};
-	let (mut scope, mut record, description) = current(repository, source, &identity).await?;
+	let (mut scope, mut record, description) =
+		current(outside, repository, source, &identity).await?;
 	let result = async {
 		if record.state != "staging" || description.expires_at <= Utc::now() {
 			return Err(Error::Conflict("TRANSFER_UNAVAILABLE".into()));
@@ -191,12 +195,13 @@ pub async fn chunk(
 /// Second half: record the delivery as committed under `receipt` and release what it reserved.
 /// A repeat finds it committed and returns the stored view, never a second receipt.
 pub async fn settle(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReceiverRepository,
 	source: &str,
 	input: Identity,
 	receipt: Value,
 ) -> Result<Value> {
-	let (mut scope, mut record, _) = current(repository, source, &input).await?;
+	let (mut scope, mut record, _) = current(outside, repository, source, &input).await?;
 	let result = async {
 		if record.state == "committed" {
 			return advertised(&mut *scope, view(&record)).await;
@@ -229,12 +234,13 @@ pub enum Parts {
 }
 
 pub async fn staged_parts(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReceiverRepository,
 	source: &str,
 	input: Identity,
 ) -> Result<Parts> {
 	require_admission(repository)?;
-	let (scope, record, description) = current(repository, source, &input).await?;
+	let (scope, record, description) = current(outside, repository, source, &input).await?;
 	let result = (|| {
 		if record.state == "committed" {
 			return Ok(Parts::Committed(view(&record)));

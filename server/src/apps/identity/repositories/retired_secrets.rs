@@ -43,7 +43,11 @@ fn failed(error: impl Into<reinhardt::core::exception::Error>) -> crate::Error {
 struct RetiredNames(Pool);
 impl RetiredNames {
 	/// Records `resource` as deleted for good. Repeating it changes nothing.
-	async fn retire(&self, resource: &str) -> Result<()> {
+	async fn retire(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		resource: &str,
+	) -> Result<()> {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(RetiredSecretName::table_name()))
 			.columns(["resource", "retired_at", "sweep_at"].map(Alias::new))
@@ -61,7 +65,7 @@ impl RetiredNames {
 			)
 			.build(PostgresQueryBuilder);
 		self.0
-			.scoped(&TenancyScope::NoTenant, async |tx| {
+			.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 				tx.as_mut()
 					.execute(&sql, convert_values(values))
 					.await
@@ -72,10 +76,14 @@ impl RetiredNames {
 			.map_err(Error::from)
 	}
 	/// Refuses a name that was deleted before this write began.
-	async fn require_live(&self, resource: &str) -> Result<()> {
+	async fn require_live(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		resource: &str,
+	) -> Result<()> {
 		let row = self
 			.0
-			.scoped(&TenancyScope::NoTenant, async |tx| {
+			.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 				RetiredSecretName::objects()
 					.filter(RetiredSecretName::field_resource().eq(resource))
 					.all_with_executor(tx.as_mut())
@@ -149,31 +157,47 @@ impl Store for RetiringStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.inner.resource(id)
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.names.require_live(&self.resource(id)).await?;
-		self.inner.create(tenant, id).await
+	async fn create(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.names.require_live(outside, &self.resource(id)).await?;
+		self.inner.create(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		key: &SecretString,
 	) -> Result<String> {
-		self.names.require_live(resource).await?;
-		self.inner.add_version(tenant, resource, key).await
+		self.names.require_live(outside, resource).await?;
+		self.inner.add_version(outside, tenant, resource, key).await
 	}
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
-		self.inner.disable(tenant, version).await
+	async fn disable(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		self.inner.disable(outside, tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
 		self.inner.destroy(tenant, version).await
 	}
-	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
-		self.names.retire(resource).await?;
-		self.inner.delete(tenant, resource).await
+	async fn delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		self.names.retire(outside, resource).await?;
+		self.inner.delete(outside, tenant, resource).await
 	}
 	async fn sweep_retired(&self, outside: &mut OutsideTx) -> Result<usize> {
 		let due = self
@@ -185,7 +209,7 @@ impl Store for RetiringStore {
 		for resource in due {
 			// The name selects the secret; an external Store ignores the Tenant.
 			let deleted = outside
-				.exclusive(async || self.inner.delete("", &resource).await)
+				.exclusive(async || self.inner.delete(outside, "", &resource).await)
 				.await
 				.is_ok();
 			failures += usize::from(!deleted);
@@ -204,39 +228,57 @@ impl Store for RetiringStore {
 	fn oauth_client_resource(&self, id: Uuid) -> String {
 		self.inner.oauth_client_resource(id)
 	}
-	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_oauth_client(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.names
-			.require_live(&self.oauth_client_resource(id))
+			.require_live(outside, &self.oauth_client_resource(id))
 			.await?;
-		self.inner.create_oauth_client(tenant, id).await
+		self.inner.create_oauth_client(outside, tenant, id).await
 	}
 	fn connection_resource(&self, id: Uuid) -> String {
 		self.inner.connection_resource(id)
 	}
-	async fn create_connection(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_connection(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.names
-			.require_live(&self.connection_resource(id))
+			.require_live(outside, &self.connection_resource(id))
 			.await?;
-		self.inner.create_connection(tenant, id).await
+		self.inner.create_connection(outside, tenant, id).await
 	}
 	async fn add_client_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		binding: ClientBinding,
 		secret: &SecretString,
 	) -> Result<String> {
-		self.names.require_live(resource).await?;
+		self.names.require_live(outside, resource).await?;
 		self.inner
-			.add_client_version(tenant, resource, binding, secret)
+			.add_client_version(outside, tenant, resource, binding, secret)
 			.await
 	}
 	fn plan_resource(&self, id: Uuid) -> String {
 		self.inner.plan_resource(id)
 	}
-	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.names.require_live(&self.plan_resource(id)).await?;
-		self.inner.create_plan(tenant, id).await
+	async fn create_plan(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.names
+			.require_live(outside, &self.plan_resource(id))
+			.await?;
+		self.inner.create_plan(outside, tenant, id).await
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
 		self.inner.secret_resource(id)
@@ -244,30 +286,43 @@ impl Store for RetiringStore {
 	fn seals_secret_hosts(&self) -> bool {
 		self.inner.seals_secret_hosts()
 	}
-	async fn create_secret(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.names.require_live(&self.secret_resource(id)).await?;
-		self.inner.create_secret(tenant, id).await
+	async fn create_secret(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.names
+			.require_live(outside, &self.secret_resource(id))
+			.await?;
+		self.inner.create_secret(outside, tenant, id).await
 	}
 	async fn add_secret_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
-		self.names.require_live(resource).await?;
+		self.names.require_live(outside, resource).await?;
 		self.inner
-			.add_secret_version(tenant, resource, hosts, value)
+			.add_secret_version(outside, tenant, resource, hosts, value)
 			.await
 	}
 	fn site_signin_resource(&self, id: Uuid) -> String {
 		self.inner.site_signin_resource(id)
 	}
-	async fn create_site_signin(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_site_signin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.names
-			.require_live(&self.site_signin_resource(id))
+			.require_live(outside, &self.site_signin_resource(id))
 			.await?;
-		self.inner.create_site_signin(tenant, id).await
+		self.inner.create_site_signin(outside, tenant, id).await
 	}
 }
 
@@ -291,14 +346,25 @@ impl ManagedWebhookSecrets for RetiringWebhookSecrets {
 	}
 	async fn add_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		secret: &SecretString,
 	) -> Result<String> {
-		self.names.require_live(&self.resource(trigger)).await?;
-		self.inner.add_version(tenant, trigger, secret).await
+		self.names
+			.require_live(outside, &self.resource(trigger))
+			.await?;
+		self.inner
+			.add_version(outside, tenant, trigger, secret)
+			.await
 	}
-	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()> {
 		self.inner.disable(tenant, trigger, version).await
 	}
 	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
@@ -306,13 +372,14 @@ impl ManagedWebhookSecrets for RetiringWebhookSecrets {
 	}
 	async fn retire_older(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		version: &str,
 		previous: Option<&str>,
 	) -> Result<()> {
 		self.inner
-			.retire_older(tenant, trigger, version, previous)
+			.retire_older(outside, tenant, trigger, version, previous)
 			.await
 	}
 	async fn verify(
@@ -327,8 +394,13 @@ impl ManagedWebhookSecrets for RetiringWebhookSecrets {
 			.verify(tenant, trigger, version, body, signature)
 			.await
 	}
-	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()> {
-		self.names.retire(&self.resource(trigger)).await?;
-		self.inner.delete(tenant, trigger).await
+	async fn delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+	) -> Result<()> {
+		self.names.retire(outside, &self.resource(trigger)).await?;
+		self.inner.delete(outside, tenant, trigger).await
 	}
 }

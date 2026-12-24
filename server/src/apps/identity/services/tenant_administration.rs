@@ -338,6 +338,7 @@ impl TenantAdministrations {
 			crate::apps::identity::repositories::plan_connections::refused_shared_holder,
 		) {
 			super::plan_connections::retire_unmapped(
+				outside,
 				&self.runtime,
 				&tenant,
 				&input.subject,

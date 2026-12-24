@@ -211,11 +211,12 @@ pub async fn submit(
 
 /// A source attempt survives process loss; only a durable outcome clears it.
 pub async fn issue(
+	outside: &mut crate::OutsideTx,
 	repository: Arc<dyn AuthorityRepository>,
 	state: &Status,
 	node: &str,
 ) -> Result<()> {
-	let Some(origin) = repository.origin(state.id).await? else {
+	let Some(origin) = repository.origin(outside, state.id).await? else {
 		return Ok(());
 	};
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
@@ -253,11 +254,15 @@ pub async fn issue(
 }
 
 pub async fn ticket(
+	outside: &mut crate::OutsideTx,
 	repository: Arc<dyn AuthorityRepository>,
 	id: Uuid,
 	node: &str,
 ) -> Result<Preflight> {
-	let origin = repository.origin(id).await?.ok_or(Error::Forbidden)?;
+	let origin = repository
+		.origin(outside, id)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	let slot = Arc::new(Mutex::new(None::<Preflight>));
 	let slot_for_work = Arc::clone(&slot);
 	let node_owned = node.to_owned();
@@ -301,12 +306,13 @@ pub async fn ticket(
 
 /// The native participant retains the verified access until its protected write.
 pub async fn prepare_admission(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn AuthorityRepository,
 	caller: &str,
 	share: &Share,
 ) -> Result<Option<Binding>> {
-	let Some(bound) = repository.binding(share.id).await? else {
-		if repository.origin(share.id).await?.is_some() {
+	let Some(bound) = repository.binding(outside, share.id).await? else {
+		if repository.origin(outside, share.id).await?.is_some() {
 			return Err(Error::Forbidden);
 		}
 		return Ok(None);
@@ -349,12 +355,13 @@ pub async fn check_admission(
 
 /// The immutable owner survives credential rotation and hides other transactions.
 pub async fn require_owner(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn AuthorityRepository,
 	identity: &ExecutionPrincipal,
 	id: Uuid,
 ) -> Result<Origin> {
 	repository
-		.origin(id)
+		.origin(outside, id)
 		.await?
 		.filter(|origin| origin.tenant == identity.tenant && origin.subject == identity.subject)
 		.ok_or_else(|| Error::NotFound("transaction".into()))
@@ -367,7 +374,7 @@ pub async fn manage(
 	state: &Status,
 	action: &str,
 ) -> Result<()> {
-	let origin = require_owner(repository.as_ref(), identity, state.id).await?;
+	let origin = require_owner(outside, repository.as_ref(), identity, state.id).await?;
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
 	let source_origin = Origin::from(identity);
 	let state_id = state.id;
@@ -445,6 +452,7 @@ pub async fn manage(
 }
 
 pub async fn read_access(
+	outside: &mut crate::OutsideTx,
 	repository: Arc<dyn AuthorityRepository>,
 	caller: &str,
 	input: &Preflight,
@@ -453,7 +461,7 @@ pub async fn read_access(
 		return Err(Error::Forbidden);
 	}
 	let bound = repository
-		.binding(input.id)
+		.binding(outside, input.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	if bound.request != *input {

@@ -164,7 +164,7 @@ async fn check(
 	let scope = TenancyScope::tenant(tenant)?;
 	let source = open(&source).await?;
 	let target = open(&target).await?;
-	let mut left = source.begin_serializable(&scope).await?;
+	let mut left = source.begin_serializable_with(outside, &scope).await?;
 	let mut right = target.serializable_in_cell(&scope).await?;
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
@@ -224,7 +224,7 @@ async fn check(
 		at_home = name == movement.target;
 		let home = if moving && !at_home {
 			let home = open(&endpoint(&name)?).await?;
-			shared::subscribe(&home, tenant).await?;
+			shared::subscribe(outside, &home, tenant).await?;
 			Some(home)
 		} else {
 			None
@@ -247,7 +247,7 @@ async fn check(
 		let (claim, home) = directory.expect("a switched move owns its claim");
 		claim.commit().await?;
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			shared::refresh(outside, &home, &target, tenant, node.as_str()).await?;
 		}
 		return Ok(());
 	}
@@ -265,7 +265,7 @@ async fn check(
 		let root = Expr::col("tenant")
 			.eq(tenant)
 			.and(Expr::col("name").eq(node.as_str()));
-		if digest(&mut *left, "nodes", root.clone()).await?.rows != 1 {
+		if digest(&mut **left, "nodes", root.clone()).await?.rows != 1 {
 			return Err(Error::NotFound("source Node".into()));
 		}
 		if digest(&mut *right, "nodes", root).await?.rows != u64::from(phase.is_some()) {
@@ -276,18 +276,18 @@ async fn check(
 	}
 	if moving {
 		match movement
-			.phase(&mut *left, (!switched).then_some("active"))
+			.phase(&mut **left, (!switched).then_some("active"))
 			.await?
 			.as_deref()
 		{
 			Some("retired") => {}
 			None | Some("active") if !switched => {
 				let snapshot =
-					AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
+					AuthorizationBundle::lock_snapshot(&mut **left, tenant, false).await?;
 				let mut prior = owners(tenant, node.as_str(), &snapshot);
-				roles::resolve(&mut *left, &config.deployment, &mut prior).await?;
-				movement.save(&mut *left, "retired").await?;
-				fence::install(&mut *left, &prior).await?;
+				roles::resolve(&mut **left, &config.deployment, &mut prior).await?;
+				movement.save(&mut **left, "retired").await?;
+				fence::install(&mut **left, &prior).await?;
 			}
 			_ => return Err(Error::Conflict("source fence mismatch".into())),
 		}
@@ -295,11 +295,11 @@ async fn check(
 		// after it commits, including changes made while staging the copy.
 		left.commit().await?;
 		left = source.serializable_in_cell(&scope).await?;
-		canonical(&mut *left).await?;
+		canonical(&mut **left).await?;
 	}
-	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;
+	let snapshot = AuthorizationBundle::lock_snapshot(&mut **left, tenant, false).await?;
 	let mut owner = owners(tenant, node.as_str(), &snapshot);
-	roles::resolve(&mut *left, &config.deployment, &mut owner).await?;
+	roles::resolve(&mut **left, &config.deployment, &mut owner).await?;
 	if stage
 		&& (matches!(phase.as_deref(), None | Some("retired"))
 			|| (moving && phase.as_deref() == Some("staged")))
@@ -307,7 +307,7 @@ async fn check(
 		let mut prior = owners(tenant, node.as_str(), &snapshot);
 		roles::resolve(&mut *right, &config.deployment, &mut prior).await?;
 		stage::transfer(
-			&mut *left,
+			&mut **left,
 			&mut *right,
 			&owner,
 			phase.is_some().then_some(&prior),
@@ -322,7 +322,7 @@ async fn check(
 			continue;
 		};
 		let target_predicate = selection(table.name, &target_owner)?.expect("same table selection");
-		let src = digest(&mut *left, table.name, predicate).await?;
+		let src = digest(&mut **left, table.name, predicate).await?;
 		let dst = digest(&mut *right, table.name, target_predicate).await?;
 		if table.name == "nodes" && src.rows != 1 {
 			return Err(Error::NotFound("source Node".into()));
@@ -336,7 +336,7 @@ async fn check(
 	if !equal {
 		return Err(Error::Conflict("Node copy differs".into()));
 	}
-	verify_search(&mut *left, &mut *right, &owner, &target_owner).await?;
+	verify_search(&mut **left, &mut *right, &owner, &target_owner).await?;
 	if stage && phase.as_deref() != Some("ready") {
 		movement
 			.save(&mut *right, if moving { "ready" } else { "staged" })
@@ -350,7 +350,7 @@ async fn check(
 			return claim.commit().await;
 		}
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			shared::refresh(outside, &home, &target, tenant, node.as_str()).await?;
 		}
 		if !switched {
 			movement.switch(&mut *claim).await?;

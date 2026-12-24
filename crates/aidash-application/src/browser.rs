@@ -234,7 +234,7 @@ impl BrowserSessions {
 			{
 				Ok(stopped) => {
 					if let Some(current) = stopped.storage_state {
-						save(browser, run, current).await;
+						save(outside, browser, run, current).await;
 					}
 				}
 				// Nothing to stop: the Pod lost it, or never had it.
@@ -350,7 +350,7 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 		.browser_state(outside, &run.to_string())
 		.await
 	{
-		Ok(current) => save(browser, run, current.storage_state).await,
+		Ok(current) => save(outside, browser, run, current.storage_state).await,
 		Err(error) => {
 			tracing::warn!(%run, %error, "the browser's state was not read after a handover");
 			// The next call or the Run's end tries again.
@@ -361,12 +361,13 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 
 /// Saves `current` for the person the Run acts for, if any. A failure is logged without the
 /// state; the Run's end saves again.
-async fn save(browser: &mut Browser, run: Uuid, current: Value) {
+async fn save(outside: &mut crate::OutsideTx, browser: &mut Browser, run: Uuid, current: Value) {
 	let (Some(person), Some(signins)) = (&browser.person, &browser.signins) else {
 		return;
 	};
 	match signins
 		.save(
+			outside,
 			&person.tenant,
 			&person.person,
 			browser.loaded.as_ref(),

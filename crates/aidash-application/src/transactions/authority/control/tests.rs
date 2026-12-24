@@ -469,10 +469,10 @@ impl AuthorityRepository for Repository {
 	fn seed(&self, _: &Manifest) -> Result<String> {
 		Ok(DERIVED.into())
 	}
-	async fn origin(&self, _: Uuid) -> Result<Option<Origin>> {
+	async fn origin(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Origin>> {
 		Ok(self.state.lock().unwrap().origin.clone())
 	}
-	async fn binding(&self, _: Uuid) -> Result<Option<Binding>> {
+	async fn binding(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Binding>> {
 		Ok(self.state.lock().unwrap().binding.clone())
 	}
 	async fn with_source(

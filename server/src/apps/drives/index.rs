@@ -566,16 +566,18 @@ async fn run_plan(
 	let renewal_tenant = tenant.to_owned();
 	let renewal_claim = claim.clone();
 	let mut renewal = aidash_application::TaskGroup::<()>::new();
-	renewal.spawn(outside, async move {
-		loop {
-			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-			if let Err(error) = renewal_claim
-				.renew(outside, &renewal_store, &renewal_tenant)
-				.await
-			{
-				tracing::warn!(%error, "Drive index lease renewal failed");
+	renewal.spawn_root(outside, move |child| {
+		Box::pin(async move {
+			loop {
+				tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+				if let Err(error) = renewal_claim
+					.renew(child, &renewal_store, &renewal_tenant)
+					.await
+				{
+					tracing::warn!(%error, "Drive index lease renewal failed");
+				}
 			}
-		}
+		})
 	});
 	let result = async {
 		let prepared = prepare_all(store, outside, tenant, &claim, missing, embedding).await?;
@@ -632,7 +634,11 @@ async fn run_plan(
 				tokio::spawn(async move {
 					let outcome =
 						leased_settlement::reconcile_until_expiry(staging::LEASE_TIME, || {
-							claim.reconcile_release(outside, &store, &tenant, build, state)
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								claim
+									.reconcile_release(outside, &store, &tenant, build, state)
+									.await
+							}))
 						})
 						.await;
 					report_unexecuted_release(&claim, &outcome);

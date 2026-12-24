@@ -296,7 +296,14 @@ impl SiteSignins for Signins {
 		*self.loads.lock().unwrap() += 1;
 		Ok(self.stored.lock().unwrap().clone())
 	}
-	async fn save(&self, _: &str, _: &str, loaded: Option<&Value>, current: &Value) -> Result<()> {
+	async fn save(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		loaded: Option<&Value>,
+		current: &Value,
+	) -> Result<()> {
 		self.baselines.lock().unwrap().push(loaded.cloned());
 		*self.stored.lock().unwrap() = Some(current.clone());
 		Ok(())

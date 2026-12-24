@@ -131,22 +131,22 @@ impl Open<'_, Transaction> {
 impl Pool {
 	/// Open a transaction in `scope` that keeps `outside` until it ends.
 	#[track_caller]
-	pub fn begin_with<'a>(
+	pub fn begin_with<'a, 'o: 'a>(
 		&'a self,
-		outside: &'a mut OutsideTx,
+		outside: &'o mut OutsideTx,
 		scope: &'a TenancyScope,
-	) -> impl Future<Output = Result<Open<'a, Transaction>>> + use<'a> {
+	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
 		Open::with(outside, async move || self.open(scope, false, site).await)
 	}
 
 	/// Like [`Self::begin_with`], at the serializable isolation level.
 	#[track_caller]
-	pub fn begin_serializable_with<'a>(
+	pub fn begin_serializable_with<'a, 'o: 'a>(
 		&'a self,
-		outside: &'a mut OutsideTx,
+		outside: &'o mut OutsideTx,
 		scope: &'a TenancyScope,
-	) -> impl Future<Output = Result<Open<'a, Transaction>>> + use<'a> {
+	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
 		Open::with(outside, async move || self.open(scope, true, site).await)
 	}

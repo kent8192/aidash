@@ -99,17 +99,25 @@ impl WorkerLeases for Leases {
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
+	async fn control(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<RunControl> {
 		// A cancellation poll beside the step: it must not swallow the step's
 		// one Stale report (ADR 0153) or count against the step task's open
 		// transactions (ADR 0224, #1967).
 		let store = self.store.clone();
-		crate::database::provider_io::try_isolated_task(async move {
-			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
-				super::super::models::Run::committed_control(tx, run).await
-			}))
-			.await
-			.map_err(Into::into)
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				crate::database::visibility::exempt(store.pool.atomic_with(
+					outside,
+					&claimed(),
+					async |tx| super::super::models::Run::committed_control(tx, run).await,
+				))
+				.await
+				.map_err(Into::into)
+			})
 		})
 		.await
 		.map_err(|error| Error::Conflict(error.to_string()))?
@@ -300,7 +308,7 @@ async fn start_stint(
 		&claim,
 	)
 	.await?;
-	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
+	let instructions = stint::start(outside, store, run.task_id, tenant, &claim).await?;
 	mount_with_capacity_release(
 		outside,
 		guard,
@@ -340,6 +348,7 @@ async fn mount_with_capacity_release(
 							| ExecutionPodErrorCode::StartupTimeout
 					)
 			) && super::task_pods::wait_release::release_for_task_outage(
+				outside,
 				&federation.store,
 				tenant,
 				task_id,

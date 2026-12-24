@@ -150,7 +150,9 @@ pub async fn reserve(
 			.leaf(source, input.usage.grant_id, input.usage.admission_id)
 			.await?
 	} else {
-		authority.grant(source, input.usage.grant_id).await?
+		authority
+			.grant(outside, source, input.usage.grant_id)
+			.await?
 	};
 	let result = async {
 		let description = lease.description().clone();

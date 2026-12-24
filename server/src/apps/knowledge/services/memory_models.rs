@@ -331,6 +331,7 @@ impl Models {
 	/// and durable call and token budgets.
 	async fn admit_reserved<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: &Reservation,
 		on_admitted: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction, budgets::Charge) -> Result<T>,
 	) -> Result<T> {
@@ -339,7 +340,7 @@ impl Models {
 		let result = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let duty = &self.duty;
 				let charge = duty.charge.clone();
 				let (gate, covering) = budgets::gate_for(tx, &charge, Utc::now()).await?;
@@ -365,20 +366,25 @@ impl Models {
 		match result {
 			Ok(admitted) => Ok(admitted),
 			Err(refused) => {
-				self.release_reserved(reservation).await?;
+				self.release_reserved(outside, reservation).await?;
 				Err(refused)
 			}
 		}
 	}
 
 	/// Release the reservation for a call rejected before provider dispatch.
-	async fn release_reserved(&self, reservation: &Reservation) -> Result<()> {
+	async fn release_reserved(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		reservation: &Reservation,
+	) -> Result<()> {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// The lock order of `prepare`: the bank's ledger gate, then the rows.
 		let gate = i64::from_be_bytes(self.bank_id.as_bytes()[..8].try_into().unwrap()) ^ 125_0015;
@@ -397,7 +403,7 @@ impl Models {
 				.and_where(Expr::col("state").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?
 		.rows_affected();
 		if removed == 1 {
@@ -411,7 +417,7 @@ impl Models {
 					.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *tx)
+			.execute(&mut **tx)
 			.await?;
 		}
 		tx.commit().await?;
@@ -436,6 +442,7 @@ impl Models {
 	/// Persist the attempt and call count before dispatch so a retry can identify prior work.
 	async fn prepare<T: DeserializeOwned>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: &Value,
 		allowance: Allowance,
 	) -> Result<Prepared<T>> {
@@ -454,9 +461,10 @@ impl Models {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// A ledger gate is independent of source row leases, preventing a nested
 		// lock upgrade while serializing the per-bank storage capacity check.
@@ -475,7 +483,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(&mut *tx)
+		.fetch_optional(&mut **tx)
 		.await?
 		.is_some();
 		if !exists {
@@ -486,7 +494,7 @@ impl Models {
 					.and_where(Expr::col("bank_id").eq(Expr::value(self.bank_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(&mut *tx)
+			.scalar_one(&mut **tx)
 			.await?;
 			if count >= self.policy.retention.max_model_operations as i64 {
 				return Ok(Prepared::AtCapacity);
@@ -531,7 +539,7 @@ impl Models {
 				.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		let mut op_query = Query::select();
 		op_query
@@ -565,7 +573,7 @@ impl Models {
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut *tx)
+		.fetch_all(&mut **tx)
 		.await?;
 		let now = Utc::now();
 		let (audience, shown) = {
@@ -676,7 +684,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		let id = Uuid::now_v7();
 		native::query(
@@ -720,7 +728,7 @@ impl Models {
 				)
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		tx.commit().await?;
 		self.hint_use().seen.extend(shown);
@@ -730,6 +738,7 @@ impl Models {
 	/// because a lost answer would be asked, and paid for, again (ADR 0233 §1).
 	pub async fn settle<T: Serialize>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: Reservation,
 		output: &Produced<T>,
 	) -> Result<()> {
@@ -737,21 +746,23 @@ impl Models {
 			"memory_model_settlement",
 			leased_settlement::DEFAULT_POLICY,
 			SAVE_WINDOW,
-			|_| self.settle_once(reservation.id, output),
+			|_| self.settle_once(outside, reservation.id, output),
 		)
 		.await
 	}
 	async fn settle_once<T: Serialize>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		reservation: Uuid,
 		output: &Produced<T>,
 	) -> Result<()> {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::tenant(
-				&self.bank.tenant,
-			)?)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+			)
 			.await?;
 		// Keep lock order identical to prepare. Only a known successful response
 		// releases unused allowance; incomplete and crashed attempts stay charged.
@@ -816,7 +827,7 @@ impl Models {
 				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		native::query(
 			&Query::update()
@@ -844,7 +855,7 @@ impl Models {
 				.and_where(Expr::col("state").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut *tx)
+		.execute(&mut **tx)
 		.await?;
 		tx.commit().await
 	}
@@ -958,13 +969,13 @@ impl Models {
 		identity["duty"] = json!(self.duty.charge.duty);
 		identity["payer"] = serde_json::to_value(&self.duty.payer)?;
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
-		let reservation = match self.prepare::<T>(&identity, allowance).await? {
+		let reservation = match self.prepare::<T>(outside, &identity, allowance).await? {
 			Prepared::Cached(output) => return Ok(output),
 			Prepared::Reserved(reservation) => reservation,
 			Prepared::AtCapacity => return Err(model_operation_capacity()),
 		};
 		let (owner, billing) = self
-			.admit_reserved(&reservation, async |_, charge| {
+			.admit_reserved(outside, &reservation, async |_, charge| {
 				let owner =
 					model_calls::Attribution::node(charge.tenant.clone(), charge.node.clone());
 				Ok((owner, charge))
@@ -977,7 +988,7 @@ impl Models {
 		let mut model_call = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				model_calls::start_auxiliary(
 					tx,
 					&owner,
@@ -1096,7 +1107,7 @@ impl Models {
 			})?,
 			usage,
 		};
-		self.settle(reservation, &output).await?;
+		self.settle(outside, reservation, &output).await?;
 		Ok(output)
 	}
 }

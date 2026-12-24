@@ -93,7 +93,9 @@ async fn create_managed_webhook(
 	.await?;
 	let secret = generate_webhook_secret()?;
 	let value = secret.clone().into();
-	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	let version = store
+		.add_version(outside, &tenant, trigger_id, &value)
+		.await?;
 	// TX 2: re-check authorization and publish the staged secret version.
 	let committed = Access::scoped(outside, &f.store, identity, async |access| {
 		let now = Utc::now();
@@ -130,7 +132,7 @@ async fn create_managed_webhook(
 	.await;
 	let cleanup = if committed.is_ok() {
 		store
-			.retire_older(&tenant, trigger_id, &version, None)
+			.retire_older(outside, &tenant, trigger_id, &version, None)
 			.await
 	} else if outside.is_usable() {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
@@ -143,7 +145,7 @@ async fn create_managed_webhook(
 			.await;
 		match published {
 			// Refused with its trigger: nothing will name this secret.
-			Ok(None) => store.delete(&tenant, trigger_id).await,
+			Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 			Ok(Some(published)) if published.as_ref() != Some(&version) => {
 				store.destroy(&tenant, trigger_id, &version).await
 			}
@@ -189,7 +191,9 @@ async fn replace_managed_webhook_secret(
 	.await?;
 	let secret = generate_webhook_secret()?;
 	let value = secret.clone().into();
-	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	let version = store
+		.add_version(outside, &tenant, trigger_id, &value)
+		.await?;
 	// TX 2: re-check authorization and fence against concurrent rotation.
 	let committed = Access::scoped(outside, &f.store, identity, async |access| {
 		let now = Utc::now();
@@ -219,7 +223,7 @@ async fn replace_managed_webhook_secret(
 	let cleanup = match &committed {
 		Ok((_, previous)) => {
 			store
-				.retire_older(&tenant, trigger_id, &version, previous.as_deref())
+				.retire_older(outside, &tenant, trigger_id, &version, previous.as_deref())
 				.await
 		}
 		Err(_) if outside.is_usable() => {
@@ -232,7 +236,7 @@ async fn replace_managed_webhook_secret(
 				})
 				.await;
 			match published {
-				Ok(None) => store.delete(&tenant, trigger_id).await,
+				Ok(None) => store.delete(outside, &tenant, trigger_id).await,
 				Ok(Some(published)) if published.as_ref() != Some(&version) => {
 					store.destroy(&tenant, trigger_id, &version).await
 				}
@@ -655,62 +659,62 @@ pub(crate) async fn receive(
 	(signature, delivery_id): (Option<&str>, Option<&str>),
 	body: &[u8],
 ) -> Result<Value> {
-	let Some((tenant, trigger, version)) =
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| repository::locate(outside, &f.store.pool, trigger).await,
-		))
-		.await?
-	else {
-		return Err(Error::NotFound("webhook not found".into()));
-	};
-	if !matches!(trigger.kind, TriggerKind::Webhook) {
-		return Err(Error::NotFound("webhook not found".into()));
-	}
-	let valid = match webhook_store(f)? {
-		WebhookSecrets::Postgres(store) => {
-			store
-				.verify_webhook(&tenant, trigger.id, body, signature)
-				.await?
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let Some((tenant, trigger, version)) =
+			repository::locate(outside, &f.store.pool, trigger).await?
+		else {
+			return Err(Error::NotFound("webhook not found".into()));
+		};
+		if !matches!(trigger.kind, TriggerKind::Webhook) {
+			return Err(Error::NotFound("webhook not found".into()));
 		}
-		WebhookSecrets::Managed(store) => {
-			if body.len() > events::MAX_EVENT_BYTES {
-				return Err(Error::Invalid(format!(
-					"an event body may be at most {} bytes",
-					events::MAX_EVENT_BYTES
-				)));
+		let valid = match webhook_store(f)? {
+			WebhookSecrets::Postgres(store) => {
+				store
+					.verify_webhook(&tenant, trigger.id, body, signature)
+					.await?
 			}
-			match version {
-				Some(version) => {
-					store
-						.verify(&tenant, trigger.id, &version, body, signature)
-						.await?
+			WebhookSecrets::Managed(store) => {
+				if body.len() > events::MAX_EVENT_BYTES {
+					return Err(Error::Invalid(format!(
+						"an event body may be at most {} bytes",
+						events::MAX_EVENT_BYTES
+					)));
 				}
-				None => false,
+				match version {
+					Some(version) => {
+						store
+							.verify(&tenant, trigger.id, &version, body, signature)
+							.await?
+					}
+					None => false,
+				}
 			}
+		};
+		if !valid {
+			return Err(Error::NotFound("webhook not found".into()));
 		}
-	};
-	if !valid {
-		return Err(Error::NotFound("webhook not found".into()));
-	}
-	let payload = events::payload_of(body)?;
-	let delivery = delivery(body, delivery_id);
-	let event = deliver(
-		outside,
-		f,
-		&tenant,
-		&trigger,
-		payload,
-		Some(&delivery),
-		None,
-	)
-	.await?;
-	f.notify.notify_waiters();
-	Ok(serde_json::to_value(
-		crate::apps::workspaces::serializers::duties::DutyEventReceipt {
-			event_id: event.id,
-			outcome: event.outcome,
-		},
-	)?)
+		let payload = events::payload_of(body)?;
+		let delivery = delivery(body, delivery_id);
+		let event = deliver(
+			outside,
+			f,
+			&tenant,
+			&trigger,
+			payload,
+			Some(&delivery),
+			None,
+		)
+		.await?;
+		f.notify.notify_waiters();
+		Ok(serde_json::to_value(
+			crate::apps::workspaces::serializers::duties::DutyEventReceipt {
+				event_id: event.id,
+				outcome: event.outcome,
+			},
+		)?)
+	}))
+	.await
 }
 
 /// An event another Node sends to a `node_event` trigger (#1013, ADR 0142).

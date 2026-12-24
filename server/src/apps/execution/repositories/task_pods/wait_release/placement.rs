@@ -63,7 +63,11 @@ impl Request<'_> {
 
 	/// Recompute the request under the Space lock. No settings or authorization
 	/// from the failed Tool are carried into this maintenance pass.
-	async fn need(&self, store: &Store) -> Result<Option<ExecutionPodSettings>> {
+	async fn need(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Option<ExecutionPodSettings>> {
 		let (Some(bound), Some(runner)) =
 			(store.in_process.get(), store.capabilities.0.runner.as_ref())
 		else {
@@ -71,7 +75,7 @@ impl Request<'_> {
 		};
 		let owner = store
 			.control_pool
-			.begin(&TenancyScope::tenant(self.tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(self.tenant)?)
 			.await?;
 		let policy = &bound.config.scratch_policy;
 		let mut locked = Locked::space(owner, self.tenant, self.space)
@@ -145,21 +149,20 @@ impl Request<'_> {
 		Ok(Some(settings))
 	}
 
-	pub(super) async fn maintain(&self, store: &Store) -> Result<()> {
+	pub(super) async fn maintain(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<()> {
 		let cluster_wide = self.kind == waits::WaitKind::Cluster;
 		// A previous placement's cached shortage is insufficient evidence to
 		// evict an idle holder. Query before opening the control transaction.
-		let free = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				if cluster_wide {
-					cluster::refresh(outside, store).await
-				} else {
-					cluster::largest_free_bytes(outside, store).await
-				}
-			},
-		))
-		.await;
-		let Some(settings) = self.need(store).await? else {
+		let free = if cluster_wide {
+			cluster::refresh(outside, store).await
+		} else {
+			cluster::largest_free_bytes(outside, store).await
+		};
+		let Some(settings) = self.need(outside, store).await? else {
 			return Ok(());
 		};
 		let reason = if cluster_wide {
@@ -176,12 +179,22 @@ impl Request<'_> {
 			};
 			Some(reason)
 		} else {
-			if can_fit_in_space(store, self.tenant, self.space, self.task, &settings).await? {
+			if can_fit_in_space(
+				outside,
+				store,
+				self.tenant,
+				self.space,
+				self.task,
+				&settings,
+			)
+			.await?
+			{
 				return Ok(());
 			}
 			None
 		};
 		let outcome = release_for_request(
+			outside,
 			store,
 			self.tenant,
 			self.space,
@@ -202,9 +215,9 @@ impl Request<'_> {
 		// recreate a cleared wait to attach a late live-process observation.
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(self.tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(self.tenant)?)
 			.await?;
-		locks::space(&mut *tx, self.tenant, self.space).await?;
+		locks::space(&mut **tx, self.tenant, self.space).await?;
 		if !self.current(&mut tx).await? {
 			return Ok(());
 		}
@@ -223,6 +236,7 @@ impl Request<'_> {
 		}
 		tx.commit().await?;
 		notify_unresolvable(
+			outside,
 			store,
 			self.tenant,
 			self.space,

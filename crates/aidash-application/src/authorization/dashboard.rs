@@ -55,7 +55,7 @@ impl DashboardAuthority {
 			// A verified login reaches inactive identities that the background
 			// refresh cannot see. Retire their authority before rejecting it.
 			if policy.issuers.retires_refused()
-				&& let Some(account) = scope.find(sign_in).await?
+				&& let Some(account) = scope.find(outside, sign_in).await?
 			{
 				self.disable(outside, account.id, None).await?;
 			}
@@ -69,7 +69,7 @@ impl DashboardAuthority {
 		if status.is_some_and(|status| {
 			status.disabled || session_revoked(sign_in.auth_time, status.valid_since)
 		}) {
-			if let Some(account) = scope.find(sign_in).await?
+			if let Some(account) = scope.find(outside, sign_in).await?
 				&& let Some(status) = status
 			{
 				if status.disabled {

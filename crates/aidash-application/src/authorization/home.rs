@@ -593,210 +593,215 @@ pub async fn list<R: HomeRepository + 'static>(
 	for grant in grants {
 		let repository = Arc::clone(&repository);
 		let semaphore = Arc::clone(&semaphore);
-		grant_group.spawn(outside, async move {
-			let _permit = semaphore
-				.acquire_owned()
-				.await
-				.expect("home grant semaphore remains open");
-			// Home-owned continuations have their own bounded read, completed before
-			// peer RPC so a slow receiver cannot hide an already durable request.
-			let requests = tokio::time::timeout(
-				std::time::Duration::from_secs(2),
-				with_scope(repository.as_ref(), move |scope| {
-					Box::pin(async move {
-						scope
-							.requester_grant(task, grant.id)
-							.await?
-							.ok_or(Error::Forbidden)?;
-						match scope.binding(grant.id).await? {
-							Some(bound) => Ok((
-								Some(bound.admission_id),
-								scope.human_requests(grant.id, bound.admission_id).await?,
-							)),
-							None => Ok((None, vec![])),
-						}
-					})
-				}),
-			)
-			.await;
-			// RPC and authority recheck share the original total two-second per-grant budget.
-			let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-			let mut status: Result<Option<Activation>> = tokio::time::timeout_at(
-				deadline,
-				repository.request(
-					outside,
-					grant.thread_id,
-					&grant.node_id,
-					"/scoped/execution/status",
-					&json!({"grant_id":grant.id}),
-				),
-			)
-			.await
-			.unwrap_or_else(|_| {
-				Err(Error::upstream(
-					crate::upstream::Service::Federation,
-					"read remote status",
-					"remote status unavailable",
-				))
-			});
-			// Keep terminal evidence even if a later semantic read is unavailable.
-			let ended = status
-				.as_ref()
-				.ok()
-				.and_then(Option::as_ref)
-				.filter(|activation| !activation.recoverable())
-				.cloned();
-			let binding: Binding = serde_json::from_value(grant.semantic.clone())?;
-			let mut reason = status
-				.as_ref()
-				.ok()
-				.and_then(|s| s.as_ref())
-				.and_then(|s| s.semantic_reason);
-			if !binding.disabled() {
-				if let Err(error) = &status {
-					reason = Some(semantic_failure(error));
-				} else {
-					let grant_id = grant.id;
-					let allowed = tokio::time::timeout_at(
-						deadline,
-						with_scope(repository.as_ref(), move |reader| {
-							Box::pin(async move {
-								reader.remote_semantic_sources(grant_id).await?;
-								reader.grant_output_visible(grant_id).await
-							})
-						}),
-					)
-					.await;
-					match allowed {
-						Ok(Ok(true)) => {}
-						Ok(Err(Error::RemoteSemantic(failure))) => reason = Some(failure),
-						Ok(_) => reason = Some(Failure::Authority),
-						Err(_) => {
-							reason = Some(Failure::Unavailable);
-							status = Err(Error::upstream(
-								crate::upstream::Service::Federation,
-								"read remote status",
-								"remote status unavailable",
-							));
-						}
-					}
-				}
-			}
-			let (admission, mut human_requests) = match requests {
-				Ok(Ok(value)) => value,
-				Ok(Err(_)) | Err(_) => {
-					status = Err(Error::upstream(
-						crate::upstream::Service::Federation,
-						"read remote status",
-						"remote status unavailable",
-					));
-					if !binding.disabled() {
-						reason = Some(Failure::Unavailable);
-					}
-					(None, vec![])
-				}
-			};
-			let ended_admission = admission.filter(|id| {
-				ended.as_ref().is_some_and(|activation| {
-					activation.grant_id == grant.id
-						&& activation.admission_id == *id
-						&& activation.run_id == *id
-				})
-			});
-			let cleanup_failed = if ended.is_some() {
-				let closed = tokio::time::timeout_at(deadline, async {
-					let admission = ended_admission.ok_or(Error::Forbidden)?;
-					let grant_id = grant.id;
-					with_scope(repository.as_ref(), move |scope| {
-						Box::pin(
-							async move { scope.close_human_requests(grant_id, admission).await },
-						)
-					})
-					.await?;
-					// Release the journal lock before re-evaluating read authority.
-					with_scope(repository.as_ref(), move |reader| {
-						Box::pin(async move { reader.human_requests(grant_id, admission).await })
-					})
+		grant_group.spawn_root(outside, move |child| {
+			Box::pin(async move {
+				let _permit = semaphore
+					.acquire_owned()
 					.await
-				})
+					.expect("home grant semaphore remains open");
+				// Home-owned continuations have their own bounded read, completed before
+				// peer RPC so a slow receiver cannot hide an already durable request.
+				let requests = tokio::time::timeout(
+					std::time::Duration::from_secs(2),
+					with_scope(repository.as_ref(), move |scope| {
+						Box::pin(async move {
+							scope
+								.requester_grant(task, grant.id)
+								.await?
+								.ok_or(Error::Forbidden)?;
+							match scope.binding(grant.id).await? {
+								Some(bound) => Ok((
+									Some(bound.admission_id),
+									scope.human_requests(grant.id, bound.admission_id).await?,
+								)),
+								None => Ok((None, vec![])),
+							}
+						})
+					}),
+				)
+				.await;
+				// RPC and authority recheck share the original total two-second per-grant budget.
+				let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+				let mut status: Result<Option<Activation>> = tokio::time::timeout_at(
+					deadline,
+					repository.request(
+						child,
+						grant.thread_id,
+						&grant.node_id,
+						"/scoped/execution/status",
+						&json!({"grant_id":grant.id}),
+					),
+				)
 				.await
 				.unwrap_or_else(|_| {
 					Err(Error::upstream(
 						crate::upstream::Service::Federation,
-						"close remote questions",
-						"remote question cleanup timed out",
+						"read remote status",
+						"remote status unavailable",
 					))
 				});
-				match closed {
-					Ok(requests) => {
-						human_requests = requests;
-						false
+				// Keep terminal evidence even if a later semantic read is unavailable.
+				let ended = status
+					.as_ref()
+					.ok()
+					.and_then(Option::as_ref)
+					.filter(|activation| !activation.recoverable())
+					.cloned();
+				let binding: Binding = serde_json::from_value(grant.semantic.clone())?;
+				let mut reason = status
+					.as_ref()
+					.ok()
+					.and_then(|s| s.as_ref())
+					.and_then(|s| s.semantic_reason);
+				if !binding.disabled() {
+					if let Err(error) = &status {
+						reason = Some(semantic_failure(error));
+					} else {
+						let grant_id = grant.id;
+						let allowed = tokio::time::timeout_at(
+							deadline,
+							with_scope(repository.as_ref(), move |reader| {
+								Box::pin(async move {
+									reader.remote_semantic_sources(grant_id).await?;
+									reader.grant_output_visible(grant_id).await
+								})
+							}),
+						)
+						.await;
+						match allowed {
+							Ok(Ok(true)) => {}
+							Ok(Err(Error::RemoteSemantic(failure))) => reason = Some(failure),
+							Ok(_) => reason = Some(Failure::Authority),
+							Err(_) => {
+								reason = Some(Failure::Unavailable);
+								status = Err(Error::upstream(
+									crate::upstream::Service::Federation,
+									"read remote status",
+									"remote status unavailable",
+								));
+							}
+						}
 					}
-					Err(error) => {
-						tracing::warn!(grant = %grant.id, %error, "could not close remote questions");
-						status = Err(error);
-						human_requests.clear();
+				}
+				let (admission, mut human_requests) = match requests {
+					Ok(Ok(value)) => value,
+					Ok(Err(_)) | Err(_) => {
+						status = Err(Error::upstream(
+							crate::upstream::Service::Federation,
+							"read remote status",
+							"remote status unavailable",
+						));
 						if !binding.disabled() {
 							reason = Some(Failure::Unavailable);
 						}
-						true
+						(None, vec![])
+					}
+				};
+				let ended_admission = admission.filter(|id| {
+					ended.as_ref().is_some_and(|activation| {
+						activation.grant_id == grant.id
+							&& activation.admission_id == *id
+							&& activation.run_id == *id
+					})
+				});
+				let cleanup_failed = if ended.is_some() {
+					let closed = tokio::time::timeout_at(deadline, async {
+						let admission = ended_admission.ok_or(Error::Forbidden)?;
+						let grant_id = grant.id;
+						with_scope(repository.as_ref(), move |scope| {
+							Box::pin(async move {
+								scope.close_human_requests(grant_id, admission).await
+							})
+						})
+						.await?;
+						// Release the journal lock before re-evaluating read authority.
+						with_scope(repository.as_ref(), move |reader| {
+							Box::pin(
+								async move { reader.human_requests(grant_id, admission).await },
+							)
+						})
+						.await
+					})
+					.await
+					.unwrap_or_else(|_| {
+						Err(Error::upstream(
+							crate::upstream::Service::Federation,
+							"close remote questions",
+							"remote question cleanup timed out",
+						))
+					});
+					match closed {
+						Ok(requests) => {
+							human_requests = requests;
+							false
+						}
+						Err(error) => {
+							tracing::warn!(grant = %grant.id, %error, "could not close remote questions");
+							status = Err(error);
+							human_requests.clear();
+							if !binding.disabled() {
+								reason = Some(Failure::Unavailable);
+							}
+							true
+						}
+					}
+				} else {
+					false
+				};
+				let mut semantic = if cleanup_failed {
+					aidash_domain::semantic::remote::status::project(&binding, reason, None)?
+				} else {
+					repository
+						.semantic_status(child, grant.id, &binding, reason)
+						.await?
+				};
+				// A cancelled or finished remote Run keeps its cause visible but, like the
+				// local management view, offers no action that would resume it. A paused
+				// remote Run claims no retry, so like a paused local Run it has none
+				// scheduled.
+				match status.as_ref().ok().and_then(Option::as_ref) {
+					_ if ended_admission.is_some() => semantic.recovery = None,
+					Some(activation)
+						if matches!(activation.control, RemoteExecutionControlState::Paused) =>
+					{
+						semantic.recovery = semantic
+							.recovery
+							.map(|recovery| Recovery::new(recovery.cause, false));
+					}
+					_ => {}
+				}
+				let mut execution = status.as_ref().ok().cloned().flatten();
+				// The paused call is shown only to a caller who may decline it; `list` already
+				// narrowed these grants to the requester, whose check is `run.control`.
+				if execution
+					.as_ref()
+					.is_some_and(|activation| activation.declinable_call.is_some())
+				{
+					let grant_id = grant.id;
+					let allowed = with_scope(repository.as_ref(), move |scope| {
+						Box::pin(async move {
+							let task = scope.task_read(task).await?;
+							let resource = scope.task_resource(&task).await?;
+							let binding = scope.binding(grant_id).await?.ok_or(Error::Forbidden)?;
+							let run =
+								scope.resource("run", binding.admission_id, resource.attributes);
+							scope.may(&run, "run.control").await
+						})
+					})
+					.await
+					.unwrap_or(false);
+					if !allowed && let Some(activation) = execution.as_mut() {
+						activation.declinable_call = None;
 					}
 				}
-			} else {
-				false
-			};
-			let mut semantic = if cleanup_failed {
-				aidash_domain::semantic::remote::status::project(&binding, reason, None)?
-			} else {
-				repository
-					.semantic_status(outside, grant.id, &binding, reason)
-					.await?
-			};
-			// A cancelled or finished remote Run keeps its cause visible but, like the
-			// local management view, offers no action that would resume it. A paused
-			// remote Run claims no retry, so like a paused local Run it has none
-			// scheduled.
-			match status.as_ref().ok().and_then(Option::as_ref) {
-				_ if ended_admission.is_some() => semantic.recovery = None,
-				Some(activation)
-					if matches!(activation.control, RemoteExecutionControlState::Paused) =>
-				{
-					semantic.recovery = semantic
-						.recovery
-						.map(|recovery| Recovery::new(recovery.cause, false));
-				}
-				_ => {}
-			}
-			let mut execution = status.as_ref().ok().cloned().flatten();
-			// The paused call is shown only to a caller who may decline it; `list` already
-			// narrowed these grants to the requester, whose check is `run.control`.
-			if execution
-				.as_ref()
-				.is_some_and(|activation| activation.declinable_call.is_some())
-			{
-				let grant_id = grant.id;
-				let allowed = with_scope(repository.as_ref(), move |scope| {
-					Box::pin(async move {
-						let task = scope.task_read(task).await?;
-						let resource = scope.task_resource(&task).await?;
-						let binding = scope.binding(grant_id).await?.ok_or(Error::Forbidden)?;
-						let run = scope.resource("run", binding.admission_id, resource.attributes);
-						scope.may(&run, "run.control").await
-					})
+				Ok::<Status, Error>(Status {
+					requester: true,
+					human_requests,
+					semantic,
+					grant: grant.prepared()?,
+					unavailable: status.is_err(),
+					execution,
 				})
-				.await
-				.unwrap_or(false);
-				if !allowed && let Some(activation) = execution.as_mut() {
-					activation.declinable_call = None;
-				}
-			}
-			Ok::<Status, Error>(Status {
-				requester: true,
-				human_requests,
-				semantic,
-				grant: grant.prepared()?,
-				unavailable: status.is_err(),
-				execution,
 			})
 		});
 	}
@@ -814,65 +819,67 @@ pub async fn list<R: HomeRepository + 'static>(
 	for grant in holder_grants {
 		let repository = Arc::clone(&repository);
 		let semaphore = Arc::clone(&semaphore);
-		holder_group.spawn(outside, async move {
-			let _permit = semaphore
-				.acquire_owned()
+		holder_group.spawn_root(outside, move |child| {
+			Box::pin(async move {
+				let _permit = semaphore
+					.acquire_owned()
+					.await
+					.expect("home grant semaphore remains open");
+				if !holder_may_decline(repository.as_ref(), task, grant.id).await? {
+					return Ok::<Option<Status>, Error>(None);
+				}
+				let status: Result<Option<Activation>> = tokio::time::timeout(
+					std::time::Duration::from_secs(2),
+					repository.request(
+						child,
+						grant.thread_id,
+						&grant.node_id,
+						"/scoped/execution/status",
+						&json!({"grant_id":grant.id}),
+					),
+				)
 				.await
-				.expect("home grant semaphore remains open");
-			if !holder_may_decline(repository.as_ref(), task, grant.id).await? {
-				return Ok::<Option<Status>, Error>(None);
-			}
-			let status: Result<Option<Activation>> = tokio::time::timeout(
-				std::time::Duration::from_secs(2),
-				repository.request(
-					outside,
-					grant.thread_id,
-					&grant.node_id,
-					"/scoped/execution/status",
-					&json!({"grant_id":grant.id}),
-				),
-			)
-			.await
-			.unwrap_or_else(|_| {
-				Err(Error::upstream(
-					crate::upstream::Service::Federation,
-					"read remote status",
-					"remote status unavailable",
-				))
-			});
-			let Ok(Some(activation)) = status else {
-				return Ok(None);
-			};
-			if activation.control != RemoteExecutionControlState::Paused
-				|| !activation.recoverable()
-			{
-				return Ok(None);
-			}
-			if activation.declinable_call.is_none() {
-				return Ok(None);
-			}
-			// Authority or the grant may have changed while the peer RPC was in flight.
-			if !holder_may_decline(repository.as_ref(), task, grant.id).await? {
-				return Ok(None);
-			}
-			Ok(Some(Status {
-				requester: false,
-				grant: grant.prepared()?,
-				execution: Some(activation),
-				unavailable: false,
-				human_requests: vec![],
-				semantic: aidash_domain::semantic::remote::status::Status {
-					state: "disabled".into(),
-					reason: None,
-					operation_id: None,
-					retry_count: 0,
-					retry_at: None,
-					result_count: None,
-					truncated: false,
-					retrieved_at: None,
-					recovery: None,
-				},
-			}))
+				.unwrap_or_else(|_| {
+					Err(Error::upstream(
+						crate::upstream::Service::Federation,
+						"read remote status",
+						"remote status unavailable",
+					))
+				});
+				let Ok(Some(activation)) = status else {
+					return Ok(None);
+				};
+				if activation.control != RemoteExecutionControlState::Paused
+					|| !activation.recoverable()
+				{
+					return Ok(None);
+				}
+				if activation.declinable_call.is_none() {
+					return Ok(None);
+				}
+				// Authority or the grant may have changed while the peer RPC was in flight.
+				if !holder_may_decline(repository.as_ref(), task, grant.id).await? {
+					return Ok(None);
+				}
+				Ok(Some(Status {
+					requester: false,
+					grant: grant.prepared()?,
+					execution: Some(activation),
+					unavailable: false,
+					human_requests: vec![],
+					semantic: aidash_domain::semantic::remote::status::Status {
+						state: "disabled".into(),
+						reason: None,
+						operation_id: None,
+						retry_count: 0,
+						retry_at: None,
+						result_count: None,
+						truncated: false,
+						retrieved_at: None,
+						recovery: None,
+					},
+				}))
+			})
 		});
 	}
 	let holders: Vec<Result<Option<Status>>> = holder_group

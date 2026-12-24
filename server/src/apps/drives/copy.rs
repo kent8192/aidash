@@ -84,7 +84,10 @@ trait CopyPhases: Send {
 	type Reader: Send;
 	/// Phase 1, in one short transaction: admit the copy and record the read,
 	/// or answer at once (an earlier result, or a refusal).
-	async fn admit(&mut self) -> Result<std::result::Result<Self::Admitted, Value>>;
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<Self::Admitted, Value>>;
 	/// Open the Drive file. Nothing has reached the destination yet.
 	async fn open(
 		&mut self,
@@ -170,9 +173,13 @@ struct Phases<'a> {
 impl CopyPhases for Phases<'_> {
 	type Admitted = Box<Admitted>;
 	type Reader = aidash_application::ports::blob_store::BlobReader;
-	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<Box<Admitted>, Value>> {
 		let mut access = self.access.take().ok_or(Error::Forbidden)?;
 		let admitted = match admit(
+			outside,
 			self.store,
 			&mut access,
 			self.run,
@@ -278,7 +285,17 @@ async fn finish(
 		.await
 	})
 	.await?;
-	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
+	let result = complete(
+		outside,
+		store,
+		&mut access,
+		&current,
+		input,
+		placed,
+		copied,
+		written,
+	)
+	.await;
 	access.finish(result).await
 }
 
@@ -305,6 +322,7 @@ async fn empty(
 /// Check the Run, the Drive read authority and the disclosure, and find an
 /// earlier result of the same call.
 async fn admit(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
@@ -411,7 +429,7 @@ async fn admit(
 		return Ok(Admission::Answer(cached));
 	}
 	if check_storage_hold {
-		pods::require_writable_storage(store, &tenant, run.task_id).await?;
+		pods::require_writable_storage(outside, store, &tenant, run.task_id).await?;
 	}
 	Ok(Admission::Copy(Box::new(Admitted {
 		node: drive.node.to_string(),
@@ -427,6 +445,7 @@ async fn admit(
 /// A copy that would now disclose the file is refused; a Drive file that
 /// changed meanwhile is reported, since the copy holds the old bytes.
 async fn complete(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
@@ -436,7 +455,7 @@ async fn complete(
 	written: u64,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input, placed, false).await? {
+	let now = match admit(outside, store, access, run, input, placed, false).await? {
 		Admission::Copy(now) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

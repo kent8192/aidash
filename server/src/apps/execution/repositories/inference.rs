@@ -827,23 +827,26 @@ impl crate::store::Store {
 	/// One bounded pass closing attempts no worker can finish. Returns the
 	/// number of attempts closed.
 	pub async fn close_orphaned_inference(&self) -> Result<usize> {
-		let store = self.clone();
-		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						close_orphans(tx.as_mut(), store.deployment.as_str()).await
-					})
-					.await
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let store = self.clone();
+			let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+			let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							close_orphans(tx.as_mut(), store.deployment.as_str()).await
+						})
+						.await
+				})
 			})
-		})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
+			record_interruptions(&closed);
+			Ok(closed.len() + super::model_calls::recover_auxiliary(outside, self).await?)
+		}))
 		.await
-		.map_err(|_| Error::Conflict("node is draining".into()))?
-		.value?;
-		record_interruptions(&closed);
-		Ok(closed.len() + super::model_calls::recover_auxiliary(self).await?)
 	}
 
 	/// One bounded retention pass. Returns the number of attempts pruned.

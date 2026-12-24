@@ -660,13 +660,13 @@ impl<'a> Routes<'a> {
 			.snapshot(outside, tenant)
 			.await?;
 		let at_home = home
-			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 				subject(tx, tenant, Expr::col("id").eq(Expr::value(id))).await
 			})
 			.await?;
 		let name = match at_home {
 			Some(name) => Some(name),
-			None if search => self.search_owners(&policy, id).await?,
+			None if search => self.search_owners(outside, &policy, id).await?,
 			None => None,
 		};
 		let located = name.and_then(|subject| {
@@ -718,7 +718,12 @@ impl<'a> Routes<'a> {
 	}
 
 	/// The subject of credential `id`, from the Cell that owns it.
-	async fn search_owners(&self, snapshot: &Snapshot, id: Uuid) -> Result<Option<String>> {
+	async fn search_owners(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+		id: Uuid,
+	) -> Result<Option<String>> {
 		let tenant = snapshot.bundle.tenant.as_str();
 		// Credentials created after cutover have no row at home. A failure
 		// elsewhere in the Tenant must not delay revocation on a live owner.
@@ -740,7 +745,7 @@ impl<'a> Routes<'a> {
 					let name = runtime
 						.store
 						.control_pool
-						.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+						.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 							subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await
 						})
 						.await?;

@@ -115,7 +115,7 @@ impl SiteSignins {
 		let subject = self.person(outside, &actor, &tenant).await?;
 		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
 		let result = service
-			.delete_domain(&tenant, &subject, &domain)
+			.delete_domain(outside, &tenant, &subject, &domain)
 			.await
 			.map_err(Error::from);
 		authority.record_refusal(outside, result).await
@@ -139,7 +139,7 @@ impl SiteSignins {
 			),
 		)?;
 		let result = match subject {
-			Some(subject) => service.delete_person(&tenant, &subject).await,
+			Some(subject) => service.delete_person(outside, &tenant, &subject).await,
 			None => service.delete_tenant(&tenant).await,
 		}
 		.map_err(Error::from);
@@ -152,7 +152,12 @@ impl SiteSignins {
 /// Mapping. Runs after the Mapping change commits, like the retirement of
 /// their connections. A Run of the person that ends later could save one
 /// again, which the next removal or the Tenant's purge deletes.
-pub(crate) async fn retire_unmapped(f: &Federation, tenant: &str, subject: &str) -> Result<()> {
+pub(crate) async fn retire_unmapped(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	subject: &str,
+) -> Result<()> {
 	use super::super::models::DashboardMapping;
 	use reinhardt::db::orm::Model;
 	let Some(service) = &f.store.site_signins else {
@@ -161,7 +166,7 @@ pub(crate) async fn retire_unmapped(f: &Federation, tenant: &str, subject: &str)
 	let mapped = f
 		.store
 		.control_pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			Ok(DashboardMapping::objects()
 				.filter(DashboardMapping::field_tenant().eq(tenant))
 				.filter(DashboardMapping::field_subject().eq(subject))
@@ -172,7 +177,7 @@ pub(crate) async fn retire_unmapped(f: &Federation, tenant: &str, subject: &str)
 		})
 		.await?;
 	if mapped == 0 {
-		service.delete_person(tenant, subject).await?;
+		service.delete_person(outside, tenant, subject).await?;
 	}
 	Ok(())
 }

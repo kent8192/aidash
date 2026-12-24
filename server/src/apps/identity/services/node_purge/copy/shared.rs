@@ -7,8 +7,14 @@ use reinhardt::query::{IntoValue, OnConflict};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
-	let mut tx = home.begin(&TenancyScope::tenant(tenant)?).await?;
+pub(super) async fn subscribe(
+	outside: &mut aidash_application::OutsideTx,
+	home: &Pool,
+	tenant: &str,
+) -> Result<()> {
+	let mut tx = home
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
+		.await?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("cell_home_revisions"))
 		.columns(["tenant", "revision"].map(Alias::new))
@@ -19,11 +25,17 @@ pub(super) async fn subscribe(home: &Pool, tenant: &str) -> Result<()> {
 	tx.commit().await
 }
 
-pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str) -> Result<()> {
+pub(crate) async fn refresh(
+	outside: &mut aidash_application::OutsideTx,
+	home: &Pool,
+	local: &Pool,
+	tenant: &str,
+	node: &str,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	// Start the local clock BEFORE contacting home. A stall cannot rejuvenate
 	// data that was already stale when the snapshot arrived.
-	let mut dst = local.begin_serializable(&scope).await?;
+	let mut dst = local.begin_serializable_with(outside, &scope).await?;
 	let claim = || {
 		Expr::col("tenant")
 			.eq(tenant)
@@ -36,7 +48,7 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.and_where(claim())
 		.to_owned();
 	let Some(receipt) = crate::database::lock_order::query_optional(
-		&mut *dst,
+		&mut **dst,
 		crate::database::lock_order::LockResource::CellNodeCopies,
 		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
 		crate::database::lock_order::LockMode::Update,
@@ -66,7 +78,7 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.try_get("revision")?;
 	if current != Some(revision) {
 		canonical(&mut *src).await?;
-		canonical(&mut *dst).await?;
+		canonical(&mut **dst).await?;
 		for table in [
 			"authorization_bundles",
 			"registry",
@@ -79,11 +91,11 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 			if table == "authorization_catalog" {
 				filter = filter.and(Expr::col("node").eq(node));
 			}
-			mirror(&mut *src, &mut *dst, table, filter).await?;
+			mirror(&mut *src, &mut **dst, table, filter).await?;
 		}
 	}
 	// Also repair a receipt issued before policy history was recorded locally.
-	ensure_policy_revision(&mut *dst, tenant).await?;
+	ensure_policy_revision(&mut **dst, tenant).await?;
 	src.commit().await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("cell_node_copies"))

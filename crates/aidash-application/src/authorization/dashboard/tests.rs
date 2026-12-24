@@ -428,7 +428,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 			.push(format!("personal:{identity}"));
 		Ok(())
 	}
-	async fn find(&mut self, _: &SignIn) -> Result<Option<Account>> {
+	async fn find(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: &SignIn,
+	) -> Result<Option<Account>> {
 		Ok(None)
 	}
 	async fn register(
@@ -472,7 +476,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 			.push(format!("personal:{identity}"));
 		Ok(())
 	}
-	async fn find(&mut self, sign_in: &SignIn) -> Result<Option<Account>> {
+	async fn find(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Option<Account>> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("find".into());
 		Ok(

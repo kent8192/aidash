@@ -250,77 +250,82 @@ impl Store {
 		target_run: Uuid,
 		range: Option<(u64, u64)>,
 	) -> Result<Stored> {
-		let reader_run = reader.id;
-		let bounds = range.unwrap_or((0, i64::MAX as u64));
-		// A Run executing away from its Home has no local execution grant: its
-		// worker runs under the receiver lease and reads only its own Journal.
-		// Cross-Run reads stay with local Runs, where they are authorized.
-		if !reader.is_local(self.deployment.as_str()) {
-			if reader_run != target_run {
-				return Err(Error::Forbidden);
-			}
-			let (store, scope) = (self.clone(), scope.clone());
-			return crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							Stored::load(tx, target_run, bounds).await
-						})
-						.await
-				})
-			})
-			.await
-			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value;
-		}
-		let mut access = crate::database::native::Open::with_some(outside, async || {
-			crate::apps::identity::services::execution::access_for_run(
-				self,
-				&reader.metadata(),
-				true,
-			)
-			.await
-		})
-		.await?
-		.ok_or(Error::Forbidden)?;
-		let result: Result<Stored> = native::borrowed(async {
-			if reader_run != target_run {
-				if let Some((creator, grant)) = handed_grant(scope, &mut access, reader).await? {
-					let granted = creator == target_run
-						&& grant.zip(range).is_some_and(|(grant, (from, through))| {
-							from >= grant.from_seq && through <= grant.through_seq
-						});
-					if !granted {
-						return Err(Error::Forbidden);
-					}
-					return Stored::load(access.tx.native_mut(), target_run, bounds).await;
-				}
-				let Some(target) = RunRecord::read_in(&mut **access.tx, target_run, None).await?
-				else {
-					return Err(Error::Invalid(
-						"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
-					));
-				};
-				if !access.run_visible(target.metadata()).await? {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let reader_run = reader.id;
+			let bounds = range.unwrap_or((0, i64::MAX as u64));
+			// A Run executing away from its Home has no local execution grant: its
+			// worker runs under the receiver lease and reads only its own Journal.
+			// Cross-Run reads stay with local Runs, where they are authorized.
+			if !reader.is_local(self.deployment.as_str()) {
+				if reader_run != target_run {
 					return Err(Error::Forbidden);
 				}
-				access
-					.commit_read_membership(async |tx| {
-						crate::apps::identity::services::run_inputs::record_run_read(
-							tx,
-							reader_run,
-							target.thread_id,
-							target_run,
-						)
-						.await
+				let (store, scope) = (self.clone(), scope.clone());
+				return crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+					Box::pin(async move {
+						store
+							.pool
+							.scoped_with(outside, &scope, async |tx| {
+								Stored::load(tx, target_run, bounds).await
+							})
+							.await
 					})
-					.await?;
+				})
+				.await
+				.map_err(|_| Error::Conflict("node is draining".into()))?
+				.value;
 			}
-			Stored::load(access.tx.native_mut(), target_run, bounds).await
-		})
-		.await;
-		access.finish(result).await
+			let mut access = crate::database::native::Open::with_some(outside, async || {
+				crate::apps::identity::services::execution::access_for_run(
+					self,
+					&reader.metadata(),
+					true,
+				)
+				.await
+			})
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let result: Result<Stored> = native::borrowed(async {
+				if reader_run != target_run {
+					if let Some((creator, grant)) = handed_grant(scope, &mut access, reader).await?
+					{
+						let granted = creator == target_run
+							&& grant.zip(range).is_some_and(|(grant, (from, through))| {
+								from >= grant.from_seq && through <= grant.through_seq
+							});
+						if !granted {
+							return Err(Error::Forbidden);
+						}
+						return Stored::load(access.tx.native_mut(), target_run, bounds).await;
+					}
+					let Some(target) =
+						RunRecord::read_in(&mut **access.tx, target_run, None).await?
+					else {
+						return Err(Error::Invalid(
+						"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
+					));
+					};
+					if !access.run_visible(target.metadata()).await? {
+						return Err(Error::Forbidden);
+					}
+					access
+						.commit_read_membership(async |tx| {
+							crate::apps::identity::services::run_inputs::record_run_read(
+								tx,
+								reader_run,
+								target.thread_id,
+								target_run,
+							)
+							.await
+						})
+						.await?;
+				}
+				Stored::load(access.tx.native_mut(), target_run, bounds).await
+			})
+			.await;
+			access.finish(result).await
+		}))
+		.await
 	}
 }
 

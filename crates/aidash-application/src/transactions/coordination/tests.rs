@@ -215,7 +215,7 @@ impl CoordinatorRepository for Adapter {
 	fn now(&self) -> DateTime<Utc> {
 		"2030-01-01T00:00:00Z".parse().unwrap()
 	}
-	async fn status(&self, id: Uuid) -> Result<Status> {
+	async fn status(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status> {
 		self.event(format!("status:{id}"))?;
 		let state = self.state.lock().unwrap();
 		if state.status.id != id {
@@ -223,7 +223,7 @@ impl CoordinatorRepository for Adapter {
 		}
 		Ok(state.status.clone())
 	}
-	async fn votes(&self, _id: Uuid) -> Result<Vec<Vote>> {
+	async fn votes(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<Vec<Vote>> {
 		self.event("votes")?;
 		Ok(self.state.lock().unwrap().votes.clone())
 	}
@@ -275,7 +275,11 @@ impl CoordinatorRepository for Adapter {
 			released: false,
 		}))
 	}
-	async fn recovery_batch(&self, aborted: bool) -> Result<Box<dyn RecoveryBatch>> {
+	async fn recovery_batch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		aborted: bool,
+	) -> Result<Box<dyn RecoveryBatch>> {
 		self.event(format!("batch:{aborted}"))?;
 		Ok(Box::new(Batch {
 			adapter: self.clone(),

@@ -42,20 +42,36 @@ impl Store for Gated {
 	fn oauth_client_resource(&self, id: Uuid) -> String {
 		self.store.oauth_client_resource(id)
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> StoreResult<()> {
 		self.store.create(tenant, id).await
 	}
 	fn secret_resource(&self, id: Uuid) -> String {
 		self.store.secret_resource(id)
 	}
-	async fn create_secret(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+	async fn create_secret(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> StoreResult<()> {
 		self.store.create_secret(tenant, id).await
 	}
-	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+	async fn create_oauth_client(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> StoreResult<()> {
 		self.store.create_oauth_client(tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		key: &secrecy::SecretString,
@@ -68,13 +84,23 @@ impl Store for Gated {
 	async fn versions(&self, tenant: &str, resource: &str) -> StoreResult<Vec<String>> {
 		self.store.versions(tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> StoreResult<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> StoreResult<()> {
 		self.store.disable(tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> StoreResult<()> {
 		self.store.destroy(tenant, version).await
 	}
-	async fn delete(&self, tenant: &str, resource: &str) -> StoreResult<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> StoreResult<()> {
 		self.store.delete(tenant, resource).await
 	}
 }
@@ -94,15 +120,26 @@ impl Store for Remote {
 	fn oauth_client_resource(&self, id: Uuid) -> String {
 		self.resource(id)
 	}
-	async fn create(&self, _: &str, id: Uuid) -> StoreResult<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> StoreResult<()> {
 		self.0.lock().unwrap().entry(self.resource(id)).or_default();
 		Ok(())
 	}
-	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+	async fn create_oauth_client(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> StoreResult<()> {
 		self.create(tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &str,
 		resource: &str,
 		key: &secrecy::SecretString,
@@ -119,13 +156,23 @@ impl Store for Remote {
 			.map(|n| format!("{resource}/versions/{n}"))
 			.collect())
 	}
-	async fn disable(&self, _: &str, _: &str) -> StoreResult<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> StoreResult<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _: &str, _: &str) -> StoreResult<()> {
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> StoreResult<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> StoreResult<()> {
 		if self.1.lock().unwrap().contains(resource) {
 			return Err(aidash_application::Error::Unavailable("refused".into()));
 		}

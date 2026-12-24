@@ -4562,6 +4562,7 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_trigger: Uuid,
 		secret: &secrecy::SecretString,
@@ -4572,6 +4573,7 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 
 	async fn disable(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_trigger: Uuid,
 		_version: &str,
@@ -4590,6 +4592,7 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 
 	async fn retire_older(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		_trigger: Uuid,
 		_version: &str,
@@ -4620,7 +4623,12 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 		))
 	}
 
-	async fn delete(&self, _tenant: &str, _trigger: Uuid) -> aidash_application::Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_trigger: Uuid,
+	) -> aidash_application::Result<()> {
 		if self
 			.attempts
 			.fetch_add(1, std::sync::atomic::Ordering::SeqCst)

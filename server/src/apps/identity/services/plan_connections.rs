@@ -320,6 +320,7 @@ impl PlanConnections {
 	/// capability is turned off, so owners can always end their grant here.
 	pub(crate) async fn disconnect(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -337,7 +338,12 @@ impl PlanConnections {
 			.ok_or(domain::Failure::Unavailable(
 				domain::Unavailable::NeedsPostgresSecretStore,
 			))?
-			.disconnect(&owner, input.expected_revision, &actor_label(&origin))
+			.disconnect(
+				outside,
+				&owner,
+				input.expected_revision,
+				&actor_label(&origin),
+			)
 			.await?)
 	}
 
@@ -371,19 +377,21 @@ impl PlanConnections {
 /// behind cannot serve calls, and the next approval for the subject retries
 /// before it may map anyone else.
 pub(crate) async fn retire_unmapped(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	subject: &str,
 	actor: &str,
 ) -> Result<()> {
-	super::oauth_connections::retire_unmapped(f, tenant, subject, actor).await?;
-	super::oauth_clients::retire_subject(f, tenant, subject).await?;
-	super::site_signins::retire_unmapped(f, tenant, subject).await?;
+	super::oauth_connections::retire_unmapped(outside, f, tenant, subject, actor).await?;
+	super::oauth_clients::retire_subject(outside, f, tenant, subject).await?;
+	super::site_signins::retire_unmapped(outside, f, tenant, subject).await?;
 	let Some(service) = &f.store.plan_connections else {
 		return Ok(());
 	};
 	Ok(service
 		.retire_unmapped(
+			outside,
 			&Owner {
 				tenant: tenant.to_owned(),
 				subject: subject.to_owned(),
@@ -415,7 +423,7 @@ pub(crate) async fn retire_disabled_mapping(
 		else {
 			return Ok(());
 		};
-		retire_unmapped(f, &mapping.tenant, &mapping.subject, actor).await
+		retire_unmapped(outside, f, &mapping.tenant, &mapping.subject, actor).await
 	}
 	.await;
 	if result.is_err() {

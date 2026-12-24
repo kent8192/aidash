@@ -31,13 +31,14 @@ pub(crate) struct Repository {
 
 /// Cross-node transaction records are Deployment-wide.
 pub(crate) async fn plumbing<T>(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	work: impl for<'t> AsyncFnOnce(&'t mut reinhardt::db::orm::AtomicTransaction) -> Result<T>,
 ) -> Result<T> {
 	runtime
 		.store
 		.control_pool
-		.atomic(&TenancyScope::NoTenant, work)
+		.atomic_with(outside, &TenancyScope::NoTenant, work)
 		.await
 }
 
@@ -116,8 +117,12 @@ impl CoordinatorRepository for Repository {
 		Utc::now()
 	}
 
-	async fn status(&self, id: Uuid) -> ApplicationResult<Status> {
-		plumbing(&self.runtime, async |tx| {
+	async fn status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<Status> {
+		plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::status(tx, id).await
 		})
 		.await
@@ -125,8 +130,12 @@ impl CoordinatorRepository for Repository {
 		.map_err(Into::into)
 	}
 
-	async fn votes(&self, id: Uuid) -> ApplicationResult<Vec<Vote>> {
-		plumbing(&self.runtime, async |tx| {
+	async fn votes(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<Vec<Vote>> {
+		plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::votes(tx, id).await
 		})
 		.await
@@ -170,8 +179,12 @@ impl CoordinatorRepository for Repository {
 		}))
 	}
 
-	async fn recovery_batch(&self, aborted: bool) -> ApplicationResult<Box<dyn RecoveryBatch>> {
-		let ids = plumbing(&self.runtime, async |tx| {
+	async fn recovery_batch(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		aborted: bool,
+	) -> ApplicationResult<Box<dyn RecoveryBatch>> {
+		let ids = plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::recovery_candidates(tx, aborted).await
 		})
 		.await?;
@@ -246,7 +259,14 @@ impl ParticipantTransport for Transport {
 						.await
 					}
 					ParticipantOperation::Prepare => {
-						participant::prepare(&self.runtime, None, &share.coordinator, share).await
+						participant::prepare(
+							outside,
+							&self.runtime,
+							None,
+							&share.coordinator,
+							share,
+						)
+						.await
 					}
 					ParticipantOperation::Finish => {
 						participant::finish(&self.runtime, None, &share.coordinator, share).await

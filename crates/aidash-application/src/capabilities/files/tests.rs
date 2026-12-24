@@ -241,6 +241,7 @@ impl FileScopePort for Scope {
 	}
 	async fn storage_write_hold(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_: &RunMetadata,
 	) -> Result<Option<crate::CapacityPending>> {
 		Ok(self.storage_write_hold.clone())

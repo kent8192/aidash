@@ -391,25 +391,26 @@ impl MarketplaceManagement {
 		redistributor: Option<&str>,
 		input: AudienceInput,
 	) -> Result<Response> {
-		let f = self.runtime.clone();
-		let identity = subject(&actor)?;
-		let (response, ticket) = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let f = self.runtime.clone();
+			let identity = subject(&actor)?;
+			let (response, ticket) = async {
 				with_handoff_meta(outside, &f.store, identity, true, async |access| {
 					let shared =
 						distribution::share(&f.store, access, key, redistributor, input).await?;
 					distribution::prepare(access, key, shared).await
 				})
 				.await
-			}),
-		)
-		.await?;
-		if let Some(ticket) = ticket
-			&& let Err(error) = super::deliver(outside, &f.store, &ticket).await
-		{
-			tracing::info!(%error, "audience committed with a pending Marketplace delivery");
-		}
-		Ok(response)
+			}
+			.await?;
+			if let Some(ticket) = ticket
+				&& let Err(error) = super::deliver(outside, &f.store, &ticket).await
+			{
+				tracing::info!(%error, "audience committed with a pending Marketplace delivery");
+			}
+			Ok(response)
+		}))
+		.await
 	}
 
 	pub(crate) async fn read_consent(

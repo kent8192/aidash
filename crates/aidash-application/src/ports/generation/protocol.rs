@@ -55,7 +55,12 @@ pub trait GenerationProtocolAuthority: Send + Sync {
 		grant: Uuid,
 		admission: Uuid,
 	) -> Result<Box<dyn GenerationProtocolLease>>;
-	async fn grant(&self, source: &str, grant: Uuid) -> Result<Box<dyn GenerationProtocolLease>>;
+	async fn grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &str,
+		grant: Uuid,
+	) -> Result<Box<dyn GenerationProtocolLease>>;
 	async fn worker(&self, run: &Run) -> Result<Option<Box<dyn GenerationProtocolReservation>>>;
 	async fn verify_semantic(
 		&self,

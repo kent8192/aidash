@@ -172,7 +172,7 @@ async fn provider_credentials(
 	let tenant = deletion.tenant.as_str();
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.oauth_connections {
-		service.retire_tenant(tenant).await?;
+		service.retire_tenant(outside, tenant).await?;
 	}
 	own(outside, store, deletion).await?;
 	{
@@ -193,15 +193,15 @@ async fn provider_credentials(
 	}
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.plan_connections {
-		service.retire_tenant(tenant, ACTOR).await?;
+		service.retire_tenant(outside, tenant, ACTOR).await?;
 	}
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.provider_credentials {
-		service.purge_tenant(tenant, ACTOR).await?;
+		service.purge_tenant(outside, tenant, ACTOR).await?;
 	}
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.tenant_secrets {
-		service.purge_tenant(tenant).await?;
+		service.purge_tenant(outside, tenant).await?;
 	}
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.site_signins {

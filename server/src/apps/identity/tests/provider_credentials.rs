@@ -60,7 +60,12 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		if self.fail_create {
 			return Err(aidash_application::Error::upstream(
 				aidash_application::upstream::Service::SecretStore,
@@ -74,7 +79,13 @@ impl Store for FakeStore {
 			.insert(self.resource(id), vec![]);
 		Ok(())
 	}
-	async fn add_version(&self, _tenant: &str, resource: &str, _: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+		_: &SecretString,
+	) -> Result<String> {
 		let mut values = self.secrets.lock().unwrap();
 		let versions = values.get_mut(resource).unwrap();
 		let name = format!("{resource}/versions/{}", versions.len() + 1);
@@ -90,13 +101,23 @@ impl Store for FakeStore {
 			.cloned()
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.secrets.lock().unwrap().remove(resource);
 		Ok(())
 	}

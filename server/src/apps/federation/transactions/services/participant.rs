@@ -21,7 +21,7 @@ pub async fn reserve(
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	crate::apps::federation::transactions::repositories::participation::require_live_participant(
-		f, manifest,
+		outside, f, manifest,
 	)
 	.await?;
 	participant(f, admitted)
@@ -31,13 +31,14 @@ pub async fn reserve(
 		.map_err(Into::into)
 }
 pub async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	crate::apps::federation::transactions::repositories::participation::require_live_participant(
-		f, manifest,
+		outside, f, manifest,
 	)
 	.await?;
 	participant(f, admitted)

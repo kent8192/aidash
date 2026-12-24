@@ -55,6 +55,7 @@ pub(in crate::apps::federation::transactions) async fn ticket(
 }
 
 pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 'static>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
@@ -65,7 +66,8 @@ pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 
 		Some(admitted) => crate::bootstrap::transaction_authority_repository_as(f, admitted),
 		None => crate::bootstrap::transaction_authority_repository(f),
 	};
-	let Some(bound) = application::prepare_admission(&repository, caller, share).await? else {
+	let Some(bound) = application::prepare_admission(outside, &repository, caller, share).await?
+	else {
 		return Ok(None);
 	};
 	let caller_owned = caller.to_owned();

@@ -130,7 +130,7 @@ impl PostCommitWakes {
 	) {
 		for (tenant, card) in self.0 {
 			if let Ok(scope) = aidash_application::tenancy::TenancyScope::tenant(&tenant) {
-				super::settle::wake_interventions(outside, store, scope, card);
+				super::settle::wake_interventions(store, scope, card);
 			}
 		}
 	}

@@ -203,11 +203,11 @@ async fn try_place(
 					let mut settings = settings.clone();
 					let mut tx = store
 						.control_pool
-						.begin(&TenancyScope::tenant(&tenant)?)
+						.begin_with(outside, &TenancyScope::tenant(&tenant)?)
 						.await?;
 					let effective =
 						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-							&mut *tx,
+							&mut **tx,
 							&tenant,
 							&policy.task_pods,
 						)

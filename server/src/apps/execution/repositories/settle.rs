@@ -694,8 +694,13 @@ pub(crate) fn retryable(error: &Error) -> bool {
 /// attempts and successes per kind (ADR 0222, ADR 0233 §3). Returns the Threads
 /// whose Tasks ended, for the caller to dispatch their next work.
 #[cfg(test)]
-pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
-	run_turn(store, None, scope, card, TURN_TIME).await
+pub(crate) async fn drain(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> Vec<Uuid> {
+	run_turn(outside, store, None, scope, card, TURN_TIME).await
 }
 
 /// Full Card Writer turn across all four queue kinds.
@@ -706,8 +711,9 @@ pub(crate) async fn drain_all(
 	card: Uuid,
 ) -> Vec<Uuid> {
 	run_turn(
+		outside,
 		&federation.store,
-		Some((outside, federation)),
+		Some(federation),
 		scope,
 		card,
 		TURN_TIME,
@@ -719,11 +725,9 @@ pub(crate) async fn drain_all(
 /// A sweep's turn ends there instead: the sweep comes back to the Card, and
 /// until then other Cards do not wait behind it.
 async fn run_turn(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	mut federation: Option<(
-		&mut aidash_application::OutsideTx,
-		&crate::federation::Federation,
-	)>,
+	federation: Option<&crate::federation::Federation>,
 	scope: &TenancyScope,
 	card: Uuid,
 	turn_time: Duration,
@@ -814,7 +818,7 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Effect => {
-				let (result, attempted) = try_effect(store, scope, card).await;
+				let (result, attempted) = try_effect(outside, store, scope, card).await;
 				crate::database::sweep::record("settle_card_effect", card, &result);
 				match result {
 					Ok(false) => {
@@ -873,7 +877,7 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Intervention => {
-				let Some((outside, fed)) = &mut federation else {
+				let Some(fed) = federation else {
 					scheduler.record_idle(kind);
 					continue;
 				};
@@ -930,7 +934,7 @@ async fn run_turn(
 				}
 			}
 			QueueKind::Judge => {
-				let Some((outside, fed)) = &mut federation else {
+				let Some(fed) = federation else {
 					scheduler.record_idle(kind);
 					continue;
 				};
@@ -1125,6 +1129,7 @@ pub(crate) async fn judge_failed(
 /// Applies the oldest queued effect in its own transaction. Also returns which
 /// effect it tried, so that a failure is counted on that one.
 async fn try_effect(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
@@ -2063,18 +2068,16 @@ impl Drop for Turn {
 	}
 }
 
-pub(super) fn wake_interventions(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	scope: TenancyScope,
-	card: Uuid,
-) {
+pub(super) fn wake_interventions(store: &Store, scope: TenancyScope, card: Uuid) {
 	let Some(turn) = Turn::take(card) else { return };
 	let store = store.clone();
 	tokio::spawn(async move {
 		let _turn = turn;
 		tokio::time::sleep(FIRST_BACKOFF).await;
-		deliver(outside, &store, &scope, card).await;
+		crate::database::provider_io::run_root(async |outside| {
+			deliver(outside, &store, &scope, card).await
+		})
+		.await;
 	});
 }
 
@@ -2128,12 +2131,15 @@ pub(crate) async fn sweep(
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
 			.card_cursor
 			.clone();
-		match waiting_after(
-			outside,
-			&federation.store,
-			cursor.as_ref(),
-			WAITING_PAGE_LIMIT,
-		)
+		match crate::database::run_owner(crate::database::run_root(async |outside| {
+			waiting_after(
+				outside,
+				&federation.store,
+				cursor.as_ref(),
+				WAITING_PAGE_LIMIT,
+			)
+			.await
+		}))
 		.await
 		{
 			Ok((cards, next_cursor)) => {
@@ -2172,21 +2178,23 @@ mod settle_writer;
 
 #[cfg(test)]
 pub(crate) async fn drain_for_test(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
 	turn_time: Duration,
 ) -> Vec<Uuid> {
-	run_turn(store, None, scope, card, turn_time).await
+	run_turn(outside, store, None, scope, card, turn_time).await
 }
 
 #[cfg(test)]
 pub(crate) async fn effect_step_for_test(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
 ) -> (Result<bool>, Option<Uuid>) {
-	try_effect(store, scope, card).await
+	try_effect(outside, store, scope, card).await
 }
 
 #[cfg(test)]

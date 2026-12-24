@@ -83,8 +83,13 @@ impl BrowserHost for Host {
 	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<PodContext>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
 		let tenant = self.authority.meta().await.identity.tenant;
-		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
-			.await?;
+		pods::require_app_writable_storage(
+			outside,
+			&self.store,
+			&tenant,
+			self.run.metadata().task_id,
+		)
+		.await?;
 		let mut rounds = super::OutsideRounds::default();
 		let attempted = loop {
 			let placed = rounds.take();
@@ -130,7 +135,7 @@ impl BrowserHost for Host {
 		};
 		// Only the browser needs this credential, so only it is issued one (#1822).
 		context.browser_credential =
-			pods::browser_credential(&self.store, &tenant, &context, self.run.id).await?;
+			pods::browser_credential(outside, &self.store, &tenant, &context, self.run.id).await?;
 		Ok(Some(context))
 	}
 

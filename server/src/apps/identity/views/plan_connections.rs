@@ -116,11 +116,14 @@ pub async fn disconnect(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Disconnect>,
 ) -> ViewResult<Response> {
-	json(
-		service
-			.disconnect(actor, origin, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.disconnect(outside, actor, origin, tenant, provider, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(

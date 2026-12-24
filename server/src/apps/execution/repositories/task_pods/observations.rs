@@ -223,7 +223,7 @@ pub(crate) async fn poll_with(
 	// Capture candidates before asking the Runner. An overlapping poll can
 	// establish a claim while this request is in flight. Never infer absence
 	// for that new claim from this request's older inventory.
-	let (pods, layers) = candidates(store).await?;
+	let (pods, layers) = candidates(outside, store).await?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
 	let reply = runner.request(outside, "GET", &path, None).await?;
@@ -313,7 +313,7 @@ pub(crate) async fn poll_with(
 	}
 	let mut batch = Delivery::default();
 	for report in &reports {
-		if let Err(error) = route(store, &mut batch, report).await {
+		if let Err(error) = route(outside, store, &mut batch, report).await {
 			batch.defer(error);
 		}
 	}
@@ -328,16 +328,19 @@ pub(crate) async fn poll_with(
 	Ok(())
 }
 
-async fn candidates(store: &Store) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
+async fn candidates(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_id().is_not_null())
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
 	let layers = TaskLayer::objects()
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
@@ -579,15 +582,20 @@ impl Delivery {
 }
 
 /// A node loss goes to every slot with a Pod on that node.
-async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<()> {
+async fn route(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	batch: &mut Delivery,
+	report: &Report,
+) -> Result<()> {
 	let observation = &report.observation;
 	match &observation.kind {
 		ObservationKind::NodeGone { node, .. } => {
-			let mut tx = store.control_pool.begin(&scope()).await?;
+			let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 			let pods = TaskPod::objects()
 				.filter(TaskPod::field_id().is_not_null())
 				.order_by(&["id"])
-				.all_with_executor(&mut *tx)
+				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?;
 			tx.commit().await?;
@@ -596,7 +604,7 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 				let there = pod.node.as_ref() == Some(node)
 					|| retiring.iter().any(|old| old.node.as_ref() == Some(node));
 				if there {
-					apply_to(store, batch, pod.layer_id, Some(pod.id), report).await;
+					apply_to(outside, store, batch, pod.layer_id, Some(pod.id), report).await;
 				}
 			}
 			Ok(())
@@ -622,10 +630,10 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 				Some(layer) => Some(layer),
 				None => match observation.pod_id {
 					Some(pod) => {
-						let mut tx = store.control_pool.begin(&scope()).await?;
+						let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 						let row = TaskPod::objects()
 							.filter(TaskPod::field_id().eq(pod))
-							.all_with_executor(&mut *tx)
+							.all_with_executor(&mut **tx)
 							.await
 							.map_err(DbError::from)?
 							.pop();
@@ -646,13 +654,14 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 					None => None,
 				},
 			};
-			apply_to(store, batch, layer, observation.pod_id, report).await;
+			apply_to(outside, store, batch, layer, observation.pod_id, report).await;
 			Ok(())
 		}
 	}
 }
 
 async fn apply_to(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	batch: &mut Delivery,
 	layer: Option<Uuid>,
@@ -664,7 +673,7 @@ async fn apply_to(
 		return;
 	}
 	let result = sweep::attempt("pod_observation", subject, async {
-		let mut tx = store.control_pool.begin(&scope()).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 		ingest(&mut tx, layer, pod, report).await?;
 		tx.commit().await?;
 		Ok(())

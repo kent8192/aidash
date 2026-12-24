@@ -284,15 +284,9 @@ impl ToolOperations for Operations {
 		operation: &str,
 		input: Value,
 	) -> Result<Value> {
-		configurator::execute(
-			outside,
-			&self.0.home.federation,
-			&self.0.run,
-			operation,
-			input,
-		)
-		.await
-		.map_err(operation_error)
+		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
+			.await
+			.map_err(operation_error)
 	}
 	async fn node(
 		&self,

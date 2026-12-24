@@ -460,9 +460,13 @@ pub async fn deliver_terminal_until(
 const TERMINAL_IDLE: Duration = Duration::from_millis(250);
 
 /// A failed committed-state observation never cancels an inference request.
-pub async fn wait_for_cancellation(leases: &dyn WorkerLeases, run: Uuid) -> Result<()> {
+pub async fn wait_for_cancellation(
+	outside: &mut aidash_application::OutsideTx,
+	leases: &dyn WorkerLeases,
+	run: Uuid,
+) -> Result<()> {
 	loop {
-		match worker::cancellation_requested(leases, run).await {
+		match worker::cancellation_requested(outside, leases, run).await {
 			Ok(true) => return Ok(()),
 			Ok(false) => {}
 			Err(error) => {

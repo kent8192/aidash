@@ -21,6 +21,7 @@ fn identity(call: &ConnectionCall) -> Result<Value> {
 	)
 }
 pub(super) async fn start(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	grant: Uuid,
@@ -29,7 +30,7 @@ pub(super) async fn start(
 ) -> Result<Start> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
+		.begin_with(outside, &scope(owner)?)
 		.await?
 		.into_executor()
 		.await?;
@@ -112,6 +113,7 @@ pub(super) async fn start(
 	Ok(Start::Replay(value))
 }
 pub(super) async fn authentication(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	id: Uuid,
@@ -138,7 +140,7 @@ pub(super) async fn authentication(
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
+		.begin_with(outside, &scope(owner)?)
 		.await?
 		.into_executor()
 		.await?;
@@ -149,6 +151,7 @@ pub(super) async fn authentication(
 	Ok(())
 }
 pub(super) async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	id: Uuid,
@@ -157,7 +160,7 @@ pub(super) async fn finish(
 ) -> Result<()> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
+		.begin_with(outside, &scope(owner)?)
 		.await?
 		.into_executor()
 		.await?;
@@ -178,10 +181,15 @@ pub(super) async fn finish(
 	Ok(())
 }
 
-pub(super) async fn abandon(store: &crate::store::Store, owner: &Owner, id: Uuid) -> Result<()> {
+pub(super) async fn abandon(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	owner: &Owner,
+	id: Uuid,
+) -> Result<()> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
+		.begin_with(outside, &scope(owner)?)
 		.await?
 		.into_executor()
 		.await?;

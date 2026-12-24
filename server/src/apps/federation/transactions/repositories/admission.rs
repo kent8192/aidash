@@ -154,13 +154,19 @@ pub(crate) struct Repository {
 
 #[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn OwnedAdmissionScope>> {
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn OwnedAdmissionScope>> {
 		// Cross-node transaction admission records are Deployment-wide.
 		let tx = self
 			.runtime
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::NoTenant)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::NoTenant,
+			)
 			.await?
 			.into_executor()
 			.await?;

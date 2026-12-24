@@ -387,7 +387,12 @@ impl GenerationProtocolAuthority for World {
 		self.point("leaf").await?;
 		Ok(self.lease())
 	}
-	async fn grant(&self, _: &str, _: Uuid) -> Result<Box<dyn GenerationProtocolLease>> {
+	async fn grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_: &str,
+		_: Uuid,
+	) -> Result<Box<dyn GenerationProtocolLease>> {
 		self.point("grant").await?;
 		Ok(self.lease())
 	}

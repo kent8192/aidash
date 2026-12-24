@@ -331,7 +331,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// While storage is held, neither a Pod is asked for nor, if the hold
 		// began during the wait for one, anything written to it.
 		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		let pod = loop {
 			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
@@ -362,7 +362,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			}
 		}?
 		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;

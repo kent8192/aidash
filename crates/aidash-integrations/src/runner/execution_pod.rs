@@ -294,7 +294,7 @@ impl RunnerHttp {
 			)?;
 			let run = parse(body.get("run_id"))?;
 			let op = parse(body.get("operation_id"))?;
-			let placements = directory.placements(space, run, op).await?;
+			let placements = directory.placements(outside, space, run, op).await?;
 			let mut replies = Vec::new();
 			for placement in placements {
 				replies.push(self.at_placement(outside, path, &body, &placement).await?);

@@ -1174,6 +1174,7 @@ impl TxBoundary<'_> {
 
 	async fn add_version(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		store: &dyn Store,
 		tenant: &str,
 		resource: &str,
@@ -1181,7 +1182,7 @@ impl TxBoundary<'_> {
 	) -> Result<String> {
 		match self {
 			Self::Token(outside) => store.add_version_with(outside, tenant, resource, key).await,
-			Self::ShortTx => store.add_version(tenant, resource, key).await,
+			Self::ShortTx => store.add_version(outside, tenant, resource, key).await,
 		}
 	}
 
@@ -1327,6 +1328,7 @@ impl Service {
 	/// reaches the exchange.
 	pub async fn complete(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		identity: Uuid,
 		pending: Pending<'_>,
@@ -1408,6 +1410,7 @@ impl Service {
 		};
 		match self
 			.write(
+				outside,
 				owner,
 				identity,
 				client.clone(),
@@ -1443,6 +1446,7 @@ impl Service {
 	/// Returns whether this call created it.
 	async fn register(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		identity: Uuid,
 		client: &str,
@@ -1465,7 +1469,7 @@ impl Service {
 		let now = Utc::now();
 		let id = Uuid::now_v7();
 		let resource = self.store.plan_resource(id);
-		self.store.create_plan(&owner.tenant, id).await?;
+		self.store.create_plan(outside, &owner.tenant, id).await?;
 		let row = PlanConnection {
 			id,
 			tenant: owner.tenant.clone(),
@@ -1498,7 +1502,7 @@ impl Service {
 			Ok(created) => {
 				if !created {
 					// Another registration won the owner row; remove our unused resource.
-					self.delete_resource(&row.tenant, &resource).await;
+					self.delete_resource(outside, &row.tenant, &resource).await;
 				}
 				Ok(created)
 			}
@@ -1507,7 +1511,7 @@ impl Service {
 			Err(error) => match self.repository.settled_row(owner).await {
 				Ok(Some(stored)) if stored.id == id => Ok(true),
 				Ok(_) => {
-					self.delete_resource(&row.tenant, &resource).await;
+					self.delete_resource(outside, &row.tenant, &resource).await;
 					Err(error)
 				}
 				Err(_) => {
@@ -1521,6 +1525,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	async fn write(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		identity: Uuid,
 		client: String,
@@ -1612,7 +1617,7 @@ impl Service {
 			{
 				// Always a version of its own: an interrupted disconnect may
 				// still delete an earlier marker, but none written after it.
-				self.mark_uncertain(&mut boundary, &row).await?;
+				self.mark_uncertain(outside, &mut boundary, &row).await?;
 			}
 		}
 		let now = Utc::now();
@@ -1621,6 +1626,7 @@ impl Service {
 			.await;
 		let version = boundary
 			.add_version(
+				outside,
 				self.store.as_ref(),
 				&owner.tenant,
 				&row.secret_resource,
@@ -1776,6 +1782,7 @@ impl Service {
 	/// OpenAI did not confirm still deletes the copy and reports it.
 	pub async fn disconnect(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		expected_revision: i64,
 		actor: &str,
@@ -1788,27 +1795,45 @@ impl Service {
 			return Err(Error::NotFound("Plan Connection not found".into()));
 		};
 		let revoked = self
-			.end(owner, &ending, true, "plan_connection.disconnected", actor)
+			.end(
+				outside,
+				owner,
+				&ending,
+				true,
+				"plan_connection.disconnected",
+				actor,
+			)
 			.await?;
 		Ok(Disconnection { revoked })
 	}
 
 	/// Ends every Plan Connection of an owner who lost access: a removed or
 	/// disabled Mapping, or leaving the Tenant (ADR 0007).
-	pub async fn retire(&self, owner: &Owner, actor: &str) -> Result<()> {
-		self.finish_retirement(owner, false, actor).await
+	pub async fn retire(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		actor: &str,
+	) -> Result<()> {
+		self.finish_retirement(outside, owner, false, actor).await
 	}
 
 	/// [`Self::retire`] once the identity that connected the subject's
 	/// connection no longer holds an enabled Mapping to it. A Mapping of
 	/// another identity never keeps the connection, and Identity Disablement
 	/// alone only pauses it.
-	pub async fn retire_unmapped(&self, owner: &Owner, actor: &str) -> Result<()> {
-		self.finish_retirement(owner, true, actor).await
+	pub async fn retire_unmapped(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		actor: &str,
+	) -> Result<()> {
+		self.finish_retirement(outside, owner, true, actor).await
 	}
 
 	async fn finish_retirement(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		only_if_unmapped: bool,
 		actor: &str,
@@ -1822,9 +1847,16 @@ impl Service {
 		};
 		// Gone means that a concurrent disconnect or retirement finished first.
 		gone(
-			self.end(owner, &ending, false, "plan_connection.retired", actor)
-				.await
-				.map(drop),
+			self.end(
+				outside,
+				owner,
+				&ending,
+				false,
+				"plan_connection.retired",
+				actor,
+			)
+			.await
+			.map(drop),
 		)
 	}
 
@@ -1833,6 +1865,7 @@ impl Service {
 	/// whether OpenAI confirmed the revocation.
 	async fn end(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		ending: &Ending,
 		cancel_attempts: bool,
@@ -1843,7 +1876,9 @@ impl Service {
 		let ended: Result<bool> = async {
 			// The row is the only pointer to the tokens: delete them first, so a
 			// failed cleanup leaves the connection for a retried disconnect.
-			let revoked = self.end_grants(&mut boundary, owner, ending).await?;
+			let revoked = self
+				.end_grants(outside, &mut boundary, owner, ending)
+				.await?;
 			self.repository
 				.finish_disconnect(&ending.row, cancel_attempts, event, actor)
 				.await?;
@@ -1866,9 +1901,14 @@ impl Service {
 
 	/// Ends every Plan Connection in one Tenant, as recording a Tenant
 	/// Deletion requires before any purge (#239).
-	pub async fn retire_tenant(&self, tenant: &str, actor: &str) -> Result<()> {
+	pub async fn retire_tenant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		actor: &str,
+	) -> Result<()> {
 		for owner in self.repository.owners(tenant).await? {
-			self.retire(&owner, actor).await?;
+			self.retire(outside, &owner, actor).await?;
 		}
 		Ok(())
 	}
@@ -1908,7 +1948,13 @@ impl Service {
 	/// Records lost-key Plan versions before offline recovery removes them.
 	/// A surviving current pin can still serve calls, but a token-free marker
 	/// retains uncertainty about older unpinned grants through reconnection.
-	pub async fn mark_unreadable(&self, id: Uuid, pinned_lost: bool, actor: &str) -> Result<()> {
+	pub async fn mark_unreadable(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		pinned_lost: bool,
+		actor: &str,
+	) -> Result<()> {
 		let Some(owner) = self.repository.owner_of(id).await? else {
 			return Ok(());
 		};
@@ -1923,7 +1969,7 @@ impl Service {
 		let versions = boundary
 			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 			.await?;
-		self.retain_uncertainty(&mut boundary, &row, &versions)
+		self.retain_uncertainty(outside, &mut boundary, &row, &versions)
 			.await?;
 		if pinned_lost && row.state != State::NeedsReconnection {
 			row.state = State::NeedsReconnection;
@@ -1946,6 +1992,7 @@ impl Service {
 	/// can be replaced. This Store commit survives metadata rollback.
 	async fn retain_uncertainty(
 		&self,
+		outside: &mut crate::OutsideTx,
 		boundary: &mut TxBoundary<'_>,
 		row: &PlanConnection,
 		versions: &[String],
@@ -1963,7 +2010,7 @@ impl Service {
 				return Ok(());
 			}
 		}
-		self.mark_uncertain(boundary, row).await
+		self.mark_uncertain(outside, boundary, row).await
 	}
 
 	/// Whether the refresh that wrote `intent` also stored the pair it was
@@ -1998,11 +2045,13 @@ impl Service {
 	/// Stores the marker of a grant whose revocation is unconfirmed.
 	async fn mark_uncertain(
 		&self,
+		outside: &mut crate::OutsideTx,
 		boundary: &mut TxBoundary<'_>,
 		row: &PlanConnection,
 	) -> Result<()> {
 		boundary
 			.add_version(
+				outside,
 				self.store.as_ref(),
 				&row.tenant,
 				&row.secret_resource,
@@ -2018,8 +2067,8 @@ impl Service {
 	/// The access token for one call on the connection admission pinned.
 	/// Refreshes only when the token is about to expire, serialized durably
 	/// across all workers and instances via a fenced database claim.
-	pub async fn bearer(&self, pin: Pin) -> Result<SecretString> {
-		self.access_inner(&mut TxBoundary::ShortTx, pin, false)
+	pub async fn bearer(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<SecretString> {
+		self.access_inner(outside, &mut TxBoundary::ShortTx, pin, false)
 			.await
 	}
 
@@ -2031,8 +2080,8 @@ impl Service {
 
 	/// Forces one refresh after OpenAI rejected the access token. Returns
 	/// whether the caller may retry with the new token.
-	pub async fn refresh_rejected(&self, pin: Pin) -> Result<bool> {
-		self.access_inner(&mut TxBoundary::ShortTx, pin, true)
+	pub async fn refresh_rejected(&self, outside: &mut crate::OutsideTx, pin: Pin) -> Result<bool> {
+		self.access_inner(outside, &mut TxBoundary::ShortTx, pin, true)
 			.await
 			.map(|_| true)
 	}
@@ -2049,6 +2098,7 @@ impl Service {
 	/// transaction across Secret Store or OIDC HTTP calls.
 	async fn access_inner(
 		&self,
+		outside: &mut crate::OutsideTx,
 		boundary: &mut TxBoundary<'_>,
 		pin: Pin,
 		mut force: bool,
@@ -2216,7 +2266,7 @@ impl Service {
 				}
 				ClaimOutcome::Acquired(claim) => {
 					return self
-						.refresh_claimed(boundary, &owner, row, tokens, claim, lease, now)
+						.refresh_claimed(outside, boundary, &owner, row, tokens, claim, lease, now)
 						.await;
 				}
 			}
@@ -2572,6 +2622,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	async fn refresh_claimed(
 		&self,
+		outside: &mut crate::OutsideTx,
 		boundary: &mut TxBoundary<'_>,
 		owner: &Owner,
 		mut row: PlanConnection,
@@ -2583,6 +2634,7 @@ impl Service {
 		let intent = RefreshIntent::for_row(&row);
 		let intent_version = match boundary
 			.add_version(
+				outside,
 				self.store.as_ref(),
 				&row.tenant,
 				&row.secret_resource,
@@ -2736,6 +2788,7 @@ impl Service {
 		// is already spent.
 		let version = match boundary
 			.add_version(
+				outside,
 				self.store.as_ref(),
 				&row.tenant,
 				&row.secret_resource,
@@ -2933,20 +2986,24 @@ impl Service {
 	}
 
 	/// The owner's ChatGPT model list, read with their own Plan Connection.
-	pub async fn models(&self, owner: &Owner) -> Result<Vec<PlanModel>> {
+	pub async fn models(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+	) -> Result<Vec<PlanModel>> {
 		let snapshot = self.repository.read_snapshot(owner).await?;
 		let pin = snapshot
 			.row
 			.map(|row| row.pin())
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let access = self.bearer(pin).await?;
+		let access = self.bearer(outside, pin).await?;
 		let result = match self.authorization.models(&access).await {
 			// OpenAI can reject an access token before its recorded expiry.
 			// As for inference, one forced refresh decides whether the owner
 			// must reconnect.
 			Err(Error::Plan(Failure::NeedsReconnection)) => {
 				let access = self
-					.access_inner(&mut TxBoundary::ShortTx, pin, true)
+					.access_inner(outside, &mut TxBoundary::ShortTx, pin, true)
 					.await?;
 				match self.authorization.models(&access).await {
 					// OpenAI asks for a new sign-in only after a terminal refresh
@@ -3041,6 +3098,7 @@ impl Service {
 	/// its resource. Returns whether OpenAI confirmed every revocation.
 	async fn end_grants(
 		&self,
+		outside: &mut crate::OutsideTx,
 		boundary: &mut TxBoundary<'_>,
 		owner: &Owner,
 		ending: &Ending,
@@ -3062,7 +3120,7 @@ impl Service {
 		}
 		gone(
 			self.store
-				.delete_emptied(&row.tenant, &row.secret_resource)
+				.delete_emptied(outside, &row.tenant, &row.secret_resource)
 				.await,
 		)?;
 		Ok(revoked)
@@ -3208,8 +3266,8 @@ impl Service {
 		}
 	}
 
-	async fn delete_resource(&self, tenant: &str, resource: &str) {
-		if self.store.delete(tenant, resource).await.is_err() {
+	async fn delete_resource(&self, outside: &mut crate::OutsideTx, tenant: &str, resource: &str) {
+		if self.store.delete(outside, tenant, resource).await.is_err() {
 			tracing::warn!("Plan Token resource cleanup failed");
 		}
 	}

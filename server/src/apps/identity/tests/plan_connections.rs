@@ -210,21 +210,37 @@ impl Store for MemoryStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("memory/{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.resource(id), vec![]);
 		Ok(())
 	}
-	async fn create_plan(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.plan_resource(id), vec![]);
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions
 			.get_mut(resource)
@@ -244,7 +260,12 @@ impl Store for MemoryStore {
 			.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
 			.collect())
 	}
-	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
@@ -255,7 +276,12 @@ impl Store for MemoryStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -2483,14 +2509,25 @@ impl Store for InterruptedStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.inner.resource(id)
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.inner.create(tenant, id).await
 	}
-	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.inner.create_plan(tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		value: &SecretString,
@@ -2510,7 +2547,12 @@ impl Store for InterruptedStore {
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		self.inner.disable(tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
@@ -2521,7 +2563,12 @@ impl Store for InterruptedStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.inner.delete(tenant, resource).await
 	}
 }

@@ -213,7 +213,7 @@ impl TenantDeletions {
 			})
 			.await;
 		let deletion = steward.finish(f, result).await?;
-		retire_plan_connections(f, &tenant, &steward.administration_actor()).await;
+		retire_plan_connections(outside, f, &tenant, &steward.administration_actor()).await;
 		Ok(deletion.into())
 	}
 
@@ -288,11 +288,15 @@ impl TenantDeletions {
 			// works again: no Plan Connection outlives its Tenant's deletion, and
 			// a failure leaves the Tenant deleted (ADR 0007).
 			if let Some(service) = &f.store.oauth_connections {
-				service.retire_tenant(&tenant).await?;
+				service.retire_tenant(outside, &tenant).await?;
 			}
 			if let Some(service) = &f.store.plan_connections {
 				service
-					.retire_tenant(&tenant, &steward.administration_actor().decision_actor())
+					.retire_tenant(
+						outside,
+						&tenant,
+						&steward.administration_actor().decision_actor(),
+					)
 					.await?;
 			}
 			let result = {
@@ -406,16 +410,18 @@ impl TenantDeletions {
 		let deletion = steward.finish(f, result).await?;
 		let store = f.store.clone();
 		let audit_days = f.config.tenancy.audit_retention_days;
-		let _ = crate::database::provider_io::spawn_detached_under(
+		let _ = crate::database::provider_io::spawn_detached_root_under(
 			store.run_drains.service_slot("tenant_purge"),
-			async move {
-				if let Err(error) = crate::apps::identity::services::tenant_purge::sweep(
-					outside, &store, audit_days,
-				)
-				.await
-				{
-					tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
-				}
+			move |outside| {
+				Box::pin(async move {
+					if let Err(error) = crate::apps::identity::services::tenant_purge::sweep(
+						outside, &store, audit_days,
+					)
+					.await
+					{
+						tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
+					}
+				})
 			},
 		);
 		Ok(deletion.into())
@@ -514,9 +520,14 @@ fn event<'a>(action: &'a str, tenant: &'a str) -> AdministrationEvent<'a> {
 /// 0007). The deletion already committed, so a failure is logged rather than
 /// reported; a connection left behind cannot serve calls while the Tenant is
 /// deleted, and a restore retires it before the Tenant works again.
-async fn retire_plan_connections(f: &Federation, tenant: &str, actor: &AdministrationActor) {
+async fn retire_plan_connections(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	actor: &AdministrationActor,
+) {
 	if let Some(service) = &f.store.oauth_connections
-		&& service.retire_tenant(tenant).await.is_err()
+		&& service.retire_tenant(outside, tenant).await.is_err()
 	{
 		tracing::warn!("OAuth Connections of a deleted Tenant were not all retired");
 	}
@@ -524,7 +535,7 @@ async fn retire_plan_connections(f: &Federation, tenant: &str, actor: &Administr
 		return;
 	};
 	if service
-		.retire_tenant(tenant, &actor.decision_actor())
+		.retire_tenant(outside, tenant, &actor.decision_actor())
 		.await
 		.is_err()
 	{

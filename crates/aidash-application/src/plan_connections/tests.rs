@@ -881,17 +881,23 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _: &str, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: &str, _: Uuid) -> Result<()> {
 		unreachable!("Plan Connections never create Provider Credential resources")
 	}
-	async fn create_plan(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(&self, _outside: &mut crate::OutsideTx, _: &str, id: Uuid) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
 			.insert(self.plan_resource(id), BTreeMap::new());
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		{
 			let mut faults = self.1.lock().unwrap();
 			if faults.passing_versions > 0 {
@@ -928,7 +934,7 @@ impl Store for FakeStore {
 			})
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, _tenant: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _tenant: &str, version: &str) -> Result<()> {
@@ -954,7 +960,12 @@ impl Store for FakeStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		if self.1.lock().unwrap().delete {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,

@@ -95,16 +95,21 @@ pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
 	Ok(State::read(layer)?.notice)
 }
 
-pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Result<Option<String>> {
+pub(crate) async fn write_hold(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<String>> {
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -125,7 +130,7 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
 		.limit(1)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.is_empty();

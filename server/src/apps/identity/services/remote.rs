@@ -219,45 +219,52 @@ impl RemoteGrants {
 		})
 	}
 	pub(crate) async fn verify(&self, admitted: Admitted, input: VerifyInput) -> Result<bool> {
-		let f = self.runtime.clone();
-		let node = admitted.sender.to_string();
-		let (access, description) =
-			crate::database::native::Open::lending(outside, async |outside| {
-				description_lease(outside, &f, &node, input.grant_id).await
-			})
-			.await?
-			.split();
-		let verified = access.finish(Ok(true)).await?;
-		renewal::after_use(
-			outside,
-			&f,
-			&description.source_tenant,
-			&node,
-			description.grant_id,
-		)
-		.await;
-		Ok(verified)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let f = self.runtime.clone();
+			let node = admitted.sender.to_string();
+			let (access, description) =
+				crate::database::native::Open::lending(outside, async |outside| {
+					description_lease(outside, &f, &node, input.grant_id).await
+				})
+				.await?
+				.split();
+			let verified = access.finish(Ok(true)).await?;
+			renewal::after_use(
+				outside,
+				&f,
+				&description.source_tenant,
+				&node,
+				description.grant_id,
+			)
+			.await;
+			Ok(verified)
+		}))
+		.await
 	}
 	pub(crate) async fn snapshot(
 		&self,
 		admitted: Admitted,
 		input: VerifyInput,
 	) -> Result<crate::domain::ThreadSnapshot> {
-		let f = self.runtime.clone();
-		let (mut access, description) =
-			crate::database::native::Open::lending(outside, async |outside| {
-				description_lease(outside, &f, &admitted.sender.to_string(), input.grant_id).await
-			})
-			.await?
-			.split();
-		let result = aidash_application::authorization::source::snapshot::read(
-			&mut crate::bootstrap::source_snapshot_scope(&mut access),
-			description.grant_id,
-			description.task.thread_id,
-		)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let f = self.runtime.clone();
+			let (mut access, description) =
+				crate::database::native::Open::lending(outside, async |outside| {
+					description_lease(outside, &f, &admitted.sender.to_string(), input.grant_id)
+						.await
+				})
+				.await?
+				.split();
+			let result = aidash_application::authorization::source::snapshot::read(
+				&mut crate::bootstrap::source_snapshot_scope(&mut access),
+				description.grant_id,
+				description.task.thread_id,
+			)
+			.await
+			.map_err(Into::into);
+			access.finish(result).await
+		}))
 		.await
-		.map_err(Into::into);
-		access.finish(result).await
 	}
 }
 

@@ -148,6 +148,7 @@ pub async fn admit_tool(
 }
 
 pub async fn invoke(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	name: &str,
@@ -215,7 +216,7 @@ pub async fn invoke(
 	if let Some(pod) = pod.as_ref()
 		&& aidash_domain::tool::concurrency::pod_file_call(name, &input)
 	{
-		let prepared = prepare_pod_file(scope, run, &area, name, &input).await?;
+		let prepared = prepare_pod_file(outside, scope, run, &area, name, &input).await?;
 		return match prepared {
 			Prepared::Replay(value) => {
 				Ok(Invocation::Complete(envelope(scope, &area, key, value)?))
@@ -378,6 +379,7 @@ fn scratch_context_changed(run: Uuid, name: &str, moved: &str) -> Error {
 impl PodFileAccess {
 	async fn recheck(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scope: &mut dyn FileScopePort,
 		run: &RunMetadata,
 		name: &str,
@@ -396,10 +398,13 @@ impl PodFileAccess {
 			Some(run.id),
 			"Working Area access was denied",
 		))?;
-		let pod = scope.recheck_pod(run).await.map_err(scratch_check(
-			Some(run.id),
-			"Execution Pod access was denied",
-		))?;
+		let pod = scope
+			.recheck_pod(outside, run)
+			.await
+			.map_err(scratch_check(
+				Some(run.id),
+				"Execution Pod access was denied",
+			))?;
 		let moved = match &pod {
 			None => Some("the Run's Execution Pod"),
 			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
@@ -449,6 +454,7 @@ pub struct CompletedPodFile {
 }
 
 async fn prepare_pod_file(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	area: &Area,
@@ -480,7 +486,7 @@ async fn prepare_pod_file(
 				None => {
 					aidash_domain::capabilities::patch::parse(&patch)?;
 					if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err()
-						&& let Some(pending) = scope.storage_write_hold(run).await?
+						&& let Some(pending) = scope.storage_write_hold(outside, run).await?
 					{
 						return Err(Error::TaskPodCapacityPending(pending));
 					}
@@ -678,12 +684,16 @@ impl CompletedPodFile {
 	/// Recheck the Run's authority before disclosing bytes or committing results.
 	pub async fn settle(
 		self,
+		outside: &mut crate::OutsideTx,
 		scope: &mut dyn FileScopePort,
 		run: &RunMetadata,
 		name: &str,
 		key: &str,
 	) -> Result<Envelope> {
-		let area = self.access.recheck(scope, run, name, self.input).await?;
+		let area = self
+			.access
+			.recheck(outside, scope, run, name, self.input)
+			.await?;
 		let value = match self.result {
 			PodFileResult::Read(value) => {
 				require_scratch_read(scope, run, &area).await?;

@@ -93,7 +93,11 @@ pub trait AccountStatus: Send + Sync {
 
 #[async_trait]
 pub trait LoginAccounts: Send {
-	async fn find(&mut self, sign_in: &SignIn) -> Result<Option<Account>>;
+	async fn find(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Option<Account>>;
 	async fn register(
 		&mut self,
 		outside: &mut crate::OutsideTx,

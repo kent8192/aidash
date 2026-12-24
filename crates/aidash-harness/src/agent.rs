@@ -3447,7 +3447,7 @@ impl<'a> Executor<'a> {
                 let mut delivered_page_images = media_history::accepted_page_images(&request);
                 let evidence_pin = if !delivered_page_images.is_empty() && model_cfg.is_openrouter()
 				{
-					self.environment.delivery_credential(&model_cfg).await
+					self.environment.delivery_credential(outside, &model_cfg).await
 				} else {
 					None
 				};
@@ -3983,7 +3983,7 @@ impl<'a> Executor<'a> {
 				let previous_accepted_page_images = run.context.accepted_page_images.clone();
 				if let Some(model) = &delivery_model
 					&& !delivered_page_images.is_empty()
-					&& self.environment.delivery_credential(model).await != evidence_pin
+					&& self.environment.delivery_credential(outside, model).await != evidence_pin
 				{
 					delivered_page_images.clear();
 				}

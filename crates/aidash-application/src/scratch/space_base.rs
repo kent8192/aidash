@@ -78,10 +78,16 @@ pub struct TaskPlacement {
 pub trait TaskPodDirectory: Send + Sync {
 	/// Check both generations and ownership of this exact Layer in its Scratch
 	/// Space before issuing a lease, including for stopped-Pod cleanup.
-	async fn expires_at(&self, placement: &TaskPlacement, cleanup: bool) -> Result<i64>;
+	async fn expires_at(
+		&self,
+		outside: &mut crate::OutsideTx,
+		placement: &TaskPlacement,
+		cleanup: bool,
+	) -> Result<i64>;
 
 	async fn placements(
 		&self,
+		outside: &mut crate::OutsideTx,
 		space: Option<uuid::Uuid>,
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
@@ -120,6 +126,7 @@ pub enum PodStart {
 pub trait SpaceBaseRepository: Send + Sync {
 	async fn publish(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		space: uuid::Uuid,
 		expected: Option<Digest>,

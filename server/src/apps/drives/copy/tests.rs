@@ -47,7 +47,10 @@ struct Script {
 impl CopyPhases for Script {
 	type Admitted = ();
 	type Reader = ();
-	async fn admit(&mut self) -> Result<std::result::Result<(), Value>> {
+	async fn admit(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<std::result::Result<(), Value>> {
 		self.ran.push("admit");
 		Ok(self.answer.clone().map_or(Ok(()), Err))
 	}

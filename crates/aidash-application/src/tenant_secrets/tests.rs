@@ -174,10 +174,16 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/provider/{id}")
 	}
-	async fn create(&self, _: &str, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: &str, _: Uuid) -> Result<()> {
 		unreachable!("Tenant Secrets never use the Provider Credential namespace")
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		let mut state = self.state.lock().await;
 		let versions = state.get_mut(resource).unwrap();
 		let name = format!("{resource}/versions/{}", versions.len() + 1);
@@ -205,7 +211,7 @@ impl Store for FakeStore {
 			.map(|v| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _: &str, version: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, _: &str, version: &str) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
 			if let Some(v) = versions.get_mut(version) {
 				v.1 = "disabled";
@@ -222,11 +228,16 @@ impl Store for FakeStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str, resource: &str) -> Result<()> {
 		self.state.lock().await.remove(resource);
 		Ok(())
 	}
-	async fn create_secret(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_secret(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		if self.refuse_secrets {
 			return Err(Error::Invalid(
 				"this Secret Store does not hold Tenant Secrets".into(),
@@ -243,6 +254,7 @@ impl Store for FakeStore {
 	}
 	async fn add_secret_version(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		hosts: &[String],

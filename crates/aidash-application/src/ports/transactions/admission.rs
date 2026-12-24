@@ -47,7 +47,7 @@ pub trait OwnedAdmissionScope: Send {
 
 #[async_trait]
 pub trait AdmissionRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn OwnedAdmissionScope>>;
+	async fn begin(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn OwnedAdmissionScope>>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 	fn wake(&self);
 }

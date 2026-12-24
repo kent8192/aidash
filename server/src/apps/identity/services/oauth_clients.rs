@@ -429,14 +429,19 @@ pub async fn sweep(
 	Ok(page)
 }
 /// Called only after the person's last mapping has been removed.
-pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) -> Result<()> {
+pub(crate) async fn retire_subject(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	subject: &str,
+) -> Result<()> {
 	// Reuse the mapping/Plan Connection owner lock so a remapping cannot
 	// race retirement. Identity disablement alone retains the mapping.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let mut tx = f
 		.store
 		.control_pool
-		.begin(&scope)
+		.begin_with(outside, &scope)
 		.await?
 		.into_executor()
 		.await?;
@@ -453,7 +458,7 @@ pub(crate) async fn retire_subject(f: &Federation, tenant: &str, subject: &str) 
 		return Ok(());
 	}
 	if let Some(secrets) = &f.store.tenant_secrets {
-		secrets.retire_subject(tenant, subject).await?;
+		secrets.retire_subject(outside, tenant, subject).await?;
 	}
 	let store = f.store.clone();
 	let tenant_owned = tenant.to_owned();

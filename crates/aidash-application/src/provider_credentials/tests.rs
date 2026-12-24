@@ -205,7 +205,7 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _tenant: &str, id: Uuid) -> Result<()> {
 		self.state
 			.lock()
 			.await
@@ -214,6 +214,7 @@ impl Store for FakeStore {
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		resource: &str,
 		key: &SecretString,
@@ -246,7 +247,12 @@ impl Store for FakeStore {
 			.map(|v| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		if let Some(error) = self.disable_failure.lock().await.as_ref() {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -281,7 +287,12 @@ impl Store for FakeStore {
 		}
 		panic!("unknown version")
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		if *self.delete_failure.lock().await {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,

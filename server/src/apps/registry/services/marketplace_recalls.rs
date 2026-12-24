@@ -42,8 +42,8 @@ pub async fn run(
 			return Ok(());
 		}
 		let sync_runtime = runtime.clone();
-		let mut sync = Box::pin(crate::database::provider_io::try_isolated_task(
-			async move { synchronize(outside, &sync_runtime).await },
+		let mut sync = Box::pin(crate::database::provider_io::try_isolated_root(
+			move |outside| Box::pin(async move { synchronize(outside, &sync_runtime).await }),
 		));
 		loop {
 			match tokio::time::timeout(std::time::Duration::from_millis(200), &mut sync).await {

@@ -254,7 +254,10 @@ async fn initialize_as(
 		);
 	store.http_services = Arc::downgrade(context.singleton_scope());
 	store.egress_prices = config.egress_prices;
-	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		configure_provider_credentials(outside, &mut store, &settings.provider_credentials).await
+	}))
+	.await?;
 	configure_plan_connections(&mut store, &settings.provider_credentials)?;
 	build::current().extension.install(&mut store)?;
 	config.tier_limits = build::current().extension.tier_limits(&store)?;
@@ -604,7 +607,13 @@ impl RuntimeTasks {
 						if *stopping.borrow() {
 							return Ok(());
 						}
-						match provider_credentials.reconcile_page(cursor).await {
+						match crate::database::run_owner(crate::database::run_root(
+							async |outside| {
+								provider_credentials.reconcile_page(outside, cursor).await
+							},
+						))
+						.await
+						{
 							Ok(result) => {
 								cursor = result.next;
 								if result.failed != 0 {
@@ -704,7 +713,11 @@ impl RuntimeTasks {
 						if *stopping.borrow() {
 							return Ok(());
 						}
-						match tenant_secrets.reconcile_page(cursor).await {
+						match crate::database::run_owner(crate::database::run_root(
+							async |outside| tenant_secrets.reconcile_page(outside, cursor).await,
+						))
+						.await
+						{
 							Ok(result) => {
 								cursor = result.next;
 								if result.failed != 0 {
@@ -1033,9 +1046,12 @@ impl RuntimeTasks {
 				.await
 			});
 			tasks.spawn_service("Task Pod leases", async move {
-				crate::apps::execution::capabilities::services::operations::task_pod_leases(
-					&store, stopping,
-				)
+				crate::database::run_owner(crate::database::run_root(async move |outside| {
+					crate::apps::execution::capabilities::services::operations::task_pod_leases(
+						outside, &store, stopping,
+					)
+					.await
+				}))
 				.await
 			});
 			let store = recovery_runtime.store.clone();
@@ -1086,9 +1102,12 @@ impl RuntimeTasks {
 			);
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("Task Layer checkpoints", async move {
-				crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
-					&store, stopping,
+				crate::database::run_owner(crate::database::run_root(async move |outside| {
+					crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
+					outside, &store, stopping,
 				)
+				.await
+				}))
 				.await
 			});
 			// The Checkpoint Tree Materializer runs beside, never inside, the
@@ -1098,22 +1117,36 @@ impl RuntimeTasks {
 				for _ in 0..fold::WORKERS {
 					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 					tasks.spawn_service("Task Layer Fold", async move {
-						fold::worker(&store, stopping).await
+						crate::database::run_owner(crate::database::run_root(
+							async move |outside| fold::worker(outside, &store, stopping).await,
+						))
+						.await
 					});
 				}
 				for _ in 0..materialize::WORKERS {
 					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 					tasks.spawn_service("Checkpoint Tree materializer", async move {
-						materialize::worker(&store, stopping).await
+						crate::database::run_owner(crate::database::run_root(
+							async move |outside| {
+								materialize::worker(outside, &store, stopping).await
+							},
+						))
+						.await
 					});
 				}
 				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 				tasks.spawn_service("Checkpoint Tree claim heartbeat", async move {
-					materialize::heartbeat(&store, stopping).await
+					crate::database::run_owner(crate::database::run_root(async move |outside| {
+						materialize::heartbeat(outside, &store, stopping).await
+					}))
+					.await
 				});
 				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 				tasks.spawn_service("Checkpoint Tree maintenance", async move {
-					materialize::maintenance(&store, stopping).await
+					crate::database::run_owner(crate::database::run_root(async move |outside| {
+						materialize::maintenance(outside, &store, stopping).await
+					}))
+					.await
 				});
 			}
 		}
@@ -3631,6 +3664,7 @@ pub async fn configure_deployment_key(
 
 /// Load privately supplied keys only at shared server/worker bootstrap.
 pub async fn configure_provider_credentials(
+	outside: &mut aidash_application::OutsideTx,
 	store: &mut Store,
 	settings: &crate::apps::identity::serializers::provider_credentials::Settings,
 ) -> Result<()> {
@@ -3661,6 +3695,7 @@ pub async fn configure_provider_credentials(
 			let (current, retired) = config.load_postgres_keys().await?;
 			let adapter = Arc::new(
 				crate::apps::identity::repositories::secret_store::PostgresStore::new(
+					outside,
 					store.control_pool.clone(),
 					current,
 					retired,

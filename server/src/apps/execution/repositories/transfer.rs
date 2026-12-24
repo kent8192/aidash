@@ -103,7 +103,11 @@ impl ReceiverRepository for Repository<'_> {
 		&self.description
 	}
 
-	async fn begin(&self, source: &str) -> Result<Box<dyn ReceiverScope + '_>> {
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		source: &str,
+	) -> Result<Box<dyn ReceiverScope + '_>> {
 		let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
 			crate::apps::identity::services::remote::delivery_lease(
 				outside,

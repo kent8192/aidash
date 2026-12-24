@@ -203,11 +203,17 @@ impl Store for Unused {
 	fn resource(&self, _: Uuid) -> String {
 		unreachable!()
 	}
-	async fn create(&self, _: &str, _: Uuid) -> aidash_application::Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: Uuid,
+	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &str,
 		_: &str,
 		_: &SecretString,
@@ -217,13 +223,23 @@ impl Store for Unused {
 	async fn versions(&self, _: &str, _: &str) -> aidash_application::Result<Vec<String>> {
 		unreachable!()
 	}
-	async fn disable(&self, _: &str, _: &str) -> aidash_application::Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 	async fn destroy(&self, _: &str, _: &str) -> aidash_application::Result<()> {
 		unreachable!()
 	}
-	async fn delete(&self, _: &str, _: &str) -> aidash_application::Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<()> {
 		unreachable!()
 	}
 }

@@ -140,6 +140,7 @@ struct Leases(AtomicUsize);
 impl TaskPodDirectory for Leases {
 	async fn expires_at(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
 	) -> Result<i64> {
@@ -147,6 +148,7 @@ impl TaskPodDirectory for Leases {
 	}
 	async fn placements(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Option<Uuid>,
 		_: Option<Uuid>,
 		_: Option<Uuid>,

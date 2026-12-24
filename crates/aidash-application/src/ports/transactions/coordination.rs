@@ -37,8 +37,8 @@ pub trait RecoveryBatch: Send + Sync {
 pub trait CoordinatorRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn now(&self) -> DateTime<Utc>;
-	async fn status(&self, id: Uuid) -> Result<Status>;
-	async fn votes(&self, id: Uuid) -> Result<Vec<Vote>>;
+	async fn status(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Status>;
+	async fn votes(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Vec<Vote>>;
 	/// Arbitrate immutable decisions under the row lock and append audit history
 	/// in the same transaction, retaining the existing before/after fault cuts.
 	async fn transition(
@@ -53,7 +53,11 @@ pub trait CoordinatorRepository: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		id: Uuid,
 	) -> Result<Box<dyn RecoveryScope>>;
-	async fn recovery_batch(&self, aborted: bool) -> Result<Box<dyn RecoveryBatch>>;
+	async fn recovery_batch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		aborted: bool,
+	) -> Result<Box<dyn RecoveryBatch>>;
 	async fn issue_authority(&self, state: &Status, node: &str) -> Result<()>;
 	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> Result<()>;
 	async fn scoped(&self, id: Uuid) -> Result<bool>;

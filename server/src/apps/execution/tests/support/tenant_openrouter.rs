@@ -31,11 +31,22 @@ impl Store for MemoryStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("memory/{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.0.lock().unwrap().insert(self.resource(id), 0);
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, _: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+		_: &SecretString,
+	) -> Result<String> {
 		let mut versions = self.0.lock().unwrap();
 		let count = versions.get_mut(resource).unwrap();
 		*count += 1;
@@ -47,13 +58,23 @@ impl Store for MemoryStore {
 			.map(|n| format!("{resource}/versions/{n}"))
 			.collect())
 	}
-	async fn disable(&self, _tenant: &str, _: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _tenant: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.0.lock().unwrap().remove(resource);
 		Ok(())
 	}

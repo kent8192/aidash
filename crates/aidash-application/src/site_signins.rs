@@ -27,6 +27,7 @@ pub trait SiteSignins: Send + Sync {
 	/// the newest first (D16).
 	async fn save(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		loaded: Option<&Value>,
@@ -189,31 +190,42 @@ impl Service {
 	/// Deletes the person's sign-in to one site.
 	pub async fn delete_domain(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		domain: &str,
 	) -> Result<Deletion> {
 		check(tenant, person)?;
 		let domain = model::parse_domain(domain)?;
-		self.delete_where(tenant, person, |row| row.domain == domain)
+		self.delete_where(outside, tenant, person, |row| row.domain == domain)
 			.await
 	}
 	/// Deletes every sign-in of one person: they left the Tenant, or an
 	/// administrator deleted them.
-	pub async fn delete_person(&self, tenant: &str, person: &str) -> Result<Deletion> {
+	pub async fn delete_person(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Deletion> {
 		check(tenant, person)?;
-		self.delete_where(tenant, person, |_| true).await
+		self.delete_where(outside, tenant, person, |_| true).await
 	}
 	/// Deletes everyone's sign-ins in the Tenant.
-	pub async fn delete_tenant(&self, tenant: &str) -> Result<Deletion> {
+	pub async fn delete_tenant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+	) -> Result<Deletion> {
 		let mut deleted = 0;
 		for person in self.repository.subjects(tenant).await? {
-			deleted += self.delete_person(tenant, &person).await?.deleted;
+			deleted += self.delete_person(outside, tenant, &person).await?.deleted;
 		}
 		Ok(Deletion { deleted })
 	}
 	async fn delete_where(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		which: impl Fn(&SiteSignin) -> bool,
@@ -233,7 +245,8 @@ impl Service {
 			self.repository
 				.mark_deleted_fenced(tenant, person, claim, &ids)
 				.await?;
-			self.finish_deletions_fenced(tenant, person, claim).await?;
+			self.finish_deletions_fenced(outside, tenant, person, claim)
+				.await?;
 			Ok(Deletion {
 				deleted: rows.len(),
 			})
@@ -245,6 +258,7 @@ impl Service {
 	/// repeating the deletion or the next save finishes it.
 	async fn finish_deletions_fenced(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		claim: Claim,
@@ -256,7 +270,7 @@ impl Service {
 			.into_iter()
 			.filter(deleted)
 		{
-			self.destroy_contents(&row.tenant, &row.secret_resource)
+			self.destroy_contents(outside, &row.tenant, &row.secret_resource)
 				.await?;
 			self.repository
 				.remove_fenced(tenant, person, claim, row.id)
@@ -264,11 +278,16 @@ impl Service {
 		}
 		Ok(())
 	}
-	async fn destroy_contents(&self, tenant: &str, resource: &str) -> Result<()> {
+	async fn destroy_contents(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		for version in self.store.versions(tenant, resource).await? {
 			self.store.destroy(tenant, &version).await?;
 		}
-		self.store.delete_emptied(tenant, resource).await
+		self.store.delete_emptied(outside, tenant, resource).await
 	}
 	/// The stored slice of one site, distinguishing read errors (which may
 	/// indicate a concurrent pin rotation) from corrupt payloads.
@@ -295,6 +314,7 @@ impl Service {
 	/// remembers. A failure leaves stale versions for the next save.
 	async fn drop_unpinned_versions(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		claim: Claim,
@@ -319,7 +339,7 @@ impl Service {
 					}
 					// The save that made the resource was refused, or the row was
 					// deleted meanwhile.
-					Some(_) | None => self.destroy_contents(tenant, resource).await?,
+					Some(_) | None => self.destroy_contents(outside, tenant, resource).await?,
 				}
 			}
 			Result::Ok(())
@@ -416,6 +436,7 @@ impl SiteSignins for Service {
 
 	async fn save(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		person: &str,
 		loaded: Option<&Value>,
@@ -442,7 +463,7 @@ impl SiteSignins for Service {
 				// A site whose contents cannot be destroyed now is skipped below;
 				// the others are still saved.
 				if self
-					.finish_deletions_fenced(tenant, person, claim)
+					.finish_deletions_fenced(outside, tenant, person, claim)
 					.await
 					.is_err()
 				{
@@ -521,12 +542,12 @@ impl SiteSignins for Service {
 					};
 					moved.push(resource.clone());
 					if row.is_none() {
-						self.store.create_site_signin(tenant, id).await?;
+						self.store.create_site_signin(outside, tenant, id).await?;
 					}
 					let size = encoded.len() as i64;
 					let pinned = self
 						.store
-						.add_version(tenant, &resource, &SecretString::from(encoded))
+						.add_version(outside, tenant, &resource, &SecretString::from(encoded))
 						.await?;
 					self.repository
 						.upsert_fenced(
@@ -550,13 +571,13 @@ impl SiteSignins for Service {
 			}
 			.await;
 			if !moved.is_empty() {
-				self.drop_unpinned_versions(tenant, person, claim, moved)
+				self.drop_unpinned_versions(outside, tenant, person, claim, moved)
 					.await;
 			}
 			// The rows decide, also when the commit was not answered.
 			if removed
 				&& self
-					.finish_deletions_fenced(tenant, person, claim)
+					.finish_deletions_fenced(outside, tenant, person, claim)
 					.await
 					.is_err()
 			{

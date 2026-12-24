@@ -39,24 +39,21 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		let references_stopping = stopping.clone();
 		let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
 		loops.extend([
-			Box::pin(async move {
-				let repository =
-					crate::bootstrap::operation_processing_repository(&execution_store);
-				let runner = crate::bootstrap::runner_transport(&execution_store);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
-						aidash_runtime::capabilities::execution_loop(
-							outside,
-							&repository,
-							&runner,
-							execution_stopping,
-						)
-						.await
-						.map_err(crate::Error::from)
-					},
-				))
-				.await
-			}) as IsolatedLoop,
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					let repository =
+						crate::bootstrap::operation_processing_repository(&execution_store);
+					let runner = crate::bootstrap::runner_transport(&execution_store);
+					aidash_runtime::capabilities::execution_loop(
+						outside,
+						&repository,
+						&runner,
+						execution_stopping,
+					)
+					.await
+					.map_err(crate::Error::from)
+				},
+			))) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
 				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
@@ -68,27 +65,33 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 					.await
 					.map_err(crate::Error::from)
 			}),
-			Box::pin(async move {
-				crate::apps::execution::repositories::placement::watch_releases(
-					outside,
-					&placement_store,
-					// No Run worker of this composition listens for local commits.
-					std::sync::Arc::default(),
-					placement_stopping,
-				)
-				.await
-				.map_err(crate::Error::from)
-			}),
-			Box::pin(async move {
-				task_pod_leases(&leases_store, leases_stopping)
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					crate::apps::execution::repositories::placement::watch_releases(
+						outside,
+						&placement_store,
+						// No Run worker of this composition listens for local commits.
+						std::sync::Arc::default(),
+						placement_stopping,
+					)
 					.await
 					.map_err(crate::Error::from)
-			}),
-			Box::pin(async move {
-				task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
-					.await
-					.map_err(crate::Error::from)
-			}),
+				},
+			))),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					task_pod_leases(outside, &leases_store, leases_stopping)
+						.await
+						.map_err(crate::Error::from)
+				},
+			))),
+			Box::pin(crate::database::run_owner(crate::database::run_root(
+				async move |outside| {
+					task_layer_checkpoints(outside, &checkpoints_store, checkpoints_stopping)
+						.await
+						.map_err(crate::Error::from)
+				},
+			))),
 			Box::pin(async move {
 				crate::bootstrap::capability_background_jobs(&network_store)
 					.network(network_stopping)
@@ -122,32 +125,40 @@ fn materializer_loops(
 	let mut loops: Vec<super::reclamation::IsolatedLoop> = Vec::new();
 	for _ in 0..materialize::WORKERS {
 		let (store, stopping) = (store.clone(), stopping.clone());
-		loops.push(Box::pin(async move {
-			materialize::worker(&store, stopping)
-				.await
-				.map_err(crate::Error::from)
-		}));
+		loops.push(Box::pin(crate::database::run_owner(
+			crate::database::run_root(async move |outside| {
+				materialize::worker(outside, &store, stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+		)));
 	}
 	for _ in 0..fold::WORKERS {
 		let (store, stopping) = (store.clone(), stopping.clone());
-		loops.push(Box::pin(async move {
-			fold::worker(&store, stopping)
-				.await
-				.map_err(crate::Error::from)
-		}));
+		loops.push(Box::pin(crate::database::run_owner(
+			crate::database::run_root(async move |outside| {
+				fold::worker(outside, &store, stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+		)));
 	}
 	let (heartbeat_store, heartbeat_stopping) = (store.clone(), stopping.clone());
-	loops.push(Box::pin(async move {
-		materialize::heartbeat(&heartbeat_store, heartbeat_stopping)
-			.await
-			.map_err(crate::Error::from)
-	}));
+	loops.push(Box::pin(crate::database::run_owner(
+		crate::database::run_root(async move |outside| {
+			materialize::heartbeat(outside, &heartbeat_store, heartbeat_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+	)));
 	let (maintenance_store, maintenance_stopping) = (store.clone(), stopping.clone());
-	loops.push(Box::pin(async move {
-		materialize::maintenance(&maintenance_store, maintenance_stopping)
-			.await
-			.map_err(crate::Error::from)
-	}));
+	loops.push(Box::pin(crate::database::run_owner(
+		crate::database::run_root(async move |outside| {
+			materialize::maintenance(outside, &maintenance_store, maintenance_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+	)));
 	loops
 }
 
@@ -194,6 +205,7 @@ pub(crate) async fn read_recheck_maintenance(
 }
 
 pub(crate) async fn task_pod_leases(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
@@ -211,7 +223,7 @@ pub(crate) async fn task_pod_leases(
 		passes
 			.run(async {
 				if let Err(error) =
-					crate::apps::execution::repositories::task_pods::maintain(store).await
+					crate::apps::execution::repositories::task_pods::maintain(outside, store).await
 					&& !crate::database::sweep::busy(&error)
 				{
 					tracing::warn!(%error, "Task Pod observation poll failed");
@@ -229,6 +241,7 @@ pub(crate) async fn task_pod_leases(
 }
 
 pub(crate) async fn task_layer_checkpoints(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
@@ -252,17 +265,17 @@ pub(crate) async fn task_layer_checkpoints(
 				let stages = [
 					(
 						"events",
-						events::deliver(store).await,
+						events::deliver(outside, store).await,
 						"Task Layer event delivery failed",
 					),
 					(
 						"outbox",
-						outbox::run(store).await,
+						outbox::run(outside, store).await,
 						"Task Layer command delivery failed",
 					),
 					(
 						"wait_release",
-						wait_release::maintain(store).await,
+						wait_release::maintain(outside, store).await,
 						"Waiting Task Layer release failed",
 					),
 				];

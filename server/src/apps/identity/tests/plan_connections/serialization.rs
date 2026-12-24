@@ -336,14 +336,25 @@ impl Store for CrashBeforeRotatedStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.inner.resource(id)
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.inner.create(tenant, id).await
 	}
-	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.inner.create_plan(tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		value: &SecretString,
@@ -357,13 +368,23 @@ impl Store for CrashBeforeRotatedStore {
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.inner.versions(tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		self.inner.disable(tenant, version).await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
 		self.inner.destroy(tenant, version).await
 	}
-	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.inner.delete(tenant, resource).await
 	}
 }

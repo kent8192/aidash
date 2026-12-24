@@ -263,6 +263,7 @@ impl ParticipantRepository for Adapter {
 	}
 	async fn with_admission(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_caller: &str,
 		_share: &Share,
 		work: Box<
@@ -290,7 +291,10 @@ impl ParticipantRepository for Adapter {
 		let result = work(scope.as_mut()).await;
 		scope.finish(result).await.map(Some)
 	}
-	async fn pending(&self) -> Result<Box<dyn PendingParticipants>> {
+	async fn pending(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn PendingParticipants>> {
 		self.event("pending")?;
 		let rows = self
 			.0
@@ -327,11 +331,11 @@ impl CoordinatorRepository for Adapter {
 	fn now(&self) -> DateTime<Utc> {
 		"2030-01-01T00:00:00Z".parse().unwrap()
 	}
-	async fn status(&self, _id: Uuid) -> Result<Status> {
+	async fn status(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<Status> {
 		self.event("proof")?;
 		Ok(self.0.lock().unwrap().proof.clone())
 	}
-	async fn votes(&self, _id: Uuid) -> Result<Vec<Vote>> {
+	async fn votes(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<Vec<Vote>> {
 		unexpected()
 	}
 	async fn transition(
@@ -350,7 +354,11 @@ impl CoordinatorRepository for Adapter {
 	) -> Result<Box<dyn RecoveryScope>> {
 		unexpected()
 	}
-	async fn recovery_batch(&self, _aborted: bool) -> Result<Box<dyn RecoveryBatch>> {
+	async fn recovery_batch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_aborted: bool,
+	) -> Result<Box<dyn RecoveryBatch>> {
 		unexpected()
 	}
 	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {

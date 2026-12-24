@@ -431,9 +431,11 @@ impl Service {
 		};
 		let pin = outside
 			.exclusive(async || {
-				store.create_oauth_client(&row.tenant, row.id).await?;
 				store
-					.add_client_version(&row.tenant, &resource, binding, secret)
+					.create_oauth_client(outside, &row.tenant, row.id)
+					.await?;
+				store
+					.add_client_version(outside, &row.tenant, &resource, binding, secret)
 					.await
 			})
 			.await?;

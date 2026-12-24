@@ -20,8 +20,12 @@ pub async fn advance(
 	scope.finish_authority(result).await
 }
 
-pub async fn cancellation_requested(leases: &dyn WorkerLeases, run: Uuid) -> Result<bool> {
-	Ok(leases.control(run).await? == RunControl::Cancelled)
+pub async fn cancellation_requested(
+	outside: &mut aidash_application::OutsideTx,
+	leases: &dyn WorkerLeases,
+	run: Uuid,
+) -> Result<bool> {
+	Ok(leases.control(outside, run).await? == RunControl::Cancelled)
 }
 
 #[cfg(test)]

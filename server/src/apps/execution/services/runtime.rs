@@ -193,7 +193,6 @@ impl Harness {
 /// the request's included input is committed. Reads happen outside the worker's
 /// authority transaction, and a failed observation never interrupts inference.
 pub(crate) async fn wait_for_inference_interruption(
-	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	scope: &aidash_application::tenancy::TenancyScope,
 	id: Uuid,
@@ -201,33 +200,35 @@ pub(crate) async fn wait_for_inference_interruption(
 ) -> Result<InferenceInterruption> {
 	let store = store.clone();
 	let scope = scope.clone();
-	crate::database::provider_io::try_isolated_task(async move {
-		loop {
-			// Polled beside the step: it must not swallow the step's one Stale
-			// report (ADR 0153) or count against the step task's open
-			// transactions (ADR 0224, #1967).
-			match crate::database::visibility::exempt(inference_interruption(
-				outside,
-				&store,
-				&scope,
-				id,
-				included_input_seq,
-			))
-			.await
-			{
-				Ok(Some(interruption)) => return Ok(interruption),
-				Ok(None) => {}
-				Err(error) => {
-					tracing::warn!(
-						run_id = %id,
-						tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
-						%error,
-						"inference interruption poll failed; retrying"
-					)
+	crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			loop {
+				// Polled beside the step: it must not swallow the step's one Stale
+				// report (ADR 0153) or count against the step task's open
+				// transactions (ADR 0224, #1967).
+				match crate::database::visibility::exempt(inference_interruption(
+					outside,
+					&store,
+					&scope,
+					id,
+					included_input_seq,
+				))
+				.await
+				{
+					Ok(Some(interruption)) => return Ok(interruption),
+					Ok(None) => {}
+					Err(error) => {
+						tracing::warn!(
+							run_id = %id,
+							tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
+							%error,
+							"inference interruption poll failed; retrying"
+						)
+					}
 				}
+				tokio::time::sleep(INTERRUPTION_POLL).await;
 			}
-			tokio::time::sleep(INTERRUPTION_POLL).await;
-		}
+		})
 	})
 	.await
 	.map_err(|error| crate::Error::Conflict(error.to_string()))?

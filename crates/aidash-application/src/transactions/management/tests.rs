@@ -129,6 +129,7 @@ impl ManagementRepository for Repository {
 	}
 	async fn candidates(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_identity: &ExecutionPrincipal,
 		cursor: Option<(DateTime<Utc>, Uuid)>,
 	) -> Result<Vec<Status>> {
@@ -145,7 +146,12 @@ impl ManagementRepository for Repository {
 			.cloned()
 			.collect())
 	}
-	async fn require_owner(&self, identity: &ExecutionPrincipal, _id: Uuid) -> Result<()> {
+	async fn require_owner(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		identity: &ExecutionPrincipal,
+		_id: Uuid,
+	) -> Result<()> {
 		assert_eq!(identity.subject, "owner");
 		self.event("owner")
 	}
@@ -187,7 +193,11 @@ impl ManagementRepository for Repository {
 			.cloned()
 			.ok_or_else(|| Error::NotFound("transaction".into()))
 	}
-	async fn history(&self, id: Uuid) -> Result<(Vec<Vote>, Vec<History>)> {
+	async fn history(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<(Vec<Vote>, Vec<History>)> {
 		self.event("history")?;
 		Ok((
 			vec![Vote {
@@ -204,7 +214,7 @@ impl ManagementRepository for Repository {
 			}],
 		))
 	}
-	async fn participants(&self) -> Result<Vec<LocalStatus>> {
+	async fn participants(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<LocalStatus>> {
 		self.event("participants")?;
 		Ok(vec![])
 	}

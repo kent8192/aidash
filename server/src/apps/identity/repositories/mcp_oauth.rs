@@ -572,7 +572,7 @@ async fn exchange(
 		.await?
 		.flatten()
 		.ok_or(TokenError::InvalidGrant)?;
-	let browser = browser_session(f, None, browser_id).await?;
+	let browser = browser_session(outside, f, None, browser_id).await?;
 	if !browser_current(&browser, &config) {
 		return Err(TokenError::InvalidGrant);
 	}
@@ -603,7 +603,7 @@ async fn exchange(
 			if pending.browser_session_id != Some(browser_id) {
 				return Err(Error::Unauthorized);
 			}
-			let browser = browser_session(f, Some(tx), browser_id).await?;
+			let browser = browser_session(outside, f, Some(tx), browser_id).await?;
 			if browser.identity_id() != identity_id || !browser_current(&browser, &config) {
 				return Err(Error::Unauthorized);
 			}
@@ -693,6 +693,7 @@ fn browser_current(browser: &BrowserSession, config: &crate::config::SessionConf
 }
 
 async fn browser_session(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tx: Option<&mut Transaction>,
 	id: Uuid,
@@ -716,7 +717,7 @@ async fn browser_session(
 		}
 		None => {
 			query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+				.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 				.await?
 		}
 	};
@@ -779,7 +780,7 @@ async fn refresh(
 		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(TokenError::InvalidGrant)?;
-	let candidate = browser_session(f, None, id).await?;
+	let candidate = browser_session(outside, f, None, id).await?;
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(outside, f, candidate).await?;
 	let tokens = f

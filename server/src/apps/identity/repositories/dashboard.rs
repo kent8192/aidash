@@ -79,12 +79,13 @@ impl aidash_application::ports::authorization::dashboard::LoginAccounts for Logi
 	}
 	async fn find(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
 	) -> Result<Option<Account>> {
 		use reinhardt::db::orm::Model;
 		let rows = self
 			.0
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				Ok(DashboardIdentity::objects()
 					.filter(DashboardIdentity::field_issuer().eq(sign_in.issuer.clone()))
 					.filter(DashboardIdentity::field_subject().eq(sign_in.subject.clone()))

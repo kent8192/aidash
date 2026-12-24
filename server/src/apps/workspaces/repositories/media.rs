@@ -439,6 +439,7 @@ impl<'a> SelectedMedia<'a> {
 		// The refreshed lease does not say whether the Run's starter may still
 		// use the Scratch Space, nor whether it was wiped meanwhile.
 		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
+			outside,
 			store,
 			call.access_mut()?,
 			&run.metadata(),

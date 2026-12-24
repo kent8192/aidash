@@ -1666,7 +1666,7 @@ impl WorkerAuthority {
 					return Ok(cached);
 				}
 				let tenant = access.identity.tenant.clone();
-				crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+				crate::apps::execution::repositories::operations::pods::require_app_writable_storage(outside,
 					store,
 					&tenant,
 					run.task_id,
@@ -2662,6 +2662,7 @@ impl WorkerAuthority {
 					)
 					.await?;
 				crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
+					outside,
 					store,
 					call.access_mut()?,
 					&run.metadata(),
@@ -3607,6 +3608,7 @@ impl WorkerAuthority {
 		}
 		let preview_tenant = self.meta().await.identity.tenant;
 		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			outside,
 			store,
 			&preview_tenant,
 			run.task_id,
@@ -5217,6 +5219,7 @@ impl Guard {
 		let metadata = self.run.metadata();
 		let held = authority.release().await?;
 		let needed = stint::needs_mount(
+			outside,
 			store,
 			tenant,
 			self.scratch_space_id,
@@ -5256,7 +5259,7 @@ impl Guard {
 				&pod.settings,
 			)
 			.await?;
-			stint::mounted(store, tenant, placed.placement(), Some(claim)).await?;
+			stint::mounted(outside, store, tenant, placed.placement(), Some(claim)).await?;
 			Ok::<_, Error>(placed)
 		}
 		.await;
@@ -6194,7 +6197,8 @@ impl WorkerAuthority {
 					},
 				)
 				.await?;
-			pods::recheck_attachment_space(store, call.access_mut()?, &metadata, &pod).await?;
+			pods::recheck_attachment_space(outside, store, call.access_mut()?, &metadata, &pod)
+				.await?;
 			Ok(attachments)
 		}
 		.await;
@@ -6302,15 +6306,22 @@ impl WorkerAuthority {
 			if home.is_some_and(|home| !home.local()) {
 				// The Home checks its Grant, but only the receiver can verify the
 				// Pod that supplied these files after the Runner wait.
-				pods::recheck_attachment_space(store, call.access_mut()?, &run.metadata(), &pod)
-					.await?;
+				pods::recheck_attachment_space(
+					outside,
+					store,
+					call.access_mut()?,
+					&run.metadata(),
+					&pod,
+				)
+				.await?;
 				return Ok(Attached::ForHome { tenant, staged });
 			}
 			let mut access = Access::under_lease(call.access()?).await?;
 			let result = async {
 				let thread = access.thread(run.thread_id).await?;
 				access.require(&thread, "message.create").await?;
-				pods::recheck_attachment_space(store, &mut access, &run.metadata(), &pod).await?;
+				pods::recheck_attachment_space(outside, store, &mut access, &run.metadata(), &pod)
+					.await?;
 				let mut ids = Vec::with_capacity(staged.len());
 				let sender = run.executor_subject(store.deployment.as_str());
 				for attachment in staged {

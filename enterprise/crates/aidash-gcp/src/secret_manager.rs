@@ -346,14 +346,25 @@ impl Store for SecretManager {
 	fn oauth_client_resource(&self, id: Uuid) -> String {
 		self.connection_resource(id)
 	}
-	async fn create_connection(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_connection(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.create_oauth_resource(id).await
 	}
-	async fn create_oauth_client(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_oauth_client(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.create_oauth_resource(id).await
 	}
 	async fn add_client_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		resource: &str,
 		binding: ClientBinding,
@@ -395,14 +406,24 @@ impl Store for SecretManager {
 		self.add_version_bytes(resource, &bytes).await
 	}
 
-	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		let labels = json!({
 			"environment": self.environment,
 			"credential-id": id.to_string(),
 		});
 		self.create_resource(&self.resource(id), labels).await
 	}
-	async fn create_secret(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_secret(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		let labels = json!({
 			"environment": self.environment,
 			"tenant-secret-id": id.to_string(),
@@ -415,6 +436,7 @@ impl Store for SecretManager {
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		resource: &str,
 		key: &SecretString,
@@ -435,6 +457,7 @@ impl Store for SecretManager {
 	}
 	async fn add_secret_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_tenant: &str,
 		resource: &str,
 		hosts: &[String],
@@ -507,7 +530,12 @@ impl Store for SecretManager {
 		}
 		Ok(versions)
 	}
-	async fn disable(&self, _tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		self.validate_version(version)?;
 		let Some(metadata) = self.call(reqwest::Method::GET, version, None, true).await? else {
 			return Ok(());
@@ -541,7 +569,12 @@ impl Store for SecretManager {
 		.await?;
 		Ok(())
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.validate_resource(resource)?;
 		self.call(reqwest::Method::DELETE, resource, None, true)
 			.await

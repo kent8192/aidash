@@ -168,17 +168,28 @@ impl Store for Memory {
 	fn resource(&self, id: Uuid) -> String {
 		format!("test/{id}")
 	}
-	async fn create(&self, _: &str, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: &str, _: Uuid) -> Result<()> {
 		unreachable!()
 	}
-	async fn create_site_signin(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_site_signin(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.values
 			.lock()
 			.unwrap()
 			.insert(self.site_signin_resource(id), BTreeMap::new());
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, value: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+		value: &SecretString,
+	) -> Result<String> {
 		let mut values = self.values.lock().unwrap();
 		let versions = values.get_mut(resource).unwrap();
 		let n = versions.keys().max().map_or(1, |n| n + 1);
@@ -214,7 +225,7 @@ impl Store for Memory {
 			})
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, _: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
 	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
@@ -224,7 +235,7 @@ impl Store for Memory {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str, resource: &str) -> Result<()> {
 		self.values.lock().unwrap().remove(resource);
 		Ok(())
 	}

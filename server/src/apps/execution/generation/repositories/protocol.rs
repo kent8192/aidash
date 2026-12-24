@@ -241,7 +241,12 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 			description,
 		}))
 	}
-	async fn grant(&self, source: &str, grant: Uuid) -> Result<Box<dyn GenerationProtocolLease>> {
+	async fn grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		source: &str,
+		grant: Uuid,
+	) -> Result<Box<dyn GenerationProtocolLease>> {
 		let (access, description) =
 			crate::database::native::Open::lending(outside, async |outside| {
 				crate::authorization::remote::description_lease(

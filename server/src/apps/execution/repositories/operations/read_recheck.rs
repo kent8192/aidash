@@ -110,16 +110,12 @@ impl Repository<'_> {
 		for id in background {
 			let store = self.store.clone();
 			tasks.push(Box::pin(async move {
-				let result: Result<()> = async {
-					let snapshot =
-						crate::database::run_owner(crate::database::run_root(async |outside| {
-							Repository { store: &store }.snapshot(outside, id).await
-						}))
-						.await?;
-					retire_ended_background(&store, &snapshot).await?;
-					Ok(())
-				}
-				.await;
+				let result: Result<()> =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						let snapshot = Repository { store: &store }.snapshot(outside, id).await?;
+						retire_ended_background(outside, &store, &snapshot).await
+					}))
+					.await;
 				if let Err(error) = result {
 					tracing::warn!(%id, %error, "Background retirement pending");
 				}
@@ -168,6 +164,7 @@ impl Repository<'_> {
 }
 
 async fn retire_ended_background(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	snapshot: &aidash_domain::capabilities::operations::reconciliation::Snapshot,
 ) -> NativeResult<()> {
@@ -183,20 +180,15 @@ async fn retire_ended_background(
 	let Ok(runner) = crate::bootstrap::operation_runner(store) else {
 		return Ok(());
 	};
-	let evidence = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			runner
-				.background_ended(
-					outside,
-					space,
-					&snapshot.run_id.to_string(),
-					&snapshot.id.to_string(),
-					snapshot.result["pod_uid"].as_str(),
-				)
-				.await
-		},
-	))
-	.await;
+	let evidence = runner
+		.background_ended(
+			outside,
+			space,
+			&snapshot.run_id.to_string(),
+			&snapshot.id.to_string(),
+			snapshot.result["pod_uid"].as_str(),
+		)
+		.await;
 	if !matches!(evidence, Ok(true)) {
 		return Ok(());
 	}

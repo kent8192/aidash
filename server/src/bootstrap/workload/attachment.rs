@@ -33,7 +33,11 @@ struct Attacher {
 }
 
 impl Attacher {
-	async fn store(&self, cell: &str) -> Result<&Store> {
+	async fn store(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		cell: &str,
+	) -> Result<&Store> {
 		let server = &self.federation.store;
 		if cell == "default" {
 			return Ok(server);
@@ -44,7 +48,7 @@ impl Attacher {
 			let mut store =
 				Store::from_process_pools(pools.clone(), server.deployment.clone()).await?;
 			store.keyless = server.keyless.clone();
-			configure_provider_credentials(&mut store, &self.credentials).await?;
+			configure_provider_credentials(outside, &mut store, &self.credentials).await?;
 			configure_tenant_secrets(&mut store, &self.credentials, ProcessRole::Server)?;
 			let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::new()?);
 			configure_oauth_connections(
@@ -60,6 +64,7 @@ impl Attacher {
 
 	async fn separate_home(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		certified: &str,
 		tenant: &str,
 		node: &str,
@@ -72,12 +77,13 @@ impl Attacher {
 		let Some(home) = placement.home else {
 			return Ok(None);
 		};
-		verify_active(&self.store(certified).await?.pool, tenant, node).await?;
-		self.store(&home).await.map(Some)
+		verify_active(&self.store(outside, certified).await?.pool, tenant, node).await?;
+		self.store(outside, &home).await.map(Some)
 	}
 
 	async fn handle(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		peer: &str,
 		cell: Option<&str>,
 		request: Request<Incoming>,
@@ -103,7 +109,7 @@ impl Attacher {
 			return denied();
 		};
 		let result = async {
-			let store = self.store(cell).await?;
+			let store = self.store(outside, cell).await?;
 			crate::apps::execution::repositories::egress::attachment::authorize(
 				store,
 				&self.federation.config.scratch_policy,
@@ -111,7 +117,7 @@ impl Attacher {
 				request.method().as_str(),
 				path,
 				request.uri().query(),
-				async move |tenant, node| self.separate_home(cell, tenant, node).await,
+				async move |tenant, node| self.separate_home(outside, cell, tenant, node).await,
 			)
 			.await
 		}
@@ -223,13 +229,17 @@ pub(crate) async fn start(
 		.keys()
 		.filter_map(|key| key.strip_prefix("cell_").map(str::to_owned))
 		.collect();
+	let material = config.material;
+	let federation = federation.clone();
+	let credentials = settings.provider_credentials.clone();
+	let forwarder = Forwarder::new()?;
 	Ok(Some(Server(tokio::spawn(serve(
 		socket,
-		config.material,
-		federation.clone(),
-		settings.provider_credentials.clone(),
+		material,
+		federation,
+		credentials,
 		cells,
-		Forwarder::new()?,
+		forwarder,
 	)))))
 }
 
@@ -282,7 +292,14 @@ pub async fn serve(
 			let cell = binding.and_then(|id| id.cell().map(str::to_owned));
 			let handler = service_fn(move |req| {
 				let (service, cell, name) = (service.clone(), cell.clone(), name.clone());
-				async move { Ok::<_, Infallible>(service.handle(&name, cell.as_deref(), req).await) }
+				async move {
+					Ok::<_, Infallible>(
+						crate::database::run_owner(crate::database::run_root(async |outside| {
+							service.handle(outside, &name, cell.as_deref(), req).await
+						}))
+						.await,
+					)
+				}
 			});
 			let _ = hyper::server::conn::http1::Builder::new()
 				.timer(TokioTimer::new())
