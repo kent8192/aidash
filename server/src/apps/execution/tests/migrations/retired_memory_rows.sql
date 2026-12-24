@@ -79,7 +79,7 @@ VALUES
             "bindings": [], "remove_default": ["memory_recall", "task_create", "memory_mutate"]
         }
     }');
-INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, control_source, context, pending, causes)
+INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, context, pending, causes, created_at, updated_at)
 VALUES (
     '00000000-0000-0000-0000-000000000101'::uuid,
     'acme',
@@ -91,10 +91,11 @@ VALUES (
     '1.0.0',
     'COMPLETED',
     'ACTIVE',
-    'tenant',
     '[]'::jsonb,
     '{}'::jsonb,
-    '{}'::jsonb
+    '{}'::jsonb,
+    now(),
+    now()
 );
 INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id)
 VALUES (

@@ -266,3 +266,35 @@ async fn personal_memory_leaves_only_when_its_origin_run_allows_it(
 	assert!(f.edit(&node()).await.is_err());
 	f.edit(&own()).await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn drive_read_dependencies_keep_an_edit_in_personal_memory(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let file = drive_history(&f, 1).await[0];
+	f.source(
+		"drive",
+		"node",
+		json!({"origin":{"scope":node()},"source":{"file":{"entry_id":file}}}),
+	)
+	.await;
+	f.edit(&node()).await.unwrap();
+	let drive: Uuid = sqlx::query_scalar("SELECT drive_id FROM drive_entries WHERE id=$1")
+		.bind(file)
+		.fetch_one(f.driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO drive_read_dependencies(id,tenant,run_id,drive_id,version,path,prefix,observation_hash,members) VALUES ($1,'acme',$2,$3,1,'docs/',true,'hash','[]'::jsonb)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(f.run)
+	.bind(drive)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	assert!(f.edit(&node()).await.is_err());
+	f.edit(&own()).await.unwrap();
+}

@@ -10978,14 +10978,13 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 		agent_meta["config"]["bindings"],
 		json!([{"kind": "source", "target": {"registry_deployment": "aidash://fixture", "id": "native-skill-source", "version": "1.0.0"}}])
 	);
-	let auto_ctx_bindings: Value = sqlx::query_scalar(
-		"SELECT metadata #> '{config,bindings}' FROM registry WHERE id = 'agent-auto-ctx'",
-	)
-	.fetch_one(&pool)
-	.await
-	.unwrap();
+	let auto_ctx_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent-auto-ctx'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
 	assert_eq!(
-		auto_ctx_bindings,
+		auto_ctx_meta["config"]["bindings"],
 		json!([{"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "native-conv-source", "version": "1.0.0"}}])
 	);
 	let mkt_meta: Value =
@@ -10999,8 +10998,14 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 	// Verify real Agent admission succeeds on migrated regular + Marketplace Agents.
 	{
 		use aidash_application::ports::bindings::{BindingCatalog, ProviderCatalog};
-		use aidash_domain::registry::{Entry, Projection, QualifiedRef, bindings::memory_defaults};
-		use aidash_domain::tool::{ToolContract, ToolDescriptor, providers::core_descriptor};
+		use aidash_domain::registry::{
+			Entry, Projection,
+			bindings::{QualifiedRef, memory_defaults},
+		};
+		use aidash_domain::tool::{
+			ToolContract,
+			providers::{ToolDescriptor, core_descriptor},
+		};
 
 		struct MigratedCatalog {
 			entries: BTreeMap<QualifiedRef, Entry>,
@@ -11099,7 +11104,11 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			insert(def);
 		}
 		let mut catalog = MigratedCatalog { entries };
-		for (id, raw) in [("agent", &agent_meta), ("mkt-agent", &mkt_meta)] {
+		for (id, raw) in [
+			("agent", &agent_meta),
+			("agent-auto-ctx", &auto_ctx_meta),
+			("mkt-agent", &mkt_meta),
+		] {
 			let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
 			let qref = QualifiedRef {
 				registry_deployment: node.into(),

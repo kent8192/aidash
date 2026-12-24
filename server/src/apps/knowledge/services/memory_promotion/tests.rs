@@ -1312,7 +1312,7 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 	.unwrap();
 
 	// Alice cannot read `other`'s restricted Thread, so preview & promote refuse
-	// with RevokedOrUnavailableMemorySource even without any withdrawal fence.
+	// with MemoryDocumentSourceUnavailable even without any withdrawal fence.
 	let blocked = preview(
 		&f.store,
 		f.alice.clone(),
@@ -1328,8 +1328,8 @@ async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
 	assert!(
 		blocked
 			.blocked_reasons
-			.contains(&PromotionBlockReason::RevokedOrUnavailableMemorySource),
-		"expected RevokedOrUnavailableMemorySource, got {:?}",
+			.contains(&PromotionBlockReason::MemoryDocumentSourceUnavailable),
+		"expected MemoryDocumentSourceUnavailable, got {:?}",
 		blocked.blocked_reasons
 	);
 	assert!(
