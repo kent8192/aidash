@@ -539,6 +539,22 @@
       "reason": "Writes an audit row that must survive the rollback of the transaction it reports on; `begin_audit` is the named owner (ADR 0220, ADR 0234)."
     },
     {
+      "path": "server/src/apps/identity/repositories/execution/entry.rs",
+      "site": "impl WorkerEntryRepository for Entries::local_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8f-3c",
+      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/execution/entry.rs",
+      "site": "impl WorkerEntryRepository for Entries::receiver_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8f-3c",
+      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+    },
+    {
       "path": "server/src/apps/identity/repositories/peer_admission.rs",
       "site": "impl PeerAdmissionRepository for Repository::mapped",
       "kind": "tx-owner",
@@ -553,6 +569,14 @@
       "count": 1,
       "stage": "permanent",
       "reason": "The scope leaves through a port whose caller, `description_pass`, holds the token for it at once (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/repositories/remote_grants/search.rs",
+      "site": "impl SemanticSearchRepository for Repository::description",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8f-3c",
+      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",

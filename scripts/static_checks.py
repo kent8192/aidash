@@ -3575,6 +3575,8 @@ TASK_ISOLATION_KINDS = frozenset(
 TASK_ISOLATION_PREFILTER = re.compile(
     r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
     r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
+    # What `TASK_TX_OWNER_RE` matches without one of the words above.
+    r"|unlent|run_atomic|scoped_disposing|Opening|detach"
 )
 TASK_MUX_RE = re.compile(
     r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
