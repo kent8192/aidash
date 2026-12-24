@@ -8,7 +8,7 @@ use super::{Environment, Guard, Visibility};
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	database::{
-		authority_change, disposal,
+		authority_change, disposal, held,
 		native::{self, Pool},
 		provider_io,
 		visibility::VisibilityEpoch,
@@ -443,7 +443,7 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 		.unwrap();
 	let run = tenant_roots::admitted_run(&f, "acme", &task, &agent).await;
 	let token = Uuid::new_v4();
-	let mut leased = f.store.lease_run(token, 60).await.unwrap().unwrap();
+	let leased = f.store.lease_run(token, 60).await.unwrap().unwrap();
 	assert_eq!(leased.id, run.id);
 	LeasedRun {
 		f,
@@ -750,42 +750,39 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	let withdrawn = denying(&before.bundle, "thread.read");
 	let (begun, give_up, changed) = (Notify::new(), Notify::new(), Notify::new());
 
-	let step = provider_io::run_owner(provider_io::run_root(async |outside| {
-		let guard = Guard::begin(&f, &leased).await.unwrap();
-		assert_eq!(guard.transaction_active().await, calls);
-		begun.notify_one();
-		let refused = if calls {
-			give_up.notified().await;
-			let error = guard
-				.authority()
-				.outside_transaction(changed.notified())
-				.await
-				.expect_err("a call cannot take back an authority that was withdrawn");
-			assert!(
-				matches!(error, crate::Error::AuthorityRefused(_)),
-				"{error:?}"
-			);
-			error
-		} else {
-			changed.notified().await;
-			let Err(error) = guard.authority().phase(outside).await else {
-				panic!("a phase must not open with an authority that was withdrawn")
+	// A flow of its own: the transactions opened beside the step are not the step's.
+	let step = held::flow(provider_io::run_owner(provider_io::run_root(
+		async |outside| {
+			let guard = Guard::begin(&f, &leased).await.unwrap();
+			assert_eq!(guard.transaction_active().await, calls);
+			begun.notify_one();
+			let refused = if calls {
+				give_up.notified().await;
+				let error = guard
+					.authority()
+					.outside_transaction(changed.notified())
+					.await
+					.expect_err("a call cannot take back an authority that was withdrawn");
+				assert!(
+					matches!(error, crate::Error::AuthorityRefused(_)),
+					"{error:?}"
+				);
+				error
+			} else {
+				changed.notified().await;
+				let Err(error) = guard.authority().phase(outside).await else {
+					panic!("a phase must not open with an authority that was withdrawn")
+				};
+				assert!(error.is_forbidden(), "{error:?}");
+				error
 			};
-			assert!(
-				matches!(
-					error,
-					crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)
-				),
-				"{error:?}"
-			);
-			error
-		};
-		assert!(!guard.transaction_active().await);
-		guard
-			.finish(Err(refused))
-			.await
-			.expect_err("the step ends with the refusal");
-	}));
+			assert!(!guard.transaction_active().await);
+			guard
+				.finish(Err(refused))
+				.await
+				.expect_err("the step ends with the refusal");
+		},
+	)));
 	let withdrawal = async {
 		begun.notified().await;
 		let mut change = Box::pin(policy.replace("acme", before.revision, withdrawn, "admin"));

@@ -1065,7 +1065,7 @@ impl ExecutionHome for NativeHome {
 
 	async fn plan_wake(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
@@ -1082,7 +1082,7 @@ impl ExecutionHome for NativeHome {
 
 	async fn pending_playbook_omissions(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Vec<String>> {
 		let authority = self
 			.0
@@ -1094,7 +1094,7 @@ impl ExecutionHome for NativeHome {
 			.await?)
 	}
 
-	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
+	async fn task(&self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		let mut task = Home::task(&self.0, outside).await?;
 		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
 			let authority = self
@@ -1119,7 +1119,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn transition(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		next: TaskStatus,
 	) -> Result<Task> {
 		Home::transition(&self.0, outside, next)
@@ -1128,7 +1128,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn read_record(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 	) -> Result<Value> {
@@ -1138,7 +1138,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn read_record_chunk(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -1150,7 +1150,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn read_subnode_record_chunk(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -1163,7 +1163,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn observation(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 	) -> Result<Value> {
@@ -1173,7 +1173,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn step_observation(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 	) -> Result<Value> {
@@ -1183,7 +1183,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn observation_fitted(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 		fits: &ObservationFit<'_>,
@@ -1197,7 +1197,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn record_goal_verdict(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		self.0
@@ -1207,7 +1207,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn handoff_answer(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 	) -> Result<Option<String>> {
 		self.0
@@ -1221,7 +1221,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn child_summary(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		parent: Uuid,
 	) -> Result<ChildTaskSummary> {
 		Home::child_summary(&self.0, outside, parent)
@@ -1230,7 +1230,7 @@ impl ExecutionHome for NativeHome {
 	}
 	async fn complete(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
@@ -1405,7 +1405,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn action(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		action: &str,
 		kind: &str,
 		id: Uuid,
@@ -1415,12 +1415,12 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
+	async fn inference(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.guard.inference(outside).await.map_err(Into::into)
 	}
 	async fn tool(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		call: &ToolCall,
 		contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -1431,14 +1431,14 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_read(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 	) -> Result<()> {
 		self.guard.human_read(outside, id).await.map_err(Into::into)
 	}
 	async fn tool_call_approval(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -1455,7 +1455,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn sampling_approval(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request: aidash_application::ports::capabilities::approvals::SamplingApprovalRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -1472,7 +1472,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn connection_mode(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		let Some(authority) = self.guard.local_authority() else {
@@ -1485,7 +1485,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn approval_mode(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		// A Run executing for another Node is covered by nobody's mode here.
@@ -1499,7 +1499,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn auto_judging(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<bool> {
 		// A Run executing for another Node is covered by nobody's mode here.
@@ -1513,7 +1513,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn answer_deadline(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<i64>> {
 		// A Run executing for another Node is covered by nobody's settings here.
@@ -1527,7 +1527,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn approval_judgement(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		approval: Uuid,
 	) -> Result<Option<aidash_application::capabilities::approvals::JudgeRequest>> {
@@ -1542,7 +1542,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn settle_judgement(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		approval: Uuid,
 		settlement: aidash_application::capabilities::approvals::Settlement,
@@ -1579,7 +1579,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn admit_inference(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -2226,7 +2226,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn deliverable_correction(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		task: &Task,
 	) -> Result<Option<Value>> {
@@ -2541,7 +2541,7 @@ impl ExecutionEnvironment for Environment<'_> {
 
 	async fn direct_skills(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		match self
@@ -2558,7 +2558,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn direct_skill_body(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		skill_id: Uuid,
 		digest: &str,
@@ -2586,7 +2586,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn source_retrieval_key(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		bindings: &str,
 		frame: ContextSourceFrame<'_>,
@@ -2600,7 +2600,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn retrieval_scope(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::context::sources::RetrievalScope> {
 		if let Some(authority) = &self.authority {
@@ -2728,7 +2728,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn summary_dependencies_current(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -2767,7 +2767,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn external_agent_seat_attempt_context(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		task: &Task,
 	) -> Result<ExternalAgentSeatAttemptContext> {
@@ -2781,7 +2781,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn external_agent_seat_work(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
 		self.seat_authority(run)?
@@ -2813,7 +2813,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn poll_external_agent_seat_job(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
@@ -2824,7 +2824,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn external_agent_seat_hold(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		hold_id: uuid::Uuid,
 		hold_generation: u64,
@@ -2836,7 +2836,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn external_agent_seat_reconciled(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request_id: Uuid,
 	) -> Result<bool> {
@@ -2847,7 +2847,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn handle_external_agent_seat_signal(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		operation_id: Uuid,
 		signal: &aidash_domain::external_agent::ExternalAgentSignal,
@@ -2869,11 +2869,7 @@ impl ExecutionEnvironment for Environment<'_> {
 
 #[async_trait]
 impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
-	async fn tools(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		run: &Run,
-	) -> Result<Tools> {
+	async fn tools(&self, outside: &mut aidash_application::OutsideTx, run: &Run) -> Result<Tools> {
 		let providers = Arc::new(super::bindings::Providers {
 			federation: self.federation.clone(),
 			home: self.native_home(),

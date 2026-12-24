@@ -908,7 +908,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	}
 	async fn thread_attachment(
 		&mut self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		// Everything this Node stores resolves to a handle.

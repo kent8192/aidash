@@ -5239,17 +5239,19 @@ impl Guard {
 			&self.run.metadata(),
 		)
 	}
-	/// The Run's open Stint, read through the lease while it is held.
-	pub(crate) async fn open_stint(&self) -> Result<Option<Uuid>> {
-		let mut lease = self.authority.exclusive().await;
-		if !lease.is_held() {
-			return Ok(None);
-		}
-		crate::apps::execution::repositories::operations::pods::open_stint(
-			&mut **lease.access_mut()?.tx,
+	/// The Run's open Stint.
+	pub(crate) async fn open_stint(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<Uuid>> {
+		let mut phase = self.authority.phase(outside).await?;
+		let access: &mut Access = &mut phase;
+		let open = crate::apps::execution::repositories::operations::pods::open_stint(
+			&mut **access.tx,
 			self.run.id,
 		)
-		.await
+		.await;
+		phase.finish(open).await
 	}
 	/// Release the Run's lease for work that holds no transaction of it;
 	/// whether it was held, for [`Self::rejoin`].

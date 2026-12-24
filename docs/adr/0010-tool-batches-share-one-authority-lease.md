@@ -23,3 +23,9 @@ for private calculations and the conditions for replacing a long lease.
 They qualify the original lifetime guarantee above. Keep the shared
 lease wherever withdrawal cannot be enforced and confirmed. Admission,
 connection accounting and ordered adoption still cover the entire batch.
+
+## Amendment on 2026-12-24 for steps without tool calls
+
+Only a step that calls tools, or takes up a call that waited for its operation, holds the lease. Every other step commits its admission and proves the Run's authority again in each short transaction ([ADR 0234](0234-enforce-transaction-boundaries-and-task-isolation-at-compile-time.md)).
+
+Most calls run to their end under the lease, so a withdrawal waits for them. A call that first has to read stored bytes, embed a query or have a Pod placed gives the lease up for that work and proves the authority again when it takes the lease back. This was already so before this amendment. The other calls of its batch wait until the lease is back. A withdrawal can land during that work. The call is then refused, the Run pauses, and nothing of the call is adopted.

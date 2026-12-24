@@ -225,7 +225,11 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
 		authority.resume().await.unwrap();
-		authority.inference().await.unwrap();
+		provider_io::run_owner(provider_io::run_root(async |outside| {
+			authority.inference(outside).await
+		}))
+		.await
+		.unwrap();
 		authority.release().await.unwrap();
 		assert_eq!(provider_io::open(), 0);
 	})
@@ -234,6 +238,15 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	drop(model);
 	drop(environment);
 
+	// Only a step that calls tools holds a lease to release.
+	let mut run = run;
+	run.state =
+		aidash_domain::RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
+			response_epoch: 1,
+			included_input_seq: run.observed_input_seq,
+			request_window: 1_000_000,
+			..Default::default()
+		}));
 	// The worker opens a Stint with the Run's lease released (ADR 0255 §4):
 	// while the insert waits for the Run's row, nothing holds the policy row.
 	let token = uuid::Uuid::new_v4();

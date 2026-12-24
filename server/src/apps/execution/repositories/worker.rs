@@ -145,7 +145,7 @@ impl Step {
 		// Most steps go on in a Stint that already started.
 		if let (Some(started), Some(guard)) =
 			(self.run.recovery.task_layer_stint, self.guard.as_ref())
-			&& guard.open_stint().await? == Some(started)
+			&& guard.open_stint(outside).await? == Some(started)
 		{
 			return Ok(());
 		}
