@@ -1,5 +1,19 @@
 # Aidash native migration history
 
+For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
+`knowledge/0087_memory_reconciliation_state` and
+`execution/0335_journal_maintenance`) drops the tables of the retired Hindsight
+engine, with the Tenant sharing setting that only it read, and ends its queued jobs. The stored Memory units are not converted, so they are
+lost. The step is raw SQL: the tables carry forced row policies, composite keys,
+PGroonga indexes, triggers and row-lock functions that a typed DropTable cannot
+drop or recreate. Reversal recreates the empty schema, not the rows.
+`knowledge/0089_retire_legacy_hindsight_state` records the ORM state without DDL.
+`registry/0136_retire_memory_tools` (after `registry/0135_extraction_claims`)
+rewrites saved Agent definitions, Registry Requests and Agent drafts: a removed
+legacy Memory tool becomes its successor, and a Binding to one goes. It is raw SQL
+because Reinhardt Query has no set-returning function in FROM. Reversal changes
+nothing: the rewritten definitions are also valid under the older schema.
+
 For ADR 0262, `knowledge/0086_memory_reconciliation` extends
 `memory_dreaming_routes` (`configured_by`, `configured_node`,
 `reconciliation_mode`, `next_reconciliation`) and `memory_sources` (`canonical_source_key`,
