@@ -69,6 +69,20 @@ pub type Within<'a, 'o> = PhantomData<&'a &'o ()>;
 /// ```
 /// An open scope and the loan of the token that opened it: while it lives, its
 /// task can neither open another transaction nor call out (ADR 0234).
+///
+/// ```
+/// fn ended(outside: &mut aidash_application::OutsideTx) {
+///     drop(outside.holding("scope"));
+///     drop(outside.holding("the next one"));
+/// }
+/// ```
+/// ```compile_fail,E0499
+/// fn nested(outside: &mut aidash_application::OutsideTx) {
+///     let scope = outside.holding("scope");
+///     outside.may_leave("a call beside it");
+///     drop(scope);
+/// }
+/// ```
 pub struct Held<'o, T> {
 	_outside: &'o mut OutsideTx,
 	scope: T,
