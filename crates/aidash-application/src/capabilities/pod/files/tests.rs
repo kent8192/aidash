@@ -581,6 +581,50 @@ async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() 
 	assert!(runtime.patches.lock().unwrap().is_empty());
 }
 
+/// The volume went with the Pod, so the ensure before the second send is refused in place
+/// of the send. The answer is the one the send would have given (#2199).
+#[rstest::rstest]
+#[case::never_sent(false)]
+#[case::sent_before(true)]
+#[tokio::test]
+async fn a_volume_lost_before_the_second_send_is_answered_like_one_lost_at_the_send(
+	#[case] sent_before: bool,
+) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 1;
+	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::LayerGone,
+		message: "Task Layer volume no longer exists".into(),
+		call: None,
+	});
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		PatchDispatch {
+			sent_before,
+			..first_dispatch()
+		},
+	)
+	.await;
+	if sent_before {
+		assert!(
+			matches!(
+				result,
+				Ok(PatchOutcome::Unsettled(PodEnd::VolumeChangedAfterPatch))
+			),
+			"the outcome of the first dispatch is unknown"
+		);
+	} else {
+		assert!(
+			matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::VolumeChangedBeforePatch)),
+			"nothing was sent, and the volume is gone"
+		);
+	}
+	assert_eq!(runtime.calls(), ["file_patch", "ensure"]);
+}
+
 /// An earlier dispatch may have applied the patch, so this dispatch's refusal cannot say
 /// that nothing ran (#2188).
 #[tokio::test]

@@ -704,11 +704,18 @@ pub async fn patch(
 			match context.runtime.file_patch(outside, &request).await {
 				// Neither refusal ran anything, so the call is sent once more.
 				Err(error) if unavailable(&error) || stale(&error) => {
-					ensure(outside, context).await.map_err(retried_error)?;
-					(
-						context.runtime.file_patch(outside, &request).await,
-						retried_error,
-					)
+					let resent = match ensure(outside, context).await {
+						Ok(()) => context.runtime.file_patch(outside, &request).await,
+						// The claim's volume is gone, as the send itself would have answered.
+						Err(
+							error @ ExecutionPodError::Remote {
+								code: ExecutionPodErrorCode::LayerGone,
+								..
+							},
+						) => Err(error),
+						Err(error) => return Err(retried_error(error)),
+					};
+					(resent, retried_error)
 				}
 				result => (result, tool_error),
 			};
