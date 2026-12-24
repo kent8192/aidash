@@ -227,7 +227,11 @@ impl StoreMediaOpener {
 		.ok_or_else(|| Error::NotFound(missing.into()))
 	}
 
-	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<BlobReader> {
+	async fn open_raw_reader(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<BlobReader> {
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => {
 				let digest = match selection {
@@ -426,7 +430,11 @@ async fn copy_scratch(
 
 #[async_trait]
 impl MediaOpener for StoreMediaOpener {
-	async fn recheck_authority(&self, handle: &MediaHandle) -> aidash_application::Result<()> {
+	async fn recheck_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handle: &MediaHandle,
+	) -> aidash_application::Result<()> {
 		self.verify_run_active(outside).await?;
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => match selection {
@@ -741,12 +749,17 @@ impl MediaOpener for StoreMediaOpener {
 		Ok(())
 	}
 
-	async fn open(&self, handle: &MediaHandle) -> aidash_application::Result<OpenedMedia> {
-		self.open_with(handle, None).await
+	async fn open(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		handle: &MediaHandle,
+	) -> aidash_application::Result<OpenedMedia> {
+		self.open_with(outside, handle, None).await
 	}
 
 	async fn open_batch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		handles: &[&MediaHandle],
 	) -> aidash_application::Result<Vec<OpenedMedia>> {
 		let total = handles
@@ -770,7 +783,10 @@ impl MediaOpener for StoreMediaOpener {
 		};
 		let mut opened = Vec::with_capacity(handles.len());
 		for handle in handles {
-			opened.push(self.open_with(handle, reservation.as_mut()).await?);
+			opened.push(
+				self.open_with(outside, handle, reservation.as_mut())
+					.await?,
+			);
 		}
 		Ok(opened)
 	}
@@ -779,6 +795,7 @@ impl MediaOpener for StoreMediaOpener {
 impl StoreMediaOpener {
 	async fn open_with(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		handle: &MediaHandle,
 		reservation: Option<&mut SpoolReservation>,
 	) -> aidash_application::Result<OpenedMedia> {
@@ -789,7 +806,7 @@ impl StoreMediaOpener {
 				.await
 				.map_err(Into::into);
 		}
-		let reader = self.open_raw_reader(handle).await?;
+		let reader = self.open_raw_reader(outside, handle).await?;
 		if handle.requires_pre_egress_spool() {
 			let purpose = match &handle.source {
 				MediaSource::ScratchSpace { .. } => unreachable!(),

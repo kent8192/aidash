@@ -29,11 +29,13 @@ pub(crate) async fn live(access: &mut Access, id: Uuid) -> Result<bool> {
 // description and boolean verification share the exact live authority checks.
 
 pub(crate) async fn description_lease(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	node: &str,
 	id: Uuid,
 ) -> Result<(Access, Description)> {
 	aidash_application::authorization::source::grants::description(
+		outside,
 		&crate::bootstrap::peer_home_execution_repository(f),
 		node,
 		id,
@@ -46,22 +48,25 @@ pub(crate) async fn description_lease(
 /// 0139): the live grant's own authority, rechecked exactly as a Home command rechecks it, with
 /// the command lock so deliveries and commands of one grant do not interleave.
 pub(crate) async fn delivery_lease(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	node: &str,
 	id: Uuid,
 ) -> Result<(Access, Description)> {
-	let (mut access, description) = description_lease_mode(f, node, id, true).await?;
+	let (mut access, description) = description_lease_mode(outside, f, node, id, true).await?;
 	access.worker();
 	access.read_grant = Some(id);
 	Ok((access, description))
 }
 async fn description_lease_mode(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	node: &str,
 	id: Uuid,
 	command: bool,
 ) -> Result<(Access, Description)> {
 	aidash_application::authorization::source::grants::description_mode(
+		outside,
 		&crate::bootstrap::peer_home_execution_repository(f),
 		node,
 		id,
@@ -119,11 +124,13 @@ pub async fn provide_remote_grants(#[inject] runtime: Federation) -> RemoteGrant
 impl RemoteGrants {
 	pub async fn task_models(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		task_id: Uuid,
 		input: aidash_domain::federation::execution::TaskModelOptionsInput,
 	) -> Result<Vec<aidash_domain::federation::execution::TaskModelOption>> {
 		aidash_application::authorization::source::grants::task_models(
+			outside,
 			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
 			task_id,
 			input,
@@ -134,11 +141,13 @@ impl RemoteGrants {
 
 	pub async fn agent_inspection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		task_id: Uuid,
 		input: aidash_domain::federation::execution::AgentInspectionInput,
 	) -> Result<aidash_domain::federation::execution::AgentMemoryRequirements> {
 		aidash_application::authorization::source::grants::agent_inspection(
+			outside,
 			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
 			task_id,
 			input,
@@ -149,11 +158,13 @@ impl RemoteGrants {
 
 	pub async fn prepare(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		task_id: Uuid,
 		input: PrepareInput,
 	) -> Result<Prepared> {
 		aidash_application::authorization::source::grants::prepare(
+			outside,
 			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
 			task_id,
 			input,
@@ -163,10 +174,12 @@ impl RemoteGrants {
 	}
 	pub(crate) async fn revoke(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(task_id, id): (Uuid, Uuid),
 	) -> Result<Prepared> {
 		aidash_application::authorization::source::grants::revoke(
+			outside,
 			&crate::bootstrap::home_execution_repository(&self.runtime, actor),
 			task_id,
 			id,
@@ -183,7 +196,11 @@ impl RemoteGrants {
 	) -> Result<Described> {
 		let f = self.runtime.clone();
 		let (access, description) =
-			description_lease(&f, &admitted.sender.to_string(), input.grant_id).await?;
+			crate::database::native::Open::lending(outside, async |outside| {
+				description_lease(outside, &f, &admitted.sender.to_string(), input.grant_id).await
+			})
+			.await?
+			.split();
 		let description = access.finish(Ok(description)).await?;
 		// The chain was just re-evaluated, so a grant near its hour is renewed
 		// while its Run lives (ADR 0109); never fails the description.
@@ -204,9 +221,21 @@ impl RemoteGrants {
 	pub(crate) async fn verify(&self, admitted: Admitted, input: VerifyInput) -> Result<bool> {
 		let f = self.runtime.clone();
 		let node = admitted.sender.to_string();
-		let (access, description) = description_lease(&f, &node, input.grant_id).await?;
+		let (access, description) =
+			crate::database::native::Open::lending(outside, async |outside| {
+				description_lease(outside, &f, &node, input.grant_id).await
+			})
+			.await?
+			.split();
 		let verified = access.finish(Ok(true)).await?;
-		renewal::after_use(&f, &description.source_tenant, &node, description.grant_id).await;
+		renewal::after_use(
+			outside,
+			&f,
+			&description.source_tenant,
+			&node,
+			description.grant_id,
+		)
+		.await;
 		Ok(verified)
 	}
 	pub(crate) async fn snapshot(
@@ -216,7 +245,11 @@ impl RemoteGrants {
 	) -> Result<crate::domain::ThreadSnapshot> {
 		let f = self.runtime.clone();
 		let (mut access, description) =
-			description_lease(&f, &admitted.sender.to_string(), input.grant_id).await?;
+			crate::database::native::Open::lending(outside, async |outside| {
+				description_lease(outside, &f, &admitted.sender.to_string(), input.grant_id).await
+			})
+			.await?
+			.split();
 		let result = aidash_application::authorization::source::snapshot::read(
 			&mut crate::bootstrap::source_snapshot_scope(&mut access),
 			description.grant_id,

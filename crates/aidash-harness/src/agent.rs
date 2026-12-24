@@ -2128,7 +2128,7 @@ impl<'a> Executor<'a> {
 
 		// Accepted remote inputs remain deliverable even when the home task has
 		// already reached a terminal state. Drain them before terminal recovery.
-		self.environment.deliver_run_messages(run).await?;
+		self.environment.deliver_run_messages(outside, run).await?;
 		let task = home.task(outside).await?;
 		if task.status.is_terminal() {
 			// The Home may have committed an orphaned failure before this
@@ -2325,10 +2325,10 @@ impl<'a> Executor<'a> {
 				if !home.local() {
 					run.recovery.remote_task_fingerprint = Some(home.child_summary(outside, run.task_id).await?.fingerprint());
 				}
-				self.environment.reconcile_run_messages(run).await?;
+				self.environment.reconcile_run_messages(outside, run).await?;
 				// An accepted remote correction is durable even if its first home
 				// delivery failed. Deliver it before building any inference request.
-				self.environment.deliver_run_messages(run).await?;
+				self.environment.deliver_run_messages(outside, run).await?;
 				let force_read_compaction = thinking.force_thread_read_compaction;
 				if let Some(guard) = guard {
 					guard.inference(outside).await?;
@@ -2759,7 +2759,7 @@ impl<'a> Executor<'a> {
 					.media_intake_through_seq
 					.unwrap_or(summary_seq)
 					.max(summary_seq);
-				let run_message_limit = self.environment.run_message_limit(run).await?;
+				let run_message_limit = self.environment.run_message_limit(outside, run).await?;
 				let initial_page = run_message_page(&inputs, intake_seq, run_message_limit, false)?;
 				let has_unprocessed_inputs = inputs.iter().any(|input| input.seq > intake_seq);
 				let run_message_catchup =
@@ -4113,14 +4113,14 @@ connection: None,
 				// An old home replica can still accept a correction directly from
 				// an old executor. Wait for its upgraded database gate before any
 				// model output or final completion crosses this boundary.
-				match self.environment.require_terminal_safe_delivery(run).await {
+				match self.environment.require_terminal_safe_delivery(outside, run).await {
 					Ok(()) => {}
 					Err(Error::Conflict(_)) => return Err(Error::TransactionPending),
 					Err(error) => return Err(error),
 				}
 				// A preceding binary could have left a remote correction only on
 				// the home node while this run was already awaiting finalization.
-				self.environment.reconcile_run_messages(run).await?;
+				self.environment.reconcile_run_messages(outside, run).await?;
 				let included_input_seq = run.included_input_seq();
 				// A preliminary MCP checkpoint has not admitted a wire send. It
 				// must still yield to a correction instead of retrying stale admission.
@@ -5505,7 +5505,7 @@ connection: None,
 					store.save_run(run, token, event).await?;
 					return Ok(());
 				};
-					match store.save_gated_wait(run, token, event, gate).await? {
+					match store.save_gated_wait(outside, run, token, event, gate).await? {
 						GatedSave::Saved => return Ok(()),
 						// The tool's change committed; the wait did not. The Conductor
 						// goes on with the refusal in the result (ADR 0240 §6).
@@ -5850,7 +5850,7 @@ connection: None,
 									cause,
 								},
 							)?;
-							match conductor_gate::save_reentry(store, run,token, event).await? {
+							match conductor_gate::save_reentry(outside, store, run,token, event).await? {
 								None => return Ok(()),
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
@@ -5903,7 +5903,7 @@ connection: None,
 							let before =
 							run.clone();
 							let event = enter_task_wait(run, TaskWaitEntry { wake_at, cursor, resume: resume.clone(), cause })?;
-							match conductor_gate::save_reentry(store,run, token, event).await? {
+							match conductor_gate::save_reentry(outside, store,run, token, event).await? {
 								None => return Ok(()),
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
@@ -5933,7 +5933,7 @@ connection: None,
 								};
 								let before = run.clone();
 								let event = enter_task_wait(run, entry)?;
-								if let Some(denial) = conductor_gate::save_reentry(store, run, token, event).await? {
+								if let Some(denial) = conductor_gate::save_reentry(outside, store, run, token, event).await? {
 									conductor_gate::wake_refused(run, before, &denial);
 								} else {
 								return Ok(());

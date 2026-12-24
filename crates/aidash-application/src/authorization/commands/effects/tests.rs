@@ -217,7 +217,12 @@ impl RemoteCommandEffects for Scope {
 		self.call("provenance")?;
 		Ok(self.created)
 	}
-	async fn apply(&mut self, context: WriteContext<'_>, effect: Effect<'_>) -> Result<Applied> {
+	async fn apply(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		context: WriteContext<'_>,
+		effect: Effect<'_>,
+	) -> Result<Applied> {
 		self.call("apply")?;
 		let effect = match effect {
 			Effect::Connection { owner, call, list } => {
@@ -744,6 +749,7 @@ impl HandOnRepository for Handing {
 	}
 	fn delegate<'o>(
 		&'o self,
+		_outside: &mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {

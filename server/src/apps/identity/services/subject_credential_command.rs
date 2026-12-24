@@ -23,6 +23,7 @@ pub const DEFAULT_LIFETIME_SECONDS: i64 = 3600;
 /// For single-database fixtures with an already selected pool. The host
 /// command resolves the serving Cell from the Directory before issuance.
 pub async fn issue(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	tenant: &str,
 	subject: &str,
@@ -30,7 +31,7 @@ pub async fn issue(
 	label: &str,
 ) -> Result<IssuedCredential> {
 	Authorization { pool: pool.clone() }
-		.issue_credential(tenant, subject, lifetime_seconds, label)
+		.issue_credential(outside, tenant, subject, lifetime_seconds, label)
 		.await
 }
 

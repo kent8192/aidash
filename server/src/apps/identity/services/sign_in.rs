@@ -256,6 +256,7 @@ pub async fn admit(
 	}
 	Ok(crate::bootstrap::dashboard_authority(f)
 		.admit_login(
+			outside,
 			&mut crate::bootstrap::dashboard_login(
 				f.store.pool.clone(),
 				f.config.deployment.as_str(),

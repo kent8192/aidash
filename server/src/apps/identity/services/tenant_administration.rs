@@ -305,7 +305,6 @@ impl TenantAdministrations {
 		validate(&input)?;
 		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		aidash_application::usage::require(
-			outside,
 			self.runtime.store.admission.as_ref(),
 			&tenant,
 			aidash_application::usage::Work::Member,

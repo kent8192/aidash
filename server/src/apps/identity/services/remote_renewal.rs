@@ -191,12 +191,24 @@ impl RenewalRepository for Grants {
 	/// Serves a description the way the receiver's own call would, which runs
 	/// the source checks of preparation against the saved chain. Any refusal,
 	/// and any failure to reach the receiver, leaves the grant unrenewed.
-	async fn chain_holds(&self, id: Uuid) -> aidash_application::Result<bool> {
-		match crate::authorization::remote::description_lease(&self.federation, &self.node_id, id)
+	async fn chain_holds(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> aidash_application::Result<bool> {
+		let described = crate::database::native::Open::lending(outside, async |outside| {
+			crate::authorization::remote::description_lease(
+				outside,
+				&self.federation,
+				&self.node_id,
+				id,
+			)
 			.await
-		{
-			Ok((access, _)) => {
-				access.finish(Ok(())).await?;
+		})
+		.await;
+		match described {
+			Ok(described) => {
+				described.split().0.finish(Ok(())).await?;
 				Ok(true)
 			}
 			Err(error) => {

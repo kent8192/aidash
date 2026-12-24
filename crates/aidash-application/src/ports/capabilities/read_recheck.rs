@@ -26,7 +26,7 @@ pub enum Outcome {
 
 #[async_trait]
 pub trait ReadRecheckRepository: Send + Sync {
-	async fn targets(&self) -> Result<Vec<Target>>;
+	async fn targets(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Target>>;
 	async fn check(&self, target: Target) -> Result<Outcome>;
 	/// Withdraw the command or stop the Live preview as an authority revocation.
 	async fn stop_refused(&self, target: Target) -> Result<()>;

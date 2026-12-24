@@ -67,8 +67,12 @@ impl PodUsageRepository for Repository<'_> {
 			pending_evidence: page.pending_evidence,
 		})
 	}
-	async fn deliver_allocation(&self, event: PodTime) -> Result<()> {
-		self.store.usage.pod_time(event).await
+	async fn deliver_allocation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		event: PodTime,
+	) -> Result<()> {
+		self.store.usage.pod_time(outside, event).await
 	}
 	async fn acknowledge_allocation(
 		&self,

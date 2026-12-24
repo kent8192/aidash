@@ -159,6 +159,7 @@ pub(crate) struct PreparedMedia {
 /// disk-backed worker spool and SHA-256-verified inside `opener.open(...)`
 /// before returning, guaranteeing 0 bytes leave the node on corruption.
 pub(crate) async fn prepare_media(
+	outside: &mut aidash_application::OutsideTx,
 	wire_body: &WireBody,
 	parts: &[ContentPart],
 	opener: Option<&dyn MediaOpener>,
@@ -186,7 +187,7 @@ pub(crate) async fn prepare_media(
 				})?;
 				// Always recheck current execution authority on initial send,
 				// 401 refresh retry, history replay, and worker restart.
-				opener.recheck_authority(handle).await?;
+				opener.recheck_authority(outside, handle).await?;
 				handles.push((*index, &**handle));
 			}
 			ContentPart::Image { .. }
@@ -205,7 +206,7 @@ pub(crate) async fn prepare_media(
 		})?;
 		// One batch, so the request's spool is reserved whole (#1957 H8).
 		let batch: Vec<_> = handles.iter().map(|(_, handle)| *handle).collect();
-		let streams = opener.open_batch(&batch).await?;
+		let streams = opener.open_batch(outside, &batch).await?;
 		if streams.len() != handles.len() {
 			return Err(Error::Invalid(
 				"media opener returned a partial batch".into(),
@@ -567,13 +568,18 @@ mod tests {
 	impl MediaOpener for ChunkedOpener {
 		async fn recheck_authority(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_handle: &aidash_domain::media::MediaHandle,
 		) -> Result<()> {
 			self.rechecks.fetch_add(1, Ordering::SeqCst);
 			Ok(())
 		}
 
-		async fn open(&self, handle: &aidash_domain::media::MediaHandle) -> Result<OpenedMedia> {
+		async fn open(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			handle: &aidash_domain::media::MediaHandle,
+		) -> Result<OpenedMedia> {
 			self.opens.fetch_add(1, Ordering::SeqCst);
 			if handle.requires_pre_egress_spool() {
 				let actual_sha = format!("{:x}", Sha256::digest(&self.bytes));
@@ -674,18 +680,21 @@ mod tests {
 		impl MediaOpener for SpoolOpener {
 			async fn recheck_authority(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_: &aidash_domain::media::MediaHandle,
 			) -> aidash_application::Result<()> {
 				Ok(())
 			}
 			async fn open(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_: &aidash_domain::media::MediaHandle,
 			) -> aidash_application::Result<OpenedMedia> {
 				unreachable!("requests open media in one batch")
 			}
 			async fn open_batch(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				handles: &[&aidash_domain::media::MediaHandle],
 			) -> aidash_application::Result<Vec<OpenedMedia>> {
 				let total = handles.iter().map(|handle| handle.size_bytes).sum();

@@ -6,12 +6,8 @@ use crate::{
 use aidash_domain::{RunMetadata, model::ModelConfig, registry::AgentConfig};
 use serde_json::{Value, json};
 
-pub async fn request(
-	outside: &mut crate::OutsideTx,
-	scope: &dyn PromptSources,
-	run: &RunMetadata,
-) -> Result<usize> {
-	let snapshot = scope.snapshot(outside, run).await?;
+pub async fn request(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
+	let snapshot = scope.snapshot(run).await?;
 	let agent = AgentConfig::from_snapshot(&snapshot)?;
 	let mut sources = vec![];
 	for binding in &snapshot.bindings {
@@ -34,7 +30,7 @@ pub async fn request(
 		Value::Null
 	} else {
 		let budget = crate::registry::personal::reference_budget(&snapshot)?;
-		scope.documents(outside, run, &sources, &budget).await?
+		scope.documents(run, &sources, &budget).await?
 	};
 	let empty = documents.is_null() || documents.as_array().is_some_and(Vec::is_empty);
 	let private_context = if empty {
@@ -42,7 +38,7 @@ pub async fn request(
 	} else {
 		json!({"reference_documents":documents})
 	};
-	let standing = scope.standing_instructions(outside, run).await?;
+	let standing = scope.standing_instructions(run).await?;
 	let available =
 		scope
 			.validation()
@@ -56,14 +52,10 @@ pub async fn request(
 	Ok(available.saturating_sub(scope.pinned_headroom(run.id).await?))
 }
 
-pub async fn message_limit(
-	outside: &mut crate::OutsideTx,
-	scope: &dyn PromptSources,
-	run: &RunMetadata,
-) -> Result<usize> {
+pub async fn message_limit(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
 	// The ledger still needs room for a message reference and a catch-up
 	// summary when fixed instructions consume the entire planning quota.
-	Ok((request(outside, scope, run).await? / 4).clamp(1024, 16_384))
+	Ok((request(scope, run).await? / 4).clamp(1024, 16_384))
 }
 
 pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<Vec<Vec<String>>> {

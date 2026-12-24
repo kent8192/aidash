@@ -15,7 +15,7 @@ pub async fn advance(
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
-	scope.admit().await?;
+	scope.admit(outside).await?;
 	let result = scope.invoke(outside, token).await;
 	scope.finish_authority(result).await
 }

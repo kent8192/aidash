@@ -191,9 +191,13 @@ impl AccessBoundary {
 			if runtime.config.dashboard_session().is_none() {
 				return Err(Error::Unauthorized);
 			}
-			let (actor, origin) =
-				dashboard_auth::actor_from_headers(runtime, &request.headers, &request.method)
-					.await?;
+			let (actor, origin) = dashboard_auth::actor_from_headers(
+				outside,
+				runtime,
+				&request.headers,
+				&request.method,
+			)
+			.await?;
 			if matches!(actor, Actor::DeploymentAdministrator)
 				&& !browser_deployment_administrator_allowed(&request.method, request.uri.path())
 			{

@@ -462,12 +462,7 @@ impl OperationReconciliationScope for Scope<'_> {
 			maximum_seconds: profile.maximum_seconds,
 		}
 	}
-	async fn load(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		run: Uuid,
-	) -> Result<Loaded> {
+	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded> {
 		// The Read Recheck runs on its own 30 second loop (`read_recheck`), so this
 		// pass does not walk what the Run has read. Loading is this pass's
 		// Continuation Check, whose repeated allows add no row (ADR 0116). What the
@@ -481,7 +476,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		)
 		.await?;
 		let area = sessions::for_run(&mut check, &run).await?;
-		let operation = super::get(outside, &mut check, id).await?;
+		let operation = super::get(&mut check, id).await?;
 		drop(check);
 		let result = Loaded {
 			run: run.metadata(),

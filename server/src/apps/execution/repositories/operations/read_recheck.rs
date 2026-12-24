@@ -59,7 +59,7 @@ async fn check_operation(
 	repository: &Repository<'_>,
 	id: Uuid,
 ) -> NativeResult<()> {
-	let snapshot = repository.snapshot(id).await?;
+	let snapshot = repository.snapshot(outside, id).await?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: snapshot.credential_id,
@@ -99,7 +99,10 @@ async fn check_stdio(
 impl Repository<'_> {
 	/// Durable targets stay eligible for maintenance until the Runner confirms
 	/// the outcome. Runner timeouts must not delay the authorization pass.
-	pub(crate) async fn maintain_read_recheck_targets(&self) -> Result<()> {
+	pub(crate) async fn maintain_read_recheck_targets(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		use std::{future::Future, pin::Pin};
 		const CONCURRENT_CALLS: usize = 4;
 		let background = background_runs(outside, self.store).await?;
@@ -120,7 +123,7 @@ impl Repository<'_> {
 		}
 		let mut sessions = BTreeSet::new();
 		for id in pod_sessions::python_targets(outside, self.store).await? {
-			match self.snapshot(id).await {
+			match self.snapshot(outside, id).await {
 				Ok(snapshot) => {
 					if let Some(space) = snapshot.input["scratch_space_id"].as_str() {
 						sessions.insert((snapshot.tenant, snapshot.run_id, space.to_owned()));
@@ -416,7 +419,7 @@ pub(crate) async fn stop_pending_run_with_runner(
 
 #[async_trait]
 impl ReadRecheckRepository for Repository<'_> {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		let operations: BTreeSet<_> = running_commands(outside, self.store)
 			.await?
 			.into_iter()
@@ -526,7 +529,7 @@ impl ReadRecheckRepository for Repository<'_> {
 					Ok(())
 				}
 				Target::Operation(id) => {
-					let snapshot = self.snapshot(id).await?;
+					let snapshot = self.snapshot(outside, id).await?;
 					let pod_stop =
 						stop_pod_run(outside, self.store, &snapshot.tenant, snapshot.run_id).await;
 					let legacy_stop = self.withdraw(outside, &snapshot).await;

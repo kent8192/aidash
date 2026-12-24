@@ -1302,6 +1302,7 @@ impl TransactionExecutor for Transaction {
 pub(crate) mod distribution;
 mod open;
 pub use open::Open;
+pub(crate) use open::ended;
 /// A transaction [`beside`] a held one found no connection in time. The
 /// caller ends its own transaction before it tries again (ADR 0220).
 fn beside_admission_refused() -> Error {

@@ -190,7 +190,6 @@ pub async fn accept(
 				.await?
 				.ok_or(Error::Unauthorized)?;
 			let (claims, candidate) = super::registrations::verify_request(
-				outside,
 				raw,
 				&sender.deployment,
 				&stored.keys,
@@ -232,7 +231,7 @@ pub async fn accept(
 		// A missing mapping after authentication is a denial. No trust write is
 		// performed until this last admission check has passed.
 		let mapping = repository
-			.mapping(&tenant, &receiver.node, &sender, &subject)
+			.mapping(outside, &tenant, &receiver.node, &sender, &subject)
 			.await?
 			.filter(|mapping| mapping.enabled)
 			.ok_or(Error::Forbidden)?;

@@ -125,6 +125,7 @@ pub(crate) fn scope_sender(
 /// its end (ADR 0010, ADR 0234). Every other caller uses
 /// [`with_mapped_access`].
 pub(crate) async fn mapped_access(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	receiver: &aidash_domain::nodes::NodeName,
 	source: &str,
@@ -133,16 +134,19 @@ pub(crate) async fn mapped_access(
 	use aidash_application::authorization::peer::mappings::{
 		authority_error, check_mapping, same_tenant,
 	};
-	let tenant = f.node_tenant_of(receiver).await?;
+	let tenant = f.node_tenant_of(outside, receiver).await?;
 	let source_addr = aidash_domain::nodes::NodeAddress::parse(source)?;
 	identifier(subject)?;
 	if source_addr.deployment == f.config.deployment
-		&& f.node_tenant_of(&source_addr.node).await? == tenant
+		&& f.node_tenant_of(outside, &source_addr.node).await? == tenant
 	{
-		let mut access = Access::begin_subject(&f.store, tenant.as_str(), subject, false)
-			.await
-			.map_err(crate::Error::from)
-			.map_err(|error| authority_error(error.into()))?;
+		let mut access = crate::database::native::Open::with(outside, async || {
+			Access::begin_subject(&f.store, tenant.as_str(), subject, false).await
+		})
+		.await
+		.map(crate::database::native::Open::detach)
+		.map_err(crate::Error::from)
+		.map_err(|error| authority_error(error.into()))?;
 		let prepared = {
 			let mut scope = crate::apps::identity::repositories::peer_mappings::AccessScope {
 				access: &mut access,
@@ -160,11 +164,10 @@ pub(crate) async fn mapped_access(
 		return Ok(access);
 	}
 	let mapping = crate::apps::identity::repositories::peer_mappings::resolved_in(
-		f.store
-			.pool
-			.in_scope(&aidash_application::tenancy::TenancyScope::Tenant(
-				tenant.clone(),
-			)),
+		f.store.pool.in_scope_with(
+			outside,
+			&aidash_application::tenancy::TenancyScope::Tenant(tenant.clone()),
+		),
 		&tenant,
 		receiver,
 		&source_addr,
@@ -175,11 +178,10 @@ pub(crate) async fn mapped_access(
 		aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
 	))?;
 	let local_subject = crate::apps::identity::repositories::peer_mappings::credential_subject_in(
-		f.store
-			.pool
-			.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
-				&mapping.tenant,
-			)?),
+		f.store.pool.in_scope_with(
+			outside,
+			&aidash_application::tenancy::TenancyScope::tenant(&mapping.tenant)?,
+		),
 		&mapping,
 	)
 	.await?
@@ -192,9 +194,12 @@ pub(crate) async fn mapped_access(
 		tenant: mapping.tenant.clone(),
 		subject: local_subject,
 	};
-	let mut access = Access::begin(&f.store, &identity)
-		.await
-		.map_err(|error| authority_error(error.into()))?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		Access::begin(&f.store, &identity).await
+	})
+	.await
+	.map(crate::database::native::Open::detach)
+	.map_err(|error| authority_error(error.into()))?;
 	access.set_node(mapping.node.clone());
 	let checked = {
 		let mut scope = crate::apps::identity::repositories::peer_mappings::AccessScope {

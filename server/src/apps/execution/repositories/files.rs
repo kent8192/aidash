@@ -146,24 +146,18 @@ impl FileScopePort for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn effective(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		reference: &EntityRef,
-	) -> Result<Entry> {
-		let store = self.store.ok_or_else(missing)?;
-		let registry = crate::registry::Registry::new(store.pool.clone(), &store.deployment)?;
+	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
 		let tenant = aidash_domain::tenancy::TenantName::new(self.access.identity.tenant.clone())?;
-		registry
-			.get_for_run(
-				outside,
+		aidash_application::registry::get_for_run(
+			&mut crate::apps::registry::repositories::OrmScope::new(
+				self.access.tx.native_mut(),
 				&tenant,
-				self.run.ok_or_else(missing)?,
-				&reference.id,
-				&reference.version,
-			)
-			.await
-			.map_err(Into::into)
+			),
+			self.run.ok_or_else(missing)?.into(),
+			&reference.id,
+			&reference.version,
+		)
+		.await
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access

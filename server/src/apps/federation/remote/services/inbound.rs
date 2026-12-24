@@ -143,6 +143,7 @@ impl InboundRepository for Federation {
 
 	async fn mapping(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -150,7 +151,7 @@ impl InboundRepository for Federation {
 	) -> Result<Option<Mapping>> {
 		use aidash_application::ports::authorization::peer::mappings::MappingRepository;
 		crate::bootstrap::peer_mapping_repository(self)
-			.resolved(tenant, receiver, sender, subject)
+			.resolved(outside, tenant, receiver, sender, subject)
 			.await
 	}
 

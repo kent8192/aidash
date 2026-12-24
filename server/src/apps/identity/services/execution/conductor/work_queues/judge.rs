@@ -6982,7 +6982,7 @@ mod tests {
 		);
 		tx.commit().await.unwrap();
 
-		let ledger = store.run_inputs(&scope, creator).await.unwrap();
+		let ledger = store.run_inputs(outside, &scope, creator).await.unwrap();
 		assert!(
 			ledger
 				.iter()

@@ -152,7 +152,7 @@ pub(crate) async fn reconcile(
 	};
 
 	for (subnode, _) in candidates {
-		if let Err(error) = reconcile_subnode(f, &scope, subnode).await {
+		if let Err(error) = reconcile_subnode(outside, f, &scope, subnode).await {
 			tracing::warn!(%subnode, %error, "Subnode journal reconcile failed");
 		}
 	}
@@ -217,6 +217,7 @@ async fn sweep_cards(f: &Federation, cards: Vec<(Uuid, String, chrono::DateTime<
 }
 
 pub(crate) async fn reconcile_subnode(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	deployment_scope: &TenancyScope,
 	subnode: Uuid,

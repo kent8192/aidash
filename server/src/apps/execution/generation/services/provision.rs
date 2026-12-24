@@ -3,13 +3,17 @@ use crate::{Result, authorization::access::Access, federation::Federation, regis
 use uuid::Uuid;
 
 /// Resume durable generation work through the application-owned recovery flow.
-pub async fn reconcile(f: &Federation) -> Result<usize> {
+pub async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<usize> {
 	use aidash_application::ports::generation::provisioning::GenerationProvisioning as _;
 	let repository = crate::bootstrap::generation_provisioning_repository(f);
 	let validation = crate::bootstrap::registry_validation_for(&f.store);
 	crate::apps::execution::models::subnode_journal::batch::scope(async {
 		let remote =
-			aidash_application::generation::provisioning::reconcile_remote(&repository).await;
+			aidash_application::generation::provisioning::reconcile_remote(outside, &repository)
+				.await;
 		let jobs = match remote {
 			Ok(()) => {
 				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(

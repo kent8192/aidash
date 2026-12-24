@@ -52,6 +52,7 @@ async fn with_scope<'o, R: HomeRepository, T: Send + 'static>(
 }
 
 async fn with_description<'o, R: HomeRepository, T: Send + 'static>(
+	outside: &'o mut OutsideTx,
 	repository: &'o R,
 	node: &str,
 	grant: Uuid,
@@ -66,6 +67,7 @@ async fn with_description<'o, R: HomeRepository, T: Send + 'static>(
 	let slot_for_work = Arc::clone(&slot);
 	repository
 		.with_description(
+			outside,
 			node.to_owned(),
 			grant,
 			Box::new(move |scope, description| {
@@ -209,6 +211,7 @@ pub async fn decline_call<R: HomeRepository>(
 	if !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
 		let subject = identity.subject.clone();
 		with_description(
+			outside,
 			repository,
 			&grant.node_id,
 			id,
@@ -300,6 +303,7 @@ async fn resume_grant<R: HomeRepository>(
 		let grant_id = grant.id;
 		let by = by.to_owned();
 		with_description(
+			outside,
 			repository,
 			&grant.node_id,
 			grant_id,
@@ -371,6 +375,7 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 	if !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
 		let subject = identity.subject.clone();
 		with_description(
+			outside,
 			repository,
 			&grant.node_id,
 			id,
@@ -465,6 +470,7 @@ pub async fn control<R: HomeRepository>(
 	if is_resume && !serde_json::from_value::<Binding>(grant.semantic.clone())?.disabled() {
 		let subject = identity.subject.clone();
 		with_description(
+			outside,
 			repository,
 			&grant.node_id,
 			id,
@@ -1004,20 +1010,26 @@ async fn activate_as<R: HomeRepository>(
 		));
 	}
 	let admission_id = admission.id;
-	with_description(repository, &grant.node_id, id, move |scope, description| {
-		Box::pin(async move {
-			scope
-				.insert_binding(id, task, &admission, &description)
-				.await?;
-			let current = scope.binding(id).await?.ok_or_else(|| {
-				Error::Conflict("task already has another scoped execution".into())
-			})?;
-			if !current.matches(admission.id, task, &json!(description.task)) {
-				return Err(Error::Conflict("remote execution identity changed".into()));
-			}
-			Ok(())
-		})
-	})
+	with_description(
+		outside,
+		repository,
+		&grant.node_id,
+		id,
+		move |scope, description| {
+			Box::pin(async move {
+				scope
+					.insert_binding(id, task, &admission, &description)
+					.await?;
+				let current = scope.binding(id).await?.ok_or_else(|| {
+					Error::Conflict("task already has another scoped execution".into())
+				})?;
+				if !current.matches(admission.id, task, &json!(description.task)) {
+					return Err(Error::Conflict("remote execution identity changed".into()));
+				}
+				Ok(())
+			})
+		},
+	)
 	.await
 	.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
 	let activation: Activation = repository
@@ -1062,11 +1074,12 @@ async fn activate_as<R: HomeRepository>(
 	Ok(activation)
 }
 pub async fn activation_binding<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	grant: Uuid,
 ) -> Result<Uuid> {
-	with_description(repository, node, grant, move |scope, _| {
+	with_description(outside, repository, node, grant, move |scope, _| {
 		Box::pin(async move {
 			Ok(scope
 				.binding(grant)

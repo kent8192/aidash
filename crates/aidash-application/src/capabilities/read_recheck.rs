@@ -49,11 +49,12 @@ impl Schedule {
 }
 
 pub async fn pass(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReadRecheckRepository,
 	schedule: &mut Schedule,
 	now: Instant,
 ) -> Result<()> {
-	let targets = repository.targets().await?;
+	let targets = repository.targets(outside).await?;
 	schedule.forget_ended(&targets);
 	let live: BTreeSet<_> = targets.iter().copied().collect();
 	// A successful legacy withdrawal can remove a target even when stopping its

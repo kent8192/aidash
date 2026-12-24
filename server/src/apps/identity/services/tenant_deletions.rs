@@ -222,6 +222,7 @@ impl TenantDeletions {
 	/// context selector; it is checked against that Tenant's frozen policy.
 	pub(crate) async fn restore(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		tenant: String,
 	) -> Result<TenantDeletionView> {
@@ -408,8 +409,10 @@ impl TenantDeletions {
 		let _ = crate::database::provider_io::spawn_detached_under(
 			store.run_drains.service_slot("tenant_purge"),
 			async move {
-				if let Err(error) =
-					crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
+				if let Err(error) = crate::apps::identity::services::tenant_purge::sweep(
+					outside, &store, audit_days,
+				)
+				.await
 				{
 					tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
 				}

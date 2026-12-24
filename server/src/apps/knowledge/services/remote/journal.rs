@@ -50,12 +50,14 @@ pub(crate) async fn prepare(
 	.map_err(Into::into)
 }
 pub(crate) async fn bound(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	operation: &Operation,
 	binding: &Binding,
 ) -> Result<Record> {
 	aidash_application::semantic::remote_journal::bound(
+		outside,
 		&crate::bootstrap::semantic_journal_repository(store, scope.clone()),
 		operation,
 		binding,

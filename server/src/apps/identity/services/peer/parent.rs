@@ -72,7 +72,7 @@ pub(crate) async fn prepare(
 		})
 		.await?;
 	match candidate {
-		Some(record) => Ok(Some(describe(f, record).await)),
+		Some(record) => Ok(Some(describe(outside, f, record).await)),
 		None => Ok(None),
 	}
 }
@@ -88,7 +88,11 @@ pub(crate) async fn discover(
 	Ok(record)
 }
 
-pub(crate) async fn describe(f: &Federation, record: Record) -> Box<Prepared> {
+pub(crate) async fn describe(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	record: Record,
+) -> Box<Prepared> {
 	let Record {
 		id: run,
 		node: receiver,
@@ -97,6 +101,7 @@ pub(crate) async fn describe(f: &Federation, record: Record) -> Box<Prepared> {
 		..
 	} = record;
 	let reply = admission::described(
+		outside,
 		&crate::bootstrap::peer_admission_repository(f),
 		&receiver,
 		&source,
@@ -308,7 +313,7 @@ pub(crate) async fn require(
 	};
 	let rejected = owner.reject_worker(error).await;
 	if let Some(id) = retire {
-		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+		SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
 	}
 	Err(rejected.err().unwrap_or(Error::Forbidden))
 }

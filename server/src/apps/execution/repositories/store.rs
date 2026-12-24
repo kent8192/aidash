@@ -1856,6 +1856,7 @@ impl Store {
 	}
 	pub async fn claim(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		id: Uuid,
 		revision: i64,
@@ -4966,6 +4967,7 @@ impl Store {
 	/// need not wait save nothing.
 	pub async fn save_gated_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &mut Run,
 		worker: Uuid,

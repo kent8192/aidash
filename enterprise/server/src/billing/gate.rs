@@ -41,11 +41,11 @@ impl Gate {
 		if self.offering != Offering::Cloud {
 			return Ok(None);
 		}
-		let facts = store::tenant_facts(outside, &self.pool, tenant.as_str())
+		let facts = store::tenant_facts(&self.pool, tenant.as_str())
 			.await?
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let subscription = match facts.account {
-			Some(account) => self.payments.subscription(account).await?,
+			Some(account) => self.payments.subscription(outside, account).await?,
 			None => None,
 		};
 		let free_eligible = facts.personal
@@ -112,12 +112,12 @@ impl Admission for Gate {
 			return Ok(Verdict::Admit);
 		}
 		let now = Utc::now();
-		let Some(facts) = store::tenant_facts(outside, &self.pool, tenant).await? else {
+		let Some(facts) = store::tenant_facts(&self.pool, tenant).await? else {
 			// No such Tenant: every other boundary refuses it.
 			return Ok(Verdict::Admit);
 		};
 		let subscription = match facts.account {
-			Some(account) => self.payments.subscription(account).await?,
+			Some(account) => self.payments.subscription(outside, account).await?,
 			None => None,
 		};
 		let free_eligible = facts.personal
@@ -142,9 +142,8 @@ impl Admission for Gate {
 			Err(denied) => Ok(Verdict::refuse(denied.code())),
 			Ok(Cover::Paid(_)) => Ok(Verdict::Admit),
 			Ok(Cover::Free(tier)) => {
-				let millis =
-					store::pod_millis_since(outside, &self.pool, tenant, month_start(now)).await?;
-				let storage = store::latest_storage_bytes(outside, &self.pool, tenant).await?;
+				let millis = store::pod_millis_since(&self.pool, tenant, month_start(now)).await?;
+				let storage = store::latest_storage_bytes(&self.pool, tenant).await?;
 				Ok(if rules::free_exhausted(tier, millis / 1000, storage) {
 					Verdict::refuse(FREE_USAGE_EXHAUSTED)
 				} else {

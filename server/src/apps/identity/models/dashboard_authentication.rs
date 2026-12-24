@@ -333,41 +333,49 @@ impl DashboardIdentity {
 		checked_at: Option<DateTime<Utc>>,
 	) -> Result<bool> {
 		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
-				tx,
-				crate::database::lock_order::LockResource::DashboardIdentities,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::Update,
-				None,
-				Query::select()
-					.column(reinhardt::query::ColumnRef::Asterisk)
-					.from(Alias::new(Self::table_name()))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.to_owned(),
-			)
-			.await?;
-			let Some(row) = row else {
-				return Ok(false);
-			};
-			if row.disabled_at.is_some()
-				|| checked_at
-					.is_some_and(|checked| row.last_valid_at.is_some_and(|last| last > checked))
-			{
-				return Ok(false);
-			}
-			let now = database_time(tx).await?;
-			Self::objects()
-				.filter(Self::field_id().eq(id))
-				.update_fields_with_conn(tx, [(Self::field_disabled_at(), Some(now))])
-				.await?;
-			DashboardSession::objects()
-				.filter(DashboardSession::field_identity_id().eq(id))
-				.filter(DashboardSession::field_revoked_at().is_null())
-				.update_fields_with_conn(tx, [(DashboardSession::field_revoked_at(), Some(now))])
-				.await?;
-			Ok(true)
+			Self::disable_current_in(tx, id, checked_at).await
 		})
 		.await
+	}
+
+	pub(crate) async fn disable_current_in(
+		tx: &mut AtomicTransaction,
+		id: Uuid,
+		checked_at: Option<DateTime<Utc>>,
+	) -> Result<bool> {
+		let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?;
+		let Some(row) = row else {
+			return Ok(false);
+		};
+		if row.disabled_at.is_some()
+			|| checked_at
+				.is_some_and(|checked| row.last_valid_at.is_some_and(|last| last > checked))
+		{
+			return Ok(false);
+		}
+		let now = database_time(tx).await?;
+		Self::objects()
+			.filter(Self::field_id().eq(id))
+			.update_fields_with_conn(tx, [(Self::field_disabled_at(), Some(now))])
+			.await?;
+		DashboardSession::objects()
+			.filter(DashboardSession::field_identity_id().eq(id))
+			.filter(DashboardSession::field_revoked_at().is_null())
+			.update_fields_with_conn(tx, [(DashboardSession::field_revoked_at(), Some(now))])
+			.await?;
+		Ok(true)
 	}
 
 	/// Identities with a live session or a Run still in progress in any Tenant.

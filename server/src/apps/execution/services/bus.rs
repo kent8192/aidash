@@ -112,11 +112,15 @@ impl EventBus {
 			tokio::time::sleep(delay).await;
 		}
 	}
-	pub async fn consumer(&self, f: Federation) -> Result<()> {
+	pub async fn consumer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: Federation,
+	) -> Result<()> {
 		let inbox = crate::bootstrap::event_inbox(&f.store)?;
 		let mut subscription = self.transport.subscribe().await?;
 		loop {
-			aidash_application::events::receive(&inbox, &mut subscription, &f).await?;
+			aidash_application::events::receive(outside, &inbox, &mut subscription, &f).await?;
 		}
 	}
 }

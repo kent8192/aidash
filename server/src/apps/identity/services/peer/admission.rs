@@ -83,6 +83,7 @@ pub(crate) async fn message(
 	.map_err(Into::into)
 }
 pub(crate) async fn control(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	id: Uuid,
@@ -90,6 +91,7 @@ pub(crate) async fn control(
 	request: &aidash_application::federation::inbound::RequestDigest<'_>,
 ) -> Result<Activation> {
 	app::control(
+		outside,
 		&crate::bootstrap::peer_admission_repository(&f),
 		&admitted,
 		request,
@@ -102,12 +104,14 @@ pub(crate) async fn control(
 	.map_err(Into::into)
 }
 pub(crate) async fn decline_call(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	id: Uuid,
 	input: PeerDeclineCallInput,
 ) -> Result<aidash_domain::federation::execution::admission::Declined> {
 	app::decline_call(
+		outside,
 		&crate::bootstrap::peer_admission_repository(&f),
 		&admitted,
 		id,
@@ -133,12 +137,14 @@ pub(crate) async fn status(
 	.map_err(Into::into)
 }
 pub(crate) async fn activate(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	id: Uuid,
 	input: Input,
 ) -> Result<Activation> {
 	app::activate(
+		outside,
 		&crate::bootstrap::peer_admission_repository(&f),
 		&admitted.receiver.node,
 		&source(&admitted),

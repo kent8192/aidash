@@ -39,6 +39,7 @@ pub struct AppDriveContentQuery {
 	auth = "protected"
 )]
 pub async fn drive_content(
+	outside: &mut aidash_application::OutsideTx,
 	#[inject] f: Federation,
 	#[inject] actor: Actor,
 	Query(input): Query<AppDriveContentQuery>,

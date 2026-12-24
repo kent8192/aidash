@@ -21,9 +21,9 @@ pub async fn deliver(
 	outside: &mut aidash_application::OutsideTx,
 	scope: &mut dyn FailureScope,
 ) -> Result<TaskStatus> {
-	scope.admit().await?;
+	scope.admit(outside).await?;
 	let result = async {
-		scope.deliver_inputs().await?;
+		scope.deliver_inputs(outside).await?;
 		let task = scope.task(outside).await?;
 		if task.status.is_terminal() {
 			return Ok(task.status);
@@ -64,7 +64,7 @@ pub async fn pending(
 	let Some(run) = repository.pending_inputs(outside).await? else {
 		return Ok(false);
 	};
-	match repository.deliver_inputs(&run).await {
+	match repository.deliver_inputs(outside, &run).await {
 		Ok(()) => Ok(true),
 		Err(error) => {
 			tracing::warn!(run_id=%run.id, %error, "terminal run message delivery deferred");

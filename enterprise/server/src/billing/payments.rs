@@ -116,10 +116,10 @@ impl PaymentState for Mirror {
 
 	async fn subscription(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		account: Uuid,
 	) -> Result<Option<Subscription>> {
-		super::store::subscription(outside, &self.pool, account).await
+		super::store::subscription(&self.pool, account).await
 	}
 
 	async fn change_tier(&self, _: Uuid, _: &str) -> Result<()> {
@@ -156,7 +156,7 @@ impl PaymentState for FakePayments {
 
 	async fn subscription(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		account: Uuid,
 	) -> Result<Option<Subscription>> {
 		Ok(self.subscriptions.lock().unwrap().get(&account).cloned())

@@ -55,9 +55,13 @@ pub(crate) async fn submit_in(
 	.map_err(Into::into)
 }
 
-pub async fn abort(f: &Federation, id: Uuid) -> Result<Status> {
+pub async fn abort(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+) -> Result<Status> {
 	crate::bootstrap::transaction_coordinator(f)
-		.abort(id)
+		.abort(outside, id)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
@@ -70,9 +74,12 @@ pub async fn advance(f: &Federation, id: Uuid) -> Result<Status> {
 		.map(Into::into)
 		.map_err(Into::into)
 }
-pub async fn recover_once(f: &Federation) -> Result<()> {
+pub async fn recover_once(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	crate::bootstrap::transaction_coordinator(f)
-		.recover_once()
+		.recover_once(outside)
 		.await
 		.map_err(Into::into)
 }

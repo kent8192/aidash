@@ -817,15 +817,12 @@ impl SemanticSearchScope for Scope<'_> {
 		}
 		Ok(prepared)
 	}
-	async fn reserve_home(
-		&mut self,
-		_outside: &mut crate::OutsideTx,
-		_: &Usage,
-	) -> Result<Vec<Reserved>> {
+	async fn reserve_home(&mut self, _: &Usage) -> Result<Vec<Reserved>> {
 		panic!("empty candidates must not debit Home allowance")
 	}
 	async fn finish_search(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_: retrieval::PreparedSearch,
 		_: &[f32],
 	) -> Result<SearchResult> {

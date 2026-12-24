@@ -105,6 +105,7 @@ pub(crate) async fn admit(
 	input_digest: String,
 ) -> Result<Reservation> {
 	let input = protocol::admit(
+		outside,
 		&crate::bootstrap::generation_protocol_authority(f),
 		&crate::bootstrap::generation_protocol_repository(&f.store),
 		&crate::bootstrap::generation_dispatch_repository(

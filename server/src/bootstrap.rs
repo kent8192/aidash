@@ -301,7 +301,9 @@ async fn initialize_as(
 	// Persist removed restrictions even for inactive Identities before this
 	// policy can serve requests or start workers. Provider IO is unnecessary.
 	crate::apps::identity::services::sign_in::check_restrictions(outside, &federation).await?;
-	dashboard_authority(&federation).reconcile_policy().await?;
+	dashboard_authority(&federation)
+		.reconcile_policy(outside)
+		.await?;
 	if let Some(sign_in) = &federation.config.sign_in {
 		sign_in.reconcile(outside, &federation).await?;
 	}
@@ -662,6 +664,7 @@ impl RuntimeTasks {
 			tasks.spawn_service(
 				"marketplace recalls",
 				runtime_task(crate::apps::registry::services::marketplace_recalls::run(
+					outside,
 					federation.clone(),
 					receiver.clone(),
 				)),
@@ -814,6 +817,7 @@ impl RuntimeTasks {
 					let scheduler = scheduler.clone();
 					async move {
 						match crate::apps::workspaces::services::duties::pass(
+							outside,
 							&scheduler,
 							chrono::Utc::now(),
 						)
@@ -854,8 +858,10 @@ impl RuntimeTasks {
 				move |_| {
 					let renewals = renewals.clone();
 					async move {
-						match crate::apps::identity::services::remote_renewal::sweep(&renewals)
-							.await
+						match crate::apps::identity::services::remote_renewal::sweep(
+							outside, &renewals,
+						)
+						.await
 						{
 							Ok(pass) if pass.renewed + pass.chain_broken + pass.failed > 0 => {
 								tracing::info!(
@@ -884,7 +890,8 @@ impl RuntimeTasks {
 					let runtime = reopening.clone();
 					async move {
 						if let Err(error) =
-							crate::apps::workspaces::services::reopening::sweep(&runtime).await
+							crate::apps::workspaces::services::reopening::sweep(outside, &runtime)
+								.await
 						{
 							tracing::warn!(%error, "Thread reopening sweep failed");
 						}
@@ -926,9 +933,12 @@ impl RuntimeTasks {
 					_ = stop_wakes.changed() => break,
 					() = crate::apps::execution::repositories::external_agent_profiles::card_wake() => {}
 				}
-				if let Err(error) =
-					work_queues::drain_external_agent_profile_wakes(&wakes, chrono::Utc::now())
-						.await
+				if let Err(error) = work_queues::drain_external_agent_profile_wakes(
+					outside,
+					&wakes,
+					chrono::Utc::now(),
+				)
+				.await
 				{
 					tracing::warn!(%error, "External Agent Card wake failed");
 				}
@@ -945,7 +955,7 @@ impl RuntimeTasks {
 					let runtime = journal_reconcile.clone();
 					async move {
 						if let Err(error) =
-							crate::authorization::execution::conductor::journal::reconcile::reconcile(
+							crate::authorization::execution::conductor::journal::reconcile::reconcile(outside,
 								&runtime,
 							)
 							.await
@@ -1070,6 +1080,7 @@ impl RuntimeTasks {
 							// history that outlived an earlier purge (ADR 0061).
 							if let Err(error) =
 								crate::apps::identity::services::tenant_purge::sweep(
+									outside,
 									&retention,
 									audit_retention_days,
 								)
@@ -1090,7 +1101,8 @@ impl RuntimeTasks {
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
 							if let Err(error) =
-								crate::apps::collections::maintenance::sweep(&retention).await
+								crate::apps::collections::maintenance::sweep(outside, &retention)
+									.await
 							{
 								tracing::warn!(%error, "Collection retention sweep failed");
 							}
@@ -2940,10 +2952,11 @@ pub(crate) fn capability_configuration_scope<'a>(
 	crate::apps::execution::repositories::configuration::Scope { store, access }
 }
 
-pub(crate) fn skill_headroom(
-	store: &Store,
-) -> crate::apps::execution::repositories::skills::Headroom<'_> {
-	crate::apps::execution::repositories::skills::Headroom { store }
+pub(crate) fn skill_headroom<'a>(
+	store: &'a Store,
+	outside: &'a mut aidash_application::OutsideTx,
+) -> crate::apps::execution::repositories::skills::Headroom<'a> {
+	crate::apps::execution::repositories::skills::Headroom { store, outside }
 }
 
 pub(crate) fn semantic_journal_repository(
@@ -3416,10 +3429,11 @@ pub(crate) fn execution_message_scope<'a>(
 	scope
 }
 
-pub(crate) fn execution_headroom(
-	federation: &Federation,
-) -> crate::apps::federation::remote::repositories::headroom::Context<'_> {
-	crate::apps::federation::remote::repositories::headroom::Context(federation, None)
+pub(crate) fn execution_headroom<'a>(
+	federation: &'a Federation,
+	outside: &'a mut aidash_application::OutsideTx,
+) -> crate::apps::federation::remote::repositories::headroom::Context<'a> {
+	crate::apps::federation::remote::repositories::headroom::Context::new(federation, outside)
 }
 
 pub(crate) fn oidc_settings(

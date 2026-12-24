@@ -31,6 +31,7 @@ pub trait ManagementRepository: Send + Sync {
 	/// Transport unavailability retains the portable External error category.
 	async fn authorize(
 		&self,
+		outside: &mut crate::OutsideTx,
 		identity: &ExecutionPrincipal,
 		state: &Status,
 		action: &str,

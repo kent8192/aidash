@@ -50,7 +50,7 @@ impl BindingResolver for PinnedResolver {
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
 		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
-		self.authority.refresh(run).await?;
+		self.authority.refresh(outside, run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
 			if binding.excluded_reason.is_some()
@@ -211,7 +211,7 @@ impl ExecutionTool for BoundTool {
 			));
 		}
 		super::recheck_provider(self.providers.as_ref(), &self.binding)?;
-		self.authority.refresh(run).await?;
+		self.authority.refresh(outside, run).await?;
 		self.authority.check(outside, run, &self.binding).await?;
 		self.validate_input(&input)?;
 		self.binding.narrow.apply(&mut input)?;

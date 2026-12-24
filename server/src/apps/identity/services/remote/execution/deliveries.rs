@@ -54,7 +54,12 @@ async fn admit(
 	}
 	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
-	let (mut access, description) = super::super::delivery_lease(f, &node, grant).await?;
+	let (mut access, description) =
+		crate::database::native::Open::lending(outside, async |outside| {
+			super::super::delivery_lease(outside, f, &node, grant).await
+		})
+		.await?
+		.split();
 	let agent = description.inspection.agent.clone();
 	let result: Result<Admission> = async {
 		let request =
@@ -378,7 +383,11 @@ async fn post_message(
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 	let id = description.transfer_id;
-	let (access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
+	let (access, _) = crate::database::native::Open::lending(outside, async |outside| {
+		super::super::delivery_lease(outside, f, node, input.grant_id).await
+	})
+	.await?
+	.split();
 	let mut lease = crate::collaboration::access::Lease::from_access(access);
 	let result: Result<Value> = async {
 		let thread = admission.thread;
@@ -529,7 +538,11 @@ async fn stage_completion(
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
 	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
-	let (mut access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
+	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+		super::super::delivery_lease(outside, f, node, input.grant_id).await
+	})
+	.await?
+	.split();
 	let result = async {
 		let resource = access.thread(admission.thread).await?;
 		access.require(&resource, "message.create").await?;

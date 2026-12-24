@@ -694,7 +694,16 @@ pub(crate) async fn receive(
 	}
 	let payload = events::payload_of(body)?;
 	let delivery = delivery(body, delivery_id);
-	let event = deliver(f, &tenant, &trigger, payload, Some(&delivery), None).await?;
+	let event = deliver(
+		outside,
+		f,
+		&tenant,
+		&trigger,
+		payload,
+		Some(&delivery),
+		None,
+	)
+	.await?;
 	f.notify.notify_waiters();
 	Ok(serde_json::to_value(
 		crate::apps::workspaces::serializers::duties::DutyEventReceipt {
@@ -719,6 +728,7 @@ pub(crate) async fn receive(
 /// one of another kind or Node, and one that names another sender are refused
 /// alike, so a sender learns nothing of the triggers it may not use.
 pub(crate) async fn receive_from_node(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: aidash_application::federation::inbound::Admitted,
 	trigger: Uuid,
@@ -822,7 +832,7 @@ pub(crate) async fn receive_from_node(
 			return Err(not_found());
 		}
 	}
-	let event = deliver(f, &tenant, &trigger, payload, None, cause.as_ref()).await?;
+	let event = deliver(outside, f, &tenant, &trigger, payload, None, cause.as_ref()).await?;
 	f.notify.notify_waiters();
 	Ok(serde_json::to_value(
 		crate::apps::workspaces::serializers::duties::DutyEventReceipt {
@@ -905,7 +915,6 @@ pub async fn notify(
 		subject: same_tenant.then_some(person),
 	};
 	f.request::<Value>(
-		outside,
 		&sender,
 		&target.to_string(),
 		reqwest::Method::POST,
@@ -1502,6 +1511,7 @@ async fn record_pending(
 /// Duty's lock, then processes it in the same request so the sender learns the
 /// decided outcome (or `pending` if processing hit a transient error).
 async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	trigger: &DutyTrigger,

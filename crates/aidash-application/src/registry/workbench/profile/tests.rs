@@ -190,7 +190,12 @@ impl ProfileRepository for Repository {
 		}
 		Ok(vec![profile("allowed", true, json!([rule()]))])
 	}
-	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
+	async fn authorize_update(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: &str,
+	) -> Result<()> {
 		assert_eq!((tenant, id), ("tenant", "profile"));
 		self.state.lock().unwrap().calls.push("authorize");
 		if !self.authorized {

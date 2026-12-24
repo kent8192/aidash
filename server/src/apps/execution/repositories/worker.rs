@@ -396,7 +396,7 @@ impl WorkerStep for Step {
 			.await
 			.map_err(Into::into)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		// A new step waits behind an Authority Change and rechecks its Visibility
 		// Epoch (ADR 0121). If the Tenant read fails, `Guard::begin` checks it again.
 		if let Ok(tenant) = self.federation.store.run_tenant(outside, self.run.id).await {
@@ -621,9 +621,13 @@ impl TerminalRepository for Terminal {
 			.await
 			.map_err(Into::into)
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		self.federation
-			.deliver_run_message_metadata(run)
+			.deliver_run_message_metadata(outside, run)
 			.await
 			.map_err(Into::into)
 	}
@@ -655,13 +659,14 @@ impl FailureScope for Failure {
 		.await?
 		.is_some())
 	}
-	async fn admit(&mut self) -> Result<()> {
-		self.guard = Some(DeliveryGuard::begin(&self.federation, &self.record.metadata).await?);
+	async fn admit(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.guard =
+			Some(DeliveryGuard::begin(outside, &self.federation, &self.record.metadata).await?);
 		Ok(())
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.federation
-			.deliver_run_message_metadata(&self.record.metadata)
+			.deliver_run_message_metadata(outside, &self.record.metadata)
 			.await
 			.map_err(Into::into)
 	}

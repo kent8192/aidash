@@ -201,6 +201,7 @@ impl HomeRepository for Repository {
 	}
 	fn with_description<'o>(
 		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		_: String,
 		_: Uuid,
 		work: Box<
@@ -285,7 +286,12 @@ impl HomeRepository for Repository {
 		};
 		serde_json::from_value(value).map_err(Into::into)
 	}
-	async fn prepare(&self, _: Uuid, _: PrepareInput) -> Result<Prepared> {
+	async fn prepare(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: PrepareInput,
+	) -> Result<Prepared> {
 		self.call("prepare");
 		Ok(grant(false).prepared()?)
 	}

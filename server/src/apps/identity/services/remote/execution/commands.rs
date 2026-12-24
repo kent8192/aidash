@@ -29,7 +29,11 @@ async fn handle_once(
 
 	let node = &admitted.sender.to_string();
 	let (mut access, description) =
-		super::super::description_lease_mode(f, node, input.grant_id, true).await?;
+		crate::database::native::Open::lending(outside, async |outside| {
+			super::super::description_lease_mode(outside, f, node, input.grant_id, true).await
+		})
+		.await?
+		.split();
 	let supplied = (
 		input.causing_event,
 		input.dedup_key.as_deref(),
@@ -264,7 +268,7 @@ async fn handle_once(
 			}
 		};
 	}
-	let result = effects::execute(&mut command_scope, command, agent)
+	let result = effects::execute(outside, &mut command_scope, command, agent)
 		.await
 		.map_err(Into::into);
 	if let Err(error) = &result {
@@ -347,6 +351,7 @@ impl effects::HandOnRepository for HandOnHome {
 
 	fn delegate<'o>(
 		&'o self,
+		outside: &mut aidash_application::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o effects::Onward,
 	) -> futures_util::future::BoxFuture<
@@ -363,6 +368,7 @@ impl effects::HandOnRepository for HandOnHome {
 				chain: Some(chain),
 			};
 			aidash_application::authorization::home::delegate_with_model(
+				outside,
 				&repository,
 				onward.child,
 				&onward.node,
@@ -502,13 +508,19 @@ async fn allow_attachment(
 	if admitted.subject().is_none() {
 		return Err(crate::Error::Forbidden);
 	}
-	let (mut access, description) = super::super::description_lease_mode(
-		f,
-		&admitted.sender.to_string(),
-		input.grant_id,
-		false,
-	)
-	.await?;
+	let (mut access, description) =
+		crate::database::native::Open::lending(outside, async |outside| {
+			super::super::description_lease_mode(
+				outside,
+				f,
+				&admitted.sender.to_string(),
+				input.grant_id,
+				false,
+			)
+			.await
+		})
+		.await?
+		.split();
 	access.worker();
 	access.read_grant = Some(input.grant_id);
 	let pin = description

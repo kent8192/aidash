@@ -476,6 +476,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 			let intent: aidash_domain::generation::intent::Intent =
 				serde_json::from_value(binding)?;
 			aidash_application::generation::foreign::maintenance::deliver_cancel(
+				outside,
 				&crate::bootstrap::generation_foreign_maintenance(f),
 				job.work_id,
 				&intent.target_node,
@@ -492,7 +493,7 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 			.await?;
 			Ok(delivered)
 		}
-		"operation" => stop_operation(f, job).await,
+		"operation" => stop_operation(outside, f, job).await,
 		"task" => stop_task(f, job).await,
 		_ => Err(Error::Invalid("unknown Node cancellation job".into())),
 	}
@@ -644,7 +645,8 @@ async fn settle_saved_run(
 		&& let WaitingState::FailureDelivery { target, .. } = **wait
 	{
 		let result = async {
-			f.deliver_run_message_metadata(&raw.metadata).await?;
+			f.deliver_run_message_metadata(outside, &raw.metadata)
+				.await?;
 			f.transition_terminal_metadata(
 				outside,
 				&raw.metadata,
@@ -992,7 +994,11 @@ pub(crate) async fn require_area_open(tx: &mut dyn TransactionExecutor, area: Uu
 	}
 	Ok(())
 }
-async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
+async fn stop_operation(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
 	use crate::apps::execution::repositories::operations::Operation;
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	let operation: Operation = crate::database::native::query_as(

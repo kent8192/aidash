@@ -259,13 +259,18 @@ async fn dispatch(
 		("POST", ["scoped", "execution", "admissions", id, "activate"]) => {
 			let id = id!(id);
 			let input = checked!(body, peer_admission::Input);
-			respond(boxed(|| identity_peer::admission::activate(f, admitted, id, input)).await)
+			respond(
+				boxed(|| identity_peer::admission::activate(outside, f, admitted, id, input)).await,
+			)
 		}
 		("POST", ["scoped", "execution", "admissions", id, "control"]) => {
 			let id = id!(id);
 			let input = checked!(body, peer_admission::RemoteExecutionControlInput);
 			respond(
-				boxed(|| identity_peer::admission::control(f, admitted, id, input, request)).await,
+				boxed(|| {
+					identity_peer::admission::control(outside, f, admitted, id, input, request)
+				})
+				.await,
 			)
 		}
 		("POST", ["scoped", "execution", "admissions", id, "messages"]) => {
@@ -398,7 +403,7 @@ async fn dispatch(
 			let input = input!(body, VerifyInput);
 			let service = crate::apps::identity::remote::RemoteGrants { runtime: f };
 			match *operation {
-				"describe" => respond(boxed(|| service.describe(admitted, input)).await),
+				"describe" => respond(boxed(|| service.describe(outside, admitted, input)).await),
 				"verify" => respond(boxed(|| service.verify(admitted, input)).await),
 				_ => respond(boxed(|| service.snapshot(admitted, input)).await),
 			}
@@ -430,7 +435,10 @@ async fn dispatch(
 		("POST", ["scoped", "semantic", "query"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(
-				boxed(|| crate::authorization::remote::semantic::search(f, admitted, input)).await,
+				boxed(|| {
+					crate::authorization::remote::semantic::search(outside, f, admitted, input)
+				})
+				.await,
 			)
 		}
 		("POST", ["scoped", "semantic", "verify-operation"]) => {
@@ -449,7 +457,14 @@ async fn dispatch(
 			let input = input!(body, NodeEventInput);
 			respond(
 				boxed(|| {
-					receive_from_node(&f, admitted, input.trigger_id, input.payload, input.cause)
+					receive_from_node(
+						outside,
+						&f,
+						admitted,
+						input.trigger_id,
+						input.payload,
+						input.cause,
+					)
 				})
 				.await,
 			)

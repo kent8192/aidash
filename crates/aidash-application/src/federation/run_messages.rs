@@ -282,7 +282,7 @@ pub async fn reconcile(outside: &mut crate::OutsideTx, scope: &dyn RunMessages) 
 	if scope.local() {
 		return Ok(());
 	}
-	let limit = scope.input_limit().await?;
+	let limit = scope.input_limit(outside).await?;
 	let history = historical_batch(outside, scope).await?;
 	scope.import_history(outside, &history, limit).await
 }

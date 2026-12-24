@@ -426,15 +426,15 @@ pub async fn message_keyed(
 	let (run, existing_message) = preflight;
 	let home = crate::federation::Home::new(f.clone(), run.clone());
 	if existing_message.is_some() {
-		if let Err(error) = f.deliver_run_messages(&run).await {
+		if let Err(error) = f.deliver_run_messages(outside, &run).await {
 			tracing::warn!(run_id=%id, %error, "accepted scoped run message awaits home delivery");
 		}
 		f.notify.notify_waiters();
 		return Ok(());
 	}
 	let limit = async {
-		f.require_terminal_safe_delivery(&run).await?;
-		f.run_message_limit(&run).await
+		f.require_terminal_safe_delivery(outside, &run).await?;
+		f.run_message_limit(outside, &run).await
 	}
 	.await?;
 	// Fetch only after the authorized preflight. Import and the new admission
@@ -442,9 +442,9 @@ pub async fn message_keyed(
 	let history = if home.local() {
 		Vec::new()
 	} else {
-		f.historical_run_message_batch(&run).await?
+		f.historical_run_message_batch(outside, &run).await?
 	};
-	if !home.local() && !home.reserve_run_message(&key, content).await? {
+	if !home.local() && !home.reserve_run_message(outside, &key, content).await? {
 		return Err(Error::Conflict(
 			"remote home cannot reserve run messages during task termination".into(),
 		));
@@ -479,7 +479,7 @@ pub async fn message_keyed(
 	.await;
 	if let Err(error) = outcome {
 		if matches!(error, Error::Conflict(_))
-			&& f.recover_historical_run_message(&run, &key, content)
+			&& f.recover_historical_run_message(outside, &run, &key, content)
 				.await?
 		{
 			// Historical recovery is an accepted input, so keep its home fence.
@@ -493,11 +493,11 @@ pub async fn message_keyed(
 					Ok(_) => {
 						// The admission may have committed even if its client observed
 						// a late database error. Keep the fence and recover its sequence.
-						home.commit_run_message(&key, content).await?;
+						home.commit_run_message(outside, &key, content).await?;
 						return Ok(());
 					}
 					Err(Error::Conflict(_)) => {
-						home.release_run_messages(std::slice::from_ref(&key))
+						home.release_run_messages(outside, std::slice::from_ref(&key))
 							.await?;
 					}
 					Err(check_error) => return Err(check_error),
@@ -510,9 +510,9 @@ pub async fn message_keyed(
 	// through Federation::admit_run_message, so promote the home fence before
 	// treating later delivery as best effort.
 	if !home.local() {
-		home.commit_run_message(&key, content).await?;
+		home.commit_run_message(outside, &key, content).await?;
 	}
-	if let Err(error) = f.deliver_run_messages(&run).await {
+	if let Err(error) = f.deliver_run_messages(outside, &run).await {
 		tracing::warn!(run_id=%id, %error, "accepted scoped run message awaits home delivery");
 	}
 	f.notify.notify_waiters();
@@ -1211,6 +1211,7 @@ async fn send_resume(
 	use aidash_domain::federation::execution::admission::RemoteExecutionControl;
 	let resume = resend.resume;
 	let sent = aidash_application::authorization::home::control(
+		outside,
 		&crate::bootstrap::home_execution_repository(
 			f,
 			super::identity::Actor::Subject(identity.clone()),

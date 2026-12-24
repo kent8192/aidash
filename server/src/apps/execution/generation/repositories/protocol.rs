@@ -243,8 +243,17 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 	}
 	async fn grant(&self, source: &str, grant: Uuid) -> Result<Box<dyn GenerationProtocolLease>> {
 		let (access, description) =
-			crate::authorization::remote::description_lease(&self.federation, source, grant)
-				.await?;
+			crate::database::native::Open::lending(outside, async |outside| {
+				crate::authorization::remote::description_lease(
+					outside,
+					&self.federation,
+					source,
+					grant,
+				)
+				.await
+			})
+			.await?
+			.split();
 		Ok(Box::new(Lease {
 			reservation: ReservationLease {
 				access,

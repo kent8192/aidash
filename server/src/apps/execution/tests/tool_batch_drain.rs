@@ -288,19 +288,35 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 			.await
 	}
 
-	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<usize> {
 		self.inner.run_message_limit(run).await
 	}
 
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.inner.deliver_run_messages(run).await
 	}
 
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.inner.reconcile_run_messages(run).await
 	}
 
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.inner.require_terminal_safe_delivery(run).await
 	}
 

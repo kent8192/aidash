@@ -28,7 +28,10 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub(crate) async fn sweep(store: &Store) -> Result<()> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let sql = Query::select()
 		.columns(["tenant", "revision"].map(Alias::new))

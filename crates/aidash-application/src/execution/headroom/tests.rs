@@ -78,13 +78,7 @@ impl Definitions for Scope {
 	fn node(&self) -> &str {
 		"local"
 	}
-	async fn definition(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_: &RunMetadata,
-		_: &str,
-		_: &str,
-	) -> Result<Entry> {
+	async fn definition(&self, _: &RunMetadata, _: &str, _: &str) -> Result<Entry> {
 		panic!("headroom reads only the admitted closure")
 	}
 }
@@ -92,7 +86,6 @@ impl Definitions for Scope {
 impl PromptSources for Scope {
 	async fn standing_instructions(
 		&self,
-		_outside: &mut crate::OutsideTx,
 		_run: &RunMetadata,
 	) -> Result<aidash_domain::standing_instructions::StandingInstructions> {
 		Ok(self.standing.clone())
@@ -100,7 +93,6 @@ impl PromptSources for Scope {
 
 	async fn snapshot(
 		&self,
-		_outside: &mut crate::OutsideTx,
 		_: &RunMetadata,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 		self.trace.lock().unwrap().push("snapshot".into());
@@ -135,7 +127,6 @@ impl PromptSources for Scope {
 	}
 	async fn documents(
 		&self,
-		_outside: &mut crate::OutsideTx,
 		_: &RunMetadata,
 		sources: &[Entry],
 		_: &aidash_domain::registry::knowledge::delivery::Budget,

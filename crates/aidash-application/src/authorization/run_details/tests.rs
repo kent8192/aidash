@@ -202,7 +202,11 @@ impl RunDetailsScope for Scope {
 		state.record("memory")?;
 		Ok(state.memory.clone())
 	}
-	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
+	async fn media_input_routes(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Vec<Vec<String>>> {
 		assert_eq!(run.id, id(1));
 		self.state.lock().unwrap().record("routes")?;
 		Ok(vec![
@@ -618,7 +622,11 @@ impl RunDetailsScope for Many {
 	async fn memory(&mut self, _: &RunMetadata) -> Result<Option<aidash_domain::memory::Binding>> {
 		unreachable!()
 	}
-	async fn media_input_routes(&mut self, _: &RunMetadata) -> Result<Vec<Vec<String>>> {
+	async fn media_input_routes(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: &RunMetadata,
+	) -> Result<Vec<Vec<String>>> {
 		unreachable!()
 	}
 }

@@ -98,7 +98,7 @@ impl WorkerStep for Scope {
 		self.calls.push("cancel");
 		Ok(self.cancelled)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
 			Err(Error::Forbidden)

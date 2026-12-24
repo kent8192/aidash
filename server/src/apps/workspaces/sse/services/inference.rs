@@ -137,8 +137,8 @@ impl Watch<Delivery> for RunContext {
 	fn drains(&self) -> Drains {
 		Watch::<Event>::drains(&self.base)
 	}
-	async fn idle_authority(&self) -> Result<()> {
-		self.base.authority(false).await
+	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.base.authority(outside, false).await
 	}
 	async fn periodic_authority(
 		&self,
@@ -146,7 +146,10 @@ impl Watch<Delivery> for RunContext {
 	) -> std::result::Result<(), Closed> {
 		if !self
 			.base
-			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+			.browser_authorized(
+				outside,
+				aidash_application::ports::accounts::Recheck::WithinT,
+			)
 			.await
 		{
 			return Err(Closed::Browser);
@@ -188,6 +191,7 @@ impl Watch<Delivery> for RunContext {
 						if !self
 							.base
 							.browser_authorized(
+								outside,
 								aidash_application::ports::accounts::Recheck::WithinT,
 							)
 							.await

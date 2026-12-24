@@ -133,7 +133,10 @@ impl Connections {
 	) -> Result<Disconnection> {
 		let owner = self.personal_owner(outside, &actor, &tenant).await?;
 		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
-		let result = service.disconnect(&owner, id).await.map_err(Error::from);
+		let result = service
+			.disconnect(outside, &owner, id)
+			.await
+			.map_err(Error::from);
 		authority.record_refusal(outside, result).await
 	}
 	async fn authorize(
@@ -209,7 +212,7 @@ impl Connections {
 			),
 		)?;
 		let result = service
-			.force_disconnect(&Owner { tenant, subject }, id)
+			.force_disconnect(outside, &Owner { tenant, subject }, id)
 			.await
 			.map_err(Error::from);
 		authority.record_refusal(outside, result).await
@@ -305,6 +308,7 @@ impl Connections {
 			}
 			service
 				.begin_configured(
+					outside,
 					&owner,
 					&issuer,
 					input.scratch_space,
@@ -322,6 +326,7 @@ impl Connections {
 			}
 			service
 				.begin(
+					outside,
 					&owner,
 					&input.resource,
 					&input.scopes,
@@ -405,7 +410,7 @@ impl Connections {
 			"x-aidash-context",
 			pending.context.parse().map_err(|_| Error::Unauthorized)?,
 		);
-		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
+		let (actor, origin) = oidc::actor_from_headers(outside, f, &scoped, &Method::GET).await?;
 		let current = owner(&actor, Some(&origin), &pending.tenant)?;
 		self.personal_owner(outside, &actor, &pending.tenant)
 			.await?;
@@ -416,6 +421,7 @@ impl Connections {
 		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
 		let completed = service
 			.complete(
+				outside,
 				pending.pending(),
 				query.code.as_deref(),
 				query.error.as_deref(),

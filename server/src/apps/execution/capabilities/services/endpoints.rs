@@ -417,7 +417,7 @@ pub(crate) async fn steer(
 			access.require(&run_resource, "run.message").await?;
 			let thread_resource = access.resource("thread", area.thread_id, json!({}));
 			access.require(&thread_resource, "message.create").await?;
-			let limit = f.run_message_limit(&run).await?;
+			let limit = f.run_message_limit(outside, &run).await?;
 			let sender = access.identity.subject.clone();
 			check_url_intents(&input.read_pages)?;
 			let tenant = access.identity.tenant.clone();
@@ -465,7 +465,7 @@ pub(crate) async fn steer(
 			result.accepted_run_id,
 		)
 		.await?;
-	if let Err(error) = f.deliver_run_messages(&run).await {
+	if let Err(error) = f.deliver_run_messages(outside, &run).await {
 		tracing::warn!(run_id=%run.id, %error, "steer awaits durable delivery");
 	}
 	f.notify.notify_waiters();

@@ -56,21 +56,33 @@ pub struct OpenedMedia {
 pub trait MediaOpener: Send + Sync {
 	/// Recheck current execution authority for `handle` on initial send, 401 retry,
 	/// history replay, and worker restart.
-	async fn recheck_authority(&self, handle: &MediaHandle) -> Result<()>;
+	async fn recheck_authority(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<()>;
 
 	/// Open a stream for `handle`. When `handle.requires_pre_egress_spool()` is true,
 	/// implementations MUST copy to the disk-backed worker spool and verify exact
 	/// byte length and SHA-256 BEFORE returning (zero bytes sent upstream on corruption).
-	async fn open(&self, handle: &MediaHandle) -> Result<OpenedMedia>;
+	async fn open(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<OpenedMedia>;
 
 	/// Open every handle of one request before any byte is sent. An
 	/// implementation that spools reserves the request's whole spool need at
 	/// once before opening any file (#1957 H8), so a request never waits for
 	/// spool while holding part of it.
-	async fn open_batch(&self, handles: &[&MediaHandle]) -> Result<Vec<OpenedMedia>> {
+	async fn open_batch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handles: &[&MediaHandle],
+	) -> Result<Vec<OpenedMedia>> {
 		let mut opened = Vec::with_capacity(handles.len());
 		for handle in handles {
-			opened.push(self.open(handle).await?);
+			opened.push(self.open(outside, handle).await?);
 		}
 		Ok(opened)
 	}

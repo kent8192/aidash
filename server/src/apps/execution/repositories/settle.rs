@@ -1944,8 +1944,13 @@ fn undelivered_notices() -> reinhardt::query::SelectStatement {
 /// Cards with requests, stop effects, pending judge handoffs or undelivered
 /// Interventions waiting, across Tenants.
 #[cfg(test)]
-pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
-	Ok(waiting_after(store, None, WAITING_PAGE_LIMIT).await?.0)
+pub(crate) async fn waiting(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<(String, Uuid)>> {
+	Ok(waiting_after(outside, store, None, WAITING_PAGE_LIMIT)
+		.await?
+		.0)
 }
 
 async fn waiting_after(
@@ -2058,13 +2063,18 @@ impl Drop for Turn {
 	}
 }
 
-pub(super) fn wake_interventions(store: &Store, scope: TenancyScope, card: Uuid) {
+pub(super) fn wake_interventions(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: TenancyScope,
+	card: Uuid,
+) {
 	let Some(turn) = Turn::take(card) else { return };
 	let store = store.clone();
 	tokio::spawn(async move {
 		let _turn = turn;
 		tokio::time::sleep(FIRST_BACKOFF).await;
-		deliver(&store, &scope, card).await;
+		deliver(outside, &store, &scope, card).await;
 	});
 }
 
@@ -2181,6 +2191,7 @@ pub(crate) async fn effect_step_for_test(
 
 #[cfg(test)]
 pub(crate) async fn effect_failed_for_test(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
@@ -2188,7 +2199,7 @@ pub(crate) async fn effect_failed_for_test(
 	error: &Error,
 	transient: bool,
 ) -> Result<()> {
-	effect_failed(store, scope, card, effect_id, error, transient).await
+	effect_failed(outside, store, scope, card, effect_id, error, transient).await
 }
 
 #[cfg(test)]

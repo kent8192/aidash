@@ -44,13 +44,10 @@ pub trait SemanticSearchScope: Send {
 		input: &Search,
 		controls: &AgentConfig,
 	) -> Result<PreparedSearch>;
-	async fn reserve_home(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		usage: &Usage,
-	) -> Result<Vec<Reserved>>;
+	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
 	async fn finish_search(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		prepared: PreparedSearch,
 		vector: &[f32],
 	) -> Result<SearchResult>;

@@ -215,7 +215,7 @@ pub(super) async fn confirm(
 	.await
 }
 
-pub(super) async fn tick(store: &Store) -> Result<()> {
+pub(super) async fn tick(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let queue = Query::select()
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_index_requests"))
@@ -569,7 +569,10 @@ async fn run_plan(
 	renewal.spawn(outside, async move {
 		loop {
 			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
+			if let Err(error) = renewal_claim
+				.renew(outside, &renewal_store, &renewal_tenant)
+				.await
+			{
 				tracing::warn!(%error, "Drive index lease renewal failed");
 			}
 		}

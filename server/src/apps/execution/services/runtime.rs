@@ -28,7 +28,7 @@ impl Harness {
 			{
 				return Ok(true);
 			}
-			if aidash_harness::execution::terminal::pending(&terminal).await? {
+			if aidash_harness::execution::terminal::pending(outside, &terminal).await? {
 				return Ok(true);
 			}
 			// Admitted before the claim, so a step never waits for connections

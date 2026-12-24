@@ -79,6 +79,7 @@ pub trait InboundRepository: Send + Sync {
 	/// The enabled Peer Mapping of `(receiver, sender, subject)`.
 	async fn mapping(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,

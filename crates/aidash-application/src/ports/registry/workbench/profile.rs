@@ -56,7 +56,12 @@ pub trait ProfileRepository: Send + Sync {
 	/// Decides `workbench.test_profile.update` for a Subject before anything
 	/// about the rules is read, keeping nothing; `save` decides it again with
 	/// the write, which keeps that decision.
-	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()>;
+	async fn authorize_update(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: &str,
+	) -> Result<()>;
 	/// The hosts the Tenant's active Tenant Secret `name` records, or `None`
 	/// when there is none. A Subject needs `secret.use` on it; a placement
 	/// without a Secret Store holds none.

@@ -1448,6 +1448,7 @@ impl WorkerAuthority {
 			.collect();
 		let receipt = home
 			.deliver(
+				outside,
 				&format!("message:{key}"),
 				&aidash_domain::federation::delivery::Purpose::Message {
 					content: content.to_owned(),
@@ -4374,7 +4375,7 @@ impl WorkerAuthority {
 				candidate_authority = Some(required);
 			}
 			let message_limit = if matches!(command, Command::Message { .. }) {
-				f.run_message_limit(&creator).await?
+				f.run_message_limit(outside, &creator).await?
 			} else {
 				0
 			};
@@ -4851,6 +4852,7 @@ impl WorkerAuthority {
 				chain: None,
 			};
 			let result = aidash_application::authorization::home::delegate_with_model(
+				outside,
 				&repository,
 				task,
 				node,
@@ -5010,12 +5012,17 @@ struct SnapshotAuthority {
 }
 #[async_trait::async_trait]
 impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority {
-	async fn refresh(&self, run: &Run) -> aidash_application::Result<()> {
+	async fn refresh(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> aidash_application::Result<()> {
 		if run.id != self.run.id {
 			return Err(aidash_application::Error::Forbidden);
 		}
 
 		aidash_application::authorization::tools::refresh(
+			outside,
 			&crate::bootstrap::agent_tool_repository(&self.authority, run),
 		)
 		.await?;
@@ -5148,6 +5155,7 @@ impl Guard {
 	) -> Result<Self> {
 		let parent = Box::pin(super::peer::parent::prepare(outside, f, run)).await?;
 		let entry = aidash_application::authorization::worker_entry::execution(
+			outside,
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)
@@ -5323,6 +5331,7 @@ impl Guard {
 			None
 		};
 		let resumed = aidash_application::authorization::resume::resume(
+			outside,
 			&crate::bootstrap::worker_resume_repository(
 				f,
 				&self.authority,
@@ -5387,11 +5396,11 @@ impl Guard {
 	pub(crate) async fn tenant(&self) -> String {
 		self.authority.meta().await.identity.tenant
 	}
-	async fn refresh_remote(&self) -> Result<()> {
-		aidash_application::authorization::tools::refresh(&crate::bootstrap::agent_tool_repository(
-			&self.authority,
-			&self.run,
-		))
+	async fn refresh_remote(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		aidash_application::authorization::tools::refresh(
+			outside,
+			&crate::bootstrap::agent_tool_repository(&self.authority, &self.run),
+		)
 		.await
 		.map_err(Into::into)
 	}
@@ -5606,7 +5615,7 @@ impl Guard {
 		if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
 			if self.is_remote() {
 				// Remote refresh verifies the retained source-disclosure journal on Home.
-				self.refresh_remote().await?;
+				self.refresh_remote(outside).await?;
 			} else {
 				let mut phase = self.authority.phase(outside).await?;
 				let current = {
@@ -5705,7 +5714,7 @@ impl Guard {
 	}
 
 	pub async fn inference(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
-		self.refresh_remote().await?;
+		self.refresh_remote(outside).await?;
 		self.inference_after_resume(outside).await
 	}
 
@@ -6092,8 +6101,13 @@ pub(crate) struct DeliveryGuard {
 }
 
 impl DeliveryGuard {
-	pub async fn begin(f: &Federation, run: &RunMetadata) -> Result<Self> {
+	pub async fn begin(
+		outside: &mut aidash_application::OutsideTx,
+		f: &Federation,
+		run: &RunMetadata,
+	) -> Result<Self> {
 		let entry = aidash_application::authorization::worker_entry::delivery(
+			outside,
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)

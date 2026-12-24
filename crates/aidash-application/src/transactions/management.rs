@@ -49,7 +49,7 @@ pub async fn list(
 					.await
 					.expect("transaction management semaphore remains open");
 				let result = repository
-					.authorize(&identity, &row, "transaction.read")
+					.authorize(outside, &identity, &row, "transaction.read")
 					.await;
 				(row, result)
 			});
@@ -86,6 +86,7 @@ pub async fn list(
 }
 
 pub async fn details(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	identity: &ExecutionPrincipal,
 	id: Uuid,
@@ -93,7 +94,7 @@ pub async fn details(
 	repository.require_owner(identity, id).await?;
 	let transaction = repository.status(id).await?;
 	repository
-		.authorize(identity, &transaction, "transaction.read")
+		.authorize(outside, identity, &transaction, "transaction.read")
 		.await?;
 	let (participants, history) = repository.history(id).await?;
 	Ok(Details {
@@ -104,6 +105,7 @@ pub async fn details(
 }
 
 pub async fn abort(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ManagementRepository,
 	identity: &ExecutionPrincipal,
 	id: Uuid,
@@ -111,7 +113,7 @@ pub async fn abort(
 	repository.require_owner(identity, id).await?;
 	let state = repository.status(id).await?;
 	repository
-		.authorize(identity, &state, "transaction.abort")
+		.authorize(outside, identity, &state, "transaction.abort")
 		.await?;
 	repository.status(id).await
 }

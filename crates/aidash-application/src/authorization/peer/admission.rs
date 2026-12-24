@@ -631,7 +631,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 		}
 		finish(scope, Ok(())).await?
 	};
-	let (run, wait) = repository.control(id, &action, tool_ask).await?;
+	let (run, wait) = repository.control(outside, id, &action, tool_ask).await?;
 	repository.notify();
 	Ok(run_activation(grant, id, run, wait))
 }
@@ -676,7 +676,7 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 		.ok_or(Error::Forbidden)?;
 	finish(scope, Ok(())).await?;
 	let (mut run, wait, declined) = repository
-		.decline_call(id, call, rest_of_run, tool_ask_key)
+		.decline_call(outside, id, call, rest_of_run, tool_ask_key)
 		.await?;
 	run.declinable_call = None;
 	repository.notify();
@@ -726,8 +726,8 @@ pub async fn message<R: PeerAdmissionRepository>(
 	finish(scope, preflight).await?;
 	let home = repository.messages(&run);
 	let key = format!("human:{id}:{}", input.id);
-	let limit = repository.message_limit(&run).await?;
-	if !home.reserve(&key, &input.content).await? {
+	let limit = repository.message_limit(outside, &run).await?;
+	if !home.reserve(outside, &key, &input.content).await? {
 		return Err(Error::Forbidden);
 	};
 	// Reservation grants no permission to enqueue; reacquire current receiver authority.

@@ -120,6 +120,18 @@ impl Pool {
 		in_other_cell(self.open(scope, false, std::panic::Location::caller()))
 	}
 
+	/// A short read in its own transaction that takes no token, for a port that
+	/// answers a caller whose transaction may still be open. It keeps to the
+	/// bounds of [`beside`].
+	pub async fn scoped_beside<T>(
+		&self,
+		site: &'static str,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> Result<T> {
+		beside(site, self.scoped(scope, work)).await
+	}
+
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
 		in_other_cell(self.begin_serializable(scope)).await
 	}

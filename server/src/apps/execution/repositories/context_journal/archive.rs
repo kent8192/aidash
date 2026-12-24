@@ -242,7 +242,10 @@ impl Store {
 
 	/// Discovery is deployment-wide. All work on a Run re-enters its Tenant's
 	/// scope, so Database fair share applies to each batch.
-	pub async fn sweep_context_journals(&self) -> Result<()> {
+	pub async fn sweep_context_journals(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 		let now = Utc::now();
 		// Pending extraction and retained archives are left out by the query.

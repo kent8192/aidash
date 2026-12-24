@@ -83,7 +83,10 @@ pub(super) async fn conductor_turn_end_wait(
 		wait: AbandoningWait::TaskWait,
 		tasks: tasks.to_vec(),
 	};
-	match store.save_gated_wait(run, token, event, gate).await? {
+	match store
+		.save_gated_wait(outside, run, token, event, gate)
+		.await?
+	{
 		GatedSave::Saved => Ok(()),
 		GatedSave::Denied(denial) => {
 			*run = before;
@@ -138,6 +141,7 @@ async fn end_stale_wait(
 /// through the Card Writer's gate: `Some(denial)` means nothing was saved and
 /// the Run wakes instead, since something only it can move is waiting.
 pub(super) async fn save_reentry(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
@@ -161,7 +165,10 @@ pub(super) async fn save_reentry(
 		AbandoningWait::TaskWait
 	};
 	let gate = WaitGate::ConductorAbandon { wait, tasks };
-	match store.save_gated_wait(run, token, event, gate).await? {
+	match store
+		.save_gated_wait(outside, run, token, event, gate)
+		.await?
+	{
 		GatedSave::Saved => Ok(None),
 		GatedSave::Denied(denial) => Ok(Some(denial)),
 		GatedSave::Resume { .. } => Err(Error::Internal(
@@ -243,7 +250,13 @@ pub(super) async fn participant_reply_wake(
 			let before = run.clone();
 			let event = park(run)?;
 			match store
-				.save_gated_wait(run, token, event, WaitGate::Participant { request })
+				.save_gated_wait(
+					outside,
+					run,
+					token,
+					event,
+					WaitGate::Participant { request },
+				)
 				.await?
 			{
 				GatedSave::Saved => Ok(ReplyWake::Parked),

@@ -479,6 +479,7 @@ impl ExecutionStore for RunStore {
 	}
 	async fn save_gated_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -486,7 +487,7 @@ impl ExecutionStore for RunStore {
 	) -> Result<GatedSave> {
 		crate::database::contention::operation(
 			"save_gated_wait",
-			Store::save_gated_wait(&self.store, &self.scope, run, token, event, gate),
+			Store::save_gated_wait(&self.store, outside, &self.scope, run, token, event, gate),
 		)
 		.await
 		.map_err(Into::into)
@@ -2159,7 +2160,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		)
 		.await
 	}
-	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_model(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;
 		let scope = self.federation.store.run_tenancy(outside, run.id).await?;
 		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
@@ -2717,9 +2722,13 @@ impl ExecutionEnvironment for Environment<'_> {
 			.native_cache_scope(run.context.cache_pin, tenant)
 	}
 
-	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<usize> {
 		self.federation
-			.run_message_limit(run)
+			.run_message_limit(outside, run)
 			.await
 			.map_err(Into::into)
 	}
@@ -2734,21 +2743,33 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.federation
-			.deliver_run_messages(run)
+			.deliver_run_messages(outside, run)
 			.await
 			.map_err(Into::into)
 	}
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.federation
-			.reconcile_run_messages(run)
+			.reconcile_run_messages(outside, run)
 			.await
 			.map_err(Into::into)
 	}
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		self.federation
-			.require_terminal_safe_delivery(run)
+			.require_terminal_safe_delivery(outside, run)
 			.await
 			.map_err(Into::into)
 	}

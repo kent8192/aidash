@@ -255,11 +255,7 @@ mod exposure {
 		async fn check_pinned(&mut self, _: &Entry) -> Result<()> {
 			panic!("unexpected check_pinned effect")
 		}
-		async fn effective(
-			&mut self,
-			_outside: &mut crate::OutsideTx,
-			_: &EntityRef,
-		) -> Result<Entry> {
+		async fn effective(&mut self, _: &EntityRef) -> Result<Entry> {
 			panic!("unexpected effective effect")
 		}
 		async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {

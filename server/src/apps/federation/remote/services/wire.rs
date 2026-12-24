@@ -101,7 +101,7 @@ impl PeerTransport for Wire {
 	) -> Result<PeerReply> {
 		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
-			return PeerTransport::request(&self.http, outside, route, method, path, body).await;
+			return PeerTransport::request(&self.http, route, method, path, body).await;
 		}
 		let outcome = self.local(route, method, path, body).await?;
 		Ok(PeerReply {
@@ -119,7 +119,7 @@ impl Transport for Wire {
 	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply> {
 		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
-			return Transport::request(&self.http, outside, route, path, body).await;
+			return Transport::request(&self.http, route, path, body).await;
 		}
 		let outcome = self.local(route, "POST", path, Some(body)).await?;
 		Ok(Reply {

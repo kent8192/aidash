@@ -1320,6 +1320,7 @@ impl WorkerAuthority {
 				};
 				call.release().await?;
 				let result = aidash_application::authorization::home::delegate_with_model(
+					outside,
 					&repository,
 					child,
 					node,

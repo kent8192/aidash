@@ -77,6 +77,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn mapping(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,

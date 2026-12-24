@@ -231,7 +231,7 @@ impl ProviderAuthorizations {
 			"x-aidash-context",
 			pending.context.parse().map_err(|_| Error::Unauthorized)?,
 		);
-		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
+		let (actor, origin) = oidc::actor_from_headers(outside, f, &scoped, &Method::GET).await?;
 		if origin.session()?.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}

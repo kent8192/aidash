@@ -86,7 +86,8 @@ impl Verdict {
 
 /// Decides whether new work may begin. A decision uses only state the
 /// Deployment already holds, so a slow or failing outside service never
-/// stops a running Tenant from starting work.
+/// stops a running Tenant from starting work. The caller may hold a transaction
+/// open, so the port takes no token and an adapter reads beside it, briefly.
 #[async_trait]
 pub trait Admission: Send + Sync {
 	async fn admit(
@@ -102,19 +103,14 @@ pub struct AlwaysAdmit;
 
 #[async_trait]
 impl Admission for AlwaysAdmit {
-	async fn admit(&self, outside: &mut crate::OutsideTx, _: &str, _: Work) -> Result<Verdict> {
+	async fn admit(&self, _outside: &mut crate::OutsideTx, _: &str, _: Work) -> Result<Verdict> {
 		Ok(Verdict::Admit)
 	}
 }
 
 /// Admit `work` or fail with the build's refusal.
-pub async fn require(
-	outside: &mut crate::OutsideTx,
-	admission: &dyn Admission,
-	tenant: &str,
-	work: Work,
-) -> Result<()> {
-	match admission.admit(outside, tenant, work).await? {
+pub async fn require(admission: &dyn Admission, tenant: &str, work: Work) -> Result<()> {
+	match admission.admit(tenant, work).await? {
 		Verdict::Admit => Ok(()),
 		Verdict::Refuse(refusal) => Err(crate::Error::Refused(refusal.code)),
 	}

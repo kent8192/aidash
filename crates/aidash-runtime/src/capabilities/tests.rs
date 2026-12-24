@@ -208,7 +208,7 @@ async fn a_sweep_that_fails_with_a_pool_timeout_does_not_end_the_loop() {
 struct StuckRechecks;
 #[async_trait]
 impl ReadRecheckRepository for StuckRechecks {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		std::future::pending().await
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {
@@ -269,7 +269,7 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 
 #[async_trait]
 impl ReadRecheckRepository for Repository {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		Ok(vec![])
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {

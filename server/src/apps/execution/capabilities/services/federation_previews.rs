@@ -114,12 +114,15 @@ async fn viewer_target(
 			source_target(f, access, run_id).await
 		})
 		.await?;
-	let (lease, _) = crate::authorization::remote::description_lease(f, &node, grant)
-		.await
-		.map_err(|error| match error {
-			Error::RemoteExecutionRefused(_) | Error::Unauthorized => Error::Forbidden,
-			error => error,
-		})?;
+	let (lease, _) = crate::database::native::Open::lending(outside, async |outside| {
+		crate::authorization::remote::description_lease(outside, f, &node, grant).await
+	})
+	.await
+	.map_err(|error| match error {
+		Error::RemoteExecutionRefused(_) | Error::Unauthorized => Error::Forbidden,
+		error => error,
+	})?
+	.split();
 	lease.finish(Ok(())).await?;
 	Ok((sender, node))
 }

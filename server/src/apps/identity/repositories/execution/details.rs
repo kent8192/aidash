@@ -427,9 +427,13 @@ impl RunDetailsScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
+	async fn media_input_routes(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Vec<Vec<String>>> {
 		self.federation
-			.run_media_input_routes(run)
+			.run_media_input_routes(outside, run)
 			.await
 			.map_err(Into::into)
 	}

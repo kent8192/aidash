@@ -46,7 +46,7 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 	) -> Result<u64>;
 
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.
-	async fn admit_sandboxed_tool(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	async fn admit_sandboxed_tool(&mut self) -> Result<()>;
 	fn operation_id(&self) -> Uuid;
 	async fn set_running(&mut self, epoch: i64) -> Result<()>;
 	async fn accept(&mut self, operation: AcceptedOperation) -> Result<O>;

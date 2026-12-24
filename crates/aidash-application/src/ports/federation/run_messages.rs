@@ -24,7 +24,7 @@ pub trait RunMessages: Send + Sync {
 		key: &str,
 		content: &str,
 	) -> Result<i64>;
-	async fn input_limit(&self) -> Result<usize>;
+	async fn input_limit(&self, outside: &mut crate::OutsideTx) -> Result<usize>;
 	async fn accept(
 		&self,
 		outside: &mut crate::OutsideTx,

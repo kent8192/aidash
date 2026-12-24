@@ -210,6 +210,7 @@ impl Federation {
 
 	pub async fn admit_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		sender: &str,
 		content: &str,
@@ -217,6 +218,7 @@ impl Federation {
 		limit: usize,
 	) -> Result<()> {
 		aidash_application::federation::run_messages::admit(
+			outside,
 			&crate::bootstrap::execution_message_scope(self, run),
 			sender,
 			content,
@@ -226,8 +228,13 @@ impl Federation {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn acknowledge_run_messages(&self, run: &Run) -> Result<()> {
+	pub async fn acknowledge_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		aidash_application::federation::run_messages::acknowledge_observed(
+			outside,
 			&crate::bootstrap::run_message_scope(self, &run.metadata()),
 		)
 		.await
@@ -245,30 +252,25 @@ impl Federation {
 		self.transition_terminal_metadata(outside, &run.metadata(), target, None, None)
 			.await
 	}
-	pub async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
+	pub async fn require_terminal_safe_delivery(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		aidash_application::federation::run_messages::require_terminal_safe_delivery(
+			outside,
 			&crate::bootstrap::run_message_scope(self, &run.metadata()),
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn run_message_limit(&self, run: &Run) -> Result<usize> {
-		aidash_application::execution::headroom::message_limit(
-			&crate::bootstrap::execution_headroom(self),
-			&run.metadata(),
-		)
-		.await
-		.map_err(Into::into)
-	}
-
-	/// Size the initiating input before the new execution's admission commits.
-	pub(crate) async fn new_run_message_limit(
+	pub async fn run_message_limit(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
-		tenant: &aidash_domain::tenancy::TenantName,
 	) -> Result<usize> {
 		aidash_application::execution::headroom::message_limit(
-			&super::super::repositories::headroom::Context(self, Some((run, tenant))),
+			&crate::bootstrap::execution_headroom(self, outside),
 			&run.metadata(),
 		)
 		.await
@@ -292,22 +294,33 @@ impl Federation {
 
 	pub(crate) async fn run_media_input_routes(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &RunMetadata,
 	) -> Result<Vec<Vec<String>>> {
 		aidash_application::execution::headroom::media_routes(
-			&crate::bootstrap::execution_headroom(self),
+			&crate::bootstrap::execution_headroom(self, outside),
 			run,
 		)
 		.await
 		.map_err(Into::into)
 	}
 
-	pub async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
-		self.deliver_run_message_metadata(&run.metadata()).await
+	pub async fn deliver_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		self.deliver_run_message_metadata(outside, &run.metadata())
+			.await
 	}
 
-	pub async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
+	pub async fn reconcile_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		aidash_application::federation::run_messages::reconcile(
+			outside,
 			&crate::bootstrap::execution_message_scope(self, run),
 		)
 		.await
@@ -316,9 +329,11 @@ impl Federation {
 
 	pub(crate) async fn historical_run_message_batch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Vec<(String, Message)>> {
 		aidash_application::federation::run_messages::historical_batch(
+			outside,
 			&crate::bootstrap::run_message_scope(self, &run.metadata()),
 		)
 		.await
@@ -326,11 +341,13 @@ impl Federation {
 	}
 	pub async fn recover_historical_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		key: &str,
 		content: &str,
 	) -> Result<bool> {
 		aidash_application::federation::run_messages::recover_historical(
+			outside,
 			&crate::bootstrap::execution_message_scope(self, run),
 			key,
 			content,
@@ -479,7 +496,6 @@ impl Federation {
 	}
 	pub async fn request<T: DeserializeOwned>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		sender: &Sender,
 		node: &str,
 		method: Method,
@@ -487,7 +503,7 @@ impl Federation {
 		body: Option<&Value>,
 	) -> Result<T> {
 		crate::bootstrap::federation(self, sender)
-			.request(outside, node, method.as_str(), path, body)
+			.request(node, method.as_str(), path, body)
 			.await
 			.map_err(Into::into)
 	}
@@ -1977,7 +1993,13 @@ impl Home {
 				.await
 		}
 	}
-	pub(crate) async fn set_child_goal(&self, key: &str, child: Uuid, goal: &str) -> Result<()> {
+	pub(crate) async fn set_child_goal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		child: Uuid,
+		goal: &str,
+	) -> Result<()> {
 		if !self.local() {
 			self.command::<Value>(
 				outside,
@@ -2258,8 +2280,14 @@ impl Home {
 			Ok(())
 		}
 	}
-	pub async fn reserve_run_message(&self, key: &str, content: &str) -> Result<bool> {
+	pub async fn reserve_run_message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<bool> {
 		aidash_application::federation::run_messages::reserve(
+			outside,
 			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
 			key,
 			content,
@@ -2267,8 +2295,14 @@ impl Home {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn commit_run_message(&self, key: &str, content: &str) -> Result<()> {
+	pub async fn commit_run_message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<()> {
 		aidash_application::federation::run_messages::commit(
+			outside,
 			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
 			key,
 			content,
@@ -2276,24 +2310,40 @@ impl Home {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn release_run_messages(&self, keys: &[String]) -> Result<()> {
+	pub async fn release_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		keys: &[String],
+	) -> Result<()> {
 		aidash_application::federation::run_messages::release(
+			outside,
 			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
 			keys,
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn acknowledge_run_messages(&self, keys: &[String]) -> Result<()> {
+	pub async fn acknowledge_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		keys: &[String],
+	) -> Result<()> {
 		aidash_application::federation::run_messages::acknowledge(
+			outside,
 			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
 			keys,
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn human_message_record(&self, key: &str, content: &str) -> Result<Message> {
+	pub async fn human_message_record(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<Message> {
 		aidash_application::federation::run_messages::record(
+			outside,
 			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
 			key,
 			content,
@@ -2301,11 +2351,14 @@ impl Home {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn historical_run_messages(&self) -> Result<Vec<Message>> {
-		aidash_application::federation::run_messages::history(&crate::bootstrap::run_message_scope(
-			&self.federation,
-			&self.run,
-		))
+	pub async fn historical_run_messages(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Message>> {
+		aidash_application::federation::run_messages::history(
+			outside,
+			&crate::bootstrap::run_message_scope(&self.federation, &self.run),
+		)
 		.await
 		.map_err(Into::into)
 	}
@@ -2367,10 +2420,15 @@ impl Federation {
 }
 
 impl Federation {
-	pub(crate) async fn deliver_run_message_metadata(&self, run: &RunMetadata) -> Result<()> {
-		aidash_application::federation::run_messages::deliver(&crate::bootstrap::run_message_scope(
-			self, run,
-		))
+	pub(crate) async fn deliver_run_message_metadata(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
+		aidash_application::federation::run_messages::deliver(
+			outside,
+			&crate::bootstrap::run_message_scope(self, run),
+		)
 		.await
 		.map_err(Into::into)
 	}

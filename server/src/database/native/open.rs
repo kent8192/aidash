@@ -55,15 +55,7 @@ impl<'o, T> Open<'o, T> {
 		open: impl AsyncFnOnce() -> Result<T>,
 	) -> Result<Self> {
 		outside.may_leave(OPEN);
-		let work = with_disposal_fence(outside, OPEN, async || {
-			let opened = open().await;
-			let disposed = opened
-				.as_ref()
-				.err()
-				.is_none_or(|error| !is_unconfirmed_disposal(error));
-			(opened, disposed)
-		})
-		.await?;
+		let work = with_disposal_fence(outside, OPEN, async || ended(open().await)).await?;
 		outside.may_leave(OPEN);
 		Ok(Self { outside, work })
 	}
@@ -75,6 +67,23 @@ impl<'o, T> Open<'o, T> {
 	) -> Result<Option<Self>> {
 		let Open { outside, work } = Open::with(outside, open).await?;
 		Ok(work.map(|work| Self { outside, work }))
+	}
+
+	/// Like [`Self::with`], for an opener that also works on the token before it
+	/// opens the transaction it returns.
+	pub(crate) async fn lending(
+		outside: &'o mut OutsideTx,
+		open: impl AsyncFnOnce(&mut OutsideTx) -> Result<T>,
+	) -> Result<Self> {
+		let work = open(&mut *outside).await?;
+		outside.may_leave(OPEN);
+		Ok(Self { outside, work })
+	}
+
+	/// The open transaction alone, for an opener that returns it to
+	/// [`Self::lending`].
+	pub(crate) fn detach(self) -> T {
+		self.work
 	}
 
 	/// End the transaction in `end`, which says whether its connection was
@@ -89,12 +98,24 @@ impl<'o, T> Open<'o, T> {
 	}
 }
 
-fn ended(result: Result<()>) -> (Result<()>, bool) {
+/// `result` with whether it leaves the connections it used confirmed closed.
+pub(crate) fn ended<T>(result: Result<T>) -> (Result<T>, bool) {
 	let disposed = result
 		.as_ref()
 		.err()
 		.is_none_or(|error| !is_unconfirmed_disposal(error));
 	(result, disposed)
+}
+
+impl<'o, T, U> Open<'o, (T, U)> {
+	/// The open transaction and what its opener read besides.
+	pub(crate) fn split(self) -> (Open<'o, T>, U) {
+		let Self {
+			outside,
+			work: (work, beside),
+		} = self;
+		(Open { outside, work }, beside)
+	}
 }
 
 impl Open<'_, Transaction> {

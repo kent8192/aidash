@@ -120,7 +120,7 @@ impl RunMessages for Scope {
 			.map(|input| input.seq)
 			.ok_or_else(|| Error::Conflict("no matching ledger entry".into()))
 	}
-	async fn input_limit(&self) -> Result<usize> {
+	async fn input_limit(&self, _outside: &mut crate::OutsideTx) -> Result<usize> {
 		self.call("limit");
 		Ok(4096)
 	}

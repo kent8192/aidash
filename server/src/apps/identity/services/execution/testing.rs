@@ -914,7 +914,7 @@ pub async fn recheck_admitting_run(
 	.await;
 	if let Some(failure) = failure {
 		if let Some(id) = failure.retire_binding {
-			SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+			SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
 		}
 		return Err(failure.error);
 	}

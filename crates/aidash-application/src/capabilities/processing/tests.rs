@@ -407,7 +407,11 @@ impl PodUsageRepository for Repository {
 			pending_evidence: u64::from(more),
 		})
 	}
-	async fn deliver_allocation(&self, _: crate::usage::PodTime) -> Result<()> {
+	async fn deliver_allocation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: crate::usage::PodTime,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 	async fn acknowledge_allocation(

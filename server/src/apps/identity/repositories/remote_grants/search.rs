@@ -96,12 +96,17 @@ impl SemanticSearchRepository for Repository {
 	) -> Result<(Self::Scope<'a>, Description)> {
 		outside.assert_current_task("SemanticSearchRepository::description");
 		let (access, description) =
-			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
+			crate::database::native::Open::lending(&mut *outside, async |outside| {
+				crate::authorization::remote::description_lease(outside, &self.runtime, node, grant)
+					.await
+			})
+			.await?
+			.split();
 		Ok((
 			Scope {
 				_outside: outside,
 				runtime: self.runtime.clone(),
-				lease: Lease::Scoped(Box::new(access)),
+				lease: Lease::Scoped(Box::new(access.detach())),
 			},
 			description,
 		))
@@ -207,11 +212,7 @@ impl SemanticSearchScope for Scope<'_> {
 		)
 		.await
 	}
-	async fn reserve_home(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		usage: &Usage,
-	) -> Result<Vec<Reserved>> {
+	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
 		let store = self.runtime.store.clone();
 		crate::generation::remote::reserve(self.access()?, &store, usage)
 			.await
@@ -219,11 +220,13 @@ impl SemanticSearchScope for Scope<'_> {
 	}
 	async fn finish_search(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		prepared: PreparedSearch,
 		vector: &[f32],
 	) -> Result<SearchResult> {
 		let store = self.runtime.store.clone();
 		aidash_application::semantic::retrieval::finish(
+			outside,
 			&crate::bootstrap::semantic_transport(&store),
 			&mut crate::bootstrap::semantic_retrieval_scope(&store, &mut self.lease),
 			prepared,

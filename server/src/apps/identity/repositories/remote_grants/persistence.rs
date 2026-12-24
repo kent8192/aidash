@@ -674,7 +674,7 @@ impl GrantRepository for Repository {
 		};
 		Ok(Scope {
 			runtime: self.runtime.clone(),
-			access: Box::new(access),
+			access: Box::new(access.detach()),
 			chain: self.chain.clone(),
 		})
 	}
@@ -695,7 +695,8 @@ impl GrantRepository for Repository {
 				crate::database::native::Open::with(outside, async || {
 					Access::begin(&self.runtime.store, &identity).await
 				})
-				.await?,
+				.await?
+				.detach(),
 			),
 			chain: None,
 		})

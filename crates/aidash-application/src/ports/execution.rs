@@ -370,6 +370,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// The store may adjust the Participant gate it saves (`pending_delivery`).
 	async fn save_gated_wait(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -1470,7 +1471,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_model(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<Option<Entry>> {
 		Ok(None)
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
@@ -1617,7 +1622,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		bindings: &str,
 		frame: ContextSourceFrame<'_>,
 	) -> Result<aidash_domain::context::sources::RetrievalKey>;
-	async fn run_message_limit(&self, run: &Run) -> Result<usize>;
+	async fn run_message_limit(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<usize>;
 	/// The pages people asked this Run to read, recorded beside the inputs
 	/// that carried them (ADR 0052). Empty when the Run has none.
 	async fn url_intents(
@@ -1627,9 +1632,14 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
 	}
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;
+	async fn deliver_run_messages(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<()>;
+	async fn reconcile_run_messages(&self, outside: &mut crate::OutsideTx, run: &Run)
+	-> Result<()>;
+	async fn require_terminal_safe_delivery(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<()>;
 	async fn transition_terminal_run_messages(
 		&self,
 		outside: &mut crate::OutsideTx,

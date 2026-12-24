@@ -58,11 +58,13 @@ impl ManagementRepository for Repository {
 	}
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		identity: &ExecutionPrincipal,
 		state: &Status,
 		action: &str,
 	) -> Result<()> {
 		control::manage(
+			outside,
 			Arc::new(crate::bootstrap::transaction_authority_repository(
 				&self.runtime,
 			)),

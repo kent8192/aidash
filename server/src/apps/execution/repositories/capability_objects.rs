@@ -1210,6 +1210,7 @@ impl Runtime {
 	/// Remove durable local upload intents and spools for a deleted Tenant.
 	pub(crate) async fn purge_tenant_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {

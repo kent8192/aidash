@@ -110,7 +110,7 @@ pub(crate) async fn authorize<'a>(
 						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
 					))?;
 				let (value, _) = secrets
-					.connection_material(&scope.id, owner, resource, &prepared.definition)
+					.connection_material(outside, &scope.id, owner, resource, &prepared.definition)
 					.await
 					.map_err(connection_required)?;
 				(value, None)

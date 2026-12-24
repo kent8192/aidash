@@ -88,7 +88,7 @@ async fn acquire<S: Send>(
 		});
 	}
 	let Some(mut scope) = repository
-		.local_lease(outside, run, true)
+		.local_lease(run, true)
 		.await
 		.map_err(|error| named("local_lease", error))?
 	else {

@@ -35,7 +35,7 @@ impl Repository {
 
 #[async_trait]
 impl ReadRecheckRepository for Repository {
-	async fn targets(&self) -> Result<Vec<Target>> {
+	async fn targets(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Target>> {
 		Ok(self.targets.clone())
 	}
 	async fn check(&self, target: Target) -> Result<Outcome> {

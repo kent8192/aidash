@@ -32,7 +32,7 @@ pub trait ReclamationRepository: Send + Sync {
 	async fn retained(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
 	async fn working(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
 	/// Stops Run-owned Journal kernels after their Run ends.
-	async fn journal(&self, _cursor: &mut Uuid) -> Result<()> {
+	async fn journal(&self, outside: &mut crate::OutsideTx, _cursor: &mut Uuid) -> Result<()> {
 		Ok(())
 	}
 	async fn orphans(&self, outside: &mut OutsideTx) -> Result<()>;

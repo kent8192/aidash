@@ -93,6 +93,7 @@ impl CapabilityCommand for Command {
 }
 
 async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	id: Uuid,
@@ -101,7 +102,7 @@ async fn run(
 ) -> Result<&'static str> {
 	let mut waiting = false;
 	loop {
-		match try_place(store, policy, id, task, bytes).await? {
+		match try_place(outside, store, policy, id, task, bytes).await? {
 			Ok(result) => return Ok(result),
 			Err(pending) => {
 				if !waiting {
@@ -115,6 +116,7 @@ async fn run(
 }
 
 async fn try_place(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	id: Uuid,

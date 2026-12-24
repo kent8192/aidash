@@ -45,6 +45,7 @@ pub(crate) fn failure(error: &Error) -> Failure {
 }
 
 pub(crate) async fn search(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	operation: Operation,

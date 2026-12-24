@@ -79,11 +79,7 @@ struct SubscriptionRow {
 	grace_ends_at: Option<DateTime<Utc>>,
 }
 
-pub async fn subscription(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	account: Uuid,
-) -> Result<Option<Subscription>> {
+pub async fn subscription(pool: &Pool, account: Uuid) -> Result<Option<Subscription>> {
 	let query = select(
 		BillingSubscription::table_name(),
 		&["tier", "status", "grace_ends_at"],
@@ -91,8 +87,8 @@ pub async fn subscription(
 	.and_where(Expr::col("account_id").eq(Expr::value(account)))
 	.to_owned();
 	let rows: Vec<SubscriptionRow> = pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-			fetch(tx, &query).await
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch(&mut **tx, &query).await
 		})
 		.await?;
 	rows.into_iter()
@@ -677,11 +673,7 @@ struct MappingRow {
 }
 
 /// `None` for a name with no root record.
-pub async fn tenant_facts(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	tenant: &str,
-) -> Result<Option<TenantFacts>> {
+pub async fn tenant_facts(pool: &Pool, tenant: &str) -> Result<Option<TenantFacts>> {
 	let root = select(
 		"tenants",
 		&["personal", "created_by_identity", "created_by_kind"],
@@ -689,16 +681,16 @@ pub async fn tenant_facts(
 	.and_where(Expr::col("name").eq(Expr::value(tenant)))
 	.to_owned();
 	let (root, account, pending_tier) = pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-			let root = fetch::<RootRow>(tx, &root).await?.into_iter().next();
-			let account = attached_account(tx, tenant).await?;
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			let root = fetch::<RootRow>(&mut **tx, &root).await?.into_iter().next();
+			let account = attached_account(&mut **tx, tenant).await?;
 			let pending_tier = match account {
 				Some(account) => {
 					let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
 						.and_where(Expr::col("id").eq(Expr::value(account)))
 						.to_owned();
-					let now = database_now(tx).await?;
-					fetch::<AccountRow>(tx, &query)
+					let now = database_now(&mut **tx).await?;
+					fetch::<AccountRow>(&mut **tx, &query)
 						.await?
 						.first()
 						.and_then(|row| row.pending_tier(now).map(ToOwned::to_owned))
@@ -716,9 +708,11 @@ pub async fn tenant_facts(
 		.and_where(Expr::col("enabled").eq(Expr::value(true)))
 		.to_owned();
 	let mappings = pool
-		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
-			fetch::<MappingRow>(tx, &mappings).await
-		})
+		.scoped_beside(
+			"billing_state",
+			&TenancyScope::tenant(tenant)?,
+			async |tx| fetch::<MappingRow>(&mut **tx, &mappings).await,
+		)
 		.await?;
 	Ok(Some(TenantFacts {
 		personal: root.personal,
@@ -768,19 +762,14 @@ pub async fn deletions(
 }
 
 /// The Execution Pod milliseconds metered for `tenant` since `since`.
-pub async fn pod_millis_since(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	tenant: &str,
-	since: DateTime<Utc>,
-) -> Result<u64> {
+pub async fn pod_millis_since(pool: &Pool, tenant: &str, since: DateTime<Utc>) -> Result<u64> {
 	let query = select(BillingPodUsage::table_name(), &["billable_ns"])
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("ended_ns").gte(Expr::value(super::facts::nanos(since)?)))
 		.to_owned();
 	let rows = pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-			fetch::<PreciseTotal>(tx, &query).await
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch::<PreciseTotal>(&mut **tx, &query).await
 		})
 		.await?;
 	let nanos: u128 = rows.iter().map(|r| r.billable_ns as u128).sum();
@@ -799,11 +788,7 @@ struct BytesRow {
 }
 
 /// The bytes of the latest sample of `tenant`, or none yet.
-pub async fn latest_storage_bytes(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	tenant: &str,
-) -> Result<u64> {
+pub async fn latest_storage_bytes(pool: &Pool, tenant: &str) -> Result<u64> {
 	let query = select(BillingStorageSample::table_name(), &["bytes"])
 		.and_where(Expr::col("status").ne(Expr::value("exempt")))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
@@ -811,8 +796,8 @@ pub async fn latest_storage_bytes(
 		.limit(1)
 		.to_owned();
 	let rows = pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-			fetch::<BytesRow>(tx, &query).await
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch::<BytesRow>(&mut **tx, &query).await
 		})
 		.await?;
 	Ok(rows.first().map_or(0, |row| row.bytes.max(0) as u64))

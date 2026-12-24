@@ -283,6 +283,7 @@ impl Channels {
 	/// not assemble it is assembled first.
 	pub async fn attach_upload(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		input: ChannelAttachmentFromUpload,
 	) -> Result<ChannelAttachment> {

@@ -18,7 +18,7 @@ pub(crate) async fn run(
 		if let Err(error) = jobs::tick(&store).await {
 			tracing::warn!(%error, "Drive publication sweep failed");
 		}
-		if let Err(error) = index::tick(&store).await {
+		if let Err(error) = index::tick(outside, &store).await {
 			tracing::warn!(%error, "Drive indexing sweep failed");
 		}
 		if tokio::time::Instant::now() >= sweep_at {

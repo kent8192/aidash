@@ -302,7 +302,7 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("cancel");
 		Ok(false)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
@@ -694,7 +694,11 @@ impl TerminalRepository for Burst {
 	) -> Result<Option<RunMetadata>> {
 		Ok(self.0.lock().unwrap().front().cloned())
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		let delivered = self.0.lock().unwrap().pop_front();
 		assert_eq!(delivered.map(|delivered| delivered.id), Some(run.id));
 		Ok(())
@@ -1510,11 +1514,11 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	async fn remote_grant(&mut self) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("deliver");
 		match &self.delivered {
 			Some(renewing) => {
@@ -1570,7 +1574,11 @@ impl TerminalRepository for Claims {
 	) -> Result<Option<RunMetadata>> {
 		Ok(None)
 	}
-	async fn deliver_inputs(&self, _: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &RunMetadata,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
 	async fn defer_inputs(

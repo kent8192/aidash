@@ -477,7 +477,12 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
+	async fn configure(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
 	async fn node(

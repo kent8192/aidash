@@ -619,6 +619,7 @@ impl ServiceSecrets {
 
 	async fn connection_material(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &ScopeId,
 		owner: &aidash_application::oauth_connections::Owner,
 		resource: &str,
@@ -651,7 +652,7 @@ impl ServiceSecrets {
 		Ok((
 			Some(
 				oauth
-					.space_bearer(owner, resource, scope.scratch_space)
+					.space_bearer(outside, owner, resource, scope.scratch_space)
 					.await?
 					.access_token,
 			),
@@ -811,7 +812,7 @@ impl ServiceSecrets {
 						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
 					))?;
 					match self
-						.connection_material(&scope.id, owner, resource, &definition)
+						.connection_material(outside, &scope.id, owner, resource, &definition)
 						.await
 					{
 						Ok((token, route)) => (token, route, None),

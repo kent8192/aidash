@@ -459,6 +459,7 @@ fn unexpected(operation: &str) -> ! {
 impl ExecutionStore for Backend {
 	async fn save_gated_wait(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -1884,7 +1885,11 @@ impl ExecutionEnvironment for Backend {
 		)
 	}
 
-	async fn run_message_limit(&self, run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<usize> {
 		let _ = run;
 		Ok(16000)
 	}
@@ -1895,17 +1900,29 @@ impl ExecutionEnvironment for Backend {
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(self.0.url_intents.clone())
 	}
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		self.record("inputs.deliver");
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		self.record("inputs.reconcile");
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
 		let _ = run;
 		Ok(())
 	}

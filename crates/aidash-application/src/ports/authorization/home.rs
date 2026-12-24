@@ -120,6 +120,7 @@ pub trait HomeRepository: Send + Sync {
 	/// Runs `work` inside a described grant lease scope.
 	fn with_description<'o>(
 		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		node: String,
 		grant: Uuid,
 		work: HomeDescriptionWork<'o>,
@@ -133,7 +134,12 @@ pub trait HomeRepository: Send + Sync {
 		path: &str,
 		input: &Value,
 	) -> Result<T>;
-	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared>;
+	async fn prepare(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared>;
 	async fn semantic_status(
 		&self,
 		outside: &mut crate::OutsideTx,

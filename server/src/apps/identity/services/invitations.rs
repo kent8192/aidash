@@ -522,7 +522,6 @@ impl Invitations {
 		let admission: Option<Result<()>> = if needs_admission {
 			Some(
 				aidash_application::usage::require(
-					outside,
 					self.runtime.store.admission.as_ref(),
 					&input.tenant,
 					aidash_application::usage::Work::Member,

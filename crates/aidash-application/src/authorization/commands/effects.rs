@@ -65,6 +65,7 @@ fn frozen_settlement(
 	Ok(Some(record))
 }
 pub async fn execute(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
 	agent: &Entry,
@@ -178,6 +179,7 @@ pub async fn execute(
 			let list = input.operation == aidash_domain::identity::commands::connections::LIST;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::Connection {
 						owner: connection_owner.as_ref().ok_or(Error::Forbidden)?,
@@ -197,6 +199,7 @@ pub async fn execute(
 			scope.require(&run, "human.request").await?;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::HumanRequest {
 						kind: field(data, "kind")?,
@@ -224,6 +227,7 @@ pub async fn execute(
 			require_connection_prompt(prompt)?;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::HumanRequest {
 						kind: aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
@@ -251,6 +255,7 @@ pub async fn execute(
 			aidash_domain::capabilities::approvals::check_outbound_prompt(prompt)?;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::HumanRequest {
 						kind: aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND,
@@ -308,6 +313,7 @@ pub async fn execute(
 			}
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::Assign {
 						child: child.id,
@@ -434,6 +440,7 @@ pub async fn execute(
 			}
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::Claim {
 						revision: serde_json::from_value(data["revision"].clone())?,
@@ -490,6 +497,7 @@ pub async fn execute(
 			}
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::Transition {
 						revision,
@@ -516,6 +524,7 @@ pub async fn execute(
 			scope.require(&resource, "task.delegate").await?;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::ChildGoal {
 						child: id,
@@ -537,7 +546,11 @@ pub async fn execute(
 				));
 			}
 			scope
-				.apply(context(), Effect::GoalVerdict { verdict: &verdict })
+				.apply(
+					outside,
+					context(),
+					Effect::GoalVerdict { verdict: &verdict },
+				)
 				.await?
 				.value
 		}
@@ -562,6 +575,7 @@ pub async fn execute(
 			require_abandonment(scope, &task, &abandon).await?;
 			let result = scope
 				.apply(
+					outside,
 					context(),
 					Effect::Complete {
 						completion: &completion,
@@ -581,7 +595,7 @@ pub async fn execute(
 			}
 			require_abandonment(scope, &task, &ids).await?;
 			scope
-				.apply(context(), Effect::AbandonUnassigned { ids: &ids })
+				.apply(outside, context(), Effect::AbandonUnassigned { ids: &ids })
 				.await?
 				.value
 		}
@@ -599,7 +613,7 @@ pub async fn execute(
 				}
 			}
 			let result = scope
-				.apply(context(), Effect::CreateTask { task: &new })
+				.apply(outside, context(), Effect::CreateTask { task: &new })
 				.await?;
 			track(scope, &result, input.grant_id, task.thread_id, "task").await?;
 			result.value
@@ -619,6 +633,7 @@ pub async fn execute(
 			let agent: EntityRef = serde_json::from_value(data["agent"].clone())?;
 			scope
 				.apply(
+					outside,
 					context(),
 					Effect::Delegate {
 						task_model: delegated_model(data, &child)?,
@@ -639,7 +654,7 @@ pub async fn execute(
 				None
 			};
 			let result = scope
-				.apply(context(), Effect::Message { content, through })
+				.apply(outside, context(), Effect::Message { content, through })
 				.await?;
 			track(scope, &result, input.grant_id, task.thread_id, "message").await?;
 			json!({"sent":true})
@@ -677,7 +692,7 @@ pub async fn execute(
 					content,
 				},
 			};
-			scope.apply(context(), effect).await?.value
+			scope.apply(outside, context(), effect).await?.value
 		}
 		"run_message_release" | "run_message_ack" => {
 			let keys: Vec<String> = serde_json::from_value(data["keys"].clone())?;
@@ -690,6 +705,7 @@ pub async fn execute(
 			if input.operation == "run_message_release" {
 				scope
 					.apply(
+						outside,
 						context(),
 						Effect::ReleaseInputs {
 							node: input.node,
@@ -706,7 +722,7 @@ pub async fn execute(
 					AuditError::Unbound => Error::Forbidden,
 					AuditError::Invalid(error) => error.into(),
 				})?;
-			scope.apply(context(), Effect::Event {kind, data:json!({"task_id":task.id,"grant_id":input.grant_id,"remote_run_id":input.admission_id,"detail":detail})}).await?;
+			scope.apply(outside, context(), Effect::Event {kind, data:json!({"task_id":task.id,"grant_id":input.grant_id,"remote_run_id":input.admission_id,"detail":detail})}).await?;
 			json!({"recorded":true})
 		}
 		"run_message_history" => {
@@ -872,6 +888,7 @@ pub trait HandOnRepository: Send + Sync {
 	/// for exactly `chain`.
 	fn delegate<'o>(
 		&'o self,
+		outside: &mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>>;

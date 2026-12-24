@@ -1317,7 +1317,11 @@ const BATCH: usize = 32;
 /// One pass of the scheduler on this replica: settle the ticks whose Runs
 /// ended, then handle the due Duties no other replica holds. Every replica
 /// runs it; `SKIP LOCKED` and the tick key keep a tick to one Task.
-pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
+pub async fn pass(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<Pass> {
 	let mut report = Pass::default();
 	if let Some(store) = &f.store.managed_webhook_secrets {
 		use crate::apps::workspaces::repositories::duty_events::{
@@ -1472,6 +1476,7 @@ async fn dispatch_node_handoffs(
 				chain: None,
 			};
 			aidash_application::authorization::home::delegate_with_model(
+				outside,
 				&repository,
 				child,
 				&target,

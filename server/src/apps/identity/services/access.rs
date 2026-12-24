@@ -1056,7 +1056,6 @@ impl Access {
 	/// Open an ordinary or exclusive `Access` transaction on a peer's mapped
 	/// credential under an already-held outer `Access` lease (ADR 0234 Under-lease).
 	pub(crate) async fn scoped_on_under_lease<T>(
-		outside: &mut aidash_application::OutsideTx,
 		lease: &mut Self,
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1064,7 +1063,7 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		identity.check_binding(outside, &store.pool).await?;
+		identity.check_binding_opening(&store.pool).await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
@@ -1369,7 +1368,9 @@ impl Access {
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		identity.check_binding_read_only(&store.pool).await?;
+		identity
+			.check_binding_read_only_opening(&store.pool)
+			.await?;
 		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
 			Ok(snapshot) => snapshot,
@@ -1522,7 +1523,7 @@ impl Access {
 	) -> BoxFuture<'a, Result<Self>> {
 		Box::pin(async move {
 			if matches!(proof, Proof::Now { .. }) {
-				identity.check_binding(pool).await?;
+				identity.check_binding_opening(pool).await?;
 			}
 			let mut tx = pool.begin(&identity.tenancy()?).await?;
 			let snapshot = match proof {
@@ -2975,6 +2976,39 @@ impl NativeAccess {
 	pub(crate) async fn rollback(self) -> Result<()> {
 		let (tx, _starts) = self.access.tx.into_transaction();
 		tx.rollback().await
+	}
+}
+
+impl<'o> crate::database::native::Open<'o, Access> {
+	/// End the authority with the outcome of its work, as [`Access::finish`]
+	/// does, and start the queues it left on the same token.
+	pub(crate) async fn finish<T>(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		outcome: Result<T>,
+	) -> Result<T> {
+		self.finish_with(outside, outcome).await.0
+	}
+
+	/// [`Self::finish`], for a caller that goes on with the token.
+	pub(crate) async fn finish_with<T>(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		outcome: Result<T>,
+	) -> (Result<T>, &'o mut aidash_application::OutsideTx) {
+		let (ended, outside) = self
+			.end(async move |access| access.settle(outcome).await)
+			.await;
+		let ended = match ended {
+			Ok((value, starts)) => {
+				if let Some(starts) = starts {
+					starts.after_commit(outside).await;
+				}
+				Ok(value.expect("an authority that succeeded has a value"))
+			}
+			Err(error) => Err(error),
+		};
+		(ended, outside)
 	}
 }
 

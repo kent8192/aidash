@@ -95,7 +95,7 @@ impl FailureScope for Scope {
 		self.calls.push("grant");
 		Ok(self.grant)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
 			Err(Error::Forbidden)
@@ -103,7 +103,7 @@ impl FailureScope for Scope {
 			Ok(())
 		}
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("inputs");
 		if self.input_failed {
 			Err(Error::Unavailable("Home unavailable".into()))
@@ -279,7 +279,11 @@ impl TerminalRepository for Repository {
 	) -> Result<Option<RunMetadata>> {
 		Ok(Some(self.run.clone()))
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		assert_eq!(run.id, self.run.id);
 		self.calls.lock().unwrap().push("deliver");
 		Err(Error::Unavailable("Home unavailable".into()))

@@ -566,6 +566,7 @@ impl NodeRegistrations {
 					})
 					.await?;
 				aidash_application::authorization::home::decline_tool_ask(
+					outside,
 					&repository,
 					grant.task_id,
 					grant.id,
@@ -619,6 +620,7 @@ impl NodeRegistrations {
 				drop(visibility);
 				// The list is saved before the Run is told, so its next describe carries it.
 				aidash_application::authorization::home::resume_after_tool_answer(
+					outside,
 					&repository,
 					grant.task_id,
 					grant.id,

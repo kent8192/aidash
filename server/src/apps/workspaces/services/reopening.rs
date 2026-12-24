@@ -100,7 +100,7 @@ pub async fn sweep(outside: &mut aidash_application::OutsideTx, f: &Federation) 
 			let id: Uuid = row.try_get("id")?;
 			let tenant: String = row.try_get("tenant")?;
 			cursor = Some((row.try_get::<chrono::DateTime<Utc>>("created_at")?, id));
-			if let Err(error) = judge(f, &tenant, row.try_get("thread_id")?, id).await {
+			if let Err(error) = judge(outside, f, &tenant, row.try_get("thread_id")?, id).await {
 				tracing::warn!(message_id=%id,%error,"could not settle the request to reopen");
 			}
 		}
@@ -111,7 +111,13 @@ pub async fn sweep(outside: &mut aidash_application::OutsideTx, f: &Federation) 
 	Ok(())
 }
 
-async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<()> {
+async fn judge(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let metadata: Option<RunMetadata> = crate::database::query_as(
 		&Query::select()
@@ -131,7 +137,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	.await?;
 	let Some(m) = metadata else { return Ok(()) };
 	let limit = aidash_application::execution::headroom::message_limit(
-		&crate::bootstrap::execution_headroom(f),
+		&crate::bootstrap::execution_headroom(f, outside),
 		&m,
 	)
 	.await?;

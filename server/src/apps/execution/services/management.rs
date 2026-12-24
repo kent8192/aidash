@@ -704,7 +704,7 @@ impl HarnessManagement {
 									"tenant": access.identity.tenant,
 									"subject": access.identity.subject,
 								}));
-								let limit = f_ref.run_message_limit(run_ref).await?;
+								let limit = f_ref.run_message_limit(outside, run_ref).await?;
 								let (existing, record) =
 									crate::apps::execution::models::RunInput::admit_media(
 										access.tx.as_mut(),

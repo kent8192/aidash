@@ -21,6 +21,7 @@ impl Home {
 	/// between requests: a delivery the Run abandons is expired by the Home.
 	pub(crate) async fn deliver(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		purpose: &Purpose,
 		files: &aidash_application::capabilities::files::MessageFiles,

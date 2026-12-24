@@ -84,7 +84,7 @@ pub trait RenewalRepository: Send + Sync {
 	async fn life(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<GrantLife>>;
 	/// Whether the delegation chain still holds, evaluated as preparation does.
 	/// A grant that cannot be evaluated now (an unreachable receiver) is `false`.
-	async fn chain_holds(&self, id: Uuid) -> Result<bool>;
+	async fn chain_holds(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<bool>;
 	/// Sets the expiry to `ttl_seconds` from now, only while the grant is still
 	/// live and still expires at `seen`, so concurrent callers renew it once.
 	/// Returns whether this call changed it.
@@ -111,7 +111,7 @@ pub async fn renew<R: RenewalRepository>(
 		Standing::NotDue => return Ok(Renewal::NotDue),
 		Standing::Due => {}
 	}
-	if !repository.chain_holds(id).await? {
+	if !repository.chain_holds(outside, id).await? {
 		return Ok(Renewal::ChainBroken);
 	}
 	extend(outside, repository, id, &life).await
@@ -196,7 +196,7 @@ mod tests {
 		) -> Result<Option<GrantLife>> {
 			Ok(Some(self.state.lock().unwrap().clone()))
 		}
-		async fn chain_holds(&self, _: Uuid) -> Result<bool> {
+		async fn chain_holds(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<bool> {
 			*self.chain_checks.lock().unwrap() += 1;
 			Ok(self.chain)
 		}

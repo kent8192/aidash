@@ -131,8 +131,8 @@ async fn run(
 	step: PurgeStep,
 ) -> Result<()> {
 	match step {
-		PurgeStep::ProviderCredentials => provider_credentials(store, deletion).await,
-		PurgeStep::CapabilityObjects => capability_objects(store, deletion).await,
+		PurgeStep::ProviderCredentials => provider_credentials(outside, store, deletion).await,
+		PurgeStep::CapabilityObjects => capability_objects(outside, store, deletion).await,
 		PurgeStep::Rows => rows(outside, store, deletion).await,
 		PurgeStep::Finish => {
 			store
@@ -164,7 +164,11 @@ async fn own(
 
 /// Ends the Tenant's Plan Connections, if deletion could not, and revokes and
 /// deletes its Provider Credentials with their stored Key Material.
-async fn provider_credentials(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+async fn provider_credentials(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &TenantDeletion,
+) -> Result<()> {
 	let tenant = deletion.tenant.as_str();
 	own(outside, store, deletion).await?;
 	if let Some(service) = &store.oauth_connections {
@@ -219,12 +223,16 @@ enum Released {
 
 /// Erases the Tenant's capability object files and the `core_objects` rows
 /// that name them.
-async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<()> {
+async fn capability_objects(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	deletion: &TenantDeletion,
+) -> Result<()> {
 	own(outside, store, deletion).await?;
 	// Wait for pre-deletion upload transactions before deleting their blobs.
 	store
 		.capabilities
-		.purge_tenant_intents(&store.pool, &deletion.tenant)
+		.purge_tenant_intents(outside, &store.pool, &deletion.tenant)
 		.await?;
 	{
 		let store = store.clone();
@@ -240,7 +248,7 @@ async fn capability_objects(store: &Store, deletion: &TenantDeletion) -> Result<
 	own(outside, store, deletion).await?;
 	store
 		.capabilities
-		.purge_tenant_intents(&store.pool, &deletion.tenant)
+		.purge_tenant_intents(outside, &store.pool, &deletion.tenant)
 		.await
 }
 

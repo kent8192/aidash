@@ -333,6 +333,7 @@ async fn validate_session_identity_with_recheck(
 	}
 	crate::bootstrap::dashboard_authority(f)
 		.account_valid_with(
+			outside,
 			&crate::apps::identity::repositories::dashboard::account(identity),
 			account_recheck,
 		)
@@ -444,11 +445,13 @@ fn http_session(
 }
 
 pub async fn actor_from_headers(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
 ) -> Result<(Actor, BrowserOrigin)> {
 	actor_from_headers_with_recheck(
+		outside,
 		f,
 		headers,
 		method,
@@ -458,11 +461,13 @@ pub async fn actor_from_headers(
 }
 
 pub(crate) async fn stream_actor_from_headers(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
 ) -> Result<(Actor, BrowserOrigin)> {
 	actor_from_headers_with_recheck(
+		outside,
 		f,
 		headers,
 		method,
@@ -472,6 +477,7 @@ pub(crate) async fn stream_actor_from_headers(
 }
 
 async fn actor_from_headers_with_recheck(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
@@ -605,7 +611,9 @@ pub async fn authorize_mapping(
 	action: &str,
 ) -> Result<Uuid> {
 	aidash_domain::policy::identifier(tenant)?;
-	let (Actor::Subject(identity), origin) = actor_from_headers(f, headers, method).await? else {
+	let (Actor::Subject(identity), origin) =
+		actor_from_headers(outside, f, headers, method).await?
+	else {
 		return Err(Error::Forbidden);
 	};
 	if identity.tenant != tenant {
@@ -800,6 +808,7 @@ impl DashboardSessions {
 		};
 		let identity = crate::bootstrap::dashboard_authority(&f)
 			.admit_login(
+				outside,
 				&mut crate::bootstrap::dashboard_login(
 					pool.clone(),
 					f.config.deployment.as_str(),
@@ -1465,6 +1474,7 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn backchannel_logout(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		body: BackchannelLogout,
 	) -> Result<http::StatusCode> {
 		let f = self.runtime.clone();
@@ -1473,6 +1483,7 @@ impl DashboardSessions {
 			.try_acquire()
 			.map_err(|_| Error::RateLimited)?;
 		aidash_application::authorization::dashboard::backchannel_logout(
+			outside,
 			&crate::bootstrap::dashboard_logout(&f),
 			&body.logout_token,
 		)

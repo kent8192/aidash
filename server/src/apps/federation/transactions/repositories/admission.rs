@@ -62,7 +62,6 @@ impl AdmissionScope for Scope<'_> {
 	}
 	async fn trusted(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		coordinator: &str,
 		node: &str,
 		origin: Option<&Origin>,
@@ -73,9 +72,14 @@ impl AdmissionScope for Scope<'_> {
 		let tenant = match origin {
 			Some(origin) => aidash_domain::tenancy::TenantName::new(origin.tenant.clone())?,
 			None => {
-				self.runtime
-					.node_tenant_of(outside, &coordinator.node)
-					.await?
+				let holder = crate::apps::identity::repositories::node_registrations::name_tenant(
+					self.tx,
+					coordinator.node.as_str(),
+				)
+				.await
+				.map_err(aidash_application::Error::from)?
+				.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?;
+				aidash_domain::tenancy::TenantName::new(holder)?
 			}
 		};
 		let sender = aidash_domain::federation::route::Sender {

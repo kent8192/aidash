@@ -151,6 +151,7 @@ impl ManagementRepository for Repository {
 	}
 	async fn authorize(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		identity: &ExecutionPrincipal,
 		row: &Status,
 		action: &str,

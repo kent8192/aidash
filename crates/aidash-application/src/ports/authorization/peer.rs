@@ -131,21 +131,11 @@ pub trait PeerAdmissionScope: PeerReceiverScope + Sized {
 	/// lease of the same Run, this scope's included once it reads the record, holds a share of
 	/// that row while its transaction stays open, and waiting for it could wait forever. A
 	/// row another transaction holds is left for the Run's next worker boundary.
-	async fn save_tool_request(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		description: &Description,
-	) -> Result<()>;
+	async fn save_tool_request(&mut self, id: Uuid, description: &Description) -> Result<()>;
 	async fn activation_record(&mut self, id: Uuid) -> Result<Option<Record>>;
 	async fn lock_activation(&mut self, source: &str, description: &Description) -> Result<()>;
-	async fn insert_run(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		source: &str,
-		id: Uuid,
-		description: &Description,
-	) -> Result<()>;
+	async fn insert_run(&mut self, source: &str, id: Uuid, description: &Description)
+	-> Result<()>;
 	async fn accept_message(
 		self,
 		id: Uuid,
@@ -163,9 +153,14 @@ pub trait PeerAdmissionRecords: Send + Sync {
 }
 #[async_trait]
 pub trait AdmissionMessages: Send + Sync {
-	async fn reserve(&self, key: &str, content: &str) -> Result<bool>;
-	async fn release(&self, key: &str) -> Result<()>;
-	async fn commit(&self, key: &str, content: &str) -> Result<()>;
+	async fn reserve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<bool>;
+	async fn release(&self, outside: &mut crate::OutsideTx, key: &str) -> Result<()>;
+	async fn commit(&self, outside: &mut crate::OutsideTx, key: &str, content: &str) -> Result<()>;
 }
 #[async_trait]
 pub trait PeerAdmissionRepository: PeerAdmissionRecords {
@@ -224,6 +219,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	) -> Result<aidash_domain::federation::execution::admission::Activation>;
 	async fn control(
 		&self,
+		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		action: &RemoteExecutionControl,
 		tool_ask: Option<&ToolAskTarget>,
@@ -232,6 +228,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	/// when the Run is no longer paused on that call.
 	async fn decline_call(
 		&self,
+		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		call: &str,
 		rest_of_run: bool,
@@ -242,7 +239,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 		aidash_domain::run_state::PausedCall,
 	)>;
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_>;
-	async fn message_limit(&self, run: &Run) -> Result<usize>;
+	async fn message_limit(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<usize>;
 	async fn message_recorded(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -250,7 +247,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 		key: &str,
 		content: &str,
 	) -> bool;
-	async fn deliver(&self, run: &Run) -> Result<()>;
+	async fn deliver(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<()>;
 	fn notify(&self);
 }
 

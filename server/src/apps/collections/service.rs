@@ -20,6 +20,7 @@ use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
 use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
+use crate::database::native::Open;
 use crate::federation::Federation;
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
@@ -70,14 +71,18 @@ impl<'a> RecordsCaller<'a> {
 		}
 	}
 
-	async fn open(
+	async fn open<'o>(
 		self,
+		outside: &'o mut aidash_application::OutsideTx,
 		f: &Federation,
 		node: &str,
 		action: &str,
-	) -> CollectionsResult<(Access, NodeName)> {
+	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = open_app_access(&f.store, self.identity).await?;
+		let mut access = Open::with(outside, async || {
+			open_app_access(&f.store, self.identity).await
+		})
+		.await?;
 		let revision = access.snapshot.revision;
 		let tenant = &self.identity.tenant;
 		let subject = &self.identity.subject;
@@ -130,9 +135,10 @@ impl<'a> RecordsCaller<'a> {
 		.await;
 		if let Err(error) = result {
 			let denied = error.is_forbidden();
-			let failure = access.finish(Err(error)).await;
+			let (failure, outside) = access.finish_with(outside, Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
+					outside,
 					&f.store,
 					tenant,
 					revision,
@@ -175,7 +181,10 @@ async fn record_admin_audit(
 		.map_err(CollectionsError::from)
 }
 
-async fn finish_access<T>(access: Access, result: CollectionsResult<T>) -> CollectionsResult<T> {
+async fn finish_access<T>(
+	access: Open<'_, Access>,
+	result: CollectionsResult<T>,
+) -> CollectionsResult<T> {
 	// Preserve structured domain errors across Access::finish rollback.
 	match result {
 		Ok(value) => access
@@ -279,7 +288,10 @@ pub async fn create_collection<'a>(
 	retention_days: Option<i32>,
 ) -> CollectionsResult<CollectionView> {
 	let parsed_name = CollectionName::parse(name)?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
@@ -307,7 +319,7 @@ pub async fn list_collections<'a>(
 	node: &str,
 	include_deleted: bool,
 ) -> CollectionsResult<Vec<CollectionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_collections(
 		&mut **access.tx,
@@ -357,7 +369,7 @@ async fn get_collection_with_action<'a>(
 	collection_ref: &CollectionRef,
 	action: &str,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, action).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, action).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_collection(
 		&mut **access.tx,
@@ -376,7 +388,10 @@ pub async fn delete_collection<'a>(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
@@ -403,7 +418,10 @@ pub async fn restore_collection<'a>(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<CollectionView> = async {
 		let restored = repository::restore_collection(
@@ -427,7 +445,7 @@ pub async fn list_rules<'a>(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<Vec<CollectionRuleView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result =
 		repository::list_rules(&mut **access.tx, &tenant, node_name.as_str(), collection_id).await;
@@ -444,7 +462,10 @@ pub async fn set_rule<'a>(
 	spec: &CollectionRuleSpec,
 ) -> CollectionsResult<CollectionRuleView> {
 	let parsed_path = FieldPath::parse(field_path)?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionRuleView> = async {
@@ -474,7 +495,10 @@ pub async fn remove_rule<'a>(
 	collection_id: Uuid,
 	rule_id: Uuid,
 ) -> CollectionsResult<()> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<()> = async {
 		repository::remove_rule(
@@ -501,7 +525,10 @@ pub async fn list_rule_violations<'a>(
 	field_path: Option<&str>,
 ) -> CollectionsResult<Vec<RecordRuleViolationView>> {
 	let parsed_path = field_path.map(FieldPath::parse).transpose()?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_rule_violations(
 		&mut **access.tx,
@@ -526,7 +553,7 @@ pub async fn insert_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -563,7 +590,7 @@ pub async fn update_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -600,7 +627,7 @@ pub async fn delete_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -635,7 +662,10 @@ pub async fn restore_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -674,7 +704,7 @@ pub async fn batch_write<'a>(
 	let needs_admin = operations
 		.iter()
 		.any(|op| matches!(op, BatchOp::Restore { .. }));
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<Vec<BatchOpOutcome>>> = async {
@@ -714,7 +744,7 @@ pub async fn get_record<'a>(
 	record_id: Uuid,
 	include_deleted: bool,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_record(
 		&mut **access.tx,
@@ -736,7 +766,7 @@ pub async fn query_records<'a>(
 	collection_id: Uuid,
 	params: &RecordQueryParams,
 ) -> CollectionsResult<RecordPage> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::query_records(
 		&mut **access.tx,
@@ -760,7 +790,7 @@ pub async fn list_record_versions<'a>(
 	limit: Option<usize>,
 	offset: Option<usize>,
 ) -> CollectionsResult<Vec<RecordVersionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_record_versions(
 		&mut **access.tx,
@@ -784,7 +814,7 @@ pub async fn get_record_version<'a>(
 	record_id: Uuid,
 	version: i64,
 ) -> CollectionsResult<Option<RecordVersionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_record_version(
 		&mut **access.tx,
@@ -806,7 +836,7 @@ pub async fn aggregate_records<'a>(
 	collection_id: Uuid,
 	params: &AggregateParams,
 ) -> CollectionsResult<Vec<AggregateRowResult>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::aggregate_records(
 		&mut **access.tx,

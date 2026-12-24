@@ -1379,7 +1379,7 @@ impl PodOperationRepository for Repository<'_> {
 			task_pods::cluster::largest_free_bytes(outside, self.store).await;
 		}
 		let authority = if operation.state == "prepared" {
-			Some(self.saved_authority(operation).await?)
+			Some(self.saved_authority(outside, operation).await?)
 		} else {
 			None
 		};
@@ -1461,12 +1461,20 @@ impl PodOperationRepository for Repository<'_> {
 impl Repository<'_> {
 	/// The authority that admitted a prepared command. Its Pod can be placed
 	/// long after that, so the placement holds it again.
-	async fn saved_authority(&self, op: &PodOperation) -> NativeResult<RunAuthority> {
+	async fn saved_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &PodOperation,
+	) -> NativeResult<RunAuthority> {
 		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
-		let snapshot = self.snapshot(op.id).await?;
+		let snapshot = self.snapshot(outside, op.id).await?;
 		let run = self
 			.store
-			.run(&TenancyScope::tenant(&snapshot.tenant)?, snapshot.run_id)
+			.run(
+				outside,
+				&TenancyScope::tenant(&snapshot.tenant)?,
+				snapshot.run_id,
+			)
 			.await?
 			.metadata();
 		Ok(RunAuthority {
@@ -1494,7 +1502,7 @@ impl Repository<'_> {
 		intent: Option<(&Value, Uuid)>,
 	) -> NativeResult<bool> {
 		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
-		let snapshot = self.snapshot(op.id).await?;
+		let snapshot = self.snapshot(outside, op.id).await?;
 		if snapshot.tenant != op.tenant
 			|| snapshot.run_id != op.run_id
 			|| snapshot.generation != op.generation

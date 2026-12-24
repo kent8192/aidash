@@ -58,9 +58,12 @@ pub async fn finish(
 		.map(Into::into)
 		.map_err(Into::into)
 }
-pub async fn recover_once(f: &Federation) -> Result<usize> {
+pub async fn recover_once(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<usize> {
 	crate::bootstrap::transaction_participant(f)
-		.recover_once()
+		.recover_once(outside)
 		.await
 		.map_err(Into::into)
 }

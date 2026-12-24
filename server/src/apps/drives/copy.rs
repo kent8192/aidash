@@ -133,7 +133,7 @@ async fn three_phases<P: CopyPhases>(
 		Err(error) => Err(error),
 	};
 	let completed = match copied {
-		Ok(written) => phases.complete(&admitted, written).await,
+		Ok(written) => phases.complete(outside, &admitted, written).await,
 		Err(error) => Err(error),
 	};
 	// Bytes that were not admitted a second time must not stay readable.

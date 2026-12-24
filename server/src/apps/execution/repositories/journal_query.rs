@@ -772,7 +772,11 @@ pub(crate) async fn acknowledge(
 
 /// Retry discarded outputs and reclaim terminal Runs without relying on their
 /// former Subject's authority.
-pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
+pub(crate) async fn reap(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	cursor: &mut Uuid,
+) -> Result<()> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};

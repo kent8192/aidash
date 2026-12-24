@@ -439,7 +439,9 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 		.await?;
 	let result = async {
 		let current = recheck(&mut access, operation, reading).await?;
-		access.finish_search(current, &embedding.vector).await
+		access
+			.finish_search(outside, current, &embedding.vector)
+			.await
 	}
 	.await;
 	access.finish_phase(result).await

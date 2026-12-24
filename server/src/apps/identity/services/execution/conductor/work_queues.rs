@@ -8619,7 +8619,7 @@ async fn dispatch_node(
 		return Err(Error::Forbidden);
 	};
 	let metadata = creator.metadata();
-	let open = super::super::DeliveryGuard::begin(f, &metadata);
+	let open = super::super::DeliveryGuard::begin(outside, f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
 		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
@@ -9061,6 +9061,7 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// Card locks are taken only here, never inside a Profile Coordinator change
 /// (ADR 0252 §6). A Run of its own is activated by the change that wakes it.
 pub(crate) async fn drain_external_agent_profile_wakes(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -9444,7 +9445,7 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
+				Box::pin(drain_external_agent_profile_wakes(outside, f, now)).await?;
 				return Ok(());
 			}
 		}

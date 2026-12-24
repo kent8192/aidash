@@ -212,6 +212,7 @@ impl InboundRepository for World {
 	}
 	async fn mapping(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,

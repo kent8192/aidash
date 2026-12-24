@@ -104,12 +104,17 @@ impl ReceiverRepository for Repository<'_> {
 	}
 
 	async fn begin(&self, source: &str) -> Result<Box<dyn ReceiverScope + '_>> {
-		let (mut access, _) = crate::apps::identity::services::remote::delivery_lease(
-			self.federation,
-			source,
-			self.grant,
-		)
-		.await?;
+		let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+			crate::apps::identity::services::remote::delivery_lease(
+				outside,
+				self.federation,
+				source,
+				self.grant,
+			)
+			.await
+		})
+		.await?
+		.split();
 		access.set_node(self.node.clone());
 		Ok(Box::new(Scope {
 			store: &self.federation.store,

@@ -80,12 +80,12 @@ impl RunMessages for Messages<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn input_limit(&self) -> Result<usize> {
+	async fn input_limit(&self, outside: &mut aidash_application::OutsideTx) -> Result<usize> {
 		let run = self.execution.ok_or_else(|| {
 			aidash_application::Error::Invalid("delivery has no executable continuation".into())
 		})?;
 		self.federation
-			.run_message_limit(run)
+			.run_message_limit(outside, run)
 			.await
 			.map_err(Into::into)
 	}

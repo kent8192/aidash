@@ -84,18 +84,15 @@ impl SkillScope for Scope<'_> {
 }
 pub(crate) struct Headroom<'a> {
 	pub(crate) store: &'a Store,
+	pub(crate) outside: &'a mut aidash_application::OutsideTx,
 }
 #[async_trait]
 impl SkillHeadroom for Headroom<'_> {
-	async fn pinned_data(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<Value>> {
+	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		let result: NativeResult<Option<Value>> = async {
-			let scope = self.store.run_tenancy(outside, id).await?;
+			let scope = self.store.run_tenancy(self.outside, id).await?;
 			crate::database::native::query_scalar(&pinned_query(id))
-				.scalar_optional(self.store.pool.in_scope_with(outside, &scope))
+				.scalar_optional(self.store.pool.in_scope_with(self.outside, &scope))
 				.await
 		}
 		.await;
@@ -107,11 +104,7 @@ impl SkillHeadroom for Headroom<'_> {
 pub(crate) struct BorrowedHeadroom<'a>(pub(crate) &'a mut dyn TransactionExecutor);
 #[async_trait]
 impl SkillHeadroom for BorrowedHeadroom<'_> {
-	async fn pinned_data(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<Value>> {
+	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		crate::database::native::query_scalar(&pinned_query(id))
 			.scalar_optional(&mut *self.0)
 			.await

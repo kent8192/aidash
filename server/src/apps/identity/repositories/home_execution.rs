@@ -869,6 +869,7 @@ impl HomeRepository for Repository {
 	}
 	fn with_description<'o>(
 		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		node: String,
 		grant: Uuid,
 		work: Box<
@@ -882,8 +883,17 @@ impl HomeRepository for Repository {
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		Box::pin(async move {
 			let (mut access, description) =
-				crate::authorization::remote::description_lease(&self.runtime, &node, grant)
-					.await?;
+				crate::database::native::Open::lending(outside, async |outside| {
+					crate::authorization::remote::description_lease(
+						outside,
+						&self.runtime,
+						&node,
+						grant,
+					)
+					.await
+				})
+				.await?
+				.split();
 			let result = {
 				let mut scope = Scope {
 					runtime: self.runtime.clone(),
@@ -923,10 +933,17 @@ impl HomeRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared> {
+	async fn prepare(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
 		if self.worker.is_some() {
-			return aidash_application::authorization::source::grants::prepare(self, task, input)
-				.await;
+			return aidash_application::authorization::source::grants::prepare(
+				outside, self, task, input,
+			)
+			.await;
 		}
 		let Some(actor) = self.actor.clone() else {
 			return Err(NativeError::Forbidden.into());

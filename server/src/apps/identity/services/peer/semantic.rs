@@ -305,7 +305,7 @@ pub(crate) async fn verify_in(
 	// The receiver durably fixed these inputs before asking Home. Home cannot
 	// substitute a different query, step, budget, or admission in a callback.
 	let scope = f.store.run_tenancy(outside, input.admission_id).await?;
-	let record = journal::bound(&f.store, &scope, input, &description.semantic).await?;
+	let record = journal::bound(outside, &f.store, &scope, input, &description.semantic).await?;
 	if record.digest != input.digest()? {
 		return Err(Error::Forbidden);
 	}

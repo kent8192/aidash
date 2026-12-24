@@ -21,12 +21,7 @@ impl WorkerEntryRepository<Access> for Entries<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn local_lease(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		run: &RunMetadata,
-		durable_audit: bool,
-	) -> Result<Option<Access>> {
+	async fn local_lease(&self, run: &RunMetadata, durable_audit: bool) -> Result<Option<Access>> {
 		Ok(access_for_run(&self.federation.store, run, durable_audit).await?)
 	}
 	async fn authorize(

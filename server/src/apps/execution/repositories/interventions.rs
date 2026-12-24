@@ -123,10 +123,14 @@ impl PostCommitWakes {
 		self.0.extend(other.0);
 	}
 
-	pub(crate) fn deliver(self, store: &crate::store::Store) {
+	pub(crate) fn deliver(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+	) {
 		for (tenant, card) in self.0 {
 			if let Ok(scope) = aidash_application::tenancy::TenancyScope::tenant(&tenant) {
-				super::settle::wake_interventions(store, scope, card);
+				super::settle::wake_interventions(outside, store, scope, card);
 			}
 		}
 	}

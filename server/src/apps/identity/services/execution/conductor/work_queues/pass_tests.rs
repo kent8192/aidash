@@ -1586,7 +1586,10 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(
@@ -1942,7 +1945,10 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(
@@ -2413,7 +2419,10 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
 			Ok(false)
 		}
-		async fn admit(&mut self) -> aidash_application::Result<()> {
+		async fn admit(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 		async fn invoke(

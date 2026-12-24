@@ -312,12 +312,8 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn admit_sandboxed_tool(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<()> {
+	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
 		aidash_application::usage::require(
-			outside,
 			self.store.admission.as_ref(),
 			&self.access.identity.tenant,
 			aidash_application::usage::Work::SandboxedTool,

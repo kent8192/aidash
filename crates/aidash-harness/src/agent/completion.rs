@@ -65,7 +65,7 @@ impl Executor<'_> {
 		if record.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
-			match self.judge_model(run, agent).await {
+			match self.judge_model(outside, run, agent).await {
 				Ok(_) => {
 					record = Some(VerdictRecord {
 						run_id: run.id,
@@ -232,6 +232,7 @@ impl Executor<'_> {
 
 	async fn judge_model(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		agent: &ExecutionAgent,
 	) -> Result<(EntityRef, ModelConfig)> {
@@ -242,7 +243,7 @@ impl Executor<'_> {
 		let judge = if remote {
 			None
 		} else {
-			self.environment.goal_judge_model(run).await?
+			self.environment.goal_judge_model(outside, run).await?
 		};
 		let definition = match judge {
 			Some(definition) => definition,
@@ -273,7 +274,7 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent).await?;
+		let (reference, config) = self.judge_model(outside, run, agent).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())

@@ -22,7 +22,7 @@ pub async fn inspect(
 			outside,
 			Box::new(move |scope, _within| {
 				Box::pin(async move {
-					let details = inspect_in(scope, id, page).await?;
+					let details = inspect_in(outside, scope, id, page).await?;
 					*slot_for_work.lock().expect("run details slot") = Some(details);
 					Ok(())
 				})
@@ -184,6 +184,7 @@ async fn in_thread(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspe
 	Ok(run)
 }
 pub async fn inspect_in(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn RunDetailsScope,
 	id: Uuid,
 	page: InspectionPage,
@@ -231,7 +232,7 @@ pub async fn inspect_in(
 	let memory = scope.memory(&run.metadata).await?;
 	// Media input routes depend on the executable Binding snapshot.
 	let media_input_routes = if run.context.is_some() {
-		scope.media_input_routes(&run.metadata).await?
+		scope.media_input_routes(outside, &run.metadata).await?
 	} else {
 		Vec::new()
 	};

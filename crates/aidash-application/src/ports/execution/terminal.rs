@@ -13,8 +13,8 @@ pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
 	async fn remote_grant(&mut self) -> Result<bool>;
-	async fn admit(&mut self) -> Result<()>;
-	async fn deliver_inputs(&mut self) -> Result<()>;
+	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	async fn deliver_inputs(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;
 	async fn transition(
 		&mut self,
@@ -42,6 +42,7 @@ pub trait TerminalRepository: Send + Sync {
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>>;
 	async fn pending_inputs(&self, outside: &mut crate::OutsideTx) -> Result<Option<RunMetadata>>;
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()>;
+	async fn deliver_inputs(&self, outside: &mut crate::OutsideTx, run: &RunMetadata)
+	-> Result<()>;
 	async fn defer_inputs(&self, outside: &mut crate::OutsideTx, run: Uuid) -> Result<()>;
 }

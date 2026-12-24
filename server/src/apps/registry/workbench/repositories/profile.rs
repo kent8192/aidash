@@ -125,7 +125,12 @@ impl ProfileRepository for Repository<'_> {
 		actions.record_denial(pool).await?;
 		result.map_err(Into::into)
 	}
-	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
+	async fn authorize_update(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: &str,
+	) -> Result<()> {
 		let pool = self.runtime.store.pool.clone();
 		let actions = self.tenant_actions();
 		actions.check_binding(outside, &pool).await?;

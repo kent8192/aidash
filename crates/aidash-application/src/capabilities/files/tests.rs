@@ -154,11 +154,7 @@ impl FileScopePort for Scope {
 		}
 		Ok(())
 	}
-	async fn effective(
-		&mut self,
-		_outside: &mut crate::OutsideTx,
-		reference: &EntityRef,
-	) -> Result<Entry> {
+	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
 		// Only a page image reads the Run's model; it sees images.
 		assert!(self.rendered.is_some(), "unexpected effective effect");
 		let mut entry = self
