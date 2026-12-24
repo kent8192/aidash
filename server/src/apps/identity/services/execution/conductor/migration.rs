@@ -312,7 +312,9 @@ pub(super) async fn prepare(
 		let id = member
 			.run
 			.ok_or_else(|| Error::Refused(format!("Wait for {holder} to start.")))?;
-		let source = RunInput::locked_run(&mut **access.tx, id).await?;
+		// Holders come in name order and the Conductor's Run is held, so a
+		// source can precede a held Run. A contended one starts over.
+		let source = RunInput::late_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
 		if source.control != RunControl::Active

@@ -248,11 +248,18 @@ impl Checkpoint {
 		self.request_generation = Some(task_generation);
 	}
 
+	/// No request is outstanding any more, so none has a generation either:
+	/// the rows give one back only while `requested`.
+	pub fn end_request(&mut self, retry_at: Option<DateTime<Utc>>) {
+		self.requested = false;
+		self.request_generation = None;
+		self.retry_at = retry_at;
+	}
+
 	/// A request whose answer never came may be sent again.
 	pub fn expire_request(&mut self, now: DateTime<Utc>) {
 		if self.requested && self.retry_at.is_some_and(|at| at <= now) {
-			self.requested = false;
-			self.retry_at = Some(now);
+			self.end_request(Some(now));
 		}
 	}
 }
