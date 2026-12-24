@@ -108,19 +108,28 @@ impl PendingPatch {
 	}
 }
 
+/// The volume a claim holds after a dispatch asked to record one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimVolume {
+	/// This dispatch wrote it: nothing was sent under the claim before.
+	Recorded(VolumeIdentity),
+	/// The claim already held it: the dispatch that wrote it may have sent the patch.
+	Found(VolumeIdentity),
+}
+
 /// What is written to a pending Scratch patch claim while the patch runs,
 /// outside any authority transaction.
 #[async_trait::async_trait]
 pub trait PatchClaims: Send + Sync {
-	/// Record `volume` in the claim if it has none. Returns the volume the
-	/// claim holds afterwards: an earlier dispatch may have recorded another.
+	/// Record `volume` in the claim if it has none. An earlier dispatch may
+	/// have recorded another.
 	async fn record_volume(
 		&self,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,
 		volume: VolumeIdentity,
-	) -> crate::Result<VolumeIdentity>;
+	) -> crate::Result<ClaimVolume>;
 }
 
 /// Where the bytes of a [`SeatFile`] are.

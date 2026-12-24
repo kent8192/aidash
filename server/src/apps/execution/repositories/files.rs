@@ -19,7 +19,7 @@ use aidash_application::{
 		stored::{Attempt, StoredAnswer, StoredQuery},
 	},
 	ports::capabilities::files::{
-		Action, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, SeatPart,
+		Action, ClaimVolume, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, SeatPart,
 		VolumeIdentity,
 	},
 	tenancy::TenancyScope,
@@ -673,7 +673,7 @@ impl PatchClaims for RequestPatchClaims<'_> {
 		digest: &str,
 		claim: Uuid,
 		volume: VolumeIdentity,
-	) -> Result<VolumeIdentity> {
+	) -> Result<ClaimVolume> {
 		let unrecorded = PendingPatch {
 			claim,
 			volume: None,
@@ -702,7 +702,7 @@ impl PatchClaims for RequestPatchClaims<'_> {
 					.await?
 					.rows_affected();
 				if updated == 1 {
-					return Ok(volume.clone());
+					return Ok(ClaimVolume::Recorded(volume.clone()));
 				}
 				// Another dispatch of this claim recorded its volume first.
 				let row = CoreRequest::objects()
@@ -726,7 +726,7 @@ impl PatchClaims for RequestPatchClaims<'_> {
 					Some(PendingPatch {
 						claim: held,
 						volume: Some(volume),
-					}) if held == claim => Ok(volume),
+					}) if held == claim => Ok(ClaimVolume::Found(volume)),
 					_ => Err(NativeError::Conflict("PATCH_CLAIM_CHANGED".into())),
 				}
 			})
