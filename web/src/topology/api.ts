@@ -165,7 +165,6 @@ export type PlannedTask = {
   completion_criteria: string;
   required_byproducts?: string[];
   approvals?: string[];
-  duty_observation?: { condition: string; matches: Record<string, unknown> };
   topology?: Topology | null;
   dependencies: {
     producer: string;
@@ -268,6 +267,8 @@ export type Snapshot = {
   } | null;
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
+  /** Which Duty stands behind each entry of the document, until it ends. */
+  duties?: { id: string; duty_id: string }[];
   send_holds?: { id: string; participant: string; reason: string }[];
   can_lift_send_hold?: boolean;
   work_queues?: WorkQueueSummary[];
@@ -407,6 +408,8 @@ export const startThread = (
     node?: string;
     playbooks?: { id: string; version: string }[];
     playbook_use?: "adapted" | "as_written";
+    /** By Playbook id, then `task/duty` (#1659). */
+    standing_duties?: Record<string, Record<string, string>>;
     task_model?: import("../task-model").TaskModel;
     scratch_space_id?: string;
   },

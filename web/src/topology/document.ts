@@ -51,6 +51,32 @@ export type Link = {
   back?: BackPass[];
   why: string;
 };
+/** What the Conductor waits for from a Duty (#1659). */
+export type DutyWait = {
+  condition: string;
+  matches?: Record<string, unknown>;
+};
+/** A Duty the document holds (#1659, ADR 0264). A `seat` is created when the
+ *  team starts and ends with the Thread; a `standing` one already exists, and
+ *  only a Playbook may leave its `duty` open. */
+export type DocumentDuty =
+  | {
+      kind: "seat";
+      id: string;
+      why: string;
+      duty: { title: string; mission: string; [field: string]: unknown };
+      model?: string;
+      wait?: DutyWait;
+    }
+  | {
+      kind: "standing";
+      id: string;
+      why: string;
+      duty?: string;
+      description?: string;
+      wait?: DutyWait;
+      send_result?: boolean;
+    };
 export type Topology = {
   participants: Member[];
   threads: Link[];
@@ -58,6 +84,7 @@ export type Topology = {
   exit_points: string[];
   why_entry_exit: string;
   load_balancing?: LoadBalancing[];
+  duties?: DocumentDuty[];
 };
 export const memberKind = (p: Member) =>
   "node" in p

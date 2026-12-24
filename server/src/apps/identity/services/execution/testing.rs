@@ -64,6 +64,7 @@ pub async fn start_conducted_handoff(
 					playbooks: interaction::StartPlaybooks::Chosen {
 						items: std::slice::from_ref(reference),
 						use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+						standing_duties: Default::default(),
 					},
 					scratch_space_id: None,
 					correction: None,

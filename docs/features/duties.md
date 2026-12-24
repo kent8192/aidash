@@ -303,6 +303,66 @@ A Run books the next event of a trigger of its root person's Duty by calling
 Router's `input` when a Router delivered it). A Run
 that arrived through Federation books none.
 
+## Duties in a Topology
+
+A team may work with Duties, listed in `duties` of its Topology
+([ADR 0264](../adr/0264-a-topology-may-hold-duties.md)). A Task of a Task Plan
+and of a Playbook hold them the same way:
+
+```json
+"duties": [
+  {
+    "kind": "seat",
+    "id": "hourly-count",
+    "why": "The shelf changes while the team works.",
+    "duty": {
+      "title": "Hourly count",
+      "mission": "Count the shelf and report what is missing.",
+      "agent": { "id": "counter", "version": "1.0.0" },
+      "triggers": [
+        { "kind": "interval", "every_seconds": 3600, "instruction": "Every hour." }
+      ]
+    }
+  },
+  {
+    "kind": "standing",
+    "id": "supplier-mail",
+    "why": "The supplier answers by mail.",
+    "duty": "0198c1a4-5b7e-7c3a-9d20-3f1f6a1b2c4d",
+    "wait": {
+      "condition": "The supplier confirms the delivery.",
+      "matches": { "state": "confirmed" }
+    },
+    "send_result": true
+  }
+]
+```
+
+- A **`seat`** is written as a [Duty template](#duty-templates). Aidash creates
+  the Duty when the document is applied, as the person the Thread works for. It
+  wakes by time or by its Watcher; any other trigger is refused. `model` names
+  the model for an Agent that has none.
+- A **`standing`** Duty already exists, belongs to that person and is active. A
+  Playbook may leave `duty` out and say in `description` what it must do. The
+  person who starts a Thread with the Playbook chooses it in the form, or with
+  `standing_duties` in `POST /api/threads`:
+  `{"<playbook id>": {"<task id>/<duty id>": "<Duty id>"}}`.
+- **`wait`** names an event the Conductor needs before it can go on: `condition`
+  in words, and `matches` with exact values of payload fields (`{}` takes any
+  event). The event wakes the Conductor. Its Card cannot finish while the event
+  is outstanding; the Conductor stops waiting by removing `wait` or the Duty.
+- **`send_result`** sends the standing Duty an event with source `thread_result`
+  when the team's Task ends. Its payload has the fields of `conductor_result`,
+  and it goes to the Router or, without one, starts the Duty's work. A Duty
+  receives no result of a Task it started itself.
+
+The person approves such a document as they approve `duty_create`. A Duty Seat
+ends when the document drops it, the team stops or the Root Task ends, at the
+scheduler's next pass: its status becomes `ended`, waiting events are recorded as
+`skipped`, and its open work is cancelled. Its settings and history stay, and
+nobody can resume, edit or take it over. A changed `why` or `wait` keeps the same
+Duty; a changed `duty` or `model` ends it and creates another.
+
 ## Duty templates
 
 A **Duty template** is a ready-made Duty in the Marketplace, such as a GitHub

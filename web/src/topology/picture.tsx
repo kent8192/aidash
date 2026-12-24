@@ -16,6 +16,7 @@ import {
   effectiveControl,
   memberKind,
   wakeName,
+  type DocumentDuty,
   type Link,
   type Member,
   type Topology,
@@ -51,6 +52,8 @@ const memberRef = (p: Member) =>
         : p.person;
 const threadUrl = (id: string) =>
   "/collaboration?" + new URLSearchParams({ channel: id });
+const dutyUrl = (id: string) =>
+  "/settings?" + new URLSearchParams({ view: "schedules", duty: id });
 function cost(value: number | null | undefined) {
   return value == null
     ? "—"
@@ -457,8 +460,69 @@ function WorkQueueItemDetails({
     </div>
   );
 }
+/** The Duties a team works with (#1659). Each opens on the Duties page. */
+function DutyList({
+  duties,
+  held,
+  changed,
+}: {
+  duties: DocumentDuty[];
+  held: { id: string; duty_id: string }[];
+  changed: string[];
+}) {
+  const { t } = useI18n();
+  return (
+    <ul aria-label={t("topDuties")} className="divide-y rounded border">
+      {duties.map((duty) => {
+        const target =
+          duty.kind === "standing"
+            ? duty.duty
+            : held.find((entry) => entry.id === duty.id)?.duty_id;
+        return (
+          <li
+            key={duty.id}
+            className={
+              "space-y-1 p-2 text-sm" +
+              (changed.includes("duty/" + duty.id) ? " bg-accent" : "")
+            }
+          >
+            <p>
+              <strong>{duty.id}</strong> ·{" "}
+              {t(duty.kind === "seat" ? "topDutySeat" : "topStandingDuty")}
+              {duty.kind === "seat" && " · " + duty.duty.title}{" "}
+              {target && (
+                <a className="underline" href={dutyUrl(target)}>
+                  {t("topOpenDuty")}
+                </a>
+              )}
+              {duty.kind === "standing" && !duty.duty && t("topDutyNotChosen")}
+            </p>
+            <p>{duty.why}</p>
+            {duty.kind === "seat" && (
+              <p className="whitespace-pre-wrap text-muted-foreground">
+                {duty.duty.mission}
+              </p>
+            )}
+            {duty.kind === "standing" && duty.description && (
+              <p className="text-muted-foreground">{duty.description}</p>
+            )}
+            {duty.wait && (
+              <p>
+                <strong>{t("planDutyCondition")}</strong> {duty.wait.condition}
+              </p>
+            )}
+            {duty.kind === "standing" && duty.send_result && (
+              <p>{t("topDutySendsResult")}</p>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 type Props = {
   doc: Topology;
+  heldDuties?: { id: string; duty_id: string }[];
   topologyRevision?: number;
   states?: MemberState[];
   workQueues?: WorkQueueSummary[];
@@ -479,6 +543,7 @@ export function TopologyPicture({
   migrations = [],
   workPieces = [],
   changed = [],
+  heldDuties = [],
   laneHistory,
 }: Props) {
   const { t } = useI18n();
@@ -902,6 +967,9 @@ export function TopologyPicture({
         selectedPieceId={resolvedPieceId}
         onSelectPiece={selectPiece}
       />
+      {!!doc.duties?.length && (
+        <DutyList duties={doc.duties} held={heldDuties} changed={changed} />
+      )}
       <ul aria-label={t("topLanes")} className="divide-y rounded border">
         {doc.participants.map((m) => (
           <li key={m.id} className="p-2 text-sm">
@@ -963,6 +1031,7 @@ export function TopologyFrame({
             migrations={snapshot.migrations}
             workPieces={snapshot.work_pieces}
             changed={changed}
+            heldDuties={snapshot.duties}
             laneHistory={laneHistory}
           />
         </>

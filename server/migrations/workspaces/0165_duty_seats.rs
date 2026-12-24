@@ -1,0 +1,34 @@
+// reinhardt-migration-source: 1
+// The Duties a Topology document holds (#1659, ADR 0264): which Duty stands for
+// each entry, and when the Thread stops needing it.
+use reinhardt::db::migrations::prelude::*;
+
+pub(super) fn migration() -> Migration {
+	Migration::new("0165_duty_seats", "workspaces")
+		.add_dependency("workspaces", "0164_duty_conductor_state")
+		.atomic(true)
+		.add_operation(Operation::CreateTable {
+			name: "duty_seats".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Uuid)
+					.with_primary_key(true)
+					.with_not_null(true),
+				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("thread_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("task_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("root_task_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("name", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("duty_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("standing", FieldType::Boolean).with_not_null(true),
+				ColumnDefinition::new("send_result", FieldType::Boolean).with_not_null(true),
+				ColumnDefinition::new("wait_id", FieldType::Uuid),
+				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
+				ColumnDefinition::new("ended_at", FieldType::TimestampTz),
+				ColumnDefinition::new("settled_at", FieldType::TimestampTz),
+			],
+			constraints: vec![],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
+		})
+}

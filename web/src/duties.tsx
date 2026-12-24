@@ -1,5 +1,5 @@
 import { PlaybookPreview } from "./topology/playbook-view";
-import { editablePlaybook, openSeats } from "./topology/playbook";
+import { editablePlaybook, openDuties, openSeats } from "./topology/playbook";
 import { useTaskModel } from "./task-model-fields";
 import type { State } from "./types";
 import type { TaskModelFields, TaskModel } from "./task-model";
@@ -118,7 +118,12 @@ const copy = {
       script_tool:
         "Script tool は id@1.2.0 のように正確なバージョンで、重複なく指定してください",
     } satisfies Record<FormProblem, string>,
-    status: { active: "有効", paused: "一時停止", stopped: "停止" },
+    status: {
+      active: "有効",
+      paused: "一時停止",
+      stopped: "停止",
+      ended: "終了",
+    },
     byAgent: "Agent が登録",
     router: "ルーター（イベントごとの振り分けスクリプト）",
     watcher: "ウォッチャー（定期的に外部を確認するスクリプト）",
@@ -205,7 +210,12 @@ const copy = {
       script_tool:
         "Name each Script tool once, by an exact version such as id@1.2.0",
     } satisfies Record<FormProblem, string>,
-    status: { active: "Active", paused: "Paused", stopped: "Stopped" },
+    status: {
+      active: "Active",
+      paused: "Paused",
+      stopped: "Stopped",
+      ended: "Ended",
+    },
     byAgent: "Registered by an Agent",
     router: "Router (a script that routes each event)",
     watcher: "Watcher (a script that polls an outside service)",
@@ -1232,12 +1242,12 @@ function DutyEditor({
   const words = copy[locale];
   const [form, setForm] = useState(initial);
   const [tried, setTried] = useState(false);
-  // A Duty always runs its Playbook as written, so an Open Seat cannot be
-  // offered here (contract §3).
+  // A Duty always runs its Playbook as written, so one with an Open Seat or an
+  // open standing Duty cannot be offered here (contract §3, #1659).
   const dutyPlaybooks = data.registry.filter((entry) => {
     if (String(entry.kind) !== "playbook") return false;
     const doc = editablePlaybook(entry.config);
-    return doc !== null && openSeats(doc).length === 0;
+    return doc !== null && !openSeats(doc).length && !openDuties(doc).length;
   });
   const taskModel = useTaskModel(
     data,

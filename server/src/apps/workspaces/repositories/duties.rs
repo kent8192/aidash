@@ -672,6 +672,12 @@ pub(crate) async fn count(tx: &mut dyn TransactionExecutor, tenant: &str) -> Res
 			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			// An ended Duty Seat never runs again; it is only history.
+			.and_where(
+				Expr::col("halt")
+					.is_null()
+					.or(Expr::col("halt").ne(Halt::ThreadEnded.as_str())),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut *tx)
@@ -1126,18 +1132,6 @@ pub(crate) enum Stop<'a> {
 	Tenant,
 }
 
-fn keeps_existing_halt(target: Halt, current: Option<Halt>) -> bool {
-	match target {
-		// A paused Duty stays paused when its Thread or space goes;
-		// resuming it then refuses until that is changed.
-		Halt::ThreadDeleted | Halt::ScratchSpaceUnusable => current.is_some(),
-		Halt::RequesterLeft => matches!(current, Some(Halt::RequesterLeft | Halt::TenantDeleted)),
-		// A Duty already stopped keeps its reason through a Tenant
-		// Deletion and its restore, such as one waiting for a successor.
-		_ => current.is_some(),
-	}
-}
-
 /// Limits `query` to the Duties `stop` reaches. Discovery and the lock both use
 /// it: a Duty whose Requester, Thread or space changed between the two is left.
 fn reached(query: &mut reinhardt::query::SelectStatement, tenant: &str, stop: Stop<'_>) {
@@ -1218,7 +1212,7 @@ pub(crate) async fn stop(
 	let mut pending = Vec::new();
 	for (id, raw_halt) in discovered {
 		let current = raw_halt.as_deref().map(Halt::parse).transpose()?;
-		if !keeps_existing_halt(halt, current) {
+		if halt.replaces(current) {
 			pending.push(id);
 		}
 	}
@@ -1249,7 +1243,7 @@ pub(crate) async fn stop(
 			continue;
 		};
 		let current = row.halt.as_deref().map(Halt::parse).transpose()?;
-		if keeps_existing_halt(halt, current) {
+		if !halt.replaces(current) {
 			continue;
 		}
 		row.halt = Some(halt.as_str().to_owned());

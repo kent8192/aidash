@@ -4402,11 +4402,47 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		json!({})
 	);
 
+	let interval = json!({"kind":"interval","every_seconds":3600});
+	let research = json!({"id":"research","version":"1.0.0"});
+	let (status, standing) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/duties", scenario.thread),
+		json!({"title":"Archive receipt","mission":"Collect the unique receipt.",
+			"agent":research,"trigger":interval}),
+	)
+	.await;
+	assert_eq!(status, 200, "{standing}");
+	let duty_id = standing["id"].as_str().unwrap();
 	let mut intake = task("receipts", json!([]));
-	intake["duty_observation"] = json!({
-		"condition":"Wait for the exact archive status.",
-		"matches":{"state":"published"},
-	});
+	intake["topology"]["duties"] = json!([{
+		"kind":"standing","id":"archive","why":"It watches the archive.","duty":duty_id,
+		"wait":{"condition":"Wait for the exact archive status.","matches":{"state":"published"}},
+	}]);
+	// A Duty nothing can send an event to would keep the plan open for good.
+	let silent = json!({"revision":0,"operations":[append(intake.clone())]});
+	let refused = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":silent.to_string()}),
+			"silent-duty",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		refused["violations"][0]["code"], "standing_duty_unusable",
+		"{refused}"
+	);
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/triggers"),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
 	let current = json!({"revision":0,"operations":[source,append(intake)]});
 	let arguments = json!({"document":current.to_string()});
 	let valid = authority
@@ -4456,64 +4492,15 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			"{card}"
 		);
 	}
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let intake_card: Uuid =
-		serde_json::from_value(card["task_plan"]["cards"]["receipts"].clone()).unwrap();
-	let member_thread = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("card_thread_id").eq(Expr::value(intake_card)))
-		.to_owned();
-	let member: Uuid = aidash_server::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(member_thread))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	let worker = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, member)
-		.await
-		.unwrap();
-	let duty = common::duty_tools::agent_tool(
-		&scenario.runtime,
-		&worker,
-		"receipt-duty",
-		"duty_create",
-		json!({"title":"Archive receipt","mission":"Collect the unique receipt."}),
-	)
-	.await
-	.unwrap();
-	let duty_id = duty["duty_id"].as_str().unwrap();
-	assert_eq!(
-		scenario.card().await["task_plan"]["observations"],
-		json!([])
-	);
-	let (status, trigger) = common::post(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/duties/{duty_id}/triggers"),
-		json!({"kind":"webhook"}),
-	)
-	.await;
-	assert_eq!(status, 200);
 	let card = scenario.card().await;
 	let [registered] = card["task_plan"]["observations"]
 		.as_array()
 		.unwrap()
 		.as_slice()
 	else {
-		panic!("Expected one automatically registered Duty observation");
+		panic!("Expected the wait the document declares");
 	};
 	assert_eq!(registered["duty_id"], duty_id);
-	assert_eq!(registered["trigger_id"], trigger["id"]);
 	assert_eq!(
 		registered["condition"],
 		"Wait for the exact archive status."
@@ -4567,6 +4554,134 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		.expect("committed plan revision in Replay");
 	assert_eq!(mark["snapshot"]["task_plan"]["plan"]["revision"], 1);
 	assert!(mark["snapshot"]["task_plan"]["plan"]["entries"]["verification"].is_null());
+}
+
+/// #1659, ADR 0264: Aidash creates a Duty Seat's Duty as the requester when the
+/// team starts, keeps it while the document does, and ends it for good after.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Verify the balances from authoritative sources."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let seat = |mission: &str, why: &str| {
+		json!({"kind":"seat","id":"nightly","why":why,"duty":{
+			"title":"Nightly check","mission":mission,
+			"agent":{"id":"research","version":"1.0.0"},
+			"triggers":[{"kind":"interval","every_seconds":3600,"instruction":"Every hour."}]}})
+	};
+	let apply = async |key: &str, operation: Value, revision: u64| {
+		let authority = StepAuthority::begin(&scenario.runtime, &root)
+			.await
+			.unwrap();
+		let change = json!({"revision":revision,"operations":[operation]});
+		authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				json!({"document":change.to_string()}),
+				key,
+			)
+			.await
+			.unwrap()
+	};
+	let entry = |duty: Value| {
+		let mut team = document();
+		team["duties"] = json!([duty]);
+		json!({"operation":"append","task":{
+			"id":"ledger","deliverable":"Accepted ledger","completion_criteria":"Cites the source.",
+			"topology":team,"dependencies":[]}})
+	};
+	let duties = async || {
+		let (status, duties) = common::get(&scenario.app, &scenario.token, "/api/duties").await;
+		assert_eq!(status, 200, "{duties}");
+		duties
+			.as_array()
+			.unwrap_or_else(|| panic!("a list of Duties: {duties}"))
+			.clone()
+	};
+
+	// Act: a Seat nothing may open is refused before anything is created.
+	let mut nobody = seat("Check the ledger.", "It runs every hour.");
+	nobody["duty"]["agent"]["id"] = json!("no-such-agent");
+	let refused = apply("unusable-seat", entry(nobody), 0).await;
+	assert_eq!(
+		refused["violations"][0]["code"], "duty_seat_unusable",
+		"{refused}"
+	);
+	assert!(duties().await.is_empty());
+
+	// Act: the same call twice creates one Duty.
+	let first = seat("Check the ledger.", "It runs every hour.");
+	let applied = apply("seat", entry(first.clone()), 0).await;
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+	assert_eq!(apply("seat", entry(first), 0).await, applied);
+	let created = duties().await;
+	let [duty] = created.as_slice() else {
+		panic!("one Duty, not {created:?}");
+	};
+	assert_eq!(duty["title"], "Nightly check");
+	assert_eq!(duty["status"], "active");
+	let duty_id = duty["id"].as_str().unwrap().to_owned();
+
+	// Assert: only its own time starts it, since it ends without its person.
+	let (status, webhook) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/triggers"),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 400, "{webhook}");
+
+	// Act: the entry leaves the plan.
+	let stopped = apply(
+		"stop-entry",
+		json!({"operation":"stop","id":"ledger","reason":"The ledger is no longer needed."}),
+		1,
+	)
+	.await;
+	assert_eq!(stopped["violations"], json!([]), "{stopped}");
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+
+	// Assert: it ended for good, whoever asks.
+	let (status, ended) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{ended}");
+	assert_eq!(ended["status"], "ended", "{ended}");
+	assert_eq!(ended["halt"], "thread_ended", "{ended}");
+	let (status, resumed) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/resume"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 409, "{resumed}");
 }
 
 #[rstest::rstest]

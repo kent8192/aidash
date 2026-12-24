@@ -23,6 +23,10 @@ use crate::apps::workspaces::models::{
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
+/// The trigger of a wait that takes an event of any of the Duty's triggers, as
+/// a Topology document's wait for a standing Duty does (#1659).
+pub(crate) const ANY_TRIGGER: Uuid = Uuid::nil();
+
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
 }
@@ -279,10 +283,9 @@ pub(crate) async fn insert_trigger(
 				"a Watcher is part of its Duty, not a trigger row".into(),
 			));
 		}
-		TriggerKind::ConductorResult => {
+		TriggerKind::ConductorResult | TriggerKind::ThreadResult => {
 			return Err(Error::Invalid(
-				"the Conductor's results reach the Duty that asked for them without a trigger"
-					.into(),
+				"a Thread's results reach the Duty that asked for them without a trigger".into(),
 			));
 		}
 	};
@@ -2110,6 +2113,8 @@ pub(crate) async fn find(
 	};
 	let kind = if row.source == EventSource::ConductorResult.as_str() {
 		TriggerKind::ConductorResult
+	} else if row.source == EventSource::ThreadResult.as_str() {
+		TriggerKind::ThreadResult
 	} else if row.trigger_id == row.duty_id {
 		TriggerKind::Watcher
 	} else {
@@ -2583,7 +2588,7 @@ pub(crate) async fn fanout_observation(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("requester").eq(Expr::value(&requester)))
 		.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
-		.and_where(Expr::col("trigger_id").eq(Expr::value(event.trigger_id)))
+		.and_where(Expr::col("trigger_id").is_in([event.trigger_id, ANY_TRIGGER].map(Expr::value)))
 		.and_where(Expr::col("event_id").is_null())
 		.and_where(Expr::col("released_at").is_null())
 		.and_where(

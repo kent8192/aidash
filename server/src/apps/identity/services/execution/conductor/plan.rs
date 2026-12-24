@@ -26,8 +26,7 @@ use aidash_domain::topology::{EntryPoint, journal::ConfirmedPlanInput};
 use aidash_domain::{
 	HandoffOutcome, Message, Task, ToolOutcome,
 	topology::task_plan::{
-		ActivePlan, Change, Confirmation, DutyObservation, Execution, Operation, PlannedTask,
-		TaskDependency,
+		ActivePlan, Change, Confirmation, Execution, Operation, PlannedTask, TaskDependency,
 	},
 };
 use reinhardt::db::backends::TransactionExecutor;
@@ -679,17 +678,13 @@ pub(crate) async fn require_finished(
 			.refused(),
 		));
 	}
-	let setups = setup_waits(&state);
-	let observed = setup_events(&mut *tx, &setups).await?;
-	if let Some((id, _)) = setups
-		.iter()
-		.find(|(_, wait)| !observed.get(*wait).is_some_and(Option::is_some))
+	// The document says the work rests on this event. To finish without it, the
+	// Conductor takes the wait out of the document.
+	if let Some(id) =
+		crate::apps::workspaces::repositories::duty_seats::awaited(&mut *tx, thread).await?
 	{
 		return Err(Error::ToolRefused(
-			PlanRefusal::ObservationOwed {
-				words: id.to_string(),
-			}
-			.refused(),
+			PlanRefusal::ObservationOwed { words: id }.refused(),
 		));
 	}
 	let tenant: Option<String> = native::query_scalar(
@@ -2436,18 +2431,10 @@ async fn create_subnode_thread(
 	f.store
 		.record_thread_tenant_in(&mut access.tx, id, &tenant, &owner)
 		.await?;
-	let mut description = format!(
+	let description = format!(
 		"{}\n\nCompletion criteria\n{}",
 		task.deliverable, task.completion_criteria,
 	);
-	if let Some(setup) = &task.duty_observation {
-		use std::fmt::Write as _;
-		let _ = write!(
-			&mut description,
-			"\n\nDuty observation\n{}\nExact payload matches\n{}",
-			setup.condition, setup.matches,
-		);
-	}
 	let root = f
 		.store
 		.create_task_in(
@@ -2517,7 +2504,6 @@ async fn stop_task(
 ) -> Result<()> {
 	teams::require_open_root(access, subnode).await?;
 	let sender = source.executor_subject(f.config.deployment.as_str());
-	release_setup_wait(access, subnode).await?;
 	let key = format!("task-stop:{}:{id}", source.id);
 	let audience = crate::store::Store::resolve_thread_audience(&mut **access.tx, subnode).await?;
 	crate::apps::workspaces::models::Message::publish_message(
@@ -2769,19 +2755,6 @@ async fn apply_next_group(
 			&& !unsettled_queues(&state, &teams)
 			&& !has_pending_observation(&mut **access.tx, run.id).await?
 		{
-			let setups = setup_waits(&state);
-			let registered = setup_events(&mut **access.tx, &setups).await?;
-			if let Some((id, _)) = setups
-				.iter()
-				.find(|(_, wait)| !registered.contains_key(*wait))
-			{
-				return Err(Error::ToolRefused(
-					PlanRefusal::EndedWithoutObservation {
-						words: id.to_string(),
-					}
-					.refused(),
-				));
-			}
 			return Err(Error::ToolRefused(PlanRefusal::NothingToWaitOn.refused()));
 		}
 		let recoveries = super::work_queues::expert::plan_recoveries(
@@ -3161,11 +3134,14 @@ async fn apply_next_group(
 	let wait_for_team = !transition.admit.is_empty() || !transition.stop.is_empty();
 	for (id, entry) in &transition.plan.entries {
 		if entry.retired.is_some()
-			&& state.plan.entries.get(id).is_some_and(|prior| {
-				prior.retired.is_none() && prior.task.duty_observation.is_some()
-			}) && let Some(subnode) = state.subnodes.get(id)
+			&& state
+				.plan
+				.entries
+				.get(id)
+				.is_some_and(|prior| prior.retired.is_none())
+			&& let Some(subnode) = state.subnodes.get(id)
 		{
-			release_setup_wait(access, *subnode).await?;
+			super::duties::end(access, *subnode).await?;
 		}
 	}
 	state.plan = transition.plan;
@@ -3486,7 +3462,10 @@ pub(crate) async fn commit_playbook_tasks(
 	let Some(reference) = record.as_written_item() else {
 		return Ok(output);
 	};
-	let (_, playbook) = super::playbook_document(access, reference).await?;
+	let (_, mut playbook) = super::playbook_document(access, reference).await?;
+	record
+		.fill(reference, &mut playbook)
+		.map_err(Error::InvalidDocument)?;
 	if playbook.single_topology().is_some() {
 		return Ok(output);
 	}
@@ -3693,183 +3672,6 @@ pub(crate) async fn playbooks(
 	playbooks_view(access, thread, &state.plan, root_open).await
 }
 
-fn setup_wait_id(subnode: Uuid) -> Uuid {
-	Uuid::new_v5(&subnode, b"task-plan-duty-setup")
-}
-
-fn setup_observation(task: &topology::task_plan::PlanEntry) -> Option<&DutyObservation> {
-	(task.retired.is_none()
-		&& task.stop_reason.is_none()
-		&& matches!(task.execution, Execution::Running | Execution::Finished))
-	.then_some(task.task.duty_observation.as_ref())
-	.flatten()
-}
-
-fn setup_waits(state: &State) -> BTreeMap<&str, Uuid> {
-	state
-		.subnodes
-		.iter()
-		.filter_map(|(id, subnode)| {
-			setup_observation(&state.plan.entries[id])
-				.map(|_| (id.as_str(), setup_wait_id(*subnode)))
-		})
-		.collect()
-}
-
-async fn setup_events(
-	tx: &mut dyn TransactionExecutor,
-	setups: &BTreeMap<&str, Uuid>,
-) -> Result<BTreeMap<Uuid, Option<Uuid>>> {
-	if setups.is_empty() {
-		return Ok(BTreeMap::new());
-	}
-	let rows: Vec<(Uuid, Option<Uuid>)> = native::query_as(
-		&Query::select()
-			.columns(["id", "event_id"].map(Alias::new))
-			.from(Alias::new("duty_plan_waits"))
-			.and_where(Expr::col("id").is_in(setups.values().copied().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["id", "event_id"])
-	.fetch_all(tx)
-	.await?;
-	Ok(rows.into_iter().collect())
-}
-
-async fn release_setup_wait(access: &mut Access, subnode: Uuid) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("duty_plan_waits"))
-			.value(Alias::new("released_at"), chrono::Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(setup_wait_id(subnode))))
-			.and_where(Expr::col("released_at").is_null())
-			.and_where(Expr::col("event_id").is_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **access.tx)
-	.await?;
-	Ok(())
-}
-
-pub(crate) struct DutySetup {
-	root: Uuid,
-	subnode: Uuid,
-	creator: Uuid,
-}
-
-impl DutySetup {
-	/// Acquire the plan lock before the caller locks the Duty.
-	pub(crate) async fn lock(access: &mut Access, duty: Uuid) -> Result<Option<Self>> {
-		let tenant = access.identity.tenant.clone();
-		let Some(duty) = crate::apps::workspaces::repositories::duties::load(
-			&mut **access.tx,
-			&tenant,
-			duty,
-			false,
-		)
-		.await?
-		.filter(|duty| duty.requester == access.identity.subject) else {
-			return Ok(None);
-		};
-		let Some(creator) = duty.created_by_run_id else {
-			return Ok(None);
-		};
-		let Some(origin) = duty.origin_thread_id else {
-			return Ok(None);
-		};
-		let Some(subnode) = teams::parent_thread(access, origin).await? else {
-			return Ok(None);
-		};
-		let Some(root) = teams::parent_thread(access, subnode).await? else {
-			return Ok(None);
-		};
-		let state = read(&mut **access.tx, root).await?;
-		let scheduled = state.subnodes.iter().any(|(id, candidate)| {
-			*candidate == subnode && setup_observation(&state.plan.entries[id]).is_some()
-		});
-		if !scheduled || !teams::root_is_open(access, root).await? {
-			return Ok(None);
-		}
-		Ok(Some(Self {
-			root,
-			subnode,
-			creator,
-		}))
-	}
-
-	pub(crate) async fn register(
-		self,
-		access: &mut Access,
-		duty: Uuid,
-		trigger: Uuid,
-	) -> Result<()> {
-		let state = read(&mut **access.tx, self.root).await?;
-		let Some((id, _)) = state
-			.subnodes
-			.iter()
-			.find(|(_, subnode)| **subnode == self.subnode)
-		else {
-			return Ok(());
-		};
-		let Some(setup) = setup_observation(&state.plan.entries[id]) else {
-			return Ok(());
-		};
-		let team = read_team(&mut **access.tx, self.subnode).await?;
-		if !team
-			.runtime
-			.members
-			.values()
-			.any(|member| member.run == Some(self.creator))
-		{
-			return Ok(());
-		}
-		let Some(run) = team.runtime.conductor else {
-			return Ok(());
-		};
-		let Some(task) =
-			crate::apps::workspaces::repositories::conducted::latest_root(access, self.root)
-				.await?
-				.filter(|task| {
-					task.status == aidash_domain::TaskStatus::Running
-						&& task.created_by == access.identity.subject
-				})
-		else {
-			return Ok(());
-		};
-		let live: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(self.root)))
-				.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **access.tx)
-		.await?;
-		if live.is_none() {
-			return Ok(());
-		}
-		let input = Observation {
-			duty,
-			trigger,
-			condition: setup.condition.clone(),
-			observation_only: true,
-			matches: setup.matches.clone(),
-		};
-		register_observation(
-			access,
-			setup_wait_id(self.subnode),
-			self.root,
-			task.id,
-			run,
-			input,
-		)
-		.await
-	}
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
@@ -3891,7 +3693,7 @@ pub(super) async fn observe(
 	use crate::apps::workspaces::repositories::{duties, duty_events};
 
 	let input: Observation = serde_json::from_value(input)?;
-	if !DutyObservation::valid(&input.condition, &input.matches) {
+	if !topology::DutyWait::valid(&input.condition, &input.matches) {
 		return Err(Error::ToolRefused(
 			CallRefusal::WaitConditionMissing.refused(),
 		));
@@ -3957,6 +3759,25 @@ pub(super) async fn observe(
 	result["now"] = json!(now);
 	result["activity"] = json!(activity);
 	Ok(result)
+}
+
+/// Registers what a document waits for of a Duty, as `(duty, trigger)`.
+pub(super) async fn register_duty_wait(
+	access: &mut Access,
+	id: Uuid,
+	run: &Run,
+	(duty, trigger): (Uuid, Uuid),
+	wait: &topology::DutyWait,
+) -> Result<()> {
+	let input = Observation {
+		duty,
+		trigger,
+		condition: wait.condition.clone(),
+		// The end of the Duty follows its seat, not this wait.
+		observation_only: false,
+		matches: wait.matches.clone(),
+	};
+	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await
 }
 
 async fn register_observation(

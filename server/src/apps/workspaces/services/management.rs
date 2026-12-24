@@ -83,6 +83,7 @@ impl CollaborationManagement {
 				interaction::StartPlaybooks::Chosen {
 					items: &input.playbooks,
 					use_: input.playbook_use,
+					standing_duties: input.standing_duties,
 				}
 			};
 			return crate::database::provider_io::run_owner(
@@ -107,7 +108,7 @@ impl CollaborationManagement {
 			)
 			.await;
 		}
-		if !input.playbooks.is_empty() {
+		if !input.playbooks.is_empty() || !input.standing_duties.is_empty() {
 			return Err(Error::Invalid(
 				"A Playbook requires a conducted request.".into(),
 			));

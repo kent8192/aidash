@@ -3,6 +3,7 @@ import {
   memberKind,
   pairKey,
   type BackPass,
+  type DocumentDuty,
   type Link,
   type Member,
   type Topology,
@@ -50,7 +51,7 @@ export function reapply(
     return result;
   }
   const keyField =
-    path === "/participants" || path === "/threads"
+    path === "/participants" || path === "/threads" || path === "/duties"
       ? "id"
       : path === "/load_balancing"
         ? "queue"
@@ -178,6 +179,22 @@ function validLoadBalancingEntry(lb: unknown): boolean {
     (lb.source === undefined || record(lb.source))
   );
 }
+/** Enough of a Duty to draw it; the server checks the rest. */
+export function validDuty(duty: unknown): duty is DocumentDuty {
+  return (
+    record(duty) &&
+    typeof duty.id === "string" &&
+    typeof duty.why === "string" &&
+    (duty.wait == null ||
+      (record(duty.wait) && typeof duty.wait.condition === "string")) &&
+    (duty.kind === "seat"
+      ? record(duty.duty) &&
+        typeof duty.duty.title === "string" &&
+        typeof duty.duty.mission === "string"
+      : duty.kind === "standing" &&
+        (duty.duty == null || typeof duty.duty === "string"))
+  );
+}
 export function editableDocument(text: string): Topology | null {
   try {
     const d = JSON.parse(text);
@@ -195,6 +212,11 @@ export function editableDocument(text: string): Topology | null {
       d.load_balancing !== undefined &&
       (!Array.isArray(d.load_balancing) ||
         !d.load_balancing.every(validLoadBalancingEntry))
+    )
+      return null;
+    if (
+      d.duties !== undefined &&
+      (!Array.isArray(d.duties) || !d.duties.every(validDuty))
     )
       return null;
     if (
@@ -269,7 +291,9 @@ export function connectThread(
   )
     return;
   const used = new Set(
-    [...doc.participants, ...doc.threads].map(({ id }) => id),
+    [...doc.participants, ...doc.threads, ...(doc.duties ?? [])].map(
+      ({ id }) => id,
+    ),
   );
   let n = 1;
   while (used.has("thread-" + n)) n++;

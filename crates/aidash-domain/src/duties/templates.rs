@@ -139,6 +139,7 @@ impl Slot {
 			TriggerKind::NodeEvent { .. } => Some(Self::NodeEvent),
 			TriggerKind::Watcher
 			| TriggerKind::ConductorResult
+			| TriggerKind::ThreadResult
 			| TriggerKind::Topic { .. }
 			| TriggerKind::DataChange { .. } => None,
 		}
@@ -333,6 +334,25 @@ fn instruction_valid(text: &str) -> bool {
 }
 
 impl Template {
+	/// The free texts, for erasing what they quote.
+	pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+		let mut texts = vec![&mut self.title, &mut self.mission, &mut self.procedure];
+		texts.extend(self.goal.as_mut());
+		texts.extend(self.router.as_mut().map(|script| &mut script.source));
+		texts.extend(
+			self.watcher
+				.as_mut()
+				.and_then(|watcher| watcher.script.as_mut())
+				.map(|script| &mut script.source),
+		);
+		texts.extend(
+			self.triggers
+				.iter_mut()
+				.map(ExpectedTrigger::instruction_mut),
+		);
+		texts
+	}
+
 	/// The template of a Duty as it stands, for its Requester to publish:
 	/// its title, mission, procedure, scripts and time trigger, the kinds of
 	/// its other triggers with empty instructions, and its Agent when

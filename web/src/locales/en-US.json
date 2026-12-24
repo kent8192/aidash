@@ -1939,5 +1939,14 @@
   "playbookImportedRegistered": "Playbook imported into the Registry",
   "playbookNotApproved": "not approved",
   "planEmpty": "No tasks in this plan yet.",
-  "planUnconfirmedWarning": "Some information could not be confirmed. This plan may be incomplete."
+  "planUnconfirmedWarning": "Some information could not be confirmed. This plan may be incomplete.",
+  "topDuties": "Duties this team works with",
+  "topDutySeat": "Duty Seat (ends with the Thread)",
+  "topStandingDuty": "Standing Duty",
+  "topOpenDuty": "Open Duty",
+  "topDutyNotChosen": "not chosen yet",
+  "topDutySendsResult": "Receives this team's result when it ends.",
+  "playbookChooseDuty": "Your Duty for",
+  "playbookDutyLater": "Let the Conductor ask later",
+  "playbookAsWrittenOpenDuty": "Choose a Duty for each of these to run as written"
 }

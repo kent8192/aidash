@@ -619,6 +619,16 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		// A Topology holds Duties since #1659. The documents before that are
+		// frozen here, with the wording that explained `duty_observation`.
+		if let Some(version) = crate::tools::conductor::version_before_duties(operation) {
+			let description = crate::tools::conductor::description_before_duties(operation)
+				.expect("a tool with an earlier document describes it");
+			entry.description.insert("en".into(), description);
+			let mut frozen = entry.clone();
+			frozen.version = version.into();
+			legacy.push(frozen);
+		}
 		// Conductor Requests (ADR 0240) added `resolves` (and `dispositions`)
 		// to the change tools and a required reason to task_plan_reject. The
 		// declaration before them is frozen here, and every earlier version
@@ -653,9 +663,9 @@ fn legacy_conducted_tool_entries(
 					.get_mut("en")
 					.expect("English tool description");
 				let schema = if operation == "topology_check" {
-					aidash_domain::topology::task_plan::schema()
+					&crate::tools::conductor::BEFORE_DUTIES.task_plan
 				} else {
-					aidash_domain::topology::task_plan::change_schema()
+					&crate::tools::conductor::BEFORE_DUTIES.change
 				};
 				*description = description.replace(
 					&serde_json::to_string(schema)?,
@@ -1186,6 +1196,9 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		|| reference.version == "1.0.0"
 		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
+		// The documents before a Topology held Duties (#1659).
+		|| crate::tools::conductor::version_before_duties(operation)
+			== Some(reference.version.as_str())
 		// The declarations before Conductor Requests (ADR 0240).
 		|| (reference.version == "1.4.0" && operation == "topology_apply")
 		|| (reference.version == "1.3.0" && operation == "task_plan_apply")

@@ -15,7 +15,7 @@ use crate::{
 };
 use aidash_application::duties as app;
 use aidash_domain::duties::{
-	Duty, Tick, TickStatus,
+	Duty, Halt, Tick, TickStatus,
 	events::{
 		self, CreateTrigger, DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind,
 		WhileBusy,
@@ -85,10 +85,8 @@ async fn create_managed_webhook(
 			scratch_policy: &f.config.scratch_policy,
 			now,
 		};
-		let _ = crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
-			.await?;
-		let _duty = app::editable(&mut scope, id).await?;
-		Ok(())
+		let duty = app::editable(&mut scope, id).await?;
+		refuse_seat_trigger(&mut scope, duty.id).await
 	})
 	.await?;
 	let secret = generate_webhook_secret()?;
@@ -104,9 +102,6 @@ async fn create_managed_webhook(
 			scratch_policy: &f.config.scratch_policy,
 			now,
 		};
-		let setup =
-			crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
-				.await?;
 		let duty = app::editable(&mut scope, id).await?;
 		let trigger = DutyTrigger {
 			id: trigger_id,
@@ -119,9 +114,6 @@ async fn create_managed_webhook(
 		};
 		repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger)
 			.await?;
-		if let Some(setup) = setup {
-			setup.register(scope.access, duty.id, trigger.id).await?;
-		}
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
@@ -338,6 +330,7 @@ pub(crate) async fn add_trigger(
 	duty: &Duty,
 	input: CreateTrigger,
 ) -> Result<DutyTrigger> {
+	refuse_seat_trigger(scope, duty.id).await?;
 	match &input.kind {
 		TriggerKind::DutyCompleted { source_duty_id } => {
 			if *source_duty_id == duty.id {
@@ -365,11 +358,33 @@ pub(crate) async fn add_trigger(
 	Ok(trigger)
 }
 
+/// A Duty Seat keeps the triggers its document writes: what a person sets up
+/// would end with the Thread (#1659, ADR 0264).
+async fn refuse_seat_trigger(scope: &mut Adapter<'_>, duty: Uuid) -> Result<()> {
+	let tenant = scope.access.identity.tenant.clone();
+	if crate::apps::workspaces::repositories::duty_seats::created(
+		&mut **scope.access.tx,
+		&tenant,
+		duty,
+	)
+	.await?
+	{
+		return Err(Error::Invalid(
+			"a Thread created this Duty and ends it, so it takes no other trigger; create a Duty of your own and name it in the Topology"
+				.into(),
+		));
+	}
+	Ok(())
+}
+
 /// Blanks what the Conductor reached for a person who may not read the Thread it
 /// worked in: whoever sees a Duty sees its events, but not the Threads its work
 /// opened (#1659).
 async fn hide_unreadable_result(access: &mut Access, event: &mut DutyEvent) -> Result<()> {
-	if event.source != EventSource::ConductorResult {
+	if !matches!(
+		event.source,
+		EventSource::ConductorResult | EventSource::ThreadResult
+	) {
 		return Ok(());
 	}
 	let thread: Option<Uuid> = serde_json::from_value(event.payload["thread_id"].clone()).ok();
@@ -451,20 +466,8 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				};
 				match op {
 					Operation::Create(id, input) => {
-						let setup = if matches!(input.kind, TriggerKind::Webhook) {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
 						let duty = app::editable(&mut scope, id).await?;
 						let trigger = add_trigger(&mut scope, &duty, input).await?;
-						if let Some(setup) = setup {
-							setup.register(scope.access, duty.id, trigger.id).await?;
-						}
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
 						let secret =
 							if matches!(trigger.kind, TriggerKind::Webhook) && !by_configurator {
@@ -1373,6 +1376,45 @@ pub(super) async fn enqueue_conductor_result(
 	.await
 }
 
+/// Brings a standing Duty what a team that names it reached (#1659, ADR 0264).
+/// The caller holds the Duty's row.
+pub(super) async fn enqueue_thread_result(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: &Duty,
+	task: &aidash_domain::Task,
+	status: aidash_domain::duties::TickStatus,
+	cause: &repository::EventCause,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let (result, error) =
+		crate::apps::workspaces::repositories::duty_scripts::outcome(&mut *tx, tenant, task.id)
+			.await?;
+	let payload = events::ConductorResult {
+		task_id: task.id,
+		thread_id: task.thread_id,
+		key: None,
+		goal: task.goal.as_deref(),
+		status,
+		result: result.as_deref(),
+		error: error.as_deref(),
+	}
+	.payload();
+	repository::enqueue(
+		tx,
+		tenant,
+		duty.thread_id,
+		duty.id,
+		None,
+		EventSource::ThreadResult,
+		None,
+		now,
+		payload,
+		Some(cause),
+	)
+	.await
+}
+
 /// Marks the `duty_events` row whose started Task ended `Failed` as `failed`
 /// (#1656 Section G).
 pub(super) async fn mark_task_failed(
@@ -1814,6 +1856,9 @@ async fn resolve_trigger(
 	if event.source == EventSource::ConductorResult {
 		return Ok(Some((TriggerKind::ConductorResult, WhileBusy::All)));
 	}
+	if event.source == EventSource::ThreadResult {
+		return Ok(Some((TriggerKind::ThreadResult, WhileBusy::All)));
+	}
 	if event.source == EventSource::Watcher || event.trigger_id == duty.id {
 		let while_busy = duty
 			.definition
@@ -2049,6 +2094,13 @@ async fn advance_head_event(
 		if event.chain_depth > events::MAX_CHAIN_DEPTH {
 			event.outcome = EventOutcome::Skipped;
 			event.reason = Some(aidash_domain::duties::skip::CHAIN_TOO_DEEP.into());
+			repository::update_event(lease.tx(), tenant, &event, None).await?;
+			return Ok(HeadStep::ProcessedContinue);
+		}
+		// Its Thread ended, so nothing it could start is wanted any more.
+		if duty.halt == Some(Halt::ThreadEnded) {
+			event.outcome = EventOutcome::Skipped;
+			event.reason = Some(aidash_domain::duties::skip::THREAD_ENDED.into());
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
 			return Ok(HeadStep::ProcessedContinue);
 		}

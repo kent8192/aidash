@@ -870,21 +870,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 						serde_json::to_value(shown)?
 					}
 					Operation::Update(id, patch) => {
-						let setup = if patch.watcher.is_some() {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
 						let duty = app::update(&mut scope, id, patch).await?;
-						if let Some(setup) = setup
-							&& duty.definition.watcher.is_some()
-						{
-							setup.register(scope.access, duty.id, duty.id).await?;
-						}
 						one(&mut scope, duty, &mine, administers).await?
 					}
 					Operation::Pause(id) => {
@@ -1171,7 +1157,13 @@ pub(crate) async fn start_with(
 			)
 		}
 		Some(reference) => {
-			let (playbook, _) = conductor::pin(access, f, thread, reference).await?;
+			let (playbook, _) = conductor::pin(
+				access,
+				f,
+				thread,
+				aidash_domain::threads::playbooks::ThreadPlaybooks::as_written(reference.clone()),
+			)
+			.await?;
 			let document = playbook.single_topology();
 			let instructions = document
 				.as_ref()
@@ -1529,6 +1521,8 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 					}
 				}
 			}
+			// Before anything starts: an ended Thread's Duties start nothing.
+			super::duty_seats::settle_all(outside, f, now).await?;
 			// What Routers decided and Watchers found (#1011).
 			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
 			if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {

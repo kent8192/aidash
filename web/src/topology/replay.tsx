@@ -20,6 +20,7 @@ function changedElements(before?: Topology, after?: Topology) {
       ...(doc?.load_balancing ?? []).map(
         (queue) => [`queue/${queue.queue}`, queue] as const,
       ),
+      ...(doc?.duties ?? []).map((duty) => [`duty/${duty.id}`, duty] as const),
     ]);
   }
   const old = elements(before);

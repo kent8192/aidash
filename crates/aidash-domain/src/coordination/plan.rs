@@ -22,7 +22,6 @@ pub enum PlanRefusal {
 	ResultRequired { words: String },
 	NoPlaybooks,
 	OmissionNotPending,
-	EndedWithoutObservation { words: String },
 	NothingToWaitOn,
 	OpenConductorRequests { words: String },
 	StoredChangeDiffers { proposal: Uuid },
@@ -51,7 +50,9 @@ impl Explain for PlanRefusal {
 			),
 			Self::ObservationOwed { words } => quoting(
 				agent_code!("plan_task_owes_observation"),
-				statement!("The Task quoted here still needs its declared Duty observation."),
+				statement!(
+					"The Topology waits for an event of the Duty quoted here, and none has come."
+				),
 				MaySucceed,
 				words,
 			),
@@ -113,14 +114,6 @@ impl Explain for PlanRefusal {
 				agent_code!("playbook_omission_not_pending"),
 				statement!("Only pending Playbook Tasks may be omitted."),
 				FailsAgain,
-			),
-			Self::EndedWithoutObservation { words } => quoting(
-				agent_code!("plan_task_ended_without_observation"),
-				statement!(
-					"The Task quoted here ended without starting its declared Duty observation."
-				),
-				FailsAgain,
-				words,
 			),
 			Self::NothingToWaitOn => plain(
 				agent_code!("plan_nothing_to_wait_on"),
@@ -208,7 +201,7 @@ mod tests {
 	#[case::observation_owed(
 		PlanRefusal::ObservationOwed { words: "w".into() },
 		"plan_task_owes_observation",
-		"The Task quoted here still needs its declared Duty observation."
+		"The Topology waits for an event of the Duty quoted here, and none has come."
 	)]
 	#[case::unresolved_taint(
 		PlanRefusal::UnresolvedTaint { count: 1 },
@@ -259,11 +252,6 @@ mod tests {
 		PlanRefusal::OmissionNotPending,
 		"playbook_omission_not_pending",
 		"Only pending Playbook Tasks may be omitted."
-	)]
-	#[case::ended_without_observation(
-		PlanRefusal::EndedWithoutObservation { words: "w".into() },
-		"plan_task_ended_without_observation",
-		"The Task quoted here ended without starting its declared Duty observation."
 	)]
 	#[case::nothing_to_wait_on(
 		PlanRefusal::NothingToWaitOn,

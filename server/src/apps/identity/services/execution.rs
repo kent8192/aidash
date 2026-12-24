@@ -1251,11 +1251,14 @@ impl WorkerAuthority {
 		{
 			let mut envelopes = Vec::new();
 			for reference in &record.items {
-				let (entry, playbook) =
+				let (entry, mut playbook) =
 					crate::apps::identity::services::execution::conductor::playbook_document(
 						access, reference,
 					)
 					.await?;
+				record
+					.fill(reference, &mut playbook)
+					.map_err(Error::InvalidDocument)?;
 				envelopes.push(
 					crate::apps::identity::services::execution::conductor::playbook_envelope(
 						reference, &entry, &playbook,

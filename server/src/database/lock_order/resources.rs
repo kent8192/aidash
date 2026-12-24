@@ -210,6 +210,7 @@ resources! {
 	DutyWebhookSecretDeletions = 1630 => "duty_webhook_secret_deletions",
 	DutyBookings = 1640 => "duty_bookings",
 	DutyPlanWaits = 1650 => "duty_plan_waits",
+	DutySeats = 1655 => "duty_seats",
 	DutyScriptVersions = 1660 => "duty_script_versions",
 	DutyScriptRuns = 1670 => "duty_script_runs",
 	ThreadQueueLimits = 1680 => "thread_queue_limits",

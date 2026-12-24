@@ -159,6 +159,9 @@ pub(crate) struct CardTopology {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub thread_ids: Option<BTreeMap<String, Uuid>>,
 	pub participants: Vec<ParticipantActivity>,
+	/// The Duties the current document holds, until they end (#1659).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub duties: Vec<HeldDuty>,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	pub send_holds: Vec<SendHoldView>,
 	pub can_lift_send_hold: bool,
@@ -183,6 +186,15 @@ pub(crate) struct CardTopology {
 	pub work_pieces: Vec<aidash_domain::topology::migration::PieceRef>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub migration_mode: Option<aidash_domain::topology::migration::Mode>,
+}
+
+/// Which Duty stands behind an entry of the document.
+#[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ThreadDutySeat")]
+pub(crate) struct HeldDuty {
+	/// The entry's id in the document.
+	pub id: String,
+	pub duty_id: Uuid,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -743,6 +755,7 @@ async fn read_inner(
 		migrations: vec![],
 		work_pieces: vec![],
 		migration_mode: None,
+		duties: vec![],
 	};
 	if !conducted {
 		return Ok(card);
@@ -923,6 +936,14 @@ async fn read_inner(
 				hold.person_required = true;
 			}
 		}
+		card.duties = super::duty_seats::open(&mut **access.tx, &access.identity.tenant, id)
+			.await?
+			.into_iter()
+			.map(|seat| HeldDuty {
+				id: seat.name,
+				duty_id: seat.duty_id,
+			})
+			.collect();
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,

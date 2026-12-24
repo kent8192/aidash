@@ -46,6 +46,9 @@ pub enum TriggerKind {
 	/// The Conductor finished work the Duty handed to it (#1659). Managed by
 	/// the Duty like [`Self::Watcher`]: the trigger API never creates one.
 	ConductorResult,
+	/// A Thread whose team names this Duty sent the team's result (#1659, ADR
+	/// 0264). The document that names the Duty sets it up, never the trigger API.
+	ThreadResult,
 	/// An event another Node sends (#1013): a Node of the same Tenant when
 	/// the Tenant's policy lets its sender use this Duty's Node, a Node of
 	/// another Tenant only when this Tenant registered it. `from_node`, when
@@ -72,6 +75,7 @@ impl TriggerKind {
 			Self::DutyCompleted { .. } => "duty_completed",
 			Self::Watcher => "watcher",
 			Self::ConductorResult => "conductor_result",
+			Self::ThreadResult => "thread_result",
 			Self::NodeEvent { .. } => "node_event",
 			Self::Topic { .. } => "topic",
 			Self::DataChange { .. } => "data_change",
@@ -147,6 +151,7 @@ impl TriggerKind {
 			| Self::DutyCompleted { .. }
 			| Self::Watcher
 			| Self::ConductorResult
+			| Self::ThreadResult
 			| Self::Topic { .. }
 			| Self::DataChange { .. } => false,
 		}
@@ -253,6 +258,8 @@ pub enum EventSource {
 	DataChange,
 	/// What the Conductor reached with work this Duty handed to it (#1659).
 	ConductorResult,
+	/// What a team that names this Duty reached (#1659, ADR 0264).
+	ThreadResult,
 }
 
 impl EventSource {
@@ -266,6 +273,7 @@ impl EventSource {
 			Self::Delayed => "delayed",
 			Self::DataChange => "data_change",
 			Self::ConductorResult => "conductor_result",
+			Self::ThreadResult => "thread_result",
 		}
 	}
 
@@ -279,6 +287,7 @@ impl EventSource {
 			"delayed" => Self::Delayed,
 			"data_change" => Self::DataChange,
 			"conductor_result" => Self::ConductorResult,
+			"thread_result" => Self::ThreadResult,
 			other => return Err(Error::Invalid(format!("unknown event source {other}"))),
 		})
 	}
@@ -289,6 +298,7 @@ impl EventSource {
 			TriggerKind::DutyCompleted { .. } => Self::DutyCompleted,
 			TriggerKind::Watcher => Self::Watcher,
 			TriggerKind::ConductorResult => Self::ConductorResult,
+			TriggerKind::ThreadResult => Self::ThreadResult,
 			TriggerKind::NodeEvent { .. } => Self::NodeEvent,
 			TriggerKind::Topic { .. } => Self::Topic,
 			TriggerKind::DataChange { .. } => Self::DataChange,
@@ -408,8 +418,8 @@ pub fn payload_of(body: &[u8]) -> Result<Value> {
 	}
 }
 
-/// Work the Conductor finished for a Duty, as the event that reports it says it
-/// (#1659).
+/// Work a Thread finished, as the event that reports it to a Duty says it: work
+/// the Duty handed to the Conductor, or a team that names the Duty (#1659).
 #[derive(Debug, Clone, Copy)]
 pub struct ConductorResult<'a> {
 	pub task_id: Uuid,

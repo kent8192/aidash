@@ -196,3 +196,99 @@ fn a_publishable_playbook_has_no_violations() {
 		playbook.publication_violations(|_| true, &[])
 	);
 }
+
+/// A Task whose team works with one Duty.
+fn with_duty(duty: serde_json::Value) -> serde_json::Value {
+	let mut value = one_task();
+	value["tasks"][0]["topology"]["duties"] = json!([duty]);
+	value
+}
+
+fn standing_duty(chosen: Option<&str>) -> serde_json::Value {
+	let mut duty = json!({
+		"kind": "standing",
+		"id": "inbox",
+		"why": "Mail starts the next step.",
+		"description": "Watches the publisher's inbox.",
+		"wait": {"condition": "A mail arrives."}
+	});
+	if let Some(chosen) = chosen {
+		duty["duty"] = json!(chosen);
+	}
+	duty
+}
+
+#[test]
+fn a_published_playbook_leaves_its_standing_duties_open() {
+	let open = decode(&with_duty(standing_duty(None)));
+	assert!(open.publication_violations(|_| true, &[]).is_empty());
+	let filled = decode(&with_duty(standing_duty(Some(
+		"6f6f5b0e-5a37-4a4b-9a55-0d2f5a1f6a11",
+	))));
+	has(
+		&filled.publication_violations(|_| true, &[]),
+		Rule::NamedEntities,
+		"standing_duty_filled",
+		"/tasks/main/topology/duties/inbox/duty",
+	);
+}
+
+#[test]
+fn what_a_duty_seat_names_must_be_available_to_the_installer() {
+	let playbook = decode(&with_duty(json!({
+		"kind": "seat",
+		"id": "release",
+		"why": "The release appears later.",
+		"duty": {
+			"title": "Watch the release",
+			"mission": "Report the archive.",
+			"watcher": {"every_seconds": 300},
+			"watcher_tool": "release-feed@1.0.0",
+			"agent": {"id": "release-checker", "version": "1.0.0"}
+		}
+	})));
+	let built_in = |id: &str| id == "book-skill-writer";
+	let violations = playbook.publication_violations(built_in, &[]);
+	for field in ["duty/agent", "duty/watcher_tool"] {
+		has(
+			&violations,
+			Rule::NamedEntities,
+			"missing_duty_dependency",
+			&format!("/tasks/main/topology/duties/release/{field}"),
+		);
+	}
+	let declared = dependencies(&["release-checker", "release-feed"]);
+	assert!(
+		playbook
+			.publication_violations(built_in, &declared)
+			.is_empty()
+	);
+}
+
+#[test]
+fn an_open_standing_duty_is_chosen_before_the_playbook_runs_as_written() {
+	let chosen = uuid::Uuid::from_u128(7);
+	let mut playbook = decode(&with_duty(standing_duty(None)));
+	assert_eq!(
+		playbook.open_duties(),
+		[("main".to_owned(), "inbox".to_owned())]
+	);
+	assert!(playbook.single_topology().is_none());
+	assert!(codes(&playbook.task_plan().unwrap_err()).contains(&"open_standing_duty"));
+
+	let wrong = [("main/other".to_owned(), chosen)].into();
+	assert_eq!(
+		codes(&playbook.choose_duties(&wrong).unwrap_err()),
+		["no_open_standing_duty"]
+	);
+	let right = [(duty_key("main", "inbox"), chosen)].into();
+	playbook.choose_duties(&right).unwrap();
+	assert!(playbook.open_duties().is_empty());
+	let team = playbook.single_topology().unwrap();
+	assert!(matches!(
+		&team.duties[0],
+		crate::topology::DocumentDuty::Standing { duty: Some(duty), .. } if *duty == chosen
+	));
+	// What the Playbook names itself is never replaced.
+	assert!(playbook.choose_duties(&right).is_err());
+}

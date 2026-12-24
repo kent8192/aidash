@@ -128,6 +128,9 @@ pub enum Halt {
 	PlaybookUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
+	/// The Thread that created it as a Duty Seat no longer needs it. It never
+	/// runs again: the document that wrote it is over (#1659, ADR 0264).
+	ThreadEnded,
 	/// The named Scratch Space it works in was deleted, or its Requester may
 	/// no longer use it (#1377). The reason names the space.
 	ScratchSpaceUnusable,
@@ -144,6 +147,7 @@ impl Halt {
 			Self::AgentVersionUnusable => "agent_version_unusable",
 			Self::PlaybookUnusable => "playbook_unusable",
 			Self::ThreadDeleted => "thread_deleted",
+			Self::ThreadEnded => "thread_ended",
 			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
 		}
@@ -157,6 +161,7 @@ impl Halt {
 			"agent_version_unusable" => Self::AgentVersionUnusable,
 			"playbook_unusable" => Self::PlaybookUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
+			"thread_ended" => Self::ThreadEnded,
 			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,
 			other => return Err(Error::Invalid(format!("unknown Duty halt {other}"))),
@@ -164,9 +169,26 @@ impl Halt {
 	}
 
 	/// Whether the Requester is told: every stop nobody chose, so a person
-	/// who paused a Duty hears nothing about it.
+	/// who paused a Duty hears nothing about it. A Duty Seat ends as planned.
 	pub fn notifies(self) -> bool {
-		!matches!(self, Self::Paused | Self::TenantDeleted)
+		!matches!(self, Self::Paused | Self::TenantDeleted | Self::ThreadEnded)
+	}
+
+	/// Whether this stop replaces `current`. Only the end of its Thread
+	/// replaces a stop with another reason, and nothing replaces that end.
+	pub fn replaces(self, current: Option<Self>) -> bool {
+		match (self, current) {
+			(_, Some(Self::ThreadEnded)) => false,
+			(Self::ThreadEnded, _) | (_, None) => true,
+			// Waiting for a successor explains more than the reason before it.
+			(Self::RequesterLeft, Some(current)) => {
+				!matches!(current, Self::RequesterLeft | Self::TenantDeleted)
+			}
+			// A paused Duty stays paused when its Thread or space goes: resuming
+			// it then refuses until that is changed. One already stopped keeps
+			// its reason through a Tenant Deletion and its restore.
+			_ => false,
+		}
 	}
 }
 
@@ -529,6 +551,7 @@ impl Duty {
 		match self.halt {
 			None => "active",
 			Some(Halt::Paused | Halt::Failures) => "paused",
+			Some(Halt::ThreadEnded) => "ended",
 			Some(_) => "stopped",
 		}
 	}
@@ -917,6 +940,12 @@ pub struct Standing<'a> {
 pub fn permit(actor: Actor<'_>, standing: Standing<'_>, change: Change) -> Result<()> {
 	let own = actor.subject == standing.requester;
 	let waiting = standing.halt == Some(Halt::RequesterLeft);
+	if standing.halt == Some(Halt::ThreadEnded) && !matches!(change, Change::Pause | Change::Delete)
+	{
+		return Err(Error::Conflict(
+			"the Duty ended with the Thread that created it; create a new Duty instead".into(),
+		));
+	}
 	let allowed = match change {
 		Change::Edit => own && !waiting,
 		Change::Pause | Change::Delete => own || actor.administers,
@@ -1095,6 +1124,8 @@ pub mod skip {
 	/// follows: starting the Duty's work for it would never end (#1659).
 	pub const RESULT_WITHOUT_ROUTER: &str =
 		"the Conductor's result is recorded; the Duty has no Router to act on it";
+	/// A Duty Seat takes no event after its Thread ended (#1659, ADR 0264).
+	pub const THREAD_ENDED: &str = "the Thread that created this Duty ended";
 	/// The Thread opened under the Router's key already has this observation
 	/// (#1659 decision 15).
 	pub const UNCHANGED: &str = "the open Thread with this key already has the same event";

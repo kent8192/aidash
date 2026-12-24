@@ -395,13 +395,18 @@ async fn settle(
 		async |access| {
 			authorized = true;
 			let mut lease = Lease::from_borrowed(access);
-			if !repository::settle(lease.tx(), tenant, script.task, now).await? {
-				return Ok(false);
-			}
 			// Events of one Duty are applied one at a time, as they are delivered.
+			// The Duty and the Router's event are locked before the script's own row.
 			let Some(duty) = duty_repository::load(lease.tx(), tenant, duty.id, true).await? else {
 				return Ok(false);
 			};
+			let event = match script.event {
+				Some(event) => event_repository::find(lease.tx(), tenant, event).await?,
+				None => None,
+			};
+			if !repository::settle(lease.tx(), tenant, script.task, now).await? {
+				return Ok(false);
+			}
 			let (stdout, error) = repository::outcome(lease.tx(), tenant, script.task).await?;
 			let output = match script.status {
 				TaskStatus::Completed => Ok(stdout.unwrap_or_default()),
@@ -412,10 +417,13 @@ async fn settle(
 			};
 			match script.role {
 				Role::Router => {
-					let event_id = script
-						.event
-						.ok_or_else(|| Error::Invalid("a Router run names no event".into()))?;
-					decide(f, &mut lease, &duty, event_id, output, now).await?;
+					if script.event.is_none() {
+						return Err(Error::Invalid("a Router run names no event".into()));
+					}
+					// An event that went with its trigger leaves nothing to decide.
+					if let Some(event) = event {
+						decide(f, &mut lease, &duty, event, output, now).await?;
+					}
 				}
 				Role::Watcher => match output.and_then(|stdout| scripts::parse_watcher(&stdout)) {
 					Ok(found) => {
@@ -501,6 +509,16 @@ async fn settle_failed(
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// The same order as `settle`.
+			if duty_repository::load(&mut *tx, tenant, duty.id, true)
+				.await?
+				.is_none()
+			{
+				return Ok(false);
+			}
+			if let Some(event) = script.event {
+				event_repository::find(&mut *tx, tenant, event).await?;
+			}
 			if !repository::settle(tx, tenant, script.task, now).await? {
 				return Ok(false);
 			}
@@ -545,14 +563,11 @@ async fn decide(
 	f: &Federation,
 	lease: &mut Lease<'_>,
 	duty: &Duty,
-	event_id: Uuid,
+	(event, kind): (DutyEvent, TriggerKind),
 	output: std::result::Result<String, String>,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let tenant = lease.access_mut().identity.tenant.clone();
-	let Some((event, kind)) = event_repository::find(lease.tx(), &tenant, event_id).await? else {
-		return Ok(());
-	};
 	let action = match output.and_then(|stdout| scripts::parse_router(&stdout)) {
 		Ok(action) => action,
 		Err(reason) => {

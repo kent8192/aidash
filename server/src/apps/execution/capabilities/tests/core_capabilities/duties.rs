@@ -2122,15 +2122,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	);
 	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
 	// Sends one observation and settles the Router with `decision`.
-	let observe = async |body: Value, delivery: &str| {
-		let (status, receipt) = send_delivery(
-			&c,
-			&url,
-			Some(&secret),
-			body.to_string().as_bytes(),
-			Some(delivery),
-		)
-		.await;
+	let observe = async |body: &str, delivery: &str| {
+		let (status, receipt) =
+			send_delivery(&c, &url, Some(&secret), body.as_bytes(), Some(delivery)).await;
 		assert_eq!(status, 200, "{receipt}");
 		assert_eq!(receipt["outcome"], "routing", "{receipt}");
 		let (router, _) = script_task(&c, id, "router").await;
@@ -2145,10 +2139,10 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	};
 
 	// The first observation starts the work.
-	let (started, router) = observe(json!({"shelf": 7, "count": 0}), "first").await;
+	let (started, router) = observe(r#"{"shelf":7,"count":0}"#, "first").await;
 	assert_eq!(started["outcome"], "started", "{started}");
 	assert_eq!(
-		entry_run(&c, router).await.agent_id,
+		run_of(&c, router).await.agent_id,
 		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
 		"a Duty without an Agent runs its scripts in Script Runner"
 	);
@@ -2172,21 +2166,22 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 		.await
 		.unwrap();
 	assert!(ready > 0, "nobody has to approve the start");
-	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE task_id = $1")
-		.bind(task)
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE run_id = $1")
+		.bind(run.id)
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	assert_eq!(asked, 0);
 
-	// The same observation again costs nothing.
-	let (same, _) = observe(json!({"count": 0, "shelf": 7}), "second").await;
+	// The same observation again costs nothing. The webhook itself drops only a
+	// body that is equal byte for byte.
+	let (same, _) = observe(r#"{"count":0,"shelf":7}"#, "second").await;
 	assert_eq!(same["outcome"], "skipped", "{same}");
 	assert_eq!(same["reason"], aidash_domain::duties::skip::UNCHANGED);
 	assert_eq!(duty_event_wakes(&c, task).await, 0);
 
 	// A changed one reaches the same Thread.
-	let (changed, _) = observe(json!({"shelf": 7, "count": 2}), "third").await;
+	let (changed, _) = observe(r#"{"shelf":7,"count":2}"#, "third").await;
 	assert_eq!(changed["outcome"], "delivered", "{changed}");
 	assert_eq!(changed["task_id"], json!(task));
 	assert_eq!(duty_event_wakes(&c, task).await, 1);
@@ -2280,7 +2275,7 @@ async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
 	let mut c = capability_fixture.await;
 	let home = thread(&c).await;
 	let complete = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
-	for missing in ["goal", "task_model"] {
+	for (missing, expected) in [("goal", 400), ("task_model", 422)] {
 		let mut body = complete.clone();
 		body.as_object_mut().unwrap().remove(missing);
 		let (status, refusal) = request(
@@ -2291,7 +2286,7 @@ async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
 			body,
 		)
 		.await;
-		assert_eq!(status, 422, "without {missing}: {refusal}");
+		assert_eq!(status, expected, "without {missing}: {refusal}");
 	}
 	let mut body = complete;
 	body["trigger"] = json!({"kind": "interval", "every_seconds": 3600});
@@ -7133,6 +7128,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				let topology = aidash_domain::topology::Topology {
 					participants: vec![],
 					threads: vec![],
+					duties: vec![],
 					entry_points: vec![],
 					exit_points: vec![],
 					why_entry_exit: "fixture".into(),

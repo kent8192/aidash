@@ -886,7 +886,7 @@ test("a person resumes or closes a Breaker Hold beside the queue limit", async (
   };
   await editQueue();
   const hold = page.getByRole("group", { name: "Breaker Hold" });
-  await expect(hold).toContainText("Missing output");
+  await expect(hold).toContainText("Circuit breaker tripped after");
   // The limit beside it reaches the same queue route.
   await page.getByLabel("Max concurrency").fill("2");
   await page.getByLabel("Max concurrency").blur();
@@ -1126,6 +1126,67 @@ test("Thread start sends the chosen Playbook and as-written use", async ({
     });
 });
 
+test("Thread start asks for the standing Duty a Playbook leaves open", async ({
+  page,
+}) => {
+  const config = playbookDoc();
+  Object.assign(config.tasks[0].topology, {
+    duties: [
+      {
+        kind: "standing",
+        id: "mail",
+        why: "The supplier answers by mail.",
+        description: "Reads the supplier's mail.",
+      },
+    ],
+  });
+  await setup(page, {
+    subject: true,
+    locale: "en-US",
+    playbooks: [{ id: "books", name: "Books to Skills", config }],
+  });
+  await page.route("**/api/duties?scope=mine", (route) =>
+    route.fulfill({
+      json: [
+        { id: "duty-mail", title: "Supplier mail", status: "active" },
+        { id: "duty-old", title: "Old mail", status: "ended" },
+      ],
+    }),
+  );
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "thread-new" } });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New request", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Request", exact: true })
+    .fill("Turn these books into Skills");
+  await dialog.getByRole("checkbox", { name: /Books to Skills/ }).check();
+  const asWritten = dialog.getByRole("radio", { name: "Use it as written" });
+  await expect(asWritten).toBeDisabled();
+  await expect(
+    dialog.getByText("Reads the supplier's mail.").first(),
+  ).toBeVisible();
+  const key = config.tasks[0].id + "/mail";
+  const choice = dialog.getByLabel("Your Duty for · " + key);
+  await expect(choice.getByRole("option", { name: "Old mail" })).toHaveCount(0);
+  await choice.selectOption({ label: "Supplier mail" });
+  await asWritten.check();
+  await dialog
+    .getByRole("button", { name: "Send request", exact: true })
+    .click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({
+      playbook_use: "as_written",
+      standing_duties: { books: { [key]: "duty-mail" } },
+    });
+});
+
 test("Duty form offers only Playbooks without Open Seats and sends one", async ({
   page,
 }) => {
@@ -1196,9 +1257,9 @@ test("Duty form hands the work to the Conductor once it has a Goal", async ({
   await form.getByLabel("Who carries out the work").selectOption("conductor");
   const save = form.getByRole("button", { name: "Save", exact: true });
   await save.click();
-  await expect(form.getByRole("alert")).toContainText(
-    "The Conductor needs a Goal",
-  );
+  await expect(
+    form.getByRole("alert").filter({ hasText: "The Conductor needs a Goal" }),
+  ).toBeVisible();
   await form.getByLabel("Goal", { exact: true }).fill("Every shelf is full.");
   await save.click();
   await expect

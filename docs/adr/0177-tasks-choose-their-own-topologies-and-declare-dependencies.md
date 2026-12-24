@@ -4,6 +4,8 @@
 
 [ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) records confirmed plan inputs on each Subnode's `AppliedTopology` and governs queued Entry Point admission and revocation holds.
 
+[ADR 0264](0264-a-topology-may-hold-duties.md) replaces `duty_observation` with Duties written in the Topology itself.
+
 A large Root Task can include work that benefits from different teams. This amends the one-Subnode-per-Root-Task decision in ADR 0175. The Conductor can split out a Task at any depth when it has its own deliverable and completion criteria, and choose a Topology for that Task. Participants can divide work within the existing Topology.
 
 One Conductor serves the Root Task and chooses a separate Topology for each Task that needs a team. Each team can propose a change to its own Topology.
@@ -24,9 +26,9 @@ The host wakes the Conductor when a confirmed result makes another Task decision
 
 When the next planning decision requires an external observation over time, reuse a suitable authorized Duty or create one under the existing Duty authority and approval rules. A webhook trigger can receive the observation, or a Watcher can collect it from the external service. The Task Plan records the condition that would make another decision possible and shows it in Graph View. An observation wakes each waiting Root Task whose condition matches and that may read the result. Work delivery uses the existing single-recipient Duty booking. A delivered event supplies evidence for the next decision under [ADR 0142](0142-a-duty-acts-only-for-its-requester-and-an-event-is-input-never-a-requester.md). The host applies the receiving Task's own starting checks to any proposed work. Internal Task results reach the Conductor through Task result delivery.
 
-When a new Duty is needed, the Conductor adds a Task to set up the observation and chooses its Topology. The assigned Agent creates the Duty under the requester's authority. The setup Task names the condition and any exact event-payload field matches in `duty_observation`. The host registers the waiting Root Task when a Webhook trigger or Watcher is enabled on the Duty created by the assigned Agent. Missing input or permission that requires a person follows the existing human request and approval flow.
+When a new Duty is needed, the Conductor writes a Duty Seat in the Topology of the Task that needs it, with the condition and any exact event-payload field matches it waits for. A standing Duty is named there the same way ([ADR 0264](0264-a-topology-may-hold-duties.md)). Missing input or permission that requires a person follows the existing human request and approval flow.
 
-The host removes the wait registration when it is resolved or the waiting Task ends. A Duty created for this purpose stops once its last dependent wait ends and keeps its settings and history. An existing standing Duty continues under its own lifecycle.
+The host removes the wait registration when the event arrives, the document drops it or the waiting Task ends. A Duty Seat then ends with its Thread. A standing Duty continues under its own lifecycle.
 
 A required result can also be a decision, such as approval to publish. Each dependency names the result that justifies the wait. If the producer ends without supplying it, the host identifies the missing result and the affected dependency to the Conductor. The Conductor can retry, choose another source or revise the receiving Task. Independent Tasks continue.
 

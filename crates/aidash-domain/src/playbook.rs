@@ -18,12 +18,13 @@ pub use team::Team;
 
 use crate::registry::EntityRef;
 use crate::topology::{
-	Rule, Topology, Violation,
+	DocumentDuty, Rule, Topology, Violation,
 	task_plan::{PlannedTask, TaskDependency, TaskPlan},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 /// The Registry kind a Playbook is stored under. `playbook` replaces the
 /// former saved-Topology kind `topology` (contract section 2).
@@ -59,6 +60,11 @@ pub const MAX_SEAT_WHY_CHARS: usize = 500;
 
 /// A seat `instruction` is optional and at most 2,000 characters.
 pub const MAX_SEAT_INSTRUCTION_CHARS: usize = 2000;
+
+/// The key of a Task's Duty in the choices of whoever uses the Playbook.
+pub fn duty_key(task: &str, duty: &str) -> String {
+	format!("{task}/{duty}")
+}
 
 /// One declared input of the Playbook: what the requester must supply for the
 /// work to start. At most 16, each named in 1 to 64 characters and described
@@ -171,8 +177,8 @@ impl Seat {
 
 /// One Task of the Playbook. It has the fields of a
 /// [`PlannedTask`](crate::topology::task_plan::PlannedTask) except the ones a
-/// Playbook refuses: `approvals`, `duty_observation`, and `version` inside a
-/// dependency. Its `topology` holds seats instead of Participants.
+/// Playbook refuses: `approvals`, and `version` inside a dependency. Its
+/// `topology` holds seats instead of Participants.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
@@ -285,6 +291,58 @@ impl Playbook {
 			.collect()
 	}
 
+	/// The standing Duties a user of this Playbook must choose, as `(task id,
+	/// duty id)`, in document order. A Playbook with any of them cannot be used
+	/// as written until they are chosen.
+	pub fn open_duties(&self) -> Vec<(String, String)> {
+		self.tasks
+			.iter()
+			.flat_map(|task| {
+				task.topology
+					.duties()
+					.iter()
+					.filter(|duty| duty.is_open())
+					.map(move |duty| (task.id.clone(), duty.id().to_owned()))
+			})
+			.collect()
+	}
+
+	/// Fill the open standing Duties with what the user chose, keyed by
+	/// [`duty_key`]. A choice for a Duty the Playbook names itself, or does not
+	/// have, is refused: a filled one is used as it is.
+	pub fn choose_duties(&mut self, chosen: &BTreeMap<String, Uuid>) -> Result<(), Vec<Violation>> {
+		let mut left: BTreeMap<&str, Uuid> = chosen
+			.iter()
+			.map(|(key, duty)| (key.as_str(), *duty))
+			.collect();
+		for task in &mut self.tasks {
+			let id = task.id.clone();
+			for written in task.topology.duties_mut() {
+				let key = duty_key(&id, written.id());
+				if let DocumentDuty::Standing {
+					duty: duty @ None, ..
+				} = written
+				{
+					*duty = left.remove(key.as_str());
+				}
+			}
+		}
+		if left.is_empty() {
+			return Ok(());
+		}
+		Err(left
+			.into_keys()
+			.map(|key| {
+				Violation::new(
+					Rule::NamedEntities,
+					"no_open_standing_duty",
+					format!("/standing_duties/{key}"),
+					"The Playbook leaves no standing Duty open under this key.",
+				)
+			})
+			.collect())
+	}
+
 	/// The work instruction of each seat of one Task, keyed by seat id. Only
 	/// seats that carry an instruction appear. The host gives an instruction to
 	/// whoever sits there with the first work that seat receives.
@@ -327,6 +385,20 @@ impl Playbook {
 					)),
 				}
 			}
+			open.extend(
+				task.topology
+					.duties()
+					.iter()
+					.filter(|duty| duty.is_open())
+					.map(|duty| {
+						Violation::new(
+							Rule::Form,
+							"open_standing_duty",
+							format!("/tasks/{}/topology/duties/{}", task.id, duty.id()),
+							"Choose the standing Duty before using the Playbook as written.",
+						)
+					}),
+			);
 			tasks.push(PlannedTask {
 				id: task.id.clone(),
 				parent: task.parent.clone(),
@@ -334,7 +406,6 @@ impl Playbook {
 				completion_criteria: task.completion_criteria.clone(),
 				required_byproducts: task.required_byproducts.clone(),
 				approvals: Vec::new(),
-				duty_observation: None,
 				topology: Some(task.topology.topology_with(participants)),
 				dependencies: task.dependencies.iter().map(wait).collect(),
 			});
@@ -353,7 +424,11 @@ impl Playbook {
 		let [task] = self.tasks.as_slice() else {
 			return None;
 		};
-		if task.parent.is_some() || !task.dependencies.is_empty() || !self.open_seats().is_empty() {
+		if task.parent.is_some()
+			|| !task.dependencies.is_empty()
+			|| !self.open_seats().is_empty()
+			|| !self.open_duties().is_empty()
+		{
 			return None;
 		}
 		let participants = task.seats().iter().filter_map(Seat::participant).collect();
