@@ -2581,6 +2581,10 @@ class OutsideTxRootsTests(unittest.TestCase):
             "impl OutsideTx {\n"
             "    pub async fn with_root<T>(check: fn(&'static str), f: T) {}\n"
             "}\n"
+            '#[cfg(any(test, feature = "test-support"))]\n'
+            "impl OutsideTx {\n"
+            "    pub async fn test_root<T>(f: T) { OutsideTx::with_root(|_| {}, f).await }\n"
+            "}\n"
             "#[cfg(test)]\n"
             "mod tests {\n"
             "    async fn unit() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
@@ -2695,6 +2699,17 @@ class OutsideTxRootsTests(unittest.TestCase):
         errors = static_checks.check_outside_tx_roots(tree.root)
         for path in fixtures:
             self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
+
+    def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
+        tree = self.base_tree()
+        call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
+        tree.write("server/src/apps/worker.rs", call)
+        tree.write("server/src/apps/worker/testing.rs", call)
+        tree.write("server/src/apps/worker/tests.rs", call)
+        tree.write("server/src/apps/other.rs", f"#[cfg(test)]\nmod tests {{\n    {call}}}\n")
+        errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith("server/src/apps/worker.rs:1: test_root is for tests"), errors)
 
     def test_stale_allowlist_entry_fails(self):
         tree = self.base_tree()

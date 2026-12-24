@@ -303,21 +303,21 @@ impl SubjectIdentity {
 		&self,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		if let Some(id) = self.missing_binding(pool).await? {
+		let missing = self.missing_binding(pool).await?;
+		if let Some(id) = missing {
 			Self::retire_binding_opening(pool, id).await?;
-			return Err(Error::Forbidden);
 		}
-		Ok(())
+		Self::refuse_missing(missing)
 	}
 	/// Maintenance proofs deny a removed Binding without changing live Identity or Run state.
 	pub(super) async fn check_binding_read_only_opening(
 		&self,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		match self.missing_binding(pool).await? {
-			Some(_) => Err(Error::Forbidden),
-			None => Ok(()),
-		}
+		Self::refuse_missing(self.missing_binding(pool).await?)
+	}
+	fn refuse_missing(binding: Option<Uuid>) -> Result<()> {
+		binding.map_or(Ok(()), |_| Err(Error::Forbidden))
 	}
 	async fn missing_binding(&self, pool: &crate::database::native::Pool) -> Result<Option<Uuid>> {
 		let row = pool

@@ -153,7 +153,9 @@ impl PlanConnections {
 			.redirect_uri(request.redirect_uri.clone())
 			.expires_at(expires_at)
 			.finish();
-		tokio::time::timeout_at(deadline, pending.reserve(outside, pool))
+		outside
+			.deadline(deadline.saturating_duration_since(tokio::time::Instant::now()))
+			.run(pending.reserve(outside, pool))
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
@@ -165,7 +167,15 @@ impl PlanConnections {
 			listener,
 			deadline,
 			dashboard,
-			move |key, id| key.check_pending(outside, pool.clone(), id),
+			move |key, id| {
+				let pool = pool.clone();
+				async move {
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						key.check_pending(outside, pool, id).await
+					}))
+					.await
+				}
+			},
 		);
 		let mut response = Response::ok().with_json(&Started {
 			attempt_id: state_hash,

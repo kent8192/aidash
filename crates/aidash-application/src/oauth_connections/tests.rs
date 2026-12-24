@@ -802,7 +802,7 @@ impl Fixture {
 		let secrets = Arc::new(Secrets::default());
 		let oauth = Arc::new(OAuth::default());
 		Self {
-			service: Service {
+			service: Arc::new(Service {
 				repository: repo.clone(),
 				store: secrets.clone(),
 				reader: Some(secrets.clone()),
@@ -810,7 +810,7 @@ impl Fixture {
 				discovery: oauth.clone(),
 				tokens: oauth.clone(),
 				policy: Arc::new(Policy),
-			},
+			}),
 			repo,
 			secrets,
 			oauth,

@@ -410,7 +410,7 @@ impl OutsideTx {
 	/// `outside-tx-roots` refuses it outside tests.
 	#[doc(hidden)]
 	pub async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut Self) -> T) -> T {
-		Self::with_owner(Self::with_root(|_| {}, work)).await
+		OutsideTx::with_owner(OutsideTx::with_root(|_| {}, work)).await
 	}
 
 	/// Only task execution roots may issue a loan. Supply the backend's

@@ -71,12 +71,11 @@ impl ProcessHealth {
 			return false;
 		}
 		// Probe connection capacity outside any Visibility Epoch.
-		let available = tokio::time::timeout(
-			Duration::from_secs(2),
-			super::super::models::health::probe(outside, &self.pool),
-		)
-		.await
-		.is_ok_and(|result| result.is_ok());
+		let available = outside
+			.deadline(Duration::from_secs(2))
+			.run(super::super::models::health::probe(outside, &self.pool))
+			.await
+			.is_ok_and(|result| result.is_ok());
 		available && !self.lifecycle.coordinator.is_shutdown()
 	}
 }
