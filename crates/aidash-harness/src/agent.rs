@@ -4962,8 +4962,20 @@ impl<'a> Executor<'a> {
 							request_window: run.state.tool()?.request_window,
 							remaining_calls: result.tool_calls.len().saturating_sub(cursor + 1),
 						};
+						// A plan saved before an approval wait is reused after it, and the result
+						// recorded then says how long the call waited.
+						let may_wait = contract.behavior.tool_call_approval
+							|| (contract.behavior.read_only_operation && home.local() && guard.is_some());
+						let waited = boundary::waited(run).max(if may_wait {
+							boundary::LONGEST_WAIT
+						} else {
+							std::time::Duration::ZERO
+						});
+						let proposed = |call: &aidash_domain::provider::ToolCall, receipt: Value| {
+							boundary::proposed_event(run, &tools, tool.as_ref(), contract.replay_safe(), waited, call, receipt)
+						};
 						let fitted = tool_step!(Phase::BeforeDispatch, call, prepare_tool_result(
-							outside, home.as_ref(), tool.as_ref(), run, &context, &call, fitting, budget,
+							outside, home.as_ref(), tool.as_ref(), run, &context, &call, fitting, &proposed, budget,
 						));
 						match fitted {
 							PreparedResult::Skip => {},
@@ -5685,14 +5697,16 @@ impl<'a> Executor<'a> {
 					return Ok(());
 				}
 				// The event holds what was added after storage, and says how the call stands now.
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools, after_dispatch)?;
-				observed.note(&mut output);
+				let output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools, after_dispatch)?;
+				let event = boundary::tool_event(call, output, &observed, anchor);
+				let ContextEvent::Tool { result: output, .. } = &event else {
+					unreachable!("tool_event builds a Tool event");
+				};
 				let repeat_observation = observed.observation;
-				let receipt = outcome.data().unwrap_or(&output).clone();
+				let receipt = outcome.data().unwrap_or(output).clone();
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
-				completion::record_completion_tool(&mut context, &contract, call, &output);
-				let event = ContextEvent::Tool { call: call.clone(), result: output.clone(), media: anchor };
+				completion::record_completion_tool(&mut context, &contract, call, output);
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
 				context.push(event);
@@ -6596,6 +6610,7 @@ async fn prepare_tool_result(
 	context: &Context,
 	call: &aidash_domain::provider::ToolCall,
 	fitting: ResultFitting,
+	proposed: &ProposedEvent<'_>,
 	budget: ThreadReadFitBudget,
 ) -> Result<PreparedResult> {
 	let (parameter, fitted) = match fitting {
@@ -6619,9 +6634,8 @@ async fn prepare_tool_result(
 				home.read_record_chunk(kind, id, budget.offset, budget.requested)
 					.await?
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 0, |chars| {
-				thread_read_result(&output, budget.requested, budget.offset, chars)
-			});
+			let cut = |chars| thread_read_result(&output, budget.requested, budget.offset, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 0, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| {
@@ -6635,9 +6649,8 @@ async fn prepare_tool_result(
 		ResultFitting::SkillText => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-				skill_read_result(&output, chars)
-			});
+			let cut = |chars| skill_read_result(&output, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| (chars, skill_read_result(&output, chars))),
@@ -6655,7 +6668,7 @@ async fn prepare_tool_result(
 				}
 				value
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, result);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, result, proposed)?;
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
 		ResultFitting::SkillAsset => {
@@ -6668,9 +6681,8 @@ async fn prepare_tool_result(
 				requested: budget.requested.min(returned),
 				..budget
 			};
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
-				skill_asset_result(&output, chars)
-			});
+			let cut = |chars| skill_asset_result(&output, chars);
+			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
 			(
 				"max_chars",
 				size.map(|chars| (chars, skill_asset_result(&output, chars))),
@@ -6679,7 +6691,7 @@ async fn prepare_tool_result(
 		ResultFitting::CapabilityDescription => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let event = ContextEvent::tool(call.clone(), output.clone());
+			let event = proposed(call, output.clone())?;
 			return Ok(if tool_event_fits(context, &event, budget) {
 				PreparedResult::Fitted {
 					call: call.clone(),
@@ -6693,7 +6705,7 @@ async fn prepare_tool_result(
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			return Ok(
-				match fit_capability_search(context, call, &output, budget) {
+				match fit_capability_search(context, call, &output, proposed, budget)? {
 					Some(mut result) => {
 						if fitting == ResultFitting::JournalSearch && result["deferred"] == true {
 							result["message"] = json!(
@@ -6712,14 +6724,15 @@ async fn prepare_tool_result(
 		ResultFitting::Observation => (
 			"limit",
 			home.observation_fitted(budget.offset, budget.requested, &|limit, output| {
-				Ok(tool_result_fits(
+				tool_result_fits(
 					context,
 					call,
 					"limit",
 					limit,
 					output.clone(),
+					proposed,
 					budget,
-				))
+				)
 			})
 			.await?,
 		),

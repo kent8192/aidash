@@ -219,10 +219,55 @@ impl Observed {
 	}
 }
 
+/// The wait a result is measured with when its call may wait before it is recorded. No real
+/// wait is written with more digits.
+pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// The Tool event of a call whose result is `envelope`, with what the Repeat Pause guard says
+/// beside it. A result is recorded as this event and measured as this event.
+pub(super) fn tool_event(
+	call: &aidash_domain::provider::ToolCall,
+	mut envelope: Value,
+	observed: &Observed,
+	media: Option<Box<aidash_domain::media::MediaReference>>,
+) -> ContextEvent {
+	observed.note(&mut envelope);
+	ContextEvent::Tool {
+		call: call.clone(),
+		result: envelope,
+		media,
+	}
+}
+
+/// The event a read's `receipt` would be recorded as, to measure whether it fits the request.
+/// Nothing is recorded: the Repeat Pause guard is asked about a copy of what it has counted.
+pub(super) fn proposed_event(
+	run: &Run,
+	tools: &Tools,
+	tool: &dyn ExecutionTool,
+	replay_safe: bool,
+	waited: Duration,
+	call: &aidash_domain::provider::ToolCall,
+	receipt: Value,
+) -> Result<ContextEvent> {
+	let envelope =
+		Outcome::Receipt(receipt).envelope(tool, replay_safe, false, waited, run, tools, false)?;
+	let observed = observe_in(&mut run.recovery.clone(), call, &envelope);
+	Ok(tool_event(call, envelope, &observed, None))
+}
+
 /// The Repeat Pause guard (#763): three rejected calls in a row with the same tool, arguments
 /// and code pause the Run, and the second one says so.
 pub(super) fn observe(
 	run: &mut Run,
+	call: &aidash_domain::provider::ToolCall,
+	envelope: &Value,
+) -> Observed {
+	observe_in(&mut run.recovery, call, envelope)
+}
+
+fn observe_in(
+	recovery: &mut aidash_domain::run_state::RecoveryState,
 	call: &aidash_domain::provider::ToolCall,
 	envelope: &Value,
 ) -> Observed {
@@ -232,14 +277,11 @@ pub(super) fn observe(
 		notice: None,
 	};
 	let Some(code) = Recorded::read(envelope).and_then(Recorded::repeat_code) else {
-		run.recovery.repeated_refusal = None;
+		recovery.repeated_refusal = None;
 		return observed;
 	};
 	observed.counted = true;
-	match run
-		.recovery
-		.record_agent_refusal(&call.name, &call.arguments, code)
-	{
+	match recovery.record_agent_refusal(&call.name, &call.arguments, code) {
 		2 => {
 			observed.notice = Some(statement!(
 				"The same call was rejected twice for the same reason. A third identical rejection will pause this Run."
