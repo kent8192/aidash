@@ -95,26 +95,13 @@ impl Lease<'_> {
 			})
 			.await
 	}
-	/// Run `work` under the authority saved with work on `thread`.
+	/// Run `work` under the authority saved with work on `thread`. Durable work has
+	/// no session: it outlives the sign-in that started it.
 	pub(crate) async fn scoped_restore<T>(
 		outside: &mut OutsideTx,
 		store: &Store,
 		authority: Value,
 		thread: Uuid,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_resume(outside, store, authority, None, thread, false, work).await
-	}
-	/// Run `work` under `authority` as the caller that signed in with `session`.
-	/// A sign-in that ended since then refuses to open. Durable work has no
-	/// session: it outlives the sign-in that started it.
-	pub(crate) async fn scoped_resume<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		authority: Value,
-		session: Option<HttpSession>,
-		thread: Uuid,
-		proof: bool,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
 		let authority: SavedAuthority = serde_json::from_value(authority)?;
@@ -127,46 +114,28 @@ impl Lease<'_> {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let mut lease = if proof {
-							Lease::BorrowedProofWithoutSubject(tx)
-						} else {
-							Lease::BorrowedWithoutSubject(tx)
-						};
-						work(&mut lease).await
+						work(&mut Lease::BorrowedWithoutSubject(tx)).await
 					})
 					.await
 			}
 			Some(credential_id) => {
 				let identity = SubjectIdentity {
-					http_session: session,
+					http_session: None,
 					credential_id,
 					tenant: authority.tenant,
 					subject: authority.subject,
 				};
 				let subjects = authority.subjects;
-				if proof {
-					Access::scoped_proof(outside, store, &identity, async |access| {
-						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::Forbidden);
-						}
-						access.subjects = subjects;
-						access.worker();
-						let mut lease = Lease::Inherited(access);
-						work(&mut lease).await
-					})
-					.await
-				} else {
-					Access::scoped(outside, store, &identity, async |access| {
-						if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
-							return Err(Error::Forbidden);
-						}
-						access.subjects = subjects;
-						access.worker();
-						let mut lease = Lease::Inherited(access);
-						work(&mut lease).await
-					})
-					.await
-				}
+				Access::scoped(outside, store, &identity, async |access| {
+					if subjects.is_empty() || !subjects.contains(&access.identity.subject) {
+						return Err(Error::Forbidden);
+					}
+					access.subjects = subjects;
+					access.worker();
+					let mut lease = Lease::Inherited(access);
+					work(&mut lease).await
+				})
+				.await
 			}
 			_ => Err(Error::Forbidden),
 		}
@@ -184,7 +153,8 @@ impl Lease<'_> {
 	) -> BoxFuture<'o, Result<T>> {
 		Self::scoped_resume_boxed(outside, store, authority, None, thread, proof, work)
 	}
-	/// Boxed `Send` counterpart of [`Self::scoped_resume`].
+	/// Run `work` under `authority` as the caller that signed in with `session`.
+	/// A sign-in that ended since then refuses to open.
 	pub(crate) fn scoped_resume_boxed<'o, T: Send + 'o>(
 		outside: &'o mut OutsideTx,
 		store: &'o Store,

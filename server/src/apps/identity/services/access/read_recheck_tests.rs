@@ -2273,7 +2273,7 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 			.await
 			.unwrap();
 			saved
-				.scoped(outside, store, thread, async |_| Ok(()))
+				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
 				.await
 				.expect("the sign-in is current");
 
@@ -2285,17 +2285,12 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 				.unwrap();
 
 			// Assert
-			let plain = saved.scoped(outside, store, thread, async |_| Ok(())).await;
-			assert!(
-				matches!(plain, Err(crate::Error::Unauthorized)),
-				"{plain:?}"
-			);
-			let boxed = saved
+			let refused = saved
 				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
 				.await;
 			assert!(
-				matches!(boxed, Err(crate::Error::Unauthorized)),
-				"{boxed:?}"
+				matches!(refused, Err(crate::Error::Unauthorized)),
+				"{refused:?}"
 			);
 			Lease::scoped_restore(
 				outside,
