@@ -18,6 +18,7 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
 
 - **`topic` trigger:** Subscribes to events sent to a topic on a Node (requires `node.read` on that Node at setup and delivery).
 - **`data_change` trigger:** Subscribes to pointer-only Record change events for a Collection on a Node. Include a `filter` search condition so busy Collections filter at delivery (`EventOutcome::Filtered`) instead of waking a Router Pod for every write.
+- **`webhook` trigger:** Add it with `aidash_api` on `POST /api/duties/{id}/triggers`. You never receive its signing secret: the answer has `secret: null` and `secret_issued: false`, and the webhook refuses every request until a person issues the secret. Tell the person to open the Duty, press **Issue signing secret** on the trigger, and set the value shown once, with the trigger's `url`, at the sender. You cannot issue or replace it.
 - **`while_busy` policy:**
   - `"skip"` (default) — Skips overlapping events when no Router is set.
   - `"all"` — Processes every accepted event in recorded order (waits while paused, stopped, or over Budget).

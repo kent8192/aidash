@@ -351,6 +351,40 @@ pub(crate) async fn lock_webhook(
 	.transpose()
 }
 
+/// Which of these triggers are webhooks with a signing secret. A managed secret
+/// publishes its version on the trigger; the others are in the Secret Store.
+pub(crate) async fn issued_webhooks(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	triggers: &[DutyTrigger],
+) -> Result<std::collections::BTreeSet<Uuid>> {
+	let ids: Vec<Uuid> = triggers
+		.iter()
+		.filter(|trigger| matches!(trigger.kind, TriggerKind::Webhook))
+		.map(|trigger| trigger.id)
+		.collect();
+	if ids.is_empty() {
+		return Ok(Default::default());
+	}
+	let mut issued =
+		crate::apps::identity::repositories::secret_store::PostgresStore::issued_webhooks(
+			tx, tenant, &ids,
+		)
+		.await?;
+	issued.extend(
+		DutyTriggerRecord::objects()
+			.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+			.filter(DutyTriggerRecord::field_id().is_in(ids))
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+			.into_iter()
+			.filter(|row| row.webhook_secret_version.is_some())
+			.map(|row| row.id),
+	);
+	Ok(issued)
+}
+
 /// The published secret version of a webhook, or `None` without that webhook.
 pub(crate) async fn webhook_version(
 	tx: &mut dyn TransactionExecutor,

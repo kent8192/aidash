@@ -8,6 +8,7 @@ Decided on 2026-11-26 in the Tenant Configurator grilling (Issues #1154 and #115
 - **Its authority is still the chain's.** It acts as its root person through the ordinary intersection along the delegation chain; the last-administrator check and every other policy check apply unchanged. Only Tenant Administrators may start it, and no Remote Grant can.
 - **It never purges a Tenant or a Node.** A purge is offered to the person as a Setting Request button that they press themselves.
 - **It never sets a Tenant Secret's value or hosts.** The hosts decide where the value is sent, so a prompt-injected Configurator could otherwise redirect a Secret; it asks the person with a Setting Request secret form instead.
+- **It never receives a webhook's signing secret** (#1675, 2026-12-23). It may add a webhook trigger to a Duty, but the trigger then has no secret and refuses every request until a person issues one on the Duty's screen, where it is shown once. Whoever holds the secret can send events the Duty accepts, and a tool result stays in the Run's history.
 - **Its tools run in-process as the root person's browser request.** Tenant administration routes that require a browser session accept its calls; Runs still receive no Aidash API credential, and Tenant Secrets still refuse Aidash Subject Credentials.
 - **Its Threads start in Bypass.** Whatever the Tenant Administrator's default Approval Mode, a Thread running the Tenant Configurator starts in Bypass and may be switched like any Thread.
 

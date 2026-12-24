@@ -125,7 +125,13 @@ async fn create_managed_webhook(
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-		Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+		Ok(serde_json::to_value(view(
+			f,
+			trigger,
+			Some(secret),
+			true,
+			&node,
+		))?)
 	})
 	.await;
 	let cleanup = if committed.is_ok() {
@@ -211,7 +217,7 @@ async fn replace_managed_webhook_secret(
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		Ok((
-			serde_json::to_value(view(f, trigger, Some(secret), &node))?,
+			serde_json::to_value(view(f, trigger, Some(secret), true, &node))?,
 			previous,
 		))
 	})
@@ -271,8 +277,12 @@ pub struct TriggerView {
 	pub trigger: DutyTrigger,
 	/// Where a webhook trigger receives events.
 	pub url: Option<String>,
-	/// The webhook's signing secret, shown once on creation or replacement.
+	/// The webhook's signing secret, shown once on creation or replacement. The
+	/// Tenant Configurator never receives it (#1675).
 	pub secret: Option<String>,
+	/// Whether a webhook has a signing secret. It refuses every request until a
+	/// person issues one.
+	pub secret_issued: Option<bool>,
 	/// Where another Node sends a `node_event` trigger's events: the Duty's
 	/// Node, which a sender names with the trigger's id (#1013).
 	pub node_id: Option<String>,
@@ -289,12 +299,19 @@ pub(crate) enum Operation {
 	Redeliver(Uuid, Uuid),
 }
 
-fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
+fn view(
+	f: &Federation,
+	trigger: DutyTrigger,
+	secret: Option<String>,
+	issued: bool,
+	node: &str,
+) -> TriggerView {
 	let webhook = matches!(trigger.kind, TriggerKind::Webhook);
 	let node_event = matches!(trigger.kind, TriggerKind::NodeEvent { .. });
 	TriggerView {
 		url: webhook.then(|| format!("{}{WEBHOOK_PREFIX}{}", f.config.endpoint, trigger.id)),
 		secret,
+		secret_issued: webhook.then_some(issued),
 		node_id: node_event.then(|| node.to_owned()),
 		trigger,
 	}
@@ -367,11 +384,16 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
+			// A secret issued to the Tenant Configurator would stay in the Run's
+			// history, so the person issues it on the Duty's screen (#1675).
+			let by_configurator =
+				crate::apps::identity::services::configurator::current(&identity).is_some();
 			let op = match op {
 				Operation::Create(id, mut input) => {
 					input.normalize();
 					input.validate()?;
 					if matches!(input.kind, TriggerKind::Webhook)
+						&& !by_configurator
 						&& let WebhookSecrets::Managed(store) = webhook_store(f)?
 					{
 						return create_managed_webhook(outside, f, &identity, store, id, input)
@@ -418,37 +440,47 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							setup.register(scope.access, duty.id, trigger.id).await?;
 						}
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
-							match webhook_store(f)? {
-								WebhookSecrets::Postgres(store) => Some(
-									replace_postgres_secret(
-										store,
-										&mut *scope.access.tx,
-										&tenant,
-										trigger.id,
-									)
-									.await?,
-								),
-								WebhookSecrets::Managed(_) => {
-									unreachable!("managed webhook creation handled outside tx")
+						let secret =
+							if matches!(trigger.kind, TriggerKind::Webhook) && !by_configurator {
+								match webhook_store(f)? {
+									WebhookSecrets::Postgres(store) => Some(
+										replace_postgres_secret(
+											store,
+											&mut *scope.access.tx,
+											&tenant,
+											trigger.id,
+										)
+										.await?,
+									),
+									WebhookSecrets::Managed(_) => {
+										unreachable!("managed webhook creation handled outside tx")
+									}
 								}
-							}
-						} else {
-							None
-						};
-						Ok(serde_json::to_value(view(f, trigger, secret, &node))?)
+							} else {
+								None
+							};
+						let issued = secret.is_some();
+						Ok(serde_json::to_value(view(
+							f, trigger, secret, issued, &node,
+						))?)
 					}
 					Operation::List(id) => {
 						let detail = app::detail(&mut scope, id).await?;
 						let triggers =
 							repository::triggers(&mut *scope.access.tx, &tenant, detail.duty.id)
 								.await?;
+						let issued =
+							repository::issued_webhooks(&mut *scope.access.tx, &tenant, &triggers)
+								.await?;
 						let node =
 							duty_node(f, &mut *scope.access.tx, &tenant, &detail.duty).await?;
 						Ok(serde_json::to_value(
 							triggers
 								.into_iter()
-								.map(|trigger| view(f, trigger, None, &node))
+								.map(|trigger| {
+									let issued = issued.contains(&trigger.id);
+									view(f, trigger, None, issued, &node)
+								})
 								.collect::<Vec<_>>(),
 						)?)
 					}
@@ -477,7 +509,13 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 								unreachable!("managed webhook rotation handled outside tx")
 							}
 						};
-						Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+						Ok(serde_json::to_value(view(
+							f,
+							trigger,
+							Some(secret),
+							true,
+							&node,
+						))?)
 					}
 					Operation::Delete(id, trigger) => {
 						let duty = app::editable(&mut scope, id).await?;

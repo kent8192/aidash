@@ -130,6 +130,7 @@ pub fn permits(tenant: &str, method: &str, uri: &str) -> bool {
 				| "human-requests"
 				| "setting-requests"
 				| "provider-credentials"
+				| "replace-secret"
 				| "leave"
 		)
 	}) {
@@ -160,6 +161,7 @@ mod tests {
 			"/api/scratch-spaces/123/settings",
 			"/api/authorization/mine/catalog?node=a",
 			"/api/workbench/test-profiles/mine",
+			"/api/duties/123/triggers",
 		] {
 			assert!(permits("mine", "GET", path), "{path}");
 		}
@@ -175,6 +177,7 @@ mod tests {
 			"/api/threads/%2e%2e/dashboard",
 			"/api/workbench/test-profiles/other",
 			"/api/marketplace/packages/x/consents/other",
+			"/api/duties/123/triggers/456/replace-secret",
 			"https://elsewhere/api/tasks",
 		] {
 			assert!(!permits("mine", "POST", path), "{path}");
