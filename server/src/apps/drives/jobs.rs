@@ -1055,7 +1055,7 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 }
 
 /// A control change while a transactional publication was staging invalidates
-/// its original Run authority. Keep the row lock until the manifest commits.
+/// its original Run authority.
 async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
 	check_run_fence_fields(
 		tx,
@@ -1070,7 +1070,7 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 /// [`check_run_fence`] for the transaction that publishes. Recording the outputs
 /// reads the attempt of this Run under a `NoKeyUpdate` lock after the Drive is
 /// held, and a lock cannot be strengthened then (ADR 0256), so the fence takes
-/// that mode at once.
+/// that mode at once and keeps it until the manifest commits.
 async fn hold_publishing_run(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
 	lock_run_fence(
 		tx,
@@ -1311,11 +1311,12 @@ async fn publish_prepared(
 	prepared: &mut reconcile::Prepared,
 ) -> Result<Value> {
 	let job = owner.job;
+	// The Task this may lock ranks below the Subnode of the publishing Node.
+	prepared.recheck_goal(access, run).await?;
 	let current_node = publishing_node(access, &run.metadata()).await?;
 	if current_node.as_str() != job.plan.node {
 		return Err(Error::Forbidden);
 	}
-	prepared.recheck_goal(access, run).await?;
 	hold_publishing_run(access.tx.as_mut(), job).await?;
 	lock_source(access.tx.as_mut(), job).await?;
 	let (drive, grant, mut evidence) =
