@@ -120,3 +120,14 @@ Aligned Dreaming Phase 1 extraction and Phase 2 synthesis/indexing with the 2026
 - **In-place Part 1 topic splitting without path redirects**:
   - When a `Memory Topic` exceeds its **16 KiB** per-part byte ceiling, Phase 2 keeps **Part 1 at the canonical path (`topics/<slug>.md`)** and writes overflow parts to sibling paths (`topics/<slug>-part2.md`, `topics/<slug>-part3.md`, ...) linked sequentially from the end of each preceding part. Names ending in `-part<number>` are reserved for these overflow parts: slug normalization rewrites such a slug to `_part<number>`, and `memory_amend` refuses to create a topic at such a path.
   - Retire `parts/<hash>-N.md` relocation and path-redirect/cycle resolution; any `memory_read` targeting `topics/<slug>.md` always resolves directly to Part 1.
+
+## Revised 2026-12-24
+
+Stage 4 removed the Hindsight engine before the acceptance criteria above were measured (#1981):
+
+- The owner decided to remove the engine without the real-model benchmark: the A1 target, lookup precision, latency and cost at 1k–100k episodes, `Memory Lookup` against `Memory Semantic Search`, and generalization have no result. The failure scenarios were not run as one acceptance suite. The metrics stay the target for the document engine; they no longer gate a removal.
+- Stored Memory units are not converted into documents. Aidash has no deployment that holds any.
+- Memory no longer crosses a Remote Grant as recalled units, so the receiving Node keeps no copy to clean up.
+- An Agent saved with `legacy@1` exposure has no Memory tool until it moves to `deferred@1` ([ADR 0250](0250-retire-legacy-exposure-policy-in-favor-of-deferred-v1.md)). The transitional read/write adapter of ADR 0241 is not kept.
+- The Tenant setting for how far Agents share memory (`GET` and `PUT /api/tenants/{tenant}/memory-scope`, `memory_tenant_scope`) is removed. Only recall of units read it. The scope of a document decides who reads it.
+- The external recovery ledger keeps only its epoch and serving gate. Revocation fences for documents live in PostgreSQL.

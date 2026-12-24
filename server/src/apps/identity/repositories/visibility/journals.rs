@@ -113,14 +113,6 @@ impl ReadJournalScope for Reads<'_> {
 			.await;
 		result.map_err(Into::into)
 	}
-	async fn record_registry(
-		&mut self,
-		run: Uuid,
-		ids: Vec<String>,
-		versions: Vec<String>,
-	) -> Result<()> {
-		self.record_registry_reads(run, ids, versions, false).await
-	}
 }
 
 impl Reads<'_> {

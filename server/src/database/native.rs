@@ -47,7 +47,6 @@ pub struct Pool {
 	// takes them, so that it never waits for a connection it did not reserve.
 	cross_cell: Arc<tokio::sync::Semaphore>,
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
-	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	journal_cache: Arc<crate::cache::JournalCache>,
 	#[cfg(debug_assertions)]
@@ -73,7 +72,6 @@ impl Pool {
 			driver,
 			fair,
 			memory_recovery: None,
-			memory_recovery_bypass: false,
 			dashboard_policy: None,
 			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
 			#[cfg(debug_assertions)]
@@ -134,7 +132,6 @@ impl Pool {
 		recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	) -> Self {
 		self.memory_recovery = recovery;
-		self.memory_recovery_bypass = false;
 		self
 	}
 	pub(crate) fn memory_recovery(
@@ -142,15 +139,9 @@ impl Pool {
 	) -> Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>> {
 		self.memory_recovery.clone()
 	}
-	pub(crate) fn memory_recovery_internal(mut self) -> Self {
-		self.memory_recovery = None;
-		self.memory_recovery_bypass = true;
-		self
-	}
 	pub(crate) fn require_memory_serving(&self) -> Result<()> {
 		match &self.memory_recovery {
 			Some(recovery) => Ok(recovery.require_serving()?),
-			None if self.memory_recovery_bypass => Ok(()),
 			None => Err(Error::SemanticUnavailable),
 		}
 	}
@@ -334,7 +325,6 @@ impl Pool {
 			return Err(error);
 		}
 		executor.name(name, self.clone(), scope.clone());
-		executor.recovery = self.memory_recovery();
 		Ok(Transaction::new(
 			executor,
 			self.clone(),
@@ -732,26 +722,7 @@ impl Transaction {
 			}
 		}
 	}
-	pub(crate) fn observe_memory(&mut self, unit: &aidash_domain::memory::Unit) -> Result<()> {
-		self.pool.require_memory_serving()?;
-		Arc::make_mut(&mut self.active_mut().memory).insert(unit.id, unit.clone());
-		Ok(())
-	}
-	pub(crate) fn require_memory_current(&self, unit: &aidash_domain::memory::Unit) -> Result<()> {
-		self.pool.require_memory_serving()?;
-		if let Some(pending) = self.active().memory.get(&unit.id) {
-			if aidash_domain::memory::recovery::digest(pending)?
-				!= aidash_domain::memory::recovery::digest(unit)?
-			{
-				return Err(crate::Error::SemanticUnavailable);
-			}
-		} else if let Some(recovery) = self.pool.memory_recovery() {
-			recovery.require_current(unit)?;
-		}
-		Ok(())
-	}
-	/// Erasing the type transfers the entire owner, including uncommitted
-	/// memory fences. Conversion itself performs no durability work.
+	/// Erasing the type transfers the entire owner.
 	pub async fn into_executor(self) -> Result<Box<dyn TransactionExecutor>> {
 		Ok(self.into_owner()?)
 	}

@@ -145,11 +145,10 @@ configuration cannot replace the adapter or its pinned references; private
 documents remain separately stored and must be available with the exact digest
 on the installing Node.
 
-For historical Hindsight-backed Agents (superseded across Stages 2–4 by the Internal Preinstalled `Memory Lookup` and `Memory Edit` tools in ADR 0241), memory reads require a Memory provider Binding and the admitted recall/reflect
-operations. An Agent whose only memory Binding is a native conversation or
-semantic memory source is not offered `memory_recall`, `memory_reflect` or
-`memory_mutate`; that memory reaches the model only as automatic context.
-`memory_mutate` alone does not enable reading. Supported native
+Agents read and write Built-in Memory with the Internal Preinstalled `Memory
+Lookup` and `Memory Edit` tools (ADR 0241). They need no Memory provider Binding.
+A native conversation or semantic memory source reaches the model as automatic
+context. Supported native
 context declarations wrap the existing conversation/semantic memory, thread
 retrieval, private-reference, original-reference and Skill adapters. Private
 Agent documents become immutable private Source definitions. Their contents
@@ -821,11 +820,15 @@ resume old software against new-contract Runs. Runtime acceptance is per
 architecture and deployment; portable tests and hosted CI do not certify a
 production isolation profile.
 
-## Native Memory providers (historical; superseded by ADR 0241–0242)
+## Retired Memory tools
 
-A `memory` Binding may target the immutable Rust Hindsight provider during the transitional stages before Stage 4 removal (ADR 0241). Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
-
-A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-domain/src/memory.rs`: the engine and its policy only. It rejects unknown fields, so do not add operation, pinning, disclosure or binding controls to it. Those are separate Registry and admission controls: the memory operations are their own builtin Tool descriptors, the admitted Binding snapshot pins exact versions, authorization governs disclosure, and the Agent's Binding list selects the provider. Private memory bodies and credentials are not part of a descriptor: they stay in authorized provider storage, and catalog metadata never exposes them (see [Registry boundary](../architecture.md#registry-boundary)). The memory contracts that these providers serve are described in [architecture](../architecture.md#memory-contracts).
+`memory_mutate`, `memory_recall`, `memory_reflect` and `memory_repl` were removed
+with the Hindsight engine (#1981). `registry/0136_retire_memory_tools` rewrites
+saved Agent definitions: an Agent that removed recall or reflection removes
+`memory_lookup`, one that removed mutation removes `memory_edit`, and a Binding to
+a removed tool goes. An Agent saved with `legacy@1` exposure cannot use an
+Internal Preinstalled tool, so it has no Memory tool until it moves to
+`deferred@1` (ADR 0250).
 
 Page reading's definitions moved to `2.0.0` when it became an ordinary tool
 (#987). Earlier declarations remain immutable and are left in place during

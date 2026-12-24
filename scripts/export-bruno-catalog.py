@@ -117,8 +117,6 @@ ADDITIONS = {
     ("GET", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-mine", "time_zones"),
     ("POST", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-set-mine", "time_zones"),
     ("PUT", "/api/tenants/{tenant}/time-zone"): ("tenants-time-zone", "time_zones"),
-    ("GET", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope", "memory_scope"),
-    ("PUT", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope-update", "memory_scope"),
     ("GET", "/api/tenants/{tenant}/instructions"): ("tenant-instructions", "standing_instructions"),
     ("PUT", "/api/tenants/{tenant}/instructions"): ("tenant-instructions-update", "standing_instructions"),
     ("GET", NODE_PATH + "/instructions"): ("node-instructions", "standing_instructions"),
@@ -162,7 +160,14 @@ ADDITIONS = {
     ("GET", "/api/app-placements/{id}/audit"): ("app-placement-audit", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/app-placements/{id}/ticket"): ("app-placement-ticket", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/app-placements/{id}/pin"): ("app-placement-pin", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements/{id}/duty-drafts"): ("app-placement-duty-draft", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements/{id}/duties"): ("app-placement-duty-create", "server/src/apps/tenant_apps/views.rs"),
     ("DELETE", "/api/app-placements/{id}/pin"): ("app-placement-unpin", "server/src/apps/tenant_apps/views.rs"),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", "server/src/apps/knowledge/views/memory.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

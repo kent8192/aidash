@@ -166,7 +166,6 @@ pub(crate) mod external_agent_history;
 pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 pub(crate) mod model_calls;
-pub(crate) mod task_evidence;
 
 pub(crate) mod events;
 

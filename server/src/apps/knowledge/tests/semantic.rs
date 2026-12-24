@@ -1066,7 +1066,6 @@ async fn configure(
 				thread,
 				ConfigureIndex {
 					expected_revision: revision,
-					acknowledge_memory_embeddings: false,
 					spec: spec.clone(),
 				},
 			)
@@ -2542,16 +2541,6 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 			"GET",
 			format!("/api/threads/{thread}/semantic/cleanup"),
 			Value::Null,
-		),
-		(
-			"POST",
-			format!("/api/threads/{thread}/memory/operate"),
-			json!({}),
-		),
-		(
-			"POST",
-			format!("/api/threads/{thread}/memory/units/mutate"),
-			json!({}),
 		),
 	];
 

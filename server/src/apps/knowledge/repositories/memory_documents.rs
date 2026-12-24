@@ -1,6 +1,5 @@
 //! Transactional primitives for authorized document scopes. Callers supply
 //! an admitted scope and commit provenance in the same Tenant transaction.
-//! During shadow coexistence, no Hindsight path reads or writes these rows.
 use crate::apps::knowledge::models::memory_documents::{
 	MemoryDocument as Document, MemoryDocumentVersion as Version,
 };
@@ -104,6 +103,7 @@ impl Address<'_> {
 	}
 
 	/// Start unverified. Confirmation belongs to the separate amendment path.
+	#[cfg(test)]
 	pub async fn create(
 		&self,
 		tx: &mut dyn TransactionExecutor,
