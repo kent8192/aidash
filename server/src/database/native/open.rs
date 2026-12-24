@@ -14,7 +14,9 @@ const OPEN: &str = "an open transaction";
 ///
 /// Dropping it rolls back, as dropping the transaction alone does. The next
 /// operation on the token waits until that rollback is confirmed, so an early
-/// return leaves a token that a loop can go on with.
+/// return leaves a token that a loop can go on with. Cancelling a commit or a
+/// rollback leaves a token that refuses the next operation: the outcome is
+/// unknown.
 ///
 /// ```compile_fail,E0499
 /// # async fn nested(
@@ -66,6 +68,15 @@ impl<'o, T> Open<'o, T> {
 		Ok(Self { outside, work })
 	}
 
+	/// Like [`Self::with`], for an opener that may find nothing to open.
+	pub(crate) async fn with_some(
+		outside: &'o mut OutsideTx,
+		open: impl AsyncFnOnce() -> Result<Option<T>>,
+	) -> Result<Option<Self>> {
+		let Open { outside, work } = Open::with(outside, open).await?;
+		Ok(work.map(|work| Self { outside, work }))
+	}
+
 	/// End the transaction in `end`, which says whether its connection was
 	/// confirmed closed, and go on with the token.
 	pub(crate) async fn end<R>(
@@ -73,10 +84,7 @@ impl<'o, T> Open<'o, T> {
 		end: impl AsyncFnOnce(T) -> (R, bool),
 	) -> (R, &'o mut OutsideTx) {
 		let Self { outside, work } = self;
-		let (ended, disposed) = end(work).await;
-		if !disposed {
-			outside.poison(OPEN);
-		}
+		let ended = outside.close(OPEN, async || end(work).await).await;
 		(ended, outside)
 	}
 }

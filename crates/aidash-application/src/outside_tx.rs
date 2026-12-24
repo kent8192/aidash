@@ -514,6 +514,11 @@ impl OutsideTx {
 				}
 				tokio::time::sleep(RECHECK).await;
 			}
+			// A cleanup whose connection was lost is handed to the owner
+			// instead of being confirmed.
+			if tracking::owner_fenced(self.owner) {
+				self.poisoned = Some(operation);
+			}
 			self.unsettled = None;
 		}
 		self.require_disposed("the next operation")
@@ -568,6 +573,21 @@ impl OutsideTx {
 			.await
 	}
 
+	/// End a transaction that a guard kept open on this token. `work` says
+	/// whether its connection was confirmed closed. Once `work` started, a
+	/// commit may have reached PostgreSQL, so dropping it here poisons this
+	/// owner, unlike a guard dropped before that; see [`Self::may_leave`].
+	pub async fn close<T>(
+		&mut self,
+		operation: &'static str,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
+		assert_eq!(self.owner, tracking::current(), "OutsideTx crossed tasks");
+		// The transaction's own fence already holds the owner.
+		self.run_held(Stage::DISPOSING, operation, || false, work)
+			.await
+	}
+
 	async fn hold<T>(
 		&mut self,
 		step: u8,
@@ -578,6 +598,17 @@ impl OutsideTx {
 		// A refusal poisons the token, which the assertion below reports.
 		let _ = self.settle().await;
 		self.assert_current_task(operation);
+		self.run_held(step, operation, should_fence_owner, work)
+			.await
+	}
+
+	async fn run_held<T>(
+		&mut self,
+		step: u8,
+		operation: &'static str,
+		should_fence_owner: impl FnOnce() -> bool,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
 		let owner = self.owner;
 		self.stage.enter(step);
 		let mut guard = PoisonOnDrop::new(
@@ -780,6 +811,14 @@ mod tracking {
 			.is_some_and(|entry| entry.disposals > 0)
 	}
 
+	/// Whether a cleanup of `owner` ended without a confirmation.
+	pub(super) fn owner_fenced(owner: Owner) -> bool {
+		lock()
+			.poisoned
+			.get(&owner)
+			.is_some_and(|entry| entry.owner_fenced)
+	}
+
 	pub(super) fn remove_disposal(owner: Owner) {
 		let mut state = lock();
 		if let Some(entry) = state.poisoned.get_mut(&owner) {
@@ -878,6 +917,43 @@ mod tests {
 				let (waited, ()) = futures_util::future::join(next, cleanup).await; // allow-same-task-mux: the cleanup is not a database exchange
 				assert!(waited >= Duration::from_millis(50), "{waited:?}");
 				assert!(outside.is_usable());
+			},
+		))
+		.await;
+	}
+
+	/// A cleanup that lost its connection is handed to the owner, not confirmed.
+	#[tokio::test]
+	async fn a_transferred_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				fence.transfer_to_owner();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+			},
+		))
+		.await;
+	}
+
+	/// A commit that was cancelled may have reached the database.
+	#[tokio::test(start_paused = true)]
+	async fn a_cancelled_close_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				outside.may_leave("guard");
+				let close = outside.close("guard", async || {
+					std::future::pending::<()>().await;
+					((), true)
+				});
+				let cancelled = tokio::time::timeout(Duration::from_millis(1), close).await;
+				assert!(cancelled.is_err());
+				assert!(!outside.is_usable());
+				assert!(outside.settle().await.is_err());
 			},
 		))
 		.await;
