@@ -1195,10 +1195,17 @@ impl WorkerAuthority {
 		} else {
 			None
 		};
-		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
-			outside, f, run, op, &input,
-		))
-		.await?;
+		// Coordinating Nodes commits steps of its own and waits for other Nodes.
+		let coordination = if op == "topology_apply" && !input["migration"].is_null() {
+			self.with_lease_released(
+				&f.store,
+				run,
+				migration::nodes::coordinate_for_topology(outside, f, run, op, &input),
+			)
+			.await?
+		} else {
+			None
+		};
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());

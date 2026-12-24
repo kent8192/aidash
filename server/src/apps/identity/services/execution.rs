@@ -1331,6 +1331,24 @@ impl WorkerAuthority {
 		.await
 		.map_err(Into::into)
 	}
+	/// Run `work`, which begins transactions of its own, with the step's lease
+	/// given up, and take the lease back with the full recheck. A call outside a
+	/// batch otherwise begins them beside the open lease (ADR 0010, ADR 0224),
+	/// where it could also wait for a row that the lease itself locks (#2269).
+	pub(crate) async fn with_lease_released<T, E: From<Error>>(
+		&self,
+		store: &Store,
+		run: &Run,
+		work: futures_util::future::BoxFuture<'_, std::result::Result<T, E>>,
+	) -> std::result::Result<T, E> {
+		let mut outer = self.access.write().await;
+		let was_active = outer.release().await?;
+		let result = work.await;
+		if was_active {
+			restore_outer(&mut outer, store, run, Ok(())).await?;
+		}
+		result
+	}
 	pub(crate) async fn thread_search(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

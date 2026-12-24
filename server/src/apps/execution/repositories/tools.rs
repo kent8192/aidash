@@ -15,6 +15,22 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
+impl Operations {
+	/// Run `work`, which begins transactions of its own, without the step's lease.
+	async fn without_lease<T, E: From<crate::Error>>(
+		&self,
+		work: futures_util::future::BoxFuture<'_, std::result::Result<T, E>>,
+	) -> std::result::Result<T, E> {
+		match self.0.home.tool_authority() {
+			Some(authority) => {
+				authority
+					.with_lease_released(&self.0.store, &self.0.run, work)
+					.await
+			}
+			None => work.await,
+		}
+	}
+}
 /// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
 /// keeps its reason, which the receipt says.
 pub(crate) fn kept_step_error(error: crate::Error) -> aidash_application::Error {
@@ -115,7 +131,7 @@ impl ToolOperations for Operations {
 		range: Option<(u64, u64)>,
 		key: &str,
 	) -> Result<Value> {
-		super::journal_query::execute(
+		self.without_lease(Box::pin(super::journal_query::execute(
 			&self.0.store,
 			outside,
 			&self.0.run,
@@ -124,7 +140,7 @@ impl ToolOperations for Operations {
 			target_run,
 			range,
 			key,
-		)
+		)))
 		.await
 	}
 	async fn journal(
@@ -191,12 +207,14 @@ impl ToolOperations for Operations {
 		outside: &mut aidash_application::OutsideTx,
 		trigger: Uuid,
 	) -> Result<Value> {
-		crate::apps::workspaces::services::duty_events::book(
-			outside,
-			&self.0.store,
-			&self.0.run,
-			trigger,
-		)
+		self.without_lease(Box::pin(
+			crate::apps::workspaces::services::duty_events::book(
+				outside,
+				&self.0.store,
+				&self.0.run,
+				trigger,
+			),
+		))
 		.await
 		.map_err(Into::into)
 	}
@@ -208,46 +226,16 @@ impl ToolOperations for Operations {
 		operation: &str,
 		input: Value,
 	) -> Result<Value> {
-		if operation == "duty_notify" {
+		use crate::apps::workspaces::services::{duties, duty_events};
+		let (f, run) = (&self.0.home.federation, &self.0.run);
+		self.without_lease(match operation {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
-			return crate::apps::workspaces::services::duty_events::notify(
-				&self.0.home.federation,
-				&self.0.run,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		if operation == "event_emit" {
-			return crate::apps::workspaces::services::duty_events::emit(
-				outside,
-				&self.0.home.federation,
-				&self.0.run,
-				key,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		if operation == "event_cancel" {
-			return crate::apps::workspaces::services::duty_events::cancel(
-				outside,
-				&self.0.home.federation,
-				&self.0.run,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		crate::apps::workspaces::services::duties::agent_tool(
-			outside,
-			&self.0.home.federation,
-			&self.0.run,
-			key,
-			operation,
-			input,
-		)
+			"duty_notify" => Box::pin(duty_events::notify(f, run, input)),
+			"event_emit" => Box::pin(duty_events::emit(outside, f, run, key, input)),
+			"event_cancel" => Box::pin(duty_events::cancel(outside, f, run, input)),
+			_ => Box::pin(duties::agent_tool(outside, f, run, key, operation, input)),
+		})
 		.await
 		.map_err(Into::into)
 	}
@@ -471,11 +459,15 @@ impl ToolOperations for Operations {
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let scope = self.0.home.tenancy().await?;
-		self.0
-			.store
-			.record_outside_version(outside, &scope, &self.0.run, key, input)
-			.await
-			.map_err(Into::into)
+		self.without_lease(Box::pin(self.0.store.record_outside_version(
+			outside,
+			&scope,
+			&self.0.run,
+			key,
+			input,
+		)))
+		.await
+		.map_err(Into::into)
 	}
 	async fn message(&self, key: &str, content: &str) -> Result<()> {
 		self.0.home.message(key, content).await.map_err(Into::into)

@@ -3108,6 +3108,8 @@ struct ToolCallApprovals {
 	question: Arc<AtomicBool>,
 	/// When set, the model's first call is `duty_create` (#557).
 	schedule: Arc<AtomicBool>,
+	/// The model's calls in order, by tool name and arguments, instead of the above.
+	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
 	judge: Arc<Judge>,
 }
 
@@ -3120,6 +3122,7 @@ struct Hits {
 	question: Arc<AtomicBool>,
 	/// When set, the model's first call registers a Schedule (#557).
 	schedule: Arc<AtomicBool>,
+	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
 	judge: Arc<Judge>,
 }
 
@@ -3145,6 +3148,7 @@ fn tool_call_router(
 			reads,
 			question,
 			schedule,
+			calls,
 			judge,
 		} = hits;
 		let server = reinhardt::test::stub::StubRouter::new()
@@ -3219,6 +3223,7 @@ fn tool_call_router(
 					let script = script.clone();
 					let question = question.clone();
 					let schedule = schedule.clone();
+					let calls = calls.clone();
 					async move {
 						let context: Value =
 							crate::common::captured_context(&body);
@@ -3252,6 +3257,8 @@ fn tool_call_router(
 						} else {
 							json!({"call":called + 1})
 						};
+						let scripted = calls.lock().unwrap().get(called).cloned();
+						let (name, arguments) = scripted.unwrap_or((name, arguments));
 						let message = if called < script.load(Ordering::SeqCst) {
 							json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("call-{inference}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
 						} else {
@@ -3295,6 +3302,7 @@ fn tool_call_approvals(
 			script,
 			question: hits.question,
 			schedule: hits.schedule,
+			calls: hits.calls,
 			judge: hits.judge,
 		}
 	}
@@ -11341,6 +11349,103 @@ async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 	assert_eq!(registrant, "alice");
 	assert_eq!(registered_by, Some(run.id));
 	assert_eq!(title, "Weekly digest");
+	drop(t.server);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A call outside a batch runs while its step holds the authority lease, an
+/// open transaction (ADR 0010). These calls begin transactions of their own,
+/// so each gives the lease up first and the step goes on afterwards (#2269).
+#[rstest::rstest]
+#[tokio::test]
+async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_lease(
+	#[future(awt)] tool_call_approvals: ToolCallApprovals,
+) {
+	// Arrange: a Duty of the person in the Run's Thread, with a webhook to book.
+	let t = tool_call_approvals;
+	let app = &t.application.application;
+	let (mut f, url, schema) = t.application.runtime.parts();
+	common::configure_webhook_store(&mut f).await;
+	app.context.set_singleton(f.clone());
+	let (token, run) = claimed_run(&t, &f, |_| {}).await;
+	let (status, duty) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/duties", run.thread_id),
+		json!({
+			"title":"CI watcher","mission":"Read what CI sent.",
+			"agent":{"id":"research","version":"1.0.0"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let calls = vec![
+		("duty_list", json!({})),
+		(
+			"deliverable_note",
+			json!({"system":"tracker","item":"A-1","version":"3"}),
+		),
+		(
+			"task_wait",
+			json!({"seconds":60,"on_trigger":trigger["id"]}),
+		),
+	];
+	t.script.store(calls.len(), Ordering::SeqCst);
+	*t.calls.lock().unwrap() = calls.clone();
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let results = |run: &aidash_server::domain::Run| -> Vec<(String, Value)> {
+		run.context
+			.events()
+			.filter_map(|event| match event {
+				aidash_server::context::ContextEvent::Tool { call, result, .. } => {
+					Some((call.name.clone(), result.clone()))
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	// Act: the Run makes every call, one a step, and the last one parks it.
+	let stepped = step_until(&harness, &f, run.id, |run| {
+		results(run).len() == calls.len() - 1 && run.phase().as_str() == "WAITING"
+	})
+	.await;
+	// Assert: each call did its work.
+	let made = results(&stepped);
+	let names: Vec<_> = made.iter().map(|(name, _)| name.as_str()).collect();
+	assert_eq!(
+		names,
+		calls[..calls.len() - 1]
+			.iter()
+			.map(|(name, _)| *name)
+			.collect::<Vec<_>>()
+	);
+	assert!(made[0].1.to_string().contains("CI watcher"), "{made:?}");
+	let driver = f.store.pool.fixture_driver();
+	let noted: Value =
+		sqlx::query_scalar("SELECT outside_versions FROM task_executions WHERE id = $1")
+			.bind(run.id)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert!(noted.to_string().contains("A-1"), "{noted}");
+	let booked: i64 = sqlx::query_scalar("SELECT count(*) FROM duty_bookings WHERE run_id = $1")
+		.bind(run.id)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	assert_eq!(booked, 1, "{made:?}");
 	drop(t.server);
 	cleanup(f, &url, &schema).await;
 }
