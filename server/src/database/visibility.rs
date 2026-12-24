@@ -457,12 +457,19 @@ impl VisibilityEpoch {
 		store: &crate::store::Store,
 	) -> Result<()> {
 		self.same_task();
-		let epoch = super::retry::until(
-			"visibility_check",
-			|error| matches!(error, Error::TransactionPending) || error.is_transient_database(),
-			async || exempt(read(outside, &store.control_pool)).await,
-		)
-		.await?;
+		let mut waits = super::retry::Waits::begin("visibility_check");
+		let epoch = loop {
+			match exempt(read(outside, &store.control_pool)).await {
+				Ok(epoch) => break epoch,
+				Err(error)
+					if matches!(error, Error::TransactionPending)
+						|| error.is_transient_database() =>
+				{
+					waits.refused(&error).await;
+				}
+				Err(error) => return Err(error),
+			}
+		};
 		let remembered = self.commit_epoch;
 		let was_stale = self
 			.update(|holder| {

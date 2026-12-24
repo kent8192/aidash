@@ -1711,7 +1711,7 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	let first = &waiting.store;
 	let scope = &waiting.scope;
 	let pool = first.pool.fixture_driver();
-	let mut holder = first.pool.begin(scope).await.unwrap();
+	let mut holder = first.pool.begin_elsewhere(scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		holder.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,

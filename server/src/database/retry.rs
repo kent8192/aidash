@@ -41,39 +41,44 @@ pub(crate) fn transient_reason(error: &Error) -> &'static str {
 	}
 }
 
-/// Run `attempt` until it succeeds or fails with an error that waiting
-/// cannot fix and `retryable` does not accept. `what` names the work in the
-/// reports.
-pub(crate) async fn until<T>(
+/// The waits between the attempts of one unlimited retry. As with [`Attempts`], a
+/// caller whose attempt lends `&mut OutsideTx` drives them itself.
+pub(crate) struct Waits {
 	what: &'static str,
-	retryable: impl Fn(&Error) -> bool,
-	mut attempt: impl AsyncFnMut() -> Result<T>,
-) -> Result<T> {
-	let started = Instant::now();
-	let mut reported = started;
-	let mut ceiling = FIRST;
-	loop {
-		// Boxed: an attempt can be a whole settlement, and holding it inline
-		// pushes its callers past the compiler's query depth limit.
-		let error = match Box::pin(attempt()).await {
-			Ok(value) => return Ok(value),
-			Err(error) if retryable(&error) => error,
-			Err(error) => return Err(error),
-		};
+	started: Instant,
+	reported: Instant,
+	ceiling: Duration,
+}
+
+impl Waits {
+	/// `what` names the work in the reports.
+	pub(crate) fn begin(what: &'static str) -> Self {
+		let started = Instant::now();
+		Self {
+			what,
+			started,
+			reported: started,
+			ceiling: FIRST,
+		}
+	}
+
+	/// Wait before the next attempt, since `error` is temporary.
+	pub(crate) async fn refused(&mut self, error: &Error) {
+		let what = self.what;
 		let now = Instant::now();
-		if now.duration_since(reported) >= REPORT_AFTER {
-			reported = now;
+		if now.duration_since(self.reported) >= REPORT_AFTER {
+			self.reported = now;
 			tracing::warn!(
 				what,
-				waited_seconds = now.duration_since(started).as_secs(),
+				waited_seconds = now.duration_since(self.started).as_secs(),
 				%error,
 				"still waiting for the database"
 			);
 		} else {
 			tracing::debug!(what, %error, "waiting for the database");
 		}
-		tokio::time::sleep(jitter(ceiling)).await;
-		ceiling = ceiling.saturating_mul(2).min(CAP);
+		tokio::time::sleep(jitter(self.ceiling)).await;
+		self.ceiling = self.ceiling.saturating_mul(2).min(CAP);
 	}
 }
 
@@ -180,7 +185,8 @@ where
 	let mut attempts = Attempts::begin(what, policy)?;
 	loop {
 		let deadline = attempts.next();
-		// Boxed for the same reason as `until`.
+		// Boxed: an attempt can be a whole settlement, and holding it inline
+		// pushes its callers past the compiler's query depth limit.
 		match Box::pin(attempt(deadline)).await {
 			Ok(value) => return Ok(value),
 			Err(error) => attempts.failed(error).await?,

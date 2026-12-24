@@ -259,7 +259,7 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 		.runtime
 		.store
 		.control_pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
