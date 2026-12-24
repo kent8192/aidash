@@ -6,6 +6,7 @@ use super::{
 use crate::apps::execution::models::subnode_journal::batch;
 use aidash_application::tenancy::TenancyScope;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use reinhardt::query::{
 	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -133,24 +134,33 @@ impl PendingStarts {
 
 	/// Never change the outcome of an already committed request. A busy
 	/// stream leaves this activation and remains visible to the regular scan.
-	pub(crate) async fn after_commit(self: Box<Self>, outside: &mut aidash_application::OutsideTx) {
-		let mut turns: VecDeque<_> = self
-			.creators
-			.iter()
-			.map(|(&root, &creator)| Turn::new(root, creator))
-			.collect();
-		while let Some(mut turn) = turns.pop_front() {
-			match turn.advance(outside, &self.f, &self.scope, None).await {
-				Ok(true) => turns.push_back(turn),
-				Ok(false) => {}
-				Err(error) => {
-					tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
+	///
+	/// Every shared `Access` opener awaits this, so it returns a [`BoxFuture`]:
+	/// callers then do not carry the whole Work Queue start in their own type.
+	/// A plain `Box::pin` at the call keeps that type visible (#2245).
+	pub(crate) fn after_commit(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> BoxFuture<'_, ()> {
+		Box::pin(async move {
+			let mut turns: VecDeque<_> = self
+				.creators
+				.iter()
+				.map(|(&root, &creator)| Turn::new(root, creator))
+				.collect();
+			while let Some(mut turn) = turns.pop_front() {
+				match turn.advance(outside, &self.f, &self.scope, None).await {
+					Ok(true) => turns.push_back(turn),
+					Ok(false) => {}
+					Err(error) => {
+						tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
+					}
+				}
+				if !outside.is_usable() {
+					return;
 				}
 			}
-			if !outside.is_usable() {
-				return;
-			}
-		}
+		})
 	}
 }
 
