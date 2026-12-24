@@ -197,7 +197,7 @@ async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 }
 #[rstest]
 #[tokio::test]
-async fn remote_memory_bind_orders_thread_before_participant_and_write_mode_avoids_upgrade(
+async fn remote_memory_bind_orders_thread_before_bank_and_participant(
 	#[future] database: DatabaseFixture,
 ) {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
@@ -261,12 +261,6 @@ async fn remote_memory_bind_orders_thread_before_participant_and_write_mode_avoi
 			));
 			assert!(lock_order::is_held(
 				read_lease.tx(),
-				LockResource::MemoryBankSettings,
-				&LockKey::Uuid(bank_id),
-				LockMode::Share,
-			));
-			assert!(lock_order::is_held(
-				read_lease.tx(),
 				LockResource::MemoryBanks,
 				&LockKey::Uuid(bank_id),
 				LockMode::Share,
@@ -280,36 +274,6 @@ async fn remote_memory_bind_orders_thread_before_participant_and_write_mode_avoi
 			// `stamp` re-validates banks after participant; with banks pre-locked in
 			// `bind`, it must succeed without triggering a rank inversion.
 			remote_memory::stamp(&store, read_lease, &binding)
-				.await
-				.unwrap();
-			Ok(())
-		})
-		.await
-	}))
-	.await
-	.unwrap();
-
-	// Exclusive write binding acquires `Threads` as `NoKeyUpdate` up front so
-	// `tools::mutate`'s subsequent `lock_thread(..., true)` never upgrades.
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		Lease::scoped(outside, &store, &actor, thread, async |write_lease| {
-			remote_memory::bind_mode(
-				store.deployment.as_str(),
-				write_lease,
-				thread,
-				&selection,
-				None,
-				true,
-			)
-			.await
-			.unwrap();
-			assert!(lock_order::is_held(
-				write_lease.tx(),
-				LockResource::Threads,
-				&LockKey::Uuid(thread),
-				LockMode::NoKeyUpdate,
-			));
-			native_memory::lock_thread(write_lease, thread, true)
 				.await
 				.unwrap();
 			Ok(())

@@ -1,4 +1,4 @@
-//! Host side of ADR 0217. Only the authenticated human answer adapters can
+//! Host side of ADR 0241. Only the authenticated human answer adapters can
 //! finish a proposal. A model-supplied approval-shaped prompt is insufficient.
 use crate::{
 	Error, Result,
@@ -111,7 +111,7 @@ async fn participant(
 	grant: Uuid,
 ) -> Result<(MemoryScope, Uuid)> {
 	let mut lease = Lease::Inherited(access);
-	let binding = super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
+	let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
 	if !binding.writes_private_bank() {
 		return Err(Error::Forbidden);
 	}

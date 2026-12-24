@@ -55,7 +55,7 @@ pub fn uses_builtin_memory_l0(snapshot: &BindingSnapshot) -> bool {
 	})
 }
 
-/// Eligible L0 scope shape derived from a Run's sharing boundary (ADR 0217/0218).
+/// Eligible L0 scope shape derived from a Run's sharing boundary (ADR 0241/0242).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunMemoryShape {
 	/// Single-user interactive local Run. Omits Personal only when `share_intended`.

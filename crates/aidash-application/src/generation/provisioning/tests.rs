@@ -73,7 +73,6 @@ struct State {
 	silent_for: Option<Uuid>,
 	subjects: Vec<String>,
 	phase: Option<String>,
-	completion_ready: bool,
 	/// Another chain of the root person still uses the generated agent.
 	in_use: bool,
 	fail: Option<(&'static str, Failure)>,
@@ -112,7 +111,6 @@ fn repository() -> Repository {
 		silent_for: None,
 		subjects: vec![],
 		phase: None,
-		completion_ready: true,
 		in_use: false,
 		fail: None,
 		pause: None,
@@ -295,9 +293,6 @@ impl GenerationProvisioning for Repository {
 			Box::new(session).finish(result).await
 		})
 	}
-	async fn completion_ready(&self, _: &Request) -> Result<bool> {
-		Ok(self.0.lock().unwrap().completion_ready)
-	}
 }
 async fn activate(
 	repository: &dyn GenerationProvisioning,
@@ -341,39 +336,6 @@ async fn reconcile(
 	jobs.and_then(|count| retirements.map(|()| count))
 }
 
-#[rstest]
-#[tokio::test]
-async fn completion_work_defers_retirement_without_extending_the_original_expiry(
-	repository: Repository,
-) {
-	let job = {
-		let mut state = repository.0.lock().unwrap();
-		state.job.status = "ACTIVE".into();
-		state.phase = Some("COMPLETED".into());
-		state.completion_ready = false;
-		state.job.clone()
-	};
-	terminal(&repository, &job, "FAILED", "completed run")
-		.await
-		.unwrap();
-	assert_eq!(repository.0.lock().unwrap().job.status, "ACTIVE");
-	assert!(repository.0.lock().unwrap().committed.is_empty());
-	assert!(
-		!repository
-			.0
-			.lock()
-			.unwrap()
-			.calls
-			.iter()
-			.any(|call| call == "terminal_begin")
-	);
-	// Expiry bypasses the drain even when a crashed claim or human review waits.
-	repository.0.lock().unwrap().now = job.expires_at;
-	terminal(&repository, &job, "EXPIRED", "lifetime elapsed")
-		.await
-		.unwrap();
-	assert_eq!(repository.0.lock().unwrap().job.status, "COMPLETED");
-}
 #[async_trait]
 impl GenerationPublication for Session {
 	fn node_id(&self) -> &str {

@@ -117,8 +117,6 @@ ADDITIONS = {
     ("GET", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-mine", "time_zones"),
     ("POST", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-set-mine", "time_zones"),
     ("PUT", "/api/tenants/{tenant}/time-zone"): ("tenants-time-zone", "time_zones"),
-    ("GET", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope", "memory_scope"),
-    ("PUT", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope-update", "memory_scope"),
     ("GET", "/api/tenants/{tenant}/instructions"): ("tenant-instructions", "standing_instructions"),
     ("PUT", "/api/tenants/{tenant}/instructions"): ("tenant-instructions-update", "standing_instructions"),
     ("GET", NODE_PATH + "/instructions"): ("node-instructions", "standing_instructions"),

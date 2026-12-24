@@ -8,7 +8,7 @@ use aidash_domain::{
 	registry::{
 		EntityRef, Entry,
 		bindings::{
-			DEFAULT_TOOLS, EXPLICIT_MEMORY_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
+			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
 			pre_scratch_tool_version,
 		},
 		fields::{AGENT_SYSTEM, OnSystem},
@@ -99,7 +99,6 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.iter()
 		.chain(DEFAULT_TOOLS)
 		.chain(EXPOSURE_TOOLS)
-		.chain(EXPLICIT_MEMORY_TOOLS)
 		.copied()
 		.chain([SKILL_ASSET_READ, TASK_ASSIGN, "setting_request"])
 		.chain(SUBNODE_TOOLS.iter().copied())
@@ -378,19 +377,13 @@ pub fn legacy_journal_entries(validation: &DefinitionValidation, node: &str) -> 
 		.filter(|entry| {
 			matches!(
 				entry.id.as_str(),
-				"aidash.memory_mutate"
-					| "aidash.subnode_task"
-					| "aidash.task_assign"
-					| "aidash.workspace_wait"
+				"aidash.subnode_task" | "aidash.task_assign" | "aidash.workspace_wait"
 			)
 		})
 		.collect::<Vec<_>>();
 	for entry in &mut old {
 		entry.version = "1.0.0".into();
 		entry.schema = match entry.id.as_str() {
-			"aidash.memory_mutate" => {
-				serde_json::from_str(include_str!("system/legacy/memory_mutate_1_0_0.json"))?
-			}
 			"aidash.subnode_task" => {
 				json!({"type":"object","required":["subnode_id","title","request"],"properties":{"subnode_id":{"type":"string"},"title":{"type":"string"},"request":{"type":"string"}},"additionalProperties":false})
 			}
@@ -553,19 +546,7 @@ fn legacy_memory_and_skill_entries(
 			}
 			legacy.push(old);
 		}
-		// memory_mutate 1.2.0 is the Topology's (#1271); 1.3.0 added the
-		// versioned learning sources' Evidence kinds (#1205).
 		let archived: &[(&str, &str)] = match entry.id.as_str() {
-			"aidash.memory_mutate" => &[
-				(
-					"1.1.0",
-					include_str!("system/legacy/memory_mutate_1_1_0.json"),
-				),
-				(
-					"1.2.0",
-					include_str!("system/legacy/memory_mutate_1_2_0.json"),
-				),
-			],
 			"aidash.skill_read" => {
 				&[("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json"))]
 			}
@@ -1173,7 +1154,6 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				"aidash.subnode_task"
 					| "aidash.task_create"
 					| "aidash.task_delegate"
-					| "aidash.memory_mutate"
 					| "aidash.file_read"
 					| "aidash.agent_discover"
 					| "aidash.goal_propose"
@@ -1190,7 +1170,6 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		"aidash.workspace_read"
 			| "aidash.workspace_search"
 			| "aidash.workspace_message"
-			| "aidash.memory_mutate"
 			| "aidash.subnode_task"
 			| "aidash.task_create"
 			| "aidash.task_delegate"
@@ -1254,10 +1233,7 @@ pub fn is_external_preinstalled(entry: &Entry) -> bool {
 /// Pinned tools whose availability can change independently of their metadata.
 /// Legacy Memory definitions remain Built-ins while sharing the new switches.
 pub fn switchable(entry: &Entry) -> bool {
-	entry.kind == "tool"
-		&& (is_preinstalled(entry)
-			|| entry.id.starts_with("aidash.")
-				&& aidash_domain::tool::preinstalled::MemoryGroup::for_tool(&entry.id).is_some())
+	entry.kind == "tool" && is_preinstalled(entry)
 }
 
 /// Web request's read methods are available before its effect approval.

@@ -128,21 +128,10 @@ async fn handle_once(
 		version: &agent.version,
 		request: request.as_ref(),
 	};
-	if matches!(
-		input.operation.as_str(),
-		"thread_search" | "memory_recall" | "memory_reflect"
-	) {
+	if input.operation == "thread_search" {
 		enum External {
 			Replay(Value),
-			Search {
-				thread: Uuid,
-				query: Value,
-			},
-			Memory {
-				key: String,
-				query: aidash_domain::memory::RecallQuery,
-				reflect: bool,
-			},
+			Search { thread: Uuid, query: Value },
 		}
 		let only_fields = |data: &Value, allowed: &[&str]| -> Result<()> {
 			let Some(object) = data.as_object() else {
@@ -167,43 +156,25 @@ async fn handle_once(
 				}
 				Ok(aidash_application::authorization::commands::Admission::Ready(prepared)) => {
 					let task = prepared.task;
-					if input.operation == "thread_search" {
-						async {
-							only_fields(&input.data, &["run_id", "input"])?;
-							let resource = command_scope.thread(task.thread_id).await?;
-							command_scope.require(&resource, "thread.read").await?;
-							if input.data["input"]
-								.get("image")
-								.is_some_and(|image| !image.is_null())
-							{
-								return Err(crate::Error::Invalid(
+					async {
+						only_fields(&input.data, &["run_id", "input"])?;
+						let resource = command_scope.thread(task.thread_id).await?;
+						command_scope.require(&resource, "thread.read").await?;
+						if input.data["input"]
+							.get("image")
+							.is_some_and(|image| !image.is_null())
+						{
+							return Err(crate::Error::Invalid(
 								"a Run executing for another Home searches this Thread by text only"
 									.into(),
 							));
-							}
-							Ok(External::Search {
-								thread: task.thread_id,
-								query: input.data["input"].clone(),
-							})
 						}
-						.await
-					} else {
-						async {
-							only_fields(&input.data, &["run_id", "key", "query"])?;
-							let key = input.data["key"]
-								.as_str()
-								.ok_or_else(|| crate::Error::Invalid("missing key".into()))?
-								.to_owned();
-							let query: aidash_domain::memory::RecallQuery =
-								serde_json::from_value(input.data["query"].clone())?;
-							Ok(External::Memory {
-								key,
-								query,
-								reflect: input.operation == "memory_reflect",
-							})
-						}
-						.await
+						Ok(External::Search {
+							thread: task.thread_id,
+							query: input.data["input"].clone(),
+						})
 					}
+					.await
 				}
 				Err(error) => Err(error),
 			};
@@ -214,13 +185,11 @@ async fn handle_once(
 		if let External::Replay(result) = next {
 			return access.finish(Ok(result)).await;
 		}
-		let lists = input.operation == "thread_search" || matches!(next, External::Memory { .. });
-		access.lists = lists;
-		access.durable_audit = input.operation == "thread_search";
+		access.lists = true;
+		access.durable_audit = true;
 		let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 		let store = f.store.clone();
 		let grant_id = input.grant_id;
-		let admission_id = input.admission_id;
 		return crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async move |outside| {
 				let value = match next {
@@ -231,25 +200,6 @@ async fn handle_once(
 						),
 					)
 					.await?,
-					External::Memory {
-						key,
-						query,
-						reflect,
-					} => {
-						Box::pin(
-							crate::apps::knowledge::services::remote_memory::tools::recall(
-								&store,
-								outside,
-								&saved,
-								grant_id,
-								admission_id,
-								&key,
-								query,
-								reflect,
-							),
-						)
-						.await?
-					}
 				};
 				saved
 					.scoped_boxed(outside, &store, Uuid::nil(), move |lease, _| {

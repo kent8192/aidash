@@ -8,13 +8,10 @@ async fn configure(
 	thread: Uuid,
 	revision: i64,
 	spec: IndexingSpec,
-	acknowledged: bool,
 ) -> Result<Index> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
-		async |outside| {
-			super::configure(repository, outside, thread, revision, spec, acknowledged).await
-		},
+		async |outside| super::configure(repository, outside, thread, revision, spec).await,
 	))
 	.await
 }
@@ -24,20 +21,11 @@ async fn configure_for_tenant(
 	thread: Uuid,
 	revision: i64,
 	options: IndexingSpec<()>,
-	acknowledged: bool,
 ) -> Result<Index> {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
-			super::configure_for_tenant(
-				repository,
-				outside,
-				thread,
-				revision,
-				options,
-				acknowledged,
-			)
-			.await
+			super::configure_for_tenant(repository, outside, thread, revision, options).await
 		},
 	))
 	.await
@@ -214,7 +202,6 @@ async fn tenant_model_configures_new_indexes_and_preserves_installed_generations
 		Uuid::from_u128(1),
 		0,
 		spec().with_embedding(()),
-		false,
 	)
 	.await
 	.unwrap();
@@ -225,7 +212,7 @@ async fn tenant_model_configures_new_indexes_and_preserves_installed_generations
 #[tokio::test]
 async fn configuring_commits_one_complete_immutable_generation() {
 	let repository = Repository(Configuration::default());
-	let result = configure(&repository, Uuid::from_u128(1), 0, spec(), false)
+	let result = configure(&repository, Uuid::from_u128(1), 0, spec())
 		.await
 		.unwrap();
 	assert_eq!(result.revision, 1);
@@ -263,7 +250,7 @@ async fn identical_config_replays_before_size_checks_or_point_retirement() {
 			})
 			.with_counts((i64::MAX, usize::MAX)),
 	);
-	let result = configure(&repository, Uuid::from_u128(1), 0, spec(), false)
+	let result = configure(&repository, Uuid::from_u128(1), 0, spec())
 		.await
 		.unwrap();
 	assert_eq!(result.revision, 1);
@@ -302,7 +289,7 @@ async fn identical_config_replays_before_size_checks_or_point_retirement() {
 async fn failed_configuration_does_not_commit_partial_generations(#[case] failure: &'static str) {
 	let repository = Repository(Configuration::default().with_failure(failure));
 	assert_eq!(
-		configure(&repository, Uuid::from_u128(1), 0, spec(), false)
+		configure(&repository, Uuid::from_u128(1), 0, spec())
 			.await
 			.unwrap_err()
 			.to_string(),
@@ -325,7 +312,7 @@ async fn failed_configuration_does_not_commit_partial_generations(#[case] failur
 async fn invalid_revision_never_opens_a_database_transaction(#[case] revision: i64) {
 	let repository = Repository(Configuration::default());
 	assert_eq!(
-		configure(&repository, Uuid::from_u128(1), revision, spec(), false)
+		configure(&repository, Uuid::from_u128(1), revision, spec())
 			.await
 			.unwrap_err()
 			.to_string(),
@@ -343,7 +330,7 @@ async fn shared_index_lock_fences_configuration_against_existing_sources(
 ) {
 	let repository = Repository(Configuration::default().with_counts(counts));
 	assert_eq!(
-		configure(&repository, Uuid::from_u128(1), 0, spec(), false)
+		configure(&repository, Uuid::from_u128(1), 0, spec())
 			.await
 			.unwrap_err()
 			.to_string(),
@@ -368,7 +355,7 @@ async fn shared_index_lock_fences_configuration_against_existing_sources(
 async fn stale_configuration_does_not_replace_another_generation() {
 	let repository = Repository(Configuration::default().with_old(index()));
 	assert_eq!(
-		configure(&repository, Uuid::from_u128(1), 0, spec(), false)
+		configure(&repository, Uuid::from_u128(1), 0, spec())
 			.await
 			.unwrap_err()
 			.to_string(),

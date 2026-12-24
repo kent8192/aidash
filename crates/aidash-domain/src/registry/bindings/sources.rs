@@ -187,7 +187,7 @@ impl NativeContext {
 		};
 		let read = match self.source {
 			NativeSource::ConversationMemory { .. } | NativeSource::SemanticMemory { .. } => {
-				vec!["memory_recall"]
+				vec!["memory_read"]
 			}
 			// The Thread tools (#1008); a Run aligns them with the Workspace
 			// tools an Agent version admitted before them pins.

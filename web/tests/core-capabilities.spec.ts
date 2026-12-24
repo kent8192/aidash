@@ -236,11 +236,7 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   await expect(
     config.getByRole("checkbox", { name: "human_request", exact: true }),
   ).toHaveCount(0);
-  for (const operation of [
-    "memory_recall",
-    "memory_reflect",
-    "memory_mutate",
-  ]) {
+  for (const operation of ["memory_lookup", "memory_edit"]) {
     await expect(
       config.getByRole("checkbox", { name: operation, exact: true }),
     ).toBeVisible();

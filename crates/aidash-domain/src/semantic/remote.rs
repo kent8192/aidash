@@ -279,22 +279,7 @@ pub struct Receipt {
 	pub candidate_digest: String,
 	pub sources: Vec<SourceRead>,
 	pub result: super::results::SearchResult,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub memory: Option<NativeContext>,
 	pub estimated_tokens: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeContext {
-	pub banks: Vec<NativeRecall>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeRecall {
-	pub bank: crate::memory::Bank,
-	pub provider: EntityRef,
-	pub recall: crate::memory::Recall,
 }
 
 /// The longest query a Receiver sends its Home.

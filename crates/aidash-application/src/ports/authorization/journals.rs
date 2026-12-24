@@ -29,12 +29,6 @@ pub trait ReadJournalScope: Send {
 		thread: Uuid,
 		sources: &[(String, Uuid)],
 	) -> Result<()>;
-	async fn record_registry(
-		&mut self,
-		run: Uuid,
-		ids: Vec<String>,
-		versions: Vec<String>,
-	) -> Result<()>;
 }
 #[async_trait]
 pub trait GrantJournalScope: Send {
