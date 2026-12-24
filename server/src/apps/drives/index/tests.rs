@@ -670,12 +670,13 @@ async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
 	let database = database.await;
-	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
 	let f = Fixture::new(database, "http://127.0.0.1:9").await;
+	// Only the superuser may end the server role's connection.
+	let admin = test_database::admin_pool(f.store.pool.fixture_driver()).await;
 	let request = f.publish("severed", 1).await;
 	let entry = f.entry(&request).await;
 	let owner = f.claim(&request).await.claim.owner;
-	let pool = &owner_pool;
+	let pool = &admin;
 	let result = paid::run(
 		&f.store,
 		TENANT,
