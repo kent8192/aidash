@@ -412,8 +412,9 @@ async fn an_answer_the_task_refuses_goes_back_to_the_agent(mut fixture: Fixture)
 	assert!(saved.context.final_completion.is_none());
 	assert!(saved.context.events().any(|event| matches!(
 		event,
-		ContextEvent::GoalFeedback { instruction }
-			if instruction.contains("the final answer must be only JSON")
+		ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused { reason },
+		} if reason == "the final answer must be only JSON"
 	)));
 }
 
