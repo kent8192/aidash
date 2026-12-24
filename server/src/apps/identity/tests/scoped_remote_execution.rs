@@ -7020,16 +7020,8 @@ async fn foreign_generation_policy_can_publish_for_a_requester_without_catalog_a
 	}));
 	common::replace_policy(&p.b.store, "acme", policy).await;
 
-	let (task, _, prepared) = prepare_generated_pair(
-		&p.a,
-		&p.b,
-		&p.aa,
-		&p.ba,
-		&p.token,
-		p.task,
-		(false, false, false),
-	)
-	.await;
+	let (task, _, prepared) =
+		prepare_generated_pair(&p.a, &p.b, &p.aa, &p.ba, &p.token, p.task, (false, false)).await;
 	let grant = Uuid::new_v4();
 	let route = format!("/api/tasks/{task}/remote-grants");
 	let (status, body) = request(

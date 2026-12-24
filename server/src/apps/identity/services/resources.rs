@@ -308,17 +308,6 @@ impl Access {
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn track_registry(
-		&mut self,
-		entries: &[crate::registry::Entry],
-	) -> Result<()> {
-		aidash_application::authorization::journals::track_registry(
-			&mut crate::bootstrap::run_visibility_scope(self),
-			entries,
-		)
-		.await
-		.map_err(Into::into)
-	}
 
 	/// See [`ReadProvenanceScope::open_run_reads`]. An authority that is not
 	/// inherited has no Thread boundary to open.

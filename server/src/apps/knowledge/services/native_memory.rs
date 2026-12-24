@@ -91,29 +91,6 @@ impl SavedLease {
 		Ok(())
 	}
 
-	pub(crate) async fn scoped<T>(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		store: &Store,
-		thread: Uuid,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		let work = async |lease: &mut Lease<'_>| {
-			self.resume(lease).await?;
-			work(lease).await
-		};
-		Lease::scoped_resume(
-			outside,
-			store,
-			self.authority.clone(),
-			self.session.clone(),
-			thread,
-			self.proof,
-			work,
-		)
-		.await
-	}
-
 	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
 		&'o self,
 		outside: &'o mut aidash_application::OutsideTx,

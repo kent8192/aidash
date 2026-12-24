@@ -103,6 +103,7 @@ impl Address<'_> {
 	}
 
 	/// Start unverified. Confirmation belongs to the separate amendment path.
+	#[cfg(test)]
 	pub async fn create(
 		&self,
 		tx: &mut dyn TransactionExecutor,

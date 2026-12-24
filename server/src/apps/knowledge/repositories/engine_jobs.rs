@@ -180,20 +180,6 @@ impl Input {
 }
 
 #[allow(clippy::too_many_arguments)] // Persist independent scope, policy, receipt, input and outcome fields.
-async fn enqueue(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	provider: &EntityRef,
-	policy: &Policy,
-	id: Uuid,
-	input: Input,
-	state: &str,
-	error: Option<&str>,
-) -> Result<()> {
-	enqueue_with_deadline(lease, bank, provider, policy, id, input, state, error, None).await
-}
-
-#[allow(clippy::too_many_arguments)] // Persist independent scope, policy, receipt, input and outcome fields.
 async fn enqueue_with_deadline(
 	lease: &mut Lease<'_>,
 	bank: &Bank,

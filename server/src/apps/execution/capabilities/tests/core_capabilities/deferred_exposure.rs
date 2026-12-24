@@ -578,10 +578,7 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	let requests = d.requests();
 	let legacy = tool_names(&requests[0]);
 	for tool in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
-		assert!(
-			legacy.contains(*tool),
-			"{tool} missing from Built-in Memory"
-		);
+		assert!(legacy.contains(tool), "{tool} missing from Built-in Memory");
 	}
 	d.close().await;
 }

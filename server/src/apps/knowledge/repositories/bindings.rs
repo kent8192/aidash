@@ -121,52 +121,6 @@ pub(crate) async fn for_run(
 	admit(store, lease, &run.metadata(), &agent.definition).await
 }
 
-/// The bank and provider an admitted Run is bound to, without locks, so a
-/// writer can claim the bank first. [`for_run`] decides whether they hold.
-pub(crate) async fn preview(
-	lease: &mut Lease<'_>,
-	run: &RunMetadata,
-) -> Result<Option<(Bank, EntityRef)>> {
-	native::query(
-		&Query::select()
-			.columns(
-				[
-					("memory_run_bindings", "participant_id"),
-					("memory_run_bindings", "provider_id"),
-					("memory_run_bindings", "provider_version"),
-					("memory_participants", "home"),
-					("memory_participants", "tenant"),
-				]
-				.map(|(table, column)| (Alias::new(table), Alias::new(column))),
-			)
-			.from(Alias::new("memory_run_bindings"))
-			.inner_join(
-				Alias::new("memory_participants"),
-				Expr::col(("memory_participants", "id"))
-					.equals(("memory_run_bindings", "participant_id")),
-			)
-			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(run.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?
-	.map(|row| {
-		Ok((
-			Bank {
-				home: row.try_get("home")?,
-				tenant: row.try_get("tenant")?,
-				thread: run.thread_id,
-				participant: Some(row.try_get("participant_id")?),
-			},
-			EntityRef {
-				id: row.try_get("provider_id")?,
-				version: row.try_get("provider_version")?,
-			},
-		))
-	})
-	.transpose()
-}
-
 pub(crate) async fn load(
 	tx: &mut crate::database::native::Transaction,
 	run: &RunMetadata,

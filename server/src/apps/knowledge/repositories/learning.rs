@@ -50,7 +50,6 @@ pub(super) fn deliverable_text(message: &aidash_domain::Message) -> Result<Strin
 pub(super) async fn require_deliverable_source(
 	lease: &mut Lease<'_>,
 	message: &aidash_domain::Message,
-	visibility: units::RunVisibility,
 ) -> Result<()> {
 	let Some(run) = message.run_id else {
 		// Human Task completions are independent publications. A remote
@@ -82,9 +81,7 @@ pub(super) async fn require_deliverable_source(
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	visibility
-		.require(lease.access(), record.metadata())
-		.await?;
+	units::require_run_visible(lease.access(), record.metadata()).await?;
 	// Completions cannot attribute individual statements to the external
 	// result and its scope. The exact invocation has its own intake path.
 	if super::external_memory::RunSources::load(lease, &record)
@@ -166,7 +163,6 @@ pub(super) async fn human_response(
 	lease: &mut Lease<'_>,
 	thread: uuid::Uuid,
 	id: uuid::Uuid,
-	visibility: units::RunVisibility,
 ) -> Result<(aidash_domain::HumanRequest, String)> {
 	let mut hr_query = Query::select();
 	hr_query
@@ -202,7 +198,7 @@ pub(super) async fn human_response(
 	{
 		return Err(Error::Forbidden);
 	}
-	visibility.require(Some(access), run.metadata()).await?;
+	units::require_run_visible(Some(access), run.metadata()).await?;
 	let response = record.response.as_ref().ok_or(Error::Forbidden)?;
 	let input = match record.kind.as_str() {
 		"APPROVAL_REQUIRED" => {
@@ -327,7 +323,7 @@ pub(super) async fn versioned_text(
 			if !disclosure.message_visible(&message).await? {
 				return Err(Error::Forbidden);
 			}
-			require_deliverable_source(lease, &message, units::RunVisibility::Disclosure).await?;
+			require_deliverable_source(lease, &message).await?;
 			let text = deliverable_text(&message)?;
 			if *revision != 1 || aidash_domain::semantic::indexing::content_digest(&text) != *digest
 			{
@@ -347,8 +343,7 @@ pub(super) async fn versioned_text(
 			revision,
 			digest,
 		} => {
-			let (record, text) =
-				human_response(lease, bank.thread, *id, units::RunVisibility::Disclosure).await?;
+			let (record, text) = human_response(lease, bank.thread, *id).await?;
 			if record.run_id != *run_id
 				|| *revision != 1
 				|| aidash_domain::semantic::indexing::content_digest(&text) != *digest
@@ -364,13 +359,7 @@ pub(super) async fn versioned_text(
 		}
 
 		Evidence::ExternalCall { key, .. } => {
-			let (current, text) = super::external_memory::source(
-				lease,
-				bank.thread,
-				key,
-				units::RunVisibility::Disclosure,
-			)
-			.await?;
+			let (current, text) = super::external_memory::source(lease, bank.thread, key).await?;
 			if &current != source {
 				return Err(Error::Conflict("memory external source changed".into()));
 			}

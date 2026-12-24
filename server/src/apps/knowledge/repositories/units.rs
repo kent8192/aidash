@@ -439,35 +439,18 @@ pub(crate) async fn prelock_run_bindings(
 	Ok(())
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum RunVisibility {
-	Disclosure,
-	Dependency,
-}
-
-impl RunVisibility {
-	pub(super) async fn require(
-		self,
-		access: Option<&mut Access>,
-		run: aidash_domain::RunMetadata,
-	) -> Result<()> {
-		use aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope;
-		let visible = match (self, access) {
-			(Self::Disclosure, None) => true,
-			(Self::Dependency, None) => false,
-			(Self::Disclosure, Some(access)) => Box::pin(access.run_visible(run)).await?,
-			(Self::Dependency, Some(access)) => {
-				let base = crate::bootstrap::run_visibility_scope(access)
-					.run_dependency_visible(&run)
-					.await?;
-				base && Box::pin(access.run_reads_visible(run.id)).await?
-			}
-		};
-		if !visible {
-			return Err(Error::Forbidden);
-		}
-		Ok(())
+/// Refuse a Run that `access` may not see. A lease without an authority of its
+/// own works for the deployment.
+pub(super) async fn require_run_visible(
+	access: Option<&mut Access>,
+	run: aidash_domain::RunMetadata,
+) -> Result<()> {
+	if let Some(access) = access
+		&& !Box::pin(access.run_visible(run)).await?
+	{
+		return Err(Error::Forbidden);
 	}
+	Ok(())
 }
 
 pub(super) async fn drive_file_origin(
@@ -489,7 +472,6 @@ pub(crate) fn current<'a>(
 	evidence: &'a [aidash_domain::memory::Evidence],
 	max_visits: usize,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-	let visibility = RunVisibility::Disclosure;
 	Box::pin(async move {
 		use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 		use aidash_domain::memory::Evidence;
@@ -561,7 +543,7 @@ pub(crate) fn current<'a>(
 								| aidash_domain::RunPhase::Failed
 								| aidash_domain::RunPhase::Cancelled
 						);
-						visibility.require(lease.access(), run).await?;
+						require_run_visible(lease.access(), run).await?;
 						if !run_memory_visible(reader, run_id, terminal) {
 							return Err(Error::Forbidden);
 						}
@@ -654,10 +636,8 @@ pub(crate) fn current<'a>(
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
 						let text = if deliverable {
-							Box::pin(super::learning::require_deliverable_source(
-								lease, &message, visibility,
-							))
-							.await?;
+							Box::pin(super::learning::require_deliverable_source(lease, &message))
+								.await?;
 							super::learning::deliverable_text(&message)?
 						} else {
 							message.content
@@ -674,10 +654,8 @@ pub(crate) fn current<'a>(
 						revision,
 						digest,
 					} => {
-						let (record, text) = Box::pin(super::learning::human_response(
-							lease, thread, id, visibility,
-						))
-						.await?;
+						let (record, text) =
+							Box::pin(super::learning::human_response(lease, thread, id)).await?;
 						if record.run_id != run_id
 							|| revision != 1 || aidash_domain::semantic::indexing::content_digest(
 							&text,
@@ -687,10 +665,8 @@ pub(crate) fn current<'a>(
 						}
 					}
 					ref proof @ Evidence::ExternalCall { ref key, .. } => {
-						let (current, _) = Box::pin(super::external_memory::source(
-							lease, thread, key, visibility,
-						))
-						.await?;
+						let (current, _) =
+							Box::pin(super::external_memory::source(lease, thread, key)).await?;
 						if &current != proof {
 							return Err(Error::Conflict("memory external source changed".into()));
 						}
@@ -782,7 +758,7 @@ pub(crate) fn current<'a>(
 									.into(),
 							));
 						}
-						visibility.require(lease.access(), run.metadata()).await?;
+						require_run_visible(lease.access(), run.metadata()).await?;
 						if !run_digest_matches(&run, &digest)? {
 							return Err(Error::Conflict(
 								"memory Run evidence digest changed".into(),

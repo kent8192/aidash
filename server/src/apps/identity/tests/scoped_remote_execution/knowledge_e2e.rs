@@ -13,8 +13,7 @@ pub(super) async fn provider(script: &ModelScript) -> MockServiceWorker {
 	);
 	let calls = script.material_calls.clone();
 	let round = AtomicUsize::new(0);
-	worker.handle(rest::post("/v1/chat/completions").respond_with(move |request| {
-		let body: Value = request.body_json().unwrap();
+	worker.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
 		let round = round.fetch_add(1, Ordering::Relaxed) + 1;
 		let (reason, message) = match calls.try_lock().unwrap().pop_front() {
 			Some((name, arguments)) => (

@@ -930,7 +930,6 @@ pub(crate) fn producer_readable<'a>(
 /// the snapshot that was selected to read it.
 #[derive(Deserialize)]
 pub(crate) struct MemoryFileOrigin {
-	pub author: String,
 	pub run_id: Option<Uuid>,
 }
 
