@@ -12,7 +12,6 @@ use aidash_domain::{
 };
 use aidash_integrations::{inference::responses::ResponsesProvider, keyless::Clients};
 use aidash_server::apps::identity::models::AuthorizationExecution;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use reinhardt::db::orm::Model;
 use std::time::Duration;

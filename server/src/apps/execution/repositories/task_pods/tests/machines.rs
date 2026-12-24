@@ -8,7 +8,6 @@ use crate::apps::execution::{
 };
 use crate::authorization::{Authorization, access::Access, identity::SubjectIdentity};
 use crate::database::fixture::AccessFixture as _;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::scratch::lifecycle::{

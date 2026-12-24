@@ -4,7 +4,6 @@ use aidash_domain::projection::ProjectionVersion;
 use aidash_domain::provider::usage::{
 	ProviderCost, ProviderIdentity, ReportedUsage, UsageDispatch, UsageOutcome, UsagePurpose,
 };
-use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 /// outcome, input, output, cache read, cache write, reasoning, cost, upstream cost,

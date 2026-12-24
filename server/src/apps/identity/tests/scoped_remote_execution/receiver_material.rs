@@ -1,7 +1,6 @@
 //! Receiver material is pinned and read under the live authority of a Remote Grant.
 use super::*;
 use aidash_domain::federation::tool_lists::DEFAULT_TOOLS;
-use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 
 /// `columns` of the rows in `table` that name one record.

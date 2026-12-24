@@ -10,7 +10,6 @@ use super::work_queue_items::{
 };
 use super::*;
 use aidash_domain::RunPhase;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::query_scalar;
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use std::collections::BTreeSet;

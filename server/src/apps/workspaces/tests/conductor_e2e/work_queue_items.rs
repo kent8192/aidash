@@ -13,7 +13,6 @@ use aidash_domain::{
 use aidash_server::authorization::services::execution::testing::{
 	work_queue_evaluation_pass, work_queue_settle_ready_items,
 };
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{query, query_scalar};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,

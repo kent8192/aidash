@@ -1,7 +1,6 @@
 //! Unassigned Tasks against real rows (#772): what the child summary says,
 //! how a completion or a person abandons them, and what a finishing Run does.
 use super::*;
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::domain::TaskStatus;
 

@@ -4137,7 +4137,6 @@ async fn a_pending_tool_call_approval_closes_when_its_run_ends(
 /// so these tests write the rows the endpoints write and drive the Run.
 mod approval_modes {
 	use super::*;
-	use aidash_server::database::fixture::PoolFixture as _;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};

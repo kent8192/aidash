@@ -2,7 +2,6 @@
 //! sequence when it needs the creator Run to dispatch the next Item. A
 //! Participant notice followed by sibling settlement also needs the Card.
 use super::*;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{execution::models::RunInput, workspaces::models::Thread},

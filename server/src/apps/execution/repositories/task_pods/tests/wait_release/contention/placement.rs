@@ -4,7 +4,6 @@
 //! Watch for the wait all the same: the Tool future stays alive until it
 //! returns or the wait becomes visible.
 use super::*;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_domain::scratch::execution_pod::ExecutionFence;
 use tokio::{sync::oneshot, task::JoinSet};

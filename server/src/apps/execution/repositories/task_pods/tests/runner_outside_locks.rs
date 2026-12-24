@@ -3,7 +3,6 @@
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
 use aidash_domain::agent_result::Notify;

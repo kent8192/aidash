@@ -14,7 +14,6 @@ use crate::apps::execution::repositories::{
 use crate::authorization::access::Access;
 use crate::config::ScratchOperatorPolicy;
 use crate::database::fixture::AccessFixture as _;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::{
 	capabilities::files::ScratchQuery,

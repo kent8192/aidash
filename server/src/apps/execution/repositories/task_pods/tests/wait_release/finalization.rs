@@ -1,7 +1,6 @@
 //! Contention at the Task, trigger and Runner boundaries, on separate connections.
 use super::*;
 use crate::database::fixture::AccessFixture as _;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::test_root;
 use aidash_domain::{RunControlAction, TaskStatus};

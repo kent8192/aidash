@@ -3,7 +3,6 @@ use super::*;
 use aidash_application::plan_connections::{self as plans, Owner};
 use aidash_application::provider_access::KeyMaterialReader;
 use aidash_application::provider_credentials::Store;
-use aidash_server::database::fixture::PoolFixture as _;
 use async_trait::async_trait;
 use reinhardt::query::{Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 use secrecy::SecretString;

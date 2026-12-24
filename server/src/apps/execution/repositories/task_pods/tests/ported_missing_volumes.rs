@@ -3,7 +3,6 @@
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::repositories::reclamation;
-use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::ports::capabilities::reclamation::ReclamationRepository as _;
 use aidash_domain::agent_result::Notify;
