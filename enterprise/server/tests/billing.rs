@@ -418,13 +418,9 @@ impl Cloud {
 				json!({"model":{"id":model,"version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":[]}),
 			),
 		] {
+			let entry = serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap();
 			registered = Some(
-				f.registry
-					.register(
-						&name,
-						serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-					)
-					.await?,
+				test_root(async |outside| f.registry.register(outside, &name, entry).await).await?,
 			);
 		}
 		let agent = registered.unwrap();
@@ -3571,17 +3567,15 @@ async fn attribution_samples_freeze_successor_zero_and_exempt_facts_across_repli
 		sampled_at: b,
 		bytes: 0,
 	}];
+	let replica = samples.clone();
 	let (a, z) = tokio::join!(
 		async {
 			tokio::spawn({
-				let (meter, samples) = (
-					Meter {
-						pool: d.control().clone(),
-					},
-					samples.clone(),
-				);
+				let meter = Meter {
+					pool: d.control().clone(),
+				};
 				async move {
-					test_root(async |outside| meter.storage_sampled(outside, samples).await).await
+					test_root(async |outside| meter.storage_sampled(outside, replica).await).await
 				}
 			})
 			.await
