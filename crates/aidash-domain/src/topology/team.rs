@@ -211,6 +211,14 @@ impl ReplyRefusal {
 		}
 	}
 }
+/// What a piece still has to deliver. Blank words are nothing to deliver: a piece
+/// with no message holds work that was delivered and waits for its reply.
+fn to_deliver(texts: impl IntoIterator<Item = NoticeText>) -> Vec<NoticeText> {
+	texts
+		.into_iter()
+		.filter(|text| !matches!(text, NoticeText::Words(said) if said.text.is_empty()))
+		.collect()
+}
 fn host_returned(input: &ConfirmedInput) -> NoticeText {
 	TeamNotice::HostReturned {
 		message: input.message,
@@ -800,7 +808,7 @@ impl Work {
 				return true;
 			}
 			let mut output = piece.clone();
-			output.message = vec![NoticeText::agent(text)];
+			output.message = to_deliver([NoticeText::agent(text)]);
 			staged.pieces.push(output);
 			false
 		});
@@ -999,7 +1007,7 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message: vec![NoticeText::unrecorded(text)],
+			message: to_deliver([NoticeText::unrecorded(text)]),
 			given: None,
 			posted_by: None,
 			release: None,
@@ -1220,7 +1228,7 @@ impl Work {
 				copy.holder = target.into();
 				copy.delivery = None;
 				copy.queue_item = None;
-				copy.message = text.to_vec();
+				copy.message = to_deliver(text.iter().cloned());
 				copy.posted_by = None;
 				requests
 					.entry(target.into())
