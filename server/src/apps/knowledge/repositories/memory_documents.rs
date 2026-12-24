@@ -7,9 +7,11 @@ use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::memory::documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner};
 use chrono::Utc;
+#[cfg(test)]
+use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::{
 	associations::ForeignKeyField,
-	orm::{AtomicTransaction, Model, query::FieldAssignment},
+	orm::{AtomicTransaction, Model},
 };
 use reinhardt::{
 	core::exception::Error as FrameworkError,
