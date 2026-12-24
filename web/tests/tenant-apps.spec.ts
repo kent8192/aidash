@@ -322,6 +322,41 @@ async function mockTenantAppsDashboard(
       mutations.push({ method, path, body });
       return route.fulfill({ json: apps[0].serving });
     }
+    if (path.endsWith("/trial") && method === "POST") {
+      const body = request.postDataJSON() as {
+        settings: Record<string, unknown>;
+      };
+      mutations.push({ method, path, body });
+      if (!("collection" in body.settings))
+        return route.fulfill({
+          status: 400,
+          json: {
+            code: "INVALID_SETTINGS",
+            error: "placement settings failed schema validation",
+            errors: [{ path: "/collection", message: "is required" }],
+          },
+        });
+      return route.fulfill({
+        json: {
+          ...apps[0].placements[0],
+          id: "trial-1",
+          settings: body.settings,
+          serving_version: "2.0.0",
+          pod_status: "starting",
+        },
+      });
+    }
+    if (path === "/api/app-placements/trial-1/ticket") {
+      mutations.push({ method, path, body: request.postDataJSON() });
+      return route.fulfill({
+        json: {
+          url: `${APP_ORIGIN}/_aidash/ticket?t=one-time`,
+          origin: APP_ORIGIN,
+          expires_at: "2026-12-19T09:00:00Z",
+          pod_status: "running",
+        },
+      });
+    }
     if (path.endsWith("/withdraw") && method === "POST") {
       const body = request.postDataJSON();
       mutations.push({ method, path, body });
@@ -662,4 +697,40 @@ test("Approval Review displays unified Declared Effects and bundled Script tools
   await expect(page.getByText("aidash:tasks").first()).toBeVisible();
   await expect(page.getByText("events:emit").first()).toBeVisible();
   await expect(page.getByText("acme/invoice-board.export_csv")).toBeVisible();
+});
+
+test("a version that is not in service is tried read-only and put into service from the trial", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await expect(page.getByRole("button", { name: "Try: v1.0.0" })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Try: v2.0.0" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Where to try it").selectOption("");
+  await dialog.getByRole("button", { name: "Try it" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("/collection");
+
+  await dialog.getByLabel("Where to try it").selectOption("plc-invoice");
+  await dialog.getByRole("button", { name: "Try it" }).click();
+  await expect(page.getByText("Trial (only you see this)")).toBeVisible();
+  await expect(page.locator("iframe")).toHaveAttribute(
+    "src",
+    `${APP_ORIGIN}/_aidash/ticket?t=one-time`,
+  );
+  expect(mutations.map((entry) => entry.body)).toEqual([
+    { node: defaultNode.name, settings: {} },
+    { placement_id: "plc-invoice", settings: { collection: "invoices" } },
+    { path: "/" },
+  ]);
+
+  await page.getByRole("button", { name: "Put into service" }).click();
+  await expect(page.getByText("Trial (only you see this)")).toHaveCount(0);
+  expect(mutations.at(-1)).toMatchObject({
+    path: "/api/tenant-apps/acme%2Finvoice-board/serving-version",
+    body: { version: "2.0.0" },
+  });
 });

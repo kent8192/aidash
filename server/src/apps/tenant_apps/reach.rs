@@ -9,6 +9,7 @@ use super::{
 		TenantAppsError, TenantAppsResult, can_view_placement_in_node, manages_placement,
 		readable_local_nodes, subject_groups_of,
 	},
+	trials,
 };
 use crate::{
 	Error, Result,
@@ -71,6 +72,9 @@ pub(crate) struct AppApprovals(Option<BTreeMap<NodeName, CatalogRestriction>>);
 
 impl AppApprovals {
 	pub(crate) const BUILT_IN: Self = Self(None);
+	/// A trial shows a version no Node may have approved, to the one person who
+	/// opened it and read-only (#1658 d44).
+	pub(crate) const TRIAL: Self = Self(None);
 
 	/// The Nodes where someone approves `stored` now, and whom each admits.
 	pub(crate) async fn of(
@@ -319,11 +323,18 @@ pub(crate) async fn current_scope(
 	let nodes = async {
 		let tenant = access.identity.tenant.clone();
 		let viewer = Viewer::of(&mut access).await?;
-		let tx = access.tx.native_mut();
-		let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
+		let approvals = if trials::of_token(&mut access, &app, &placement)
 			.await?
-			.ok_or(REFUSED)?;
-		let approvals = AppApprovals::of(tx, &tenant, &stored).await?;
+			.is_some()
+		{
+			AppApprovals::TRIAL
+		} else {
+			let tx = access.tx.native_mut();
+			let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
+				.await?
+				.ok_or(REFUSED)?;
+			AppApprovals::of(tx, &tenant, &stored).await?
+		};
 		let nodes = viewer.reach(&approvals).within(&placement);
 		if nodes.is_empty() {
 			return Err(REFUSED);

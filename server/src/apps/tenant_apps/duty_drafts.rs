@@ -101,9 +101,9 @@ async fn serving_template(
 		(package.manifest.clone(), package.read_text(&named.path)?)
 	} else {
 		let serving = repository::get_serving_version(&mut **access.tx, &tenant, app).await?;
-		let version = match serving.and_then(|serving| serving.version_id) {
-			Some(id) => {
-				repository::get_app_version_by_id(access.tx.native_mut(), &tenant, id).await?
+		let version = match serving.and_then(|serving| serving.version) {
+			Some(version) => {
+				repository::get_app_version(access.tx.native_mut(), &tenant, app, &version).await?
 			}
 			None => None,
 		}

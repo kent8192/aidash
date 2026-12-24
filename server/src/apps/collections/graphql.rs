@@ -1409,21 +1409,22 @@ impl QueryRoot {
 			let mut access = open_app_access(&gql.store, &gql.identity)
 				.await
 				.map_err(app_api_script::gql_error)?;
-			let row_res = crate::apps::tenant_apps::repository::get_placement(
+			let spec = crate::apps::tenant_apps::trials::spec_of_place(
 				&mut **access.tx,
 				&gql.identity.tenant,
+				&gql.identity.subject,
 				placement_id,
 			)
 			.await;
-			let row = access
-				.finish(row_res)
+			let spec = access
+				.finish(spec)
 				.await
 				.map_err(app_api_script::gql_error)?;
-			return Ok(row.map(|row| PlacementSettingsObject {
-				placement_id: Some(ID(row.spec.id.to_string())),
-				node: row.spec.node.map(|node| node.to_string()),
-				name: row.spec.name,
-				settings: Json(row.spec.settings),
+			return Ok(spec.map(|spec| PlacementSettingsObject {
+				placement_id: Some(ID(spec.id.to_string())),
+				node: spec.node.map(|node| node.to_string()),
+				name: spec.name,
+				settings: Json(spec.settings),
 			}));
 		}
 		let node = match placement {

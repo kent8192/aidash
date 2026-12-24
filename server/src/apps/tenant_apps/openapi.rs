@@ -6,6 +6,7 @@ use super::{
 		PlacementAuditEntryDto, SelectServingVersionRequest, ServingVersionDto, SetAlwaysOnRequest,
 		TenantAppSummaryDto, UpdatePlacementRequest, WithdrawVersionRequest,
 	},
+	trials::OpenTrialRequest,
 	views::{self, NodeQuery},
 };
 use crate::{Result, config::openapi::Contracts};
@@ -45,6 +46,10 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		json,
 	)?;
+
+	contracts.path(document, views::open_trial, &["String", "String"])?;
+	contracts.request::<_, OpenTrialRequest>(document, views::open_trial)?;
+	contracts.response::<_, AppPlacementDto>(document, views::open_trial, 200, json)?;
 
 	contracts.path(document, views::withdraw_version, &["String", "String"])?;
 	contracts.request::<_, WithdrawVersionRequest>(document, views::withdraw_version)?;

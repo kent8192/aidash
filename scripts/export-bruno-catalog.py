@@ -149,6 +149,7 @@ ADDITIONS = {
     ("POST", "/api/tenant-apps/install"): ("tenant-app-install", "server/src/apps/tenant_apps/views.rs"),
     ("GET", "/api/tenant-apps/{app_id}"): ("tenant-app-get", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/tenant-apps/{app_id}/serving-version"): ("tenant-app-serving-version", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/tenant-apps/{app_id}/versions/{version}/trial"): ("tenant-app-version-trial", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/tenant-apps/{app_id}/versions/{version}/withdraw"): ("tenant-app-version-withdraw", "server/src/apps/tenant_apps/views.rs"),
     ("PATCH", "/api/tenant-apps/{app_id}/always-on"): ("tenant-app-always-on", "server/src/apps/tenant_apps/views.rs"),
     ("GET", "/api/app-placements"): ("app-placement-list", "server/src/apps/tenant_apps/views.rs"),

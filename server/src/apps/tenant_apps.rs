@@ -24,5 +24,6 @@ pub(crate) mod reach;
 pub mod repository;
 pub mod service;
 pub mod tools;
+pub mod trials;
 pub mod urls;
 pub mod views;

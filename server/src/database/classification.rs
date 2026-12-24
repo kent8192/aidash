@@ -553,6 +553,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "app_placement_changes", TenantOwned),
 	table("workspaces", "app_pins", TenantOwned),
 	table("workspaces", "app_recent_opens", TenantOwned),
+	table("workspaces", "app_trials", TenantOwned),
 	table("workspaces", "collection_rules", TenantOwned),
 	table("workspaces", "collection_records", TenantOwned),
 	table("workspaces", "collection_record_versions", TenantOwned),

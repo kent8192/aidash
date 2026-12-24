@@ -10,6 +10,7 @@ use super::{
 		SelectServingVersionRequest, SetAlwaysOnRequest, TenantAppsError, TenantAppsResult,
 		UpdatePlacementRequest, WithdrawVersionRequest,
 	},
+	trials::{self, OpenTrialRequest},
 };
 use crate::{
 	Error, authorization::identity::Actor, database::provider_io, federation::Federation,
@@ -252,6 +253,29 @@ pub async fn select_serving_version(
 			loaded,
 			&app_id,
 			&input.version,
+		)
+		.await
+	})
+	.await;
+	respond(StatusCode::OK, result)
+}
+
+#[post(
+	"/api/tenant-apps/{app_id}/versions/{version}/trial",
+	name = "tenant-app-version-trial",
+	auth = "protected"
+)]
+pub async fn open_trial(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((app_id, version)): Path<(String, String)>,
+	Json(input): Json<OpenTrialRequest>,
+) -> ViewResult<Response> {
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		trials::open(
+			outside, &runtime, &identity, loaded, &app_id, &version, input,
 		)
 		.await
 	})

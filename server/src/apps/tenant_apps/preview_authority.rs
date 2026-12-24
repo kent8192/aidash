@@ -10,6 +10,7 @@ use super::{
 	reach::{AppApprovals, Viewer, limited},
 	repository::{self, StoredAppVersion},
 	service::{VIEWER_TOKEN_SECONDS, mint_viewer_token, narrow_effects_for_method},
+	trials,
 };
 use crate::{
 	Error, Result,
@@ -41,11 +42,21 @@ struct ResolvedAppVersion {
 	effective_effects: DeclaredEffects,
 	builtin_index: Option<usize>,
 	stored_marketplace: Option<StoredAppVersion>,
+	/// An App Trial reads only, whatever the method (#1658 d44).
+	trial: bool,
 	/// The Nodes where people may use this version.
 	approvals: AppApprovals,
 }
 
 impl ResolvedAppVersion {
+	/// What the Viewer Token of one request may do.
+	fn effects_for(&self, method: &str) -> DeclaredEffects {
+		narrow_effects_for_method(
+			&self.effective_effects,
+			self.trial || is_read_only_method(method),
+		)
+	}
+
 	fn resolve_static(
 		&self,
 		builtins: &[BuiltinAppPackage],
@@ -109,16 +120,17 @@ async fn resolve_serving_version(
 			effective_effects: pkg.effective_effects.clone(),
 			builtin_index: Some(idx),
 			stored_marketplace: None,
+			trial: false,
 			approvals: AppApprovals::BUILT_IN,
 		});
 	}
 	let serving = repository::get_serving_version(&mut *tx, tenant, app_id)
 		.await?
 		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))?;
-	let Some(version_id) = serving.version_id else {
+	let Some(version) = serving.version else {
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	};
-	let stored = repository::get_app_version_by_id(tx, tenant, version_id).await?;
+	let stored = repository::get_app_version(tx, tenant, app_id, &version).await?;
 	usable(tx, tenant, stored)
 		.await?
 		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))
@@ -133,17 +145,25 @@ async fn usable(
 	let Some(stored) = stored.filter(|stored| stored.approved && !stored.withdrawn) else {
 		return Ok(None);
 	};
-	let effective_effects = stored.manifest.approved_effects(&stored.chosen_agents)?;
 	let approvals = AppApprovals::of(tx, tenant, &stored).await?;
-	Ok(Some(ResolvedAppVersion {
+	resolve_stored_version(stored, approvals, false).map(Some)
+}
+
+fn resolve_stored_version(
+	stored: StoredAppVersion,
+	approvals: AppApprovals,
+	trial: bool,
+) -> Result<ResolvedAppVersion> {
+	Ok(ResolvedAppVersion {
 		version_id: stored.version_id,
 		version: stored.manifest.version.clone(),
 		static_dir: stored.manifest.static_dir.clone(),
-		effective_effects,
+		effective_effects: stored.manifest.approved_effects(&stored.chosen_agents)?,
 		builtin_index: None,
 		stored_marketplace: Some(stored),
+		trial,
 		approvals,
-	}))
+	})
 }
 
 async fn resolve_app_host(
@@ -212,10 +232,18 @@ async fn authorize_session_and_placement(
 		subject: session.subject.clone(),
 	};
 	Access::scoped(outside, store, &identity, async |access| {
-		let placement =
+		let placed =
 			repository::get_placement(&mut **access.tx, &preview.tenant, preview.placement_id)
-				.await?
-				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+				.await?;
+		let (placement, trial) = match placed {
+			Some(placement) => (placement, None),
+			None => {
+				let trial = trials::load(access, preview.placement_id)
+					.await?
+					.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+				(trial.placement, Some(trial.version))
+			}
+		};
 		let viewer = Viewer::of(access).await?;
 		if !viewer.admitted_by(&placement, None) {
 			return Err(NOT_THE_VIEWER);
@@ -226,13 +254,18 @@ async fn authorize_session_and_placement(
 			let nodes = viewer.reach(&version.approvals).within(&scope);
 			(!nodes.is_empty()).then_some(OpenedVersion { version, nodes })
 		};
-		let resolved_version = resolve_serving_version(
-			access.tx.native_mut(),
-			&preview.tenant,
-			builtins,
-			&placement.spec.app_id,
-		)
-		.await?;
+		let resolved_version = match trial {
+			Some(version) => resolve_stored_version(version, AppApprovals::TRIAL, true)?,
+			None => {
+				resolve_serving_version(
+					access.tx.native_mut(),
+					&preview.tenant,
+					builtins,
+					&placement.spec.app_id,
+				)
+				.await?
+			}
+		};
 		let serving = repository::get_serving_version(
 			&mut **access.tx,
 			&preview.tenant,
@@ -240,9 +273,11 @@ async fn authorize_session_and_placement(
 		)
 		.await?;
 		let builtin = resolved_version.builtin_index.is_some();
+		let is_trial = resolved_version.trial;
 		let opened = open(resolved_version).ok_or(NOT_THE_VIEWER)?;
 		let always_on = serving.as_ref().is_some_and(|row| row.always_on);
-		let chosen = serving.filter(|_| !builtin);
+		// A trial shows its own version, never the one in service before it.
+		let chosen = serving.filter(|_| !builtin && !is_trial);
 		let predecessor = match chosen.as_ref().and_then(|row| row.answering_meanwhile()) {
 			Some(version) => {
 				let tx = access.tx.native_mut();
@@ -279,7 +314,7 @@ async fn authorize_session_and_placement(
 /// `core_previews` row. Rechecks live viewer authority on every request, short-circuits
 /// `static/` assets without waking the App Pod, and mints a 60 s Placement-scoped
 /// Viewer Token (with `read_only = true` and `records:write` / `notify` stripped for
-/// `GET` and `HEAD`).
+/// `GET` and `HEAD`, and for every method of an App Trial).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_app(
 	outside: &mut OutsideTx,
@@ -368,7 +403,7 @@ pub async fn handle_app(
 	if version.builtin_index.is_none() {
 		placement_scope = limited(placement_scope, &nodes);
 	}
-	let declared_effects = narrow_effects_for_method(&version.effective_effects, read_only);
+	let declared_effects = version.effects_for(method);
 	let claims = AppTokenClaims {
 		tenant: ctx.tenant.clone(),
 		subject: ctx.subject.clone(),
@@ -432,4 +467,45 @@ pub async fn handle_app_events(
 		declared_kinds,
 		allowed_nodes: nodes,
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::serving_get(false, "GET", false)]
+	#[case::serving_post(false, "POST", true)]
+	#[case::trial_get(true, "GET", false)]
+	#[case::trial_post(true, "POST", false)]
+	fn a_trial_only_reads_whatever_the_method(
+		#[case] trial: bool,
+		#[case] method: &str,
+		#[case] writes: bool,
+	) {
+		let declared: Vec<DeclaredEffect> = serde_json::from_value(serde_json::json!([
+			"records:read",
+			"records:write",
+			"notify",
+			"events:emit"
+		]))
+		.unwrap();
+		let version = ResolvedAppVersion {
+			version_id: Uuid::nil(),
+			version: "1.0.0".into(),
+			static_dir: "static".into(),
+			effective_effects: DeclaredEffects::new(declared.clone()),
+			builtin_index: None,
+			stored_marketplace: None,
+			trial,
+			approvals: AppApprovals::TRIAL,
+		};
+		let expected = DeclaredEffects::new(if writes {
+			declared
+		} else {
+			vec![DeclaredEffect::RecordsRead]
+		});
+		assert_eq!(version.effects_for(method), expected);
+	}
 }

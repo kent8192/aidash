@@ -6,8 +6,8 @@ use super::super::repositories::script_tools::{
 use super::script_calls::{Call, check_input, runnable, script_config, visible};
 use crate::apps::collections::scope_token;
 use crate::apps::execution::repositories::tools::script::completion::matches_schema;
-use crate::apps::tenant_apps::pod_runtime;
-use crate::authorization::{access::Access, catalog, identity::SubjectIdentity};
+use crate::apps::tenant_apps::{pod_runtime, trials};
+use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::OutsideTx;
@@ -32,7 +32,7 @@ fn effects_within(scope: &AppCallerScope, config: &ScriptToolConfig) -> Result<D
 		.find(|effect| allowed.is_none_or(|allowed| !allowed.contains(effect)))
 	{
 		return Err(Error::Invalid(format!(
-			"the tool needs the effect '{missing}', which this request does not have. A GET request only reads; call the tool while serving a POST"
+			"the tool needs the effect '{missing}', which this request does not have. A GET request and a trial of the app only read; call the tool while serving a POST"
 		)));
 	}
 	Ok(wanted)
@@ -49,6 +49,7 @@ pub(crate) struct ScreenCall {
 pub(crate) async fn start(
 	access: &mut Access,
 	scope: &AppCallerScope,
+	deployment: &str,
 	node: &NodeName,
 	tool: &EntityRef,
 	input: &Value,
@@ -60,7 +61,8 @@ pub(crate) async fn start(
 	let resource = access.node_resource(node).await?;
 	access.require(&resource, NODE_USE).await?;
 	access.set_node(node.clone());
-	let config = script_config(&catalog::entry(access, tool, "tool.invoke").await?)?;
+	let config =
+		script_config(&trials::script_tool(access, scope, deployment, tool, "tool.invoke").await?)?;
 	scope.require_bundled_app(config.bundled_app.as_ref())?;
 	let effects = effects_within(scope, &config)?;
 	check_input(input, &config)?;
