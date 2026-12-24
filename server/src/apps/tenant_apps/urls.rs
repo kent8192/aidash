@@ -14,12 +14,18 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::select_serving_version)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::open_trial)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::withdraw_version)
 			.with_route_middleware(
 				AccessBoundary::authenticated()
 					.with_visibility()
 					.stops_work(),
 			)
+			.endpoint(views::publish_version)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::take_in_listing)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::set_always_on)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::list_placements)

@@ -114,7 +114,7 @@ pub async fn emit_event(
 	};
 	let tenant = &identity.tenant;
 	let now = Utc::now();
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result: Result<Option<Delivered>> = async {
 		admit(&mut access, scope, &node).await?;
 		let cause = match scope.run_task_id {
@@ -205,7 +205,7 @@ pub async fn cancel_event(
 	let key = normalize_event_key(Some(key))?
 		.ok_or_else(|| Error::Invalid("cancelEvent requires a non-empty key".into()))?;
 	let node = node_of(scope, node)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result = async {
 		admit(&mut access, scope, &node).await?;
 		repository::cancel_delayed_event(

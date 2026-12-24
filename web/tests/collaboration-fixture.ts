@@ -870,6 +870,9 @@ export async function setup(
       uploads.set(body.upload_id, attachment);
       return route.fulfill({ json: attachment });
     }
+    // The dashboard warms App Pods when it opens; nobody submitted that.
+    if (path === "/api/app-placements/warm")
+      return route.fulfill({ status: 204 });
     if (path === "/api/app" && request.method() === "POST") {
       const body = request.postDataJSON() as { query?: unknown } | null;
       if (typeof body?.query === "string" && /^\s*query\b/.test(body.query)) {

@@ -1,7 +1,10 @@
 //! DI use cases and bounded disclosure under authorization leases.
 use super::super::serializers::management::*;
 use super::{distribution, installations, storage::*, *};
-use crate::apps::identity::services::tenant_secret_readiness;
+use crate::apps::{
+	identity::services::tenant_secret_readiness, marketplace::repositories::app_packages,
+	tenant_apps::listings,
+};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -27,7 +30,9 @@ pub async fn provide(#[inject] runtime: Federation) -> MarketplaceManagement {
 fn subject(actor: &Actor) -> Result<&crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
 
@@ -38,7 +43,9 @@ fn approving_subject(
 ) -> Result<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity.clone()),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -49,7 +56,9 @@ async fn require_approval(
 	revision: &aidash_domain::marketplace::Revision,
 ) -> Result<()> {
 	if revision.tenant != access.identity.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let entry = &revision.entry;
 	let resource = access.resource(
@@ -104,7 +113,7 @@ async fn finish_handoff<T: Serialize>(
 	let denial = result.as_ref().err().and_then(|error| {
 		access.marketplace_audit.clone().map(|mut audit| {
 			audit["outcome"] = serde_json::json!(match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) => "denied",
+				Error::ForbiddenBecause(_) => "denied",
 				Error::Unauthorized => "unauthorized",
 				Error::Conflict(_) => "conflict",
 				_ => "failed",
@@ -240,7 +249,7 @@ fn bounded_json<T: Serialize>(value: &T) -> Result<Response> {
 		.try_send(Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(
 			Bytes::from(bytes),
 		))
-		.map_err(|_| Error::Forbidden)?;
+		.map_err(|_| Error::Internal("a new response channel refused its body".into()))?;
 	drop(sender);
 	let mut response =
 		Response::ok().with_stream(Box::pin(futures_util::stream::once(async move {
@@ -276,6 +285,7 @@ impl MarketplaceManagement {
 						&mut crate::bootstrap::marketplace_distribution_scope(access),
 						&aidash_application::marketplace::management::BrowseQuery {
 							q: input.q,
+							kind: None,
 							offset: input.offset,
 							limit: input.limit,
 						},
@@ -683,9 +693,10 @@ impl MarketplaceManagement {
 		Ok(response)
 	}
 
-	/// A Deployment Administrator stops one exact Playbook package version for
-	/// every Tenant (contract section 8). Running Threads continue; the Duties
-	/// that start with it are halted and told, and the version leaves search.
+	/// A Deployment Administrator stops one exact package version for every
+	/// Tenant. A recalled Playbook (contract section 8) halts the Duties that
+	/// start with it and lets running Threads continue. A recalled app is
+	/// withdrawn wherever it was taken in (#1658 d35).
 	pub(crate) async fn recall(
 		&self,
 		actor: Actor,
@@ -697,19 +708,30 @@ impl MarketplaceManagement {
 		deployment_administrator(&actor)?;
 		let recall = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				with_deployment_administrator(outside, &f.store, browser.as_ref(), async |tx| {
-					let mut scope = super::recalls::RecallScope { tx, tenant: None };
-					aidash_application::marketplace::playbooks::recall(
-						&mut scope,
-						&key,
-						&input.reason,
-						"deployment_administrator",
-						chrono::Utc::now(),
-					)
-					.await
-					.map_err(Error::from)
-				})
-				.await
+				let (recall, apps) = with_deployment_administrator(
+					outside,
+					&f.store,
+					browser.as_ref(),
+					async |tx| {
+						let (by, now) = ("deployment_administrator", chrono::Utc::now());
+						if let Some(app) = app_packages::published(&mut *tx, &key).await? {
+							return listings::recall(tx, &key, app, &input.reason, by, now).await;
+						}
+						let mut scope = super::recalls::RecallScope { tx, tenant: None };
+						let recall = aidash_application::marketplace::playbooks::recall(
+							&mut scope,
+							&key,
+							&input.reason,
+							by,
+							now,
+						)
+						.await?;
+						Ok((recall, vec![]))
+					},
+				)
+				.await?;
+				listings::stop_recalled(outside, &f, &apps).await;
+				Ok::<_, Error>(recall)
 			}),
 		)
 		.await?;

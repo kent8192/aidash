@@ -626,12 +626,16 @@ type DutyTrigger = {
   allow_own_events?: boolean;
   url: string | null;
   secret: string | null;
+  /** Whether a webhook has a signing secret; without one it refuses requests. */
+  secret_issued?: boolean | null;
   /** Where another Node sends a `node_event` trigger's events (#1013). */
   node_id?: string | null;
 };
 
 /** A Duty's triggers besides the clock and the events they brought (#1011, #1656).
- *  A webhook's signing secret is shown once, on creation or replacement. */
+ *  A webhook's signing secret is shown once, on creation or replacement. The
+ *  Tenant Configurator adds a webhook without one, so a person issues it here
+ *  (#1675). */
 function DutyTriggers({
   duty,
   canEdit,
@@ -733,6 +737,9 @@ function DutyTriggers({
         allowOwn: "自己イベントを許可",
         addWebhook: "webhook を追加",
         replaceSecret: "署名用シークレットを交換",
+        issueSecret: "署名用シークレットを発行",
+        secretMissing:
+          "署名用シークレットが未発行のため、届いたリクエストはすべて拒否されます。発行した値を送信側に設定してください。",
         addCompleted: "追加",
         source: "元の職務の ID",
         nodeEvent: "別のノードからのイベント",
@@ -777,6 +784,9 @@ function DutyTriggers({
         allowOwn: "Allow own events",
         addWebhook: "Add a webhook",
         replaceSecret: "Replace signing secret",
+        issueSecret: "Issue signing secret",
+        secretMissing:
+          "This webhook refuses every request until you issue its signing secret and set it at the sender.",
         addCompleted: "Add",
         source: "Source Duty ID",
         nodeEvent: "Event from another Node",
@@ -886,7 +896,9 @@ function DutyTriggers({
                   })
                 }
               >
-                {words.replaceSecret}
+                {trigger.secret_issued === false
+                  ? words.issueSecret
+                  : words.replaceSecret}
               </Button>
             )}
             {canEdit && (
@@ -903,6 +915,9 @@ function DutyTriggers({
               >
                 {words.remove}
               </Button>
+            )}
+            {trigger.kind === "webhook" && trigger.secret_issued === false && (
+              <Hint>{words.secretMissing}</Hint>
             )}
           </li>
         ))}

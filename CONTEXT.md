@@ -553,7 +553,7 @@ The right of one Tenant or one person to use one Listing, either without end or 
 _Avoid_: license (the software license), purchase, Subscription (a Billing Account's Tier contract)
 
 **Recall**:
-Aidash's forced stop of one version of a Listing: no Deployment connected to the Marketplace starts a new Run of an Agent version that carries it or depends on it, directly or through other definitions.
+Aidash's forced stop of one version of a Listing: no Deployment connected to the Marketplace starts a new Run of an Agent version that carries it or depends on it, directly or through other definitions, and every Tenant that took in that version of a Tenant App has it withdrawn.
 _Avoid_: Revocation (of a Provider Credential), takedown, delisting
 
 **Library**:

@@ -4,6 +4,7 @@ use crate::{
 	ports::registry::workbench::permissions::{PermissionRepository, with_permissions},
 };
 use aidash_domain::{
+	ForbiddenReason,
 	identity::Principal,
 	policy::{Evaluation, Resource},
 	registry::{
@@ -23,7 +24,10 @@ pub async fn inspect(
 		Principal::Subject { tenant, subject }
 			if input.tenant == tenant && input.subject == subject => {}
 		// Agent versions are Tenant content (ADR 0029).
-		_ => return Err(Error::Forbidden),
+		Principal::Subject { .. } => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		_ => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 	let node_id = repository.node_id().to_owned();
 	with_permissions(repository, outside, |scope, _within| {

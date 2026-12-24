@@ -1,7 +1,11 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunPhase,
-	capabilities::operations::{AdmissionLimits, AreaSnapshot, MountedFile},
+	capabilities::{
+		faults::PodFault,
+		operations::{AdmissionLimits, AreaSnapshot, MountedFile},
+	},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -36,7 +40,7 @@ impl Control {
 	fn record(&mut self, stage: &'static str) -> Result<()> {
 		self.calls.push(stage);
 		if self.failure == Some(stage) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -196,7 +200,7 @@ async fn cancelled_result_is_not_projected_before_every_transactional_effect_suc
 			true
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		control.calls,
@@ -279,7 +283,7 @@ impl Scope {
 		let stage = stage.into();
 		self.calls.push(stage.clone());
 		if self.failure.is_some_and(|failure| failure == stage) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -327,7 +331,9 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		assert_eq!(profile, "fixture-profile");
 		assert_eq!(*harness, aidash_domain::external_agent::Harness::Codex);
 		self.record("continuation")?;
-		self.external_continuation.take().ok_or(Error::Forbidden)
+		self.external_continuation
+			.take()
+			.ok_or_else(|| Error::Internal("unused fixture continuation".into()))
 	}
 	async fn external_agent_credential_generation(
 		&mut self,
@@ -423,7 +429,7 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 	)
 	.await;
 	if failure.is_some() {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 		assert!(scope.accepted.is_empty());
 		return;
 	}
@@ -488,7 +494,7 @@ async fn pod_python_admission_preserves_the_expected_session_in_idempotency(
 	.unwrap();
 	assert!(matches!(
 		super::pod::accept(&mut scope, &run, input, Some(Uuid::from_u128(12)), super::pod::PYTHON, "space", "threads/test").await,
-		Err(Error::Conflict(code)) if code == "IDEMPOTENCY_CONFLICT"
+		Err(error) if error.pod_fault() == Some(&PodFault::IdempotencyConflict)
 	));
 	assert_eq!(scope.accepted.len(), 1);
 }
@@ -515,10 +521,10 @@ async fn background_admission_uses_a_separate_ceiling(
 	)
 	.await
 	.unwrap_err();
-	let typed =
-		aidash_domain::capabilities::errors::CapabilityError::message(400, &error.to_string());
-	assert_eq!(typed.code, "BACKGROUND_TIME_LIMIT_EXCEEDED");
-	assert_eq!(typed.details, Some(json!({"maximum_seconds": 14_400})));
+	assert_eq!(
+		error.pod_fault(),
+		Some(&PodFault::BackgroundTimeLimitExceeded { maximum: 14_400 })
+	);
 	assert!(scope.accepted.is_empty());
 
 	input.timeout_seconds = Some(9_000);
@@ -686,13 +692,13 @@ async fn faults_stop_before_later_admission_effects(
 ) {
 	scope.failure = Some(stage);
 	let health = if stage == "health:shell" {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	} else {
 		Ok(())
 	};
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!({}), health).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -717,7 +723,7 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 ) {
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!([]), Ok(())).await,
-		Err(Error::Forbidden)
+		Err(Error::Internal(_))
 	));
 	assert_eq!(
 		scope.calls,

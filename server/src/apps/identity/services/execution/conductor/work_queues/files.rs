@@ -3,8 +3,8 @@
 use super::*;
 use crate::apps::workspaces::models::ChannelAttachment;
 use crate::apps::workspaces::models::Publisher;
+use aidash_domain::agent_result::{ExchangedFile, Notify, TeamNotice};
 use reinhardt::core::exception::Error as FrameworkError;
-use std::fmt::Write as _;
 
 use aidash_domain::topology::work_queue::execution::Exchange;
 
@@ -165,15 +165,19 @@ pub(super) async fn deliver(
 			"The source attachments are no longer available.".into(),
 		));
 	}
-	let mut content = String::from("Thread Attachments:");
-	for file in &files {
-		let id = ChannelAttachment::exchanged_id(file.id, &key);
-		let _ = write!(
-			content,
-			"\n- {:?} · attachment {id} · SHA-256 {} ({} bytes)",
-			file.filename, file.sha256, file.size_bytes
-		);
+	let content = TeamNotice::ThreadAttachments {
+		files: files
+			.iter()
+			.map(|file| ExchangedFile {
+				filename: file.filename.clone(),
+				attachment: ChannelAttachment::exchanged_id(file.id, &key),
+				sha256: file.sha256.clone(),
+				bytes: file.size_bytes,
+			})
+			.collect(),
 	}
+	.notice()
+	.render();
 	let (message, inserted) = crate::apps::workspaces::models::Message::publish_message_keyed(
 		&mut **tx,
 		crate::apps::workspaces::models::NewMessage {

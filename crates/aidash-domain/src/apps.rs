@@ -13,9 +13,12 @@
 //!    system catalog (`crates/aidash-application/src/registry/system/configurator.rs`).
 //! 3. Keep Serving Version selection out of Configurator tools (decision 12).
 
+pub mod agents;
 pub mod cdn;
 pub mod duty_template;
+pub mod listing;
 pub mod manifest;
+pub mod merge;
 pub mod package;
 pub mod placement;
 pub mod settings;
@@ -23,15 +26,21 @@ pub mod settings;
 #[cfg(test)]
 mod tests;
 
+pub use agents::{AppAgent, ChosenAgents, choose_agents};
 pub use cdn::{
 	CdnDependency, DEFAULT_CDN_ALLOWLIST, normalize_cdn_host, validate_cdn_dependency,
 	validate_cdn_host,
 };
 pub use duty_template::{AppDutyTemplate, DutyDraft, TemplateParameter, TemplateTrigger};
+pub use listing::{
+	AppListing, ListingOrigin, files_digest, is_later, parse_lineage, refuse_manifest_secrets,
+	refuse_secrets, same_place,
+};
 pub use manifest::{
 	AppManifest, AppSource, BundledToolManifest, BundledToolRuntime, DutyTemplateRef,
 	MANIFEST_SCHEMA_VERSION,
 };
+pub use merge::{Conflict, MANIFEST_FILE, Merged, merge_upstream};
 pub use package::{
 	BUILTIN_APP_PREFIX, is_safe_relative_path, validate_app_manifest, validate_package_files,
 };
@@ -43,6 +52,12 @@ pub use placement::{
 pub use settings::{
 	SettingsValidationError, validate_placement_settings, validate_settings_schema,
 };
+
+/// The Registry kind of an app version.
+pub const REGISTRY_KIND: &str = "app";
+/// What a stored app version records about its own approval. All else in it is
+/// what an approver decides on, a withdrawal included.
+pub const LIFECYCLE_FIELDS: &[&str] = &["approved", "approved_at", "chosen_agents"];
 
 /// Reserved path prefix served by the Preview gateway for every Tenant App.
 pub const APP_RESERVED_PREFIX: &str = "/_aidash/";

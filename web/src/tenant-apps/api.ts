@@ -1,6 +1,7 @@
 import { apiFetch } from "../transport";
 import type { TaskModelFields } from "../task-model";
 import type { DutyDraft, DutyDraftRequest } from "./duty-draft";
+import type { OpenTrialInput } from "./trial";
 import type {
   AppPlacement,
   AppTicketResponse,
@@ -68,6 +69,22 @@ export function selectServingVersion(
   );
 }
 
+/** Opens a version that is not in service, read-only, for this person alone. */
+export function openAppTrial(
+  appId: string,
+  version: string,
+  input: OpenTrialInput,
+): Promise<AppPlacement> {
+  return apiFetch<AppPlacement>(
+    `/api/tenant-apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/trial`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+}
+
 export function withdrawAppVersion(
   appId: string,
   version: string,
@@ -79,6 +96,37 @@ export function withdrawAppVersion(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ reason: reason?.trim() || undefined }),
+    },
+  );
+}
+
+/** Publishes one of the Tenant's app versions, shared with this Tenant alone. */
+export function publishAppVersion(
+  appId: string,
+  version: string,
+  input: { author: string; customizable: boolean; idempotency_key: string },
+): Promise<{ key: string; digest: string }> {
+  return apiFetch(
+    `/api/tenant-apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/publish`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+/** Takes a Marketplace app into the Tenant, where it waits for approval. */
+export function takeInAppListing(
+  key: string,
+  digest: string,
+): Promise<TenantAppSummary> {
+  return apiFetch<TenantAppSummary>(
+    `/api/marketplace/packages/${encodeURIComponent(key)}/app`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ digest }),
     },
   );
 }

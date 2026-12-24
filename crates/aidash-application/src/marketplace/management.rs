@@ -1,6 +1,7 @@
 //! Bounded discovery and disclosure under current distribution and catalog authority.
 use super::{definitions, distribution, installations};
 use crate::{Error, Result, ports::marketplace::MarketplaceRead};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	marketplace::definitions::key,
 	marketplace::{Audience, Installation, InstallationRevision, Summary},
@@ -10,6 +11,8 @@ use serde_json::json;
 
 pub struct BrowseQuery {
 	pub q: String,
+	/// Only packages of this kind.
+	pub kind: Option<String>,
 	pub offset: usize,
 	pub limit: usize,
 }
@@ -41,6 +44,13 @@ pub async fn browse(
 		let exhausted = candidates.len() < 64;
 		for (key, candidate) in candidates {
 			cursor = key;
+			if input
+				.kind
+				.as_ref()
+				.is_some_and(|kind| *kind != candidate.kind)
+			{
+				continue;
+			}
 			let result = async {
 				scope
 					.require(&scope.package_resource(&candidate), "marketplace.browse")
@@ -52,7 +62,7 @@ pub async fn browse(
 			.await;
 			let summary = match result {
 				Ok(s) => s,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+				Err(Error::ForbiddenBecause(_)) => continue,
 				Err(e) => return Err(e),
 			};
 			// Search only public summary fields, never configuration/dependency IDs.
@@ -108,7 +118,7 @@ pub async fn sources(
 			let readable = async {
 				let entry = scope.catalog(&reference, "registry.read").await?;
 				if !installations::active(scope, &entry).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				installations::check_pinned(scope, &entry).await?;
 				scope.require_export(&entry).await?;
@@ -119,7 +129,7 @@ pub async fn sources(
 			.await;
 			match readable {
 				Ok(entry) => sources.push(entry),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 			if sources.len() == input.limit {
@@ -150,9 +160,12 @@ pub async fn read_consent(
 		json!({"key":package,"redistributor":tenant}),
 		None,
 	);
-	let version = scope.version(package).await?.ok_or(Error::Forbidden)?;
+	let version = scope
+		.version(package)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if version.owner_tenant != scope.tenant() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	scope
 		.require(
@@ -181,7 +194,7 @@ pub async fn list_installations(
 		let install: Installation = serde_json::from_value(document)?;
 		match installations::view(scope, &install.id, None, node).await {
 			Ok(view) => visible.push(view),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+			Err(Error::ForbiddenBecause(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}

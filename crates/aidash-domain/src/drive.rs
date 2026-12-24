@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod refusal;
+
 pub const TRASH_DAYS: i64 = 30;
 
 pub fn path(value: &str) -> Result<&str> {

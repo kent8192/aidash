@@ -1,7 +1,7 @@
 //! Reinhardt ORM models for Tenant Apps persistence (#1658).
 //!
-//! Field definitions match `workspaces/0159_tenant_apps.rs` and
-//! `workspaces/0161_tenant_apps_state.rs`.
+//! Field definitions match `workspaces/0159_tenant_apps.rs`,
+//! `workspaces/0161_tenant_apps_state.rs` and `workspaces/0162_app_trials.rs`.
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;
 use reinhardt::model;
@@ -135,4 +135,26 @@ pub struct AppRecentOpenRow {
 	pub app_id: String,
 	#[field]
 	pub last_opened_at: DateTime<Utc>,
+}
+
+/// One person's trial of a Tenant App version that is not in service.
+#[model(app_label = "workspaces", table_name = "app_trials")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppTrialRow {
+	/// Also the `placement_id` of its Preview origin.
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub subject: String,
+	#[field(field_type = "text")]
+	pub app_id: String,
+	#[field(field_type = "text")]
+	pub version: String,
+	/// The `PlacementSpec` the version is shown with.
+	#[field]
+	pub spec: Json<Value>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
 }

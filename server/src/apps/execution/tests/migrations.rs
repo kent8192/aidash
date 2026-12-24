@@ -178,6 +178,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("marketplace", "0012_model_relations"),
 	("marketplace", "0012_playbook_recalls"),
 	("marketplace", "0013_merge_topology_and_model_relations"),
+	("marketplace", "0014_app_packages"),
 	("workspaces", "0049_threads"),
 	("workspaces", "0050_threads_state"),
 	("workspaces", "0060_duty_template"),
@@ -250,6 +251,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_tenant_apps"),
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
+	("workspaces", "0162_app_trials"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -560,6 +562,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_tenant_apps"),
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
+	("workspaces", "0162_app_trials"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -855,6 +858,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_tenant_apps"),
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
+	("workspaces", "0162_app_trials"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -951,6 +955,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0159_tenant_apps"),
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
+	("workspaces", "0162_app_trials"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1283,11 +1288,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0201_journal_retention"]);
 	assert_eq!(head("execution"), ["0337_app_previews_state"]);
 	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
-	assert_eq!(head("workspaces"), ["0161_tenant_apps_state"]);
-	assert_eq!(
-		head("marketplace"),
-		["0013_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("workspaces"), ["0162_app_trials"]);
+	assert_eq!(head("marketplace"), ["0014_app_packages"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -2900,6 +2902,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -3278,7 +3281,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0161_tenant_apps_state".to_owned())]
+		vec![("workspaces".to_owned(), "0162_app_trials".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -5433,7 +5436,7 @@ async fn escaped_whitespace_checks_still_reject_blank_content(
 	// Arrange: SQL source uses escapes, while the row contains the actual character.
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
-	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let _lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
 	let workspace = direct_thread(scratch_space_id, whitespace);
@@ -5458,14 +5461,14 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0014_reversible_probe.rs"),
+			.join("migrations/marketplace/0015_reversible_probe.rs"),
 		r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
 pub(super) fn migration() -> Migration {
-    Migration::new("0014_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0013_merge_topology_and_model_relations")
+    Migration::new("0015_reversible_probe", "marketplace")
+        .add_dependency("marketplace", "0014_app_packages")
         .add_operation(Operation::CreateTable {
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
@@ -5478,13 +5481,9 @@ pub(super) fn migration() -> Migration {
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0014_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), "0015_reversible_probe".into())));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0013_merge_topology_and_model_relations",
-	]);
+	command.args(["migrate", "marketplace", "0014_app_packages"]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await
@@ -5784,6 +5783,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -9881,6 +9881,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -10190,6 +10191,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -10507,6 +10509,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -10727,6 +10730,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0159_tenant_apps"),
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
+			("workspaces", "0162_app_trials"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();

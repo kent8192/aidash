@@ -5,11 +5,13 @@
 use super::{
 	builtins,
 	duty_drafts::{self, CreateAppDutyRequest, DutyDraftRequest},
+	listings::{self, PublishAppRequest, TakeInAppRequest},
 	service::{
 		self, CreatePlacementRequest, IssueTicketRequest, MarketplacePackageBundle,
 		SelectServingVersionRequest, SetAlwaysOnRequest, TenantAppsError, TenantAppsResult,
 		UpdatePlacementRequest, WithdrawVersionRequest,
 	},
+	trials::{self, OpenTrialRequest},
 };
 use crate::{
 	Error, authorization::identity::Actor, database::provider_io, federation::Federation,
@@ -260,6 +262,29 @@ pub async fn select_serving_version(
 }
 
 #[post(
+	"/api/tenant-apps/{app_id}/versions/{version}/trial",
+	name = "tenant-app-version-trial",
+	auth = "protected"
+)]
+pub async fn open_trial(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((app_id, version)): Path<(String, String)>,
+	Json(input): Json<OpenTrialRequest>,
+) -> ViewResult<Response> {
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		trials::open(
+			outside, &runtime, &identity, loaded, &app_id, &version, input,
+		)
+		.await
+	})
+	.await;
+	respond(StatusCode::OK, result)
+}
+
+#[post(
 	"/api/tenant-apps/{app_id}/versions/{version}/withdraw",
 	name = "tenant-app-version-withdraw",
 	auth = "protected"
@@ -286,6 +311,60 @@ pub async fn withdraw_version(
 	})
 	.await;
 	respond_empty(result)
+}
+
+#[post(
+	"/api/tenant-apps/{app_id}/versions/{version}/publish",
+	name = "tenant-app-version-publish",
+	auth = "protected"
+)]
+pub async fn publish_version(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((app_id, version)): Path<(String, String)>,
+	Json(input): Json<PublishAppRequest>,
+) -> ViewResult<Response> {
+	if let Err(error) = crate::http::validate(&input) {
+		return Ok(error.http_response());
+	}
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		Ok(listings::publish(outside, &runtime, &identity, &app_id, &version, input).await?)
+	})
+	.await;
+	Ok(result.unwrap_or_else(TenantAppsError::http_response))
+}
+
+#[post(
+	"/api/marketplace/packages/{key}/app",
+	name = "marketplace-take-in-app",
+	auth = "protected"
+)]
+pub async fn take_in_listing(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(key): Path<String>,
+	Json(input): Json<TakeInAppRequest>,
+) -> ViewResult<Response> {
+	if let Err(error) = crate::http::validate(&input) {
+		return Ok(error.http_response());
+	}
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		listings::take_in(
+			outside,
+			&runtime,
+			&identity,
+			loaded,
+			&key,
+			Some(&input.digest),
+			None,
+		)
+		.await
+	})
+	.await;
+	respond(StatusCode::CREATED, result)
 }
 
 #[patch(
@@ -439,8 +518,9 @@ pub async fn list_placement_audit(
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
+		let loaded = builtins::shipped()?;
 		let identity = require_subject(actor)?;
-		service::list_placement_audit(outside, &runtime, &identity, id).await
+		service::list_placement_audit(outside, &runtime, &identity, loaded, id).await
 	})
 	.await;
 	respond(StatusCode::OK, result)

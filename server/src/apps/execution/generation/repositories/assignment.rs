@@ -169,7 +169,9 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 						access
 							.node
 							.as_ref()
-							.ok_or(Error::Forbidden)?
+							.ok_or(Error::Internal(
+								"a generation Request is inserted without a Node".into(),
+							))?
 							.as_str()
 							.to_owned(),
 					)
@@ -494,6 +496,8 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 	}
 
 	async fn task(&mut self, task_id: Uuid) -> aidash_application::Result<Task> {
+		// A delegation needs these, and they rank before the Task (ADR 0256).
+		execution::hold_for_delegation(self.access, task_id).await?;
 		crate::apps::execution::repositories::node_cancellations::require_task_open(
 			&mut **self.access.tx,
 			task_id,
@@ -519,7 +523,9 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 				None,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			crate::database::Record::decode(&row)?
 		};
 		Ok(task)
@@ -543,6 +549,11 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 	) -> aidash_application::Result<bool> {
 		self.access
 			.decide(resource, action)
+			.await
+			.map_err(Into::into)
+	}
+	async fn read_policy(&mut self, id: &str) -> aidash_application::Result<Policy> {
+		super::policy::read(&mut self.access.tx, &self.access.identity.tenant, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -652,12 +663,51 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 		Ok(generated)
 	}
 
-	/// A live, local generated agent that a chain of this root person
-	/// generated (#1012 decision 49). Its request row stays share-locked until
-	/// this transaction ends, so retirement, which locks it for update, waits
-	/// for the assignment and then sees the new Run using the agent.
 	async fn reusable(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
-		let access = &mut *self.access;
+		let query = self.reusable_request(entry);
+		let found: Option<Uuid> = crate::database::native::query_scalar(
+			&query.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.access.tx)
+		.await?;
+		Ok(found.is_some())
+	}
+
+	/// The request row stays share-locked until this transaction ends, so
+	/// retirement, which locks it for update, waits for the assignment and then
+	/// sees the new Run using the agent.
+	async fn hold_reusable(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
+		let query = self.reusable_request(entry);
+		let found: Option<Uuid> = crate::database::lock_order::late::scalar_optional(
+			self.access.tx.as_mut(),
+			crate::database::lock_order::LockResource::GenerationRequests,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{}:{}:{}",
+				self.access.identity.tenant, entry.id, entry.version
+			))],
+			crate::database::lock_order::LockMode::Share,
+			query,
+		)
+		.await?;
+		Ok(found.is_some())
+	}
+
+	async fn delegate(
+		&mut self,
+		task_id: Uuid,
+		agent: &EntityRef,
+	) -> aidash_application::Result<Delegation> {
+		execution::delegate_in(self.runtime, self.access, task_id, agent)
+			.await
+			.map_err(Into::into)
+	}
+}
+
+impl NativeAssignment<'_> {
+	/// The request of a live, local generated agent that a chain of this root
+	/// person generated (#1012 decision 49).
+	fn reusable_request(&self, entry: &Entry) -> reinhardt::query::SelectStatement {
+		let access = &*self.access;
 		let mut found_query = reinhardt::query::Query::select();
 		found_query
 			.column(reinhardt::query::Alias::new("id"))
@@ -672,29 +722,7 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 				],
 			))
 			.limit(1);
-		let found: Option<Uuid> = crate::database::lock_order::scalar_optional(
-			access.tx.as_mut(),
-			crate::database::lock_order::LockResource::GenerationRequests,
-			vec![crate::database::lock_order::LockKey::Text(format!(
-				"{}:{}:{}",
-				access.identity.tenant, entry.id, entry.version
-			))],
-			crate::database::lock_order::LockMode::Share,
-			None,
-			found_query,
-		)
-		.await?;
-		Ok(found.is_some())
-	}
-
-	async fn delegate(
-		&mut self,
-		task_id: Uuid,
-		agent: &EntityRef,
-	) -> aidash_application::Result<Delegation> {
-		execution::delegate_in(self.runtime, self.access, task_id, agent)
-			.await
-			.map_err(Into::into)
+		found_query
 	}
 }
 

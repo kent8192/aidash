@@ -136,7 +136,11 @@ async fn a_file_carries_what_the_run_that_wrote_it_had_read(#[future] database: 
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(f.edit(&own()).await, Err(Error::Forbidden)));
+	assert!(
+		f.edit(&own())
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	);
 	sqlx::query("DELETE FROM memory_document_reads WHERE run_id=$1")
 		.bind(producer)
 		.execute(f.driver())
@@ -201,7 +205,11 @@ async fn an_edit_stops_once_a_file_it_read_is_deleted(#[future] database: Databa
 		.execute(f.driver())
 		.await
 		.unwrap();
-	assert!(matches!(f.edit(&own()).await, Err(Error::Forbidden)));
+	assert!(
+		f.edit(&own())
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	);
 
 	// A new version of the same file is not a deletion.
 	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) SELECT $2,tenant,drive_id,path,digest,size,media_type,2,false FROM drive_entries WHERE id=$1")

@@ -153,12 +153,19 @@ impl AuthorizationCredential {
 		id: Uuid,
 	) -> Result<Option<Self>> {
 		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::AuthorizationCredentials,
+			&keys,
+		)
+		.await?;
 		crate::database::lock_order::queries::query_optional_model::<Self>(
 			tx,
 			crate::database::lock_order::LockResource::AuthorizationCredentials,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new(Self::table_name()))

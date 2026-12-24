@@ -1,14 +1,19 @@
 //! `file_search` of Drive files. Which files a Run may search is decided under
 //! its authority, their text is read with no transaction open (ADR 0234), and
 //! what the answer names is authorized again before the Run sees it.
-use super::{Fetch, Step, bytes_gone, db};
+use super::{Fetch, Step, because, bytes_gone, db, raise};
 use crate::apps::execution::{
 	capabilities::serializers::contracts::{SearchMode, ToolFileSearch},
 	repositories::stored_files::StoredBlob,
 };
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::OutsideTx;
-use aidash_domain::{Run, nodes::NodeName};
+use aidash_domain::{
+	Run,
+	agent_result::Explain,
+	drive::refusal::{DriveItemError, DriveReason, DriveRefusal},
+	nodes::NodeName,
+};
 use reinhardt::query::{Alias, Expr, ExprTrait, Order};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,13 +45,13 @@ impl SearchCursor {
 	}
 	fn decode(encoded: &str, query: &str) -> Result<Self> {
 		use base64::Engine as _;
-		let invalid = || Error::Invalid("INVALID_CURSOR".into());
+		let invalid = || because(DriveReason::CursorInvalid);
 		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
 			.decode(encoded)
 			.map_err(|_| invalid())?;
 		let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
 		if cursor.query != query {
-			return Err(Error::Conflict("STALE_CURSOR".into()));
+			return Err(because(DriveReason::CursorStale));
 		}
 		Ok(cursor)
 	}
@@ -150,14 +155,14 @@ pub(super) async fn files(
 	let input: ToolFileSearch = serde_json::from_value(input)?;
 	let limit = input.limit.unwrap_or(50);
 	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
-		return Err(Error::Invalid(
-			"invalid Drive file search limit or query".into(),
-		));
+		return Err(because(DriveReason::FileSearchLimit));
 	}
 	let matcher = match input.mode {
-		SearchMode::Regex => Some(
-			regex::Regex::new(&input.query).map_err(|error| Error::Invalid(error.to_string()))?,
-		),
+		SearchMode::Regex => Some(regex::Regex::new(&input.query).map_err(|error| {
+			raise(DriveRefusal::PatternInvalid {
+				detail: error.to_string(),
+			})
+		})?),
 		_ => None,
 	};
 	let query = crate::registry::digest(&json!([input.query, input.mode, input.path, input.glob]));
@@ -188,7 +193,7 @@ pub(super) async fn files(
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(_) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				continue;
 			}
 			Err(error) => return Err(error),
@@ -335,7 +340,7 @@ impl Scan {
 				}
 				found.unavailable(
 					file.entry,
-					json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","media_type":file.media_type}),
+					json!({"drive":location,"error":DriveItemError::NoText.explain(),"media_type":file.media_type}),
 				);
 				continue;
 			};
@@ -364,8 +369,8 @@ impl Scan {
 					continue;
 				}
 				let read = match line.map(|line| (line.len(), std::str::from_utf8(line))) {
-					None => Err("SEARCH_LINE_LIMIT"),
-					Some((_, Err(_))) => Err("REPRESENTATION_UNAVAILABLE"),
+					None => Err(DriveItemError::LineTooLong),
+					Some((_, Err(_))) => Err(DriveItemError::NoText),
 					Some((bytes, Ok(line))) => Ok((bytes, line)),
 				};
 				let (bytes, line) = match read {
@@ -376,7 +381,7 @@ impl Scan {
 						}
 						found.unavailable(
 							file.entry,
-							json!({"drive":location,"error":error,"line":index}),
+							json!({"drive":location,"error":error.explain(),"line":index}),
 						);
 						break;
 					}
@@ -481,7 +486,7 @@ fn binary_media(media_type: &str) -> bool {
 
 fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 	if pattern.len() > 1024 {
-		return Err(Error::Invalid("Drive glob exceeds 1024 bytes".into()));
+		return Err(because(DriveReason::GlobTooLong));
 	}
 	let mut regex = String::from("^");
 	let mut chars = pattern.chars().peekable();
@@ -494,7 +499,11 @@ fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 		}
 	}
 	regex.push('$');
-	regex::Regex::new(&regex).map_err(|error| Error::Invalid(error.to_string()))
+	regex::Regex::new(&regex).map_err(|error| {
+		raise(DriveRefusal::PatternInvalid {
+			detail: error.to_string(),
+		})
+	})
 }
 
 #[cfg(test)]

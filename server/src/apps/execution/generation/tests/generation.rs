@@ -32,6 +32,19 @@ async fn definition(app: &common::TestApplication, token: &str) -> Value {
 	json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}})
 }
 
+/// Two recovery passes at once, each in a task of its own like two workers. One
+/// task may not start provider work while it holds a transaction (ADR 0224).
+async fn reconcile_twice(
+	f: &aidash_server::federation::Federation,
+) -> (aidash_server::Result<usize>, aidash_server::Result<usize>) {
+	let pass = || {
+		let f = f.clone();
+		tokio::spawn(async move { aidash_server::generation::provision::reconcile(&f).await })
+	};
+	let (a, b) = tokio::join!(pass(), pass());
+	(a.unwrap(), b.unwrap())
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota(
@@ -546,7 +559,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "drive_search" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -621,10 +634,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		.0,
 		200
 	);
-	let (a, b) = tokio::join!(
-		aidash_server::generation::provision::reconcile(&f),
-		aidash_server::generation::provision::reconcile(&f)
-	);
+	let (a, b) = reconcile_twice(&f).await;
 	a.unwrap();
 	b.unwrap();
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();

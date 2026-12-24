@@ -181,7 +181,7 @@ fn admit(slots: &Slots, connection: &Connection, host: &str) -> Result<(), Refus
 fn error_response(error: aidash_application::Error) -> Response<Body> {
 	use aidash_application::Error;
 	match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+		Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			plain(StatusCode::FORBIDDEN, "preview forbidden")
 		}
 		Error::NotFound(_) => plain(StatusCode::NOT_FOUND, "preview unavailable"),

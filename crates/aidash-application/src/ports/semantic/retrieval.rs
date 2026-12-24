@@ -42,7 +42,9 @@ pub trait SemanticRetrievalSession:
 		_query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		_max_bytes: usize,
 	) -> Result<super::PlannedImage> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Check and reserve an image query embedding in the Read transaction; the
 	/// caller closes the Read scope and sends it with `&mut OutsideTx`.
@@ -53,7 +55,9 @@ pub trait SemanticRetrievalSession:
 		_image: &super::IndexImage,
 		_run: Option<Uuid>,
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// A missing or retired point has the same empty digest as the old query.
 	async fn digest(&mut self, point: Uuid) -> Result<String>;

@@ -1246,7 +1246,7 @@ function Dashboard({
     // An approval is decided in the decision queue, where its card lives.
     if (target.kind === "approval") return setQueueOpen(true);
     if (target.kind === "administration")
-      return window.location.assign("/trust?view=authorization");
+      return window.location.assign(target.link ?? "/trust?view=authorization");
     // An App API notice opens its validated relative link inside the dashboard (#1866 d13).
     if (target.kind === "app") {
       const link = target.link;
@@ -1735,6 +1735,7 @@ function Dashboard({
                     channel={currentChannel}
                     focus={route.focus}
                     onOpenPlacement={openAppPlacement}
+                    theme={theme}
                   />
                 </Suspense>
               )}

@@ -4,10 +4,12 @@ use crate::{
 	capabilities::files::stored::{self, Attempt},
 	ports::capabilities::skills::{SkillHeadroom, SkillScope},
 };
+use aidash_domain::tool::KnowledgeRefusal;
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
 		SkillAttachment,
+		faults::PodFault,
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,
 		skills::{
@@ -43,7 +45,7 @@ pub fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
 				.files
 				.iter()
 				.find(|file| file.path == "SKILL.md")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))?;
 			// Older pinned records lack the exact length. Six escaped JSON bytes
 			// per source byte safely bounds all valid UTF-8 instruction text.
 			let instruction_len = skill.instruction_json_len.unwrap_or_else(|| {
@@ -100,7 +102,7 @@ pub async fn pin(
 			let at = files
 				.iter()
 				.position(|f| f.path == "SKILL.md")
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| Error::Internal("Skill package holds no SKILL.md".into()))?;
 			let instructions = files.remove(at);
 			if instructions.encoding.is_some() {
 				return Err(Error::Invalid("SKILL_INSTRUCTIONS_REQUIRE_UTF8".into()));
@@ -142,7 +144,8 @@ pub async fn pin(
 			};
 			if file.path == "SKILL.md" {
 				instruction_json_len = Some(escaped_instruction_len(
-					std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?,
+					std::str::from_utf8(&bytes)
+						.map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))?,
 				)?);
 			}
 			let (id, digest) = scope.put_skill(area.id, &bytes).await?;
@@ -190,10 +193,9 @@ pub fn list_page(skills: &[PublicSkillMetadata], input: Value) -> Result<SkillLi
 	let start = request.cursor.unwrap_or(0);
 	let limit = requested.min(16);
 	if start > skills.len() || limit == 0 {
-		return Err(Error::Invalid(format!(
-			"INVALID_SKILL_PAGE: cursor must be between 0 and {} and limit must be positive. Try {{\"cursor\":0,\"limit\":16}}.",
-			skills.len()
-		)));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillPageInvalid.boxed(),
+		));
 	}
 	let end = (start + limit).min(skills.len());
 	Ok(SkillListOutcome {
@@ -258,7 +260,9 @@ pub async fn invoke(
 		.find(|p| p.metadata.skill_id == id)
 		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
 	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
-		return Err(Error::Invalid("SKILL_CONTENT_CHANGED".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillContentChanged.boxed(),
+		));
 	}
 	aidash_domain::registry::rules::validate_path(&path)?;
 	let file = skill
@@ -340,7 +344,9 @@ pub fn text_chunk(
 ) -> Result<(&str, Option<usize>)> {
 	let total = text.chars().count();
 	if max_chars == 0 || offset > total {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillReadRangeInvalid.boxed(),
+		));
 	}
 	let start = text
 		.char_indices()
@@ -356,7 +362,9 @@ pub fn text_chunk(
 		count += 1;
 	}
 	if count == 0 && offset < total {
-		return Err(Error::Invalid("READ_BUDGET".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillReadBudget.boxed(),
+		));
 	}
 	let next = offset + count;
 	Ok((&text[start..end], (next < total).then_some(next)))
@@ -600,25 +608,23 @@ fn body(skill: &Pinned) -> Result<&FileEntry> {
 		.files
 		.iter()
 		.find(|file| file.path == SKILL_BODY)
-		.ok_or(Error::Forbidden)
+		.ok_or_else(|| Error::Internal("pinned Skill holds no SKILL.md".into()))
 }
 
 /// The instruction text of `skill` among the `bodies` read for a call.
 fn instructions<'a>(bodies: &'a BTreeMap<Uuid, Vec<u8>>, skill: &Pinned) -> Result<&'a str> {
 	let bytes = bodies
 		.get(&body(skill)?.file_id)
-		.ok_or_else(|| Error::Conflict("FILE_CHANGED".into()))?;
-	std::str::from_utf8(bytes).map_err(|_| Error::Forbidden)
+		.ok_or(PodFault::FileChanged)?;
+	std::str::from_utf8(bytes).map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))
 }
 
 /// Every byte of one pinned file, or the query that asks for it.
 fn one(scope: &mut dyn SkillScope, file: &FileEntry) -> Result<Attempt<Vec<u8>>> {
 	Ok(match stored::whole(scope, vec![file.clone()])? {
-		Attempt::Done(mut files) => Attempt::Done(
-			files
-				.remove(&file.file_id)
-				.ok_or_else(|| Error::Conflict("FILE_CHANGED".into()))?,
-		),
+		Attempt::Done(mut files) => {
+			Attempt::Done(files.remove(&file.file_id).ok_or(PodFault::FileChanged)?)
+		}
 		Attempt::Read(query) => Attempt::Read(query),
 	})
 }
@@ -708,7 +714,8 @@ pub async fn direct_body(
 	}
 	Ok(match one(scope, body(&skill)?)? {
 		Attempt::Done(bytes) => Attempt::Done(Some(
-			String::from_utf8(bytes).map_err(|_| Error::Forbidden)?,
+			String::from_utf8(bytes)
+				.map_err(|_| Error::Internal("SKILL.md is not UTF-8".into()))?,
 		)),
 		Attempt::Read(query) => Attempt::Read(query),
 	})
@@ -739,13 +746,15 @@ pub async fn direct_file(
 				.operation(SKILL_ASSET_READ)?
 				.identity,
 		) {
-		return Err(Error::Invalid("SKILL_FILE_UNAVAILABLE".into()));
+		return Err(Error::ToolRefused(
+			KnowledgeRefusal::SkillFileUnavailable.boxed(),
+		));
 	}
 	let file = skill
 		.files
 		.iter()
 		.find(|file| file.path == path)
-		.ok_or_else(|| Error::Invalid("SKILL_FILE_UNAVAILABLE".into()))?;
+		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))?;
 	if file.provenance["encoding"] == "base64" {
 		return Ok(Attempt::Done(None));
 	}

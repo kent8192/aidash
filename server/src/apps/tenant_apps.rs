@@ -12,16 +12,20 @@
 //! - Resolve GraphQL `placementSettings` via `repository::load_live_placement_settings`.
 //! - Wire `tools::execute` for `app_find`, `app_request`, and `app_place`.
 
+pub mod agents;
 pub(crate) mod builtin_placements;
 pub mod builtins;
 pub mod duty_drafts;
 pub mod events_sse;
+pub mod listings;
 pub mod models;
 pub mod openapi;
 pub mod pod_runtime;
 pub mod preview_authority;
+pub(crate) mod reach;
 pub mod repository;
 pub mod service;
 pub mod tools;
+pub mod trials;
 pub mod urls;
 pub mod views;

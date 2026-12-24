@@ -72,7 +72,7 @@ const SUBJECT: Subject<'static> = Subject {
 #[rstest]
 #[case::same(json!({"expected_output": {"total": 1}}), runner("completed", Some(json!({"total": 1})), None), true)]
 #[case::other(json!({"expected_output": {"total": 1}}), runner("completed", Some(json!({"total": 2})), None), false)]
-#[case::shape(json!({"expected_output": {"sum": 1}}), runner("completed", Some(json!({"sum": 1})), None), false)]
+#[case::shape(json!({"expected_output": {"total": 1}}), runner("completed", Some(json!({"sum": 1})), None), false)]
 #[case::failed(json!({"expected_output": {"total": 1}}), runner("failed", None, Some("boom")), false)]
 #[case::refusal(json!({"expected_error": "boom"}), runner("failed", None, Some("a boom")), true)]
 #[case::other_refusal(json!({"expected_error": "boom"}), runner("failed", None, Some("bang")), false)]
@@ -96,6 +96,15 @@ async fn an_example_passes_only_with_the_result_it_promises(
 		json!({"classifier": [{"label": "a"}]})
 	);
 	assert_eq!(asked[0]["program"]["effects"], json!(["model:classifier"]));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_example_that_promises_another_shape_is_not_run() {
+	let runner = runner("completed", Some(json!({"sum": 1})), None);
+	let example = json!({"name": "one", "input": {}, "expected_output": {"sum": 1}});
+	assert!(run(&runner, example).await.is_err());
+	assert!(runner.asked.lock().unwrap().is_empty());
 }
 
 #[rstest]

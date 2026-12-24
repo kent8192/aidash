@@ -6,6 +6,7 @@ import {
   BRIDGE_OPEN_TARGETS,
   POD_READY_TIMEOUT_SECONDS,
   WITHDRAW_UNAVAILABLE_SECONDS,
+  agentsToChoose,
   allUnifiedEffects,
   appTicketErrorKey,
   buildAppPath,
@@ -806,4 +807,49 @@ test("placement filtering, recent sorting, validation error parsing, and ticket 
   assert.equal(appTicketErrorKey({ status: 404 }), "not_found");
   assert.equal(appTicketErrorKey({ status: 503 }), "unavailable");
   assert.equal(appTicketErrorKey(new Error("network")), "generic");
+});
+
+test("only the Tenant's own uncustomized version is publishable", async () => {
+  const { isPublishable } = await import("../src/tenant-apps/model.ts");
+  const app = { source: "marketplace" };
+  const own = { withdrawn: false, listing: null, customized_from: null };
+  assert.equal(isPublishable(app, own), true);
+  assert.equal(isPublishable({ source: "builtin" }, own), false);
+  assert.equal(isPublishable(app, { ...own, withdrawn: true }), false);
+  assert.equal(isPublishable(app, { ...own, listing: { key: "k" } }), false);
+  assert.equal(
+    isPublishable(app, { ...own, customized_from: "acme/a@1.0.0" }),
+    false,
+  );
+});
+
+test("agentsToChoose offers approved Agents and the built-in ones once each", () => {
+  const agent = (id, version = "1.0.0") => ({ id, version });
+  const approval = (entry_id, enabled = true) => ({
+    entry_id,
+    entry_version: "1.0.0",
+    enabled,
+  });
+  const readable = [
+    agent("checker"),
+    agent("checker", "2.0.0"),
+    agent("withdrawn"),
+    agent("aidash.general-assistant"),
+    agent("aidash.conductor"),
+  ];
+  const approvals = [
+    approval("checker"),
+    approval("withdrawn", false),
+    approval("aidash.general-assistant"),
+  ];
+  assert.deepEqual(
+    agentsToChoose(readable, approvals, [
+      "aidash.general-assistant",
+      "aidash.unreadable",
+    ]),
+    ["aidash.general-assistant", "checker"],
+  );
+  assert.deepEqual(agentsToChoose(readable, [approval("checker")]), [
+    "checker",
+  ]);
 });

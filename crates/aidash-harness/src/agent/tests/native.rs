@@ -1874,7 +1874,7 @@ async fn message_summarized_preserves_history_prefix_when_cache_rendering_is_pin
 		"read-186",
 		"thread_read",
 		json!({"kind":"message","id":id_186}),
-		json!({
+		done(json!({
 			"kind":"message",
 			"id":id_186,
 			"encoding":"json",
@@ -1883,7 +1883,7 @@ async fn message_summarized_preserves_history_prefix_when_cache_rendering_is_pin
 			"total_chars":total_chars,
 			"next_offset":Value::Null,
 			"budget_limited":false
-		}),
+		})),
 	));
 	fixture.run.context.journal.head = fixture.run.context.history.last().unwrap().seq;
 	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;

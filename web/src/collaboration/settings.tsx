@@ -78,15 +78,23 @@ import {
   createAppPlacement,
   deleteAppPlacement,
   installMarketplaceAppFile,
+  publishAppVersion,
   listPlacementAudit,
   listTenantApps,
+  openAppTrial,
   selectServingVersion,
   setAppAlwaysOn,
   updateAppPlacement,
   withdrawAppVersion,
 } from "../tenant-apps/api";
 import { tenantAppsCopy } from "../tenant-apps/copy";
-import type { AppPlacement, PlacementAuditEntry } from "../tenant-apps/model";
+import {
+  buildOpenTargetRoute,
+  type AppPlacement,
+  type PlacementAuditEntry,
+} from "../tenant-apps/model";
+import { AppTrial } from "../tenant-apps/trial";
+import type { Theme } from "../theme";
 import type { State } from "../types";
 import { Badge, Empty, Panel, useEntityName, useI18n } from "../ui";
 import { collaborationCopy } from "./copy";
@@ -561,16 +569,22 @@ function TenantAppsSection({
   node,
   availableNodes,
   onOpenPlacement,
+  theme,
 }: {
   data: State;
   node: string;
   availableNodes: readonly string[];
   onOpenPlacement?: (placement: AppPlacement) => void;
+  theme: Theme;
 }) {
   const { locale } = useI18n();
   const copy = tenantAppsCopy[locale];
   const client = useQueryClient();
   const { can, assignable } = useTenantActions(data.access);
+  const [trial, setTrial] = useState<{
+    placement: AppPlacement;
+    approved: boolean;
+  } | null>(null);
   const appsQuery = useQuery({
     queryKey: ["tenant-apps", node],
     queryFn: ({ signal }) => listTenantApps(node || undefined, signal),
@@ -611,6 +625,35 @@ function TenantAppsSection({
     );
   }
   if (appsQuery.isPending) return <Loading />;
+  if (trial)
+    return (
+      <AppTrial
+        placement={trial.placement}
+        approved={trial.approved}
+        node={node}
+        theme={theme}
+        serve={async () => {
+          await selectServingVersion(
+            trial.placement.app_id,
+            trial.placement.serving_version ?? "",
+          );
+          await invalidateApps();
+          setTrial(null);
+        }}
+        onOpenTarget={(message) => {
+          window.open(
+            buildOpenTargetRoute(
+              message,
+              node,
+              data.access.kind === "subject" ? data.access.tenant : "",
+            ),
+            "_blank",
+            "noopener",
+          );
+        }}
+        onClose={() => setTrial(null)}
+      />
+    );
   const canInstall = can("marketplace.install") && can("registry.create");
   return (
     <TenantAppsAdminPage
@@ -631,6 +674,14 @@ function TenantAppsSection({
       onWithdrawVersion={async (appId, version, reason) => {
         await withdrawAppVersion(appId, version, reason);
         await invalidateApps();
+      }}
+      onTryVersion={async (app, version, input) => {
+        const placement = await openAppTrial(app.id, version.version, input);
+        setTrial({ placement, approved: version.approved });
+      }}
+      onPublishVersion={async (appId, version, input) => {
+        await publishAppVersion(appId, version, input);
+        await client.invalidateQueries({ queryKey: ["marketplace"] });
       }}
       onCreatePlacement={async (values) => {
         await createAppPlacement({
@@ -681,6 +732,7 @@ export function Configuration({
   channel,
   focus,
   onOpenPlacement,
+  theme,
 }: {
   data: State;
   section: SettingsSection;
@@ -691,6 +743,7 @@ export function Configuration({
   channel?: string;
   focus?: string;
   onOpenPlacement?: (placement: AppPlacement) => void;
+  theme: Theme;
 }) {
   const { t, locale } = useI18n();
   const { can } = useTenantActions(data.access);
@@ -888,6 +941,7 @@ export function Configuration({
               node={selectedNode?.name ?? ""}
               availableNodes={nodeSelection.nodes.map((item) => item.name)}
               onOpenPlacement={onOpenPlacement}
+              theme={theme}
             />
           )}
           {section === "node" && (

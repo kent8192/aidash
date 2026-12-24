@@ -3,6 +3,7 @@
 //! and one request may approve a whole dependency closure. Approving an agent
 //! version also makes the agent a subject of the Tenant's policy (ADR 0062).
 use crate::{Error, Result, ports::catalog::CatalogApprovalScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::{
 		catalog::{ApprovalScope, Binding, CatalogRestriction, RestrictionChange},
@@ -56,6 +57,10 @@ pub struct Approval {
 	/// restriction clears it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub restriction: Option<CatalogRestriction>,
+	/// The Agents for the places an app version leaves open. An approval that
+	/// omits one the app still needs is refused.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub agents: aidash_domain::apps::ChosenAgents,
 }
 
 /// The exact versions a definition names directly, which must be approved (or
@@ -118,14 +123,14 @@ pub async fn approve_reviewed_with_satisfied(
 		}
 		let entry = scope.definition(&approval.entry).await?;
 		if approval.enabled && entry.kind == "playbook" && !scope.direct_person() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		// A reviewed Marketplace activation can apply its selected carry options
 		// after the activation has been validated in the same transaction.
 		if !aidash_domain::marketplace::installations::catalog_update_allowed(&entry)
 			&& !satisfied.contains(&key)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		scope.require(&entry, CATALOG_APPROVE).await?;
 		super::validate_provider_acknowledgment(

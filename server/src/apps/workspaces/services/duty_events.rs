@@ -125,7 +125,13 @@ async fn create_managed_webhook(
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-		Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+		Ok(serde_json::to_value(view(
+			f,
+			trigger,
+			Some(secret),
+			true,
+			&node,
+		))?)
 	})
 	.await;
 	let cleanup = if committed.is_ok() {
@@ -211,7 +217,7 @@ async fn replace_managed_webhook_secret(
 		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
 			.await?;
 		Ok((
-			serde_json::to_value(view(f, trigger, Some(secret), &node))?,
+			serde_json::to_value(view(f, trigger, Some(secret), true, &node))?,
 			previous,
 		))
 	})
@@ -271,8 +277,12 @@ pub struct TriggerView {
 	pub trigger: DutyTrigger,
 	/// Where a webhook trigger receives events.
 	pub url: Option<String>,
-	/// The webhook's signing secret, shown once on creation or replacement.
+	/// The webhook's signing secret, shown once on creation or replacement. The
+	/// Tenant Configurator never receives it (#1675).
 	pub secret: Option<String>,
+	/// Whether a webhook has a signing secret. It refuses every request until a
+	/// person issues one.
+	pub secret_issued: Option<bool>,
 	/// Where another Node sends a `node_event` trigger's events: the Duty's
 	/// Node, which a sender names with the trigger's id (#1013).
 	pub node_id: Option<String>,
@@ -289,12 +299,19 @@ pub(crate) enum Operation {
 	Redeliver(Uuid, Uuid),
 }
 
-fn view(f: &Federation, trigger: DutyTrigger, secret: Option<String>, node: &str) -> TriggerView {
+fn view(
+	f: &Federation,
+	trigger: DutyTrigger,
+	secret: Option<String>,
+	issued: bool,
+	node: &str,
+) -> TriggerView {
 	let webhook = matches!(trigger.kind, TriggerKind::Webhook);
 	let node_event = matches!(trigger.kind, TriggerKind::NodeEvent { .. });
 	TriggerView {
 		url: webhook.then(|| format!("{}{WEBHOOK_PREFIX}{}", f.config.endpoint, trigger.id)),
 		secret,
+		secret_issued: webhook.then_some(issued),
 		node_id: node_event.then(|| node.to_owned()),
 		trigger,
 	}
@@ -363,15 +380,22 @@ pub(crate) fn execute(
 
 async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
+			// A secret issued to the Tenant Configurator would stay in the Run's
+			// history, so the person issues it on the Duty's screen (#1675).
+			let by_configurator =
+				crate::apps::identity::services::configurator::current(&identity).is_some();
 			let op = match op {
 				Operation::Create(id, mut input) => {
 					input.normalize();
 					input.validate()?;
 					if matches!(input.kind, TriggerKind::Webhook)
+						&& !by_configurator
 						&& let WebhookSecrets::Managed(store) = webhook_store(f)?
 					{
 						return create_managed_webhook(outside, f, &identity, store, id, input)
@@ -418,37 +442,47 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							setup.register(scope.access, duty.id, trigger.id).await?;
 						}
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
-							match webhook_store(f)? {
-								WebhookSecrets::Postgres(store) => Some(
-									replace_postgres_secret(
-										store,
-										&mut *scope.access.tx,
-										&tenant,
-										trigger.id,
-									)
-									.await?,
-								),
-								WebhookSecrets::Managed(_) => {
-									unreachable!("managed webhook creation handled outside tx")
+						let secret =
+							if matches!(trigger.kind, TriggerKind::Webhook) && !by_configurator {
+								match webhook_store(f)? {
+									WebhookSecrets::Postgres(store) => Some(
+										replace_postgres_secret(
+											store,
+											&mut *scope.access.tx,
+											&tenant,
+											trigger.id,
+										)
+										.await?,
+									),
+									WebhookSecrets::Managed(_) => {
+										unreachable!("managed webhook creation handled outside tx")
+									}
 								}
-							}
-						} else {
-							None
-						};
-						Ok(serde_json::to_value(view(f, trigger, secret, &node))?)
+							} else {
+								None
+							};
+						let issued = secret.is_some();
+						Ok(serde_json::to_value(view(
+							f, trigger, secret, issued, &node,
+						))?)
 					}
 					Operation::List(id) => {
 						let detail = app::detail(&mut scope, id).await?;
 						let triggers =
 							repository::triggers(&mut *scope.access.tx, &tenant, detail.duty.id)
 								.await?;
+						let issued =
+							repository::issued_webhooks(&mut *scope.access.tx, &tenant, &triggers)
+								.await?;
 						let node =
 							duty_node(f, &mut *scope.access.tx, &tenant, &detail.duty).await?;
 						Ok(serde_json::to_value(
 							triggers
 								.into_iter()
-								.map(|trigger| view(f, trigger, None, &node))
+								.map(|trigger| {
+									let issued = issued.contains(&trigger.id);
+									view(f, trigger, None, issued, &node)
+								})
 								.collect::<Vec<_>>(),
 						)?)
 					}
@@ -477,7 +511,13 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 								unreachable!("managed webhook rotation handled outside tx")
 							}
 						};
-						Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+						Ok(serde_json::to_value(view(
+							f,
+							trigger,
+							Some(secret),
+							true,
+							&node,
+						))?)
 					}
 					Operation::Delete(id, trigger) => {
 						let duty = app::editable(&mut scope, id).await?;
@@ -510,7 +550,9 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 					Operation::Redeliver(id, event_row_id) => {
 						let detail = app::detail(&mut scope, id).await?;
 						if detail.duty.requester != subject && !detail.may_administer {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let Some(_) = duty_repository::load(
 							&mut *scope.access.tx,
@@ -748,7 +790,9 @@ pub(crate) async fn receive_from_node(
 	{
 		// A Node of this Tenant names the subject it sends for, so the
 		// Tenant's policy decides.
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let payload = events::node_event_payload(&admitted.sender, data)?;
 	let not_found = || Error::NotFound("trigger not found".into());
@@ -811,7 +855,6 @@ pub(crate) async fn receive_from_node(
 								Ok(_) => Ok(true),
 								Err(
 									aidash_application::Error::NotFound(_)
-									| aidash_application::Error::Forbidden
 									| aidash_application::Error::ForbiddenBecause(_),
 								) => Ok(false),
 								Err(error) => Err(error.into()),
@@ -859,7 +902,9 @@ pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 			.await?
@@ -969,7 +1014,9 @@ async fn with_caller_access<T>(
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 			.await?
@@ -2182,7 +2229,9 @@ pub async fn book(
 	let grant = crate::apps::identity::repositories::execution::Grants { store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
 		.await?
 		.map(|owner| owner.subject)
@@ -2239,7 +2288,10 @@ mod tests {
 	/// (#1011).
 	#[rstest]
 	#[case(Error::Unauthorized, true)]
-	#[case(Error::Forbidden, true)]
+	#[case(
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+		true
+	)]
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::PolicyBusy { retry_after: 1 }, false)]
 	#[case(Error::Database(sqlx::Error::PoolTimedOut), false)]

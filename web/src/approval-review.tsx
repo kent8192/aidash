@@ -1,9 +1,7 @@
 import { reviewDocument } from "./topology/playbook";
 import { PlaybookReading } from "./topology/playbook-view";
 import { registryGet } from "./generated/aidash";
-import { getTenantApp } from "./tenant-apps/api";
-import { AppDeclaredEffects } from "./tenant-apps/app-effects";
-import type { BundledScriptTool } from "./tenant-apps/model";
+import { AppPermissions } from "./tenant-apps/app-permissions";
 import {
   CatalogCarryOptions,
   type ApprovalScope,
@@ -38,6 +36,7 @@ import {
   defaultSelection,
   itemKey,
   needsAction,
+  needsAgents,
   needsAnotherApprover,
   requestActionKey,
   requestChanged,
@@ -47,6 +46,7 @@ import {
   reviewSubmission,
   statusKeys,
   submittable,
+  type AgentChoices,
   type RestrictionEdits,
 } from "./approval-review-model";
 
@@ -205,37 +205,6 @@ function AgentTaskModelNote({ item }: { item: ReviewItem }) {
   ) : null;
 }
 
-function AppItemEffects({ item }: { item: ReviewItem }) {
-  const extended = item as ReviewItem & {
-    declared_effects?: readonly string[];
-    bundled_tools?: readonly BundledScriptTool[];
-  };
-  const hasDirect =
-    Array.isArray(extended.declared_effects) ||
-    Array.isArray(extended.bundled_tools);
-  const app = useQuery({
-    queryKey: ["tenant-app", item.reference.id],
-    queryFn: ({ signal }) => getTenantApp(item.reference.id, signal),
-    enabled: !hasDirect,
-    retry: false,
-  });
-  const version = app.data?.versions.find(
-    (candidate) => candidate.version === item.reference.version,
-  );
-  const declaredEffects =
-    extended.declared_effects ?? version?.declared_effects;
-  const bundledTools = extended.bundled_tools ?? version?.bundled_tools ?? [];
-  if (declaredEffects === undefined && bundledTools.length === 0) return null;
-  return (
-    <AppDeclaredEffects
-      appId={item.reference.id}
-      declaredEffects={declaredEffects ?? []}
-      bundledTools={bundledTools}
-      compact
-    />
-  );
-}
-
 export function ApprovalReviewPanel({
   tenant,
   node,
@@ -302,6 +271,7 @@ export function ApprovalReviewPanel({
     useState<ApprovalScope>(initialScope);
   const [carryOptionsEdited, setCarryOptionsEdited] = useState(false);
   const [acknowledged, setAcknowledged] = useState<Record<string, boolean>>({});
+  const [agents, setAgents] = useState<AgentChoices>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -399,6 +369,7 @@ export function ApprovalReviewPanel({
             !!acknowledged[`${current.closure_digest}:${itemKey(item)}`],
           ]),
         ),
+        agents,
       );
       const optionsFor = (reference: RequestEntityRef) => {
         const item = current.items.find(
@@ -694,7 +665,25 @@ export function ApprovalReviewPanel({
               {local(item.description) && (
                 <Hint>{local(item.description)}</Hint>
               )}
-              {String(item.kind) === "app" && <AppItemEffects item={item} />}
+              {item.app && (
+                <AppPermissions
+                  appId={item.reference.id}
+                  app={item.app}
+                  tenant={tenant}
+                  node={node}
+                  chosen={agents[key] ?? {}}
+                  choose={
+                    actionable
+                      ? (place, agent) =>
+                          setAgents((agents) => ({
+                            ...agents,
+                            [key]: { ...agents[key], [place]: agent },
+                          }))
+                      : undefined
+                  }
+                  disabled={busy}
+                />
+              )}
               {comparison.previous_version && (
                 <Notice tone="warning" className="approval-consent-changes">
                   <span>
@@ -823,9 +812,12 @@ export function ApprovalReviewPanel({
               current.items.some(
                 (item) =>
                   chosen.includes(itemKey(item)) &&
-                  !!item.provider_warning &&
-                  !item.installation &&
-                  !acknowledged[`${current.closure_digest}:${itemKey(item)}`],
+                  (needsAgents(item, agents) ||
+                    (!!item.provider_warning &&
+                      !item.installation &&
+                      !acknowledged[
+                        `${current.closure_digest}:${itemKey(item)}`
+                      ])),
               )
             }
             onClick={() => void submit()}

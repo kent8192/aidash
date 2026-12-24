@@ -1,13 +1,17 @@
 //! Current audiences, ancestor consents and exact dependency disclosure govern reads.
 use super::definitions;
 use crate::{Error, Result, ports::marketplace::DistributionScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::marketplace::definitions::{
 	content, installation_id, key, manifest, prospective_installation, reference,
 };
 use aidash_domain::marketplace::*;
 use std::collections::BTreeSet;
 pub async fn load(scope: &mut dyn DistributionScope, key: &str, action: &str) -> Result<Version> {
-	let version: Version = scope.version(key).await?.ok_or(Error::Forbidden)?;
+	let version: Version = scope
+		.version(key)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	scope.operation(
 		action,
 		serde_json::json!({"key":key,"repository":version.repository,"owner_tenant":version.owner_tenant,"package_id":version.package_id,"version":version.version,"digest":version.digest}),
@@ -27,10 +31,13 @@ pub async fn consent(
 	recipients: &BTreeSet<String>,
 ) -> Result<()> {
 	if edges.len() > 128 {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	for edge in edges {
-		let source: Version = scope.version(&edge.source).await?.ok_or(Error::Forbidden)?;
+		let source: Version = scope
+			.version(&edge.source)
+			.await?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		// Source owners do not need their own onward permission, but an ancestor
 		// owned by a different tenant always remains a live dependency.
 		if source.owner_tenant == edge.redistributor {
@@ -40,23 +47,23 @@ pub async fn consent(
 			let audience: Audience = scope
 				.audience(&edge.source)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			scope.authority(format!("audience:{}", edge.source), audience.revision);
 			if !audience.tenants.contains(&edge.redistributor) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 			continue;
 		}
 		let grant: Audience = scope
 			.consent(&key(&(&edge.source, &edge.redistributor)))
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		scope.authority(
 			format!("consent:{}:{}", edge.source, edge.redistributor),
 			grant.revision,
 		);
 		if !recipients.is_subset(&grant.tenants) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 	}
 	Ok(())
@@ -70,10 +77,10 @@ pub async fn distributed(
 	let audience: Audience = scope
 		.audience(&version.key)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	scope.authority(format!("audience:{}", version.key), audience.revision);
 	if !audience.tenants.contains(recipient) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	consent(
 		scope,
@@ -94,7 +101,7 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let package = manifest(&version)?;
 		definitions::private_context(scope, &package.entity).await?;
@@ -125,11 +132,14 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 					{
 						continue;
 					}
-					Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+					Ok(_) | Err(Error::ForbiddenBecause(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			let package = dep.package.as_ref().ok_or(Error::Forbidden)?;
+			let package = dep
+				.package
+				.as_ref()
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 			queue.push(load(scope, package, "marketplace.read").await?);
 		}
 	}
@@ -147,7 +157,7 @@ pub async fn summary(
 	let can_read = scope.decide(&resource, "marketplace.read").await?
 		&& match readable(scope, version, node).await {
 			Ok(()) => true,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
+			Err(Error::ForbiddenBecause(_)) => false,
 			Err(e) => return Err(e),
 		};
 	if can_read {
@@ -158,6 +168,15 @@ pub async fn summary(
 		// picks the Thread; it makes no Marketplace installation (#1011 D4).
 		if version.kind == aidash_domain::duties::templates::KIND {
 			actions.push("install".into());
+		} else if version.kind == aidash_domain::apps::REGISTRY_KIND {
+			// An app enters the Registry as an app version for approval (#1658).
+			if scope
+				.playbook_recall(&version.key, &version.version)
+				.await?
+				.is_none()
+			{
+				actions.push("install".into());
+			}
 		} else {
 			let prospective = prospective_installation(scope.tenant(), &version.key);
 			let resource = scope.installation_resource(&prospective, None);
@@ -200,7 +219,10 @@ pub async fn detail(scope: &mut dyn DistributionScope, key: &str, node: &str) ->
 	let version = load(scope, key, "marketplace.read").await?;
 	readable(scope, &version, node).await?;
 	let summary = summary(scope, &version, node).await?;
-	let mut audience: Audience = scope.audience(key).await?.ok_or(Error::Forbidden)?;
+	let mut audience: Audience = scope
+		.audience(key)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if !summary.actions.iter().any(|a| a == "share") {
 		audience.tenants.retain(|t| t == scope.tenant());
 	}

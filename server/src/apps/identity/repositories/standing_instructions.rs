@@ -35,8 +35,10 @@ impl Target<'_> {
 }
 
 /// Locks the row the text belongs to, the Tenant or the Node, so a write
-/// serialises with the Node's deletion; an unknown Node is not found.
-async fn lock_owner(
+/// serialises with the Node's deletion; an unknown Node is not found. [`get`]
+/// and [`set`] take it too; a caller that checks somebody's authority in between
+/// takes it before the rows of that person (ADR 0256).
+pub(crate) async fn lock_owner(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	target: Target<'_>,

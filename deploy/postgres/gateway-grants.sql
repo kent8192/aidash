@@ -78,6 +78,7 @@ BEGIN
     ('aidash_preview', 'SELECT (id, tenant, node, name)', ARRAY['collections']),
     ('aidash_preview', 'SELECT (id, tenant, node, collection_id, record_id, version, change_kind, changed_at)', ARRAY['collection_record_versions']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
+    ('aidash_preview', 'SELECT', ARRAY['app_trials']),
     ('aidash_preview', 'SELECT, UPDATE (used_at)', ARRAY['core_preview_tickets']),
     ('aidash_preview', 'SELECT, INSERT, UPDATE (served_bytes, last_seen_at)', ARRAY['core_preview_sessions']),
     ('aidash_preview', 'SELECT, UPDATE', ARRAY['core_live_previews']),

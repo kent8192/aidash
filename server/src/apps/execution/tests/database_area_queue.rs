@@ -17,7 +17,8 @@ const DEPLOYMENT: &str = "aidash://shared-scratch";
 
 /// A Thread whose two Runs share the same Node Scratch Space.
 struct ScratchRuns {
-	database: DatabaseFixture,
+	/// Held so that the database outlives the test.
+	_database: DatabaseFixture,
 	store: Store,
 	scope: TenancyScope,
 	thread: Thread,
@@ -67,7 +68,7 @@ impl ScratchRuns {
 		.await
 		.unwrap();
 		Self {
-			database,
+			_database: database,
 			store,
 			scope,
 			thread,

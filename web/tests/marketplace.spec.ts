@@ -786,3 +786,116 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     ).toHaveCount(0);
   });
 }
+
+const appSummary = {
+  key: "app-a",
+  repository: "aidash://node",
+  owner_tenant: "b",
+  package_id: "acme/invoices",
+  version: "1.0.0",
+  kind: "app",
+  name: { en: "Invoices" },
+  description: { en: "Track invoices." },
+  author: "Acme",
+  capabilities: [],
+  permissions: ["records:read"],
+  languages: ["en"],
+  digest: "sha256:app",
+  actions: ["read", "install"],
+};
+async function routeAppPackage(page: Page) {
+  const writes: { path: string; body: unknown }[] = [];
+  await page.route("**/api/marketplace/packages**", (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST") {
+      writes.push({ path, body: request.postDataJSON() });
+      return route.fulfill({ json: {} });
+    }
+    return route.fulfill({
+      json:
+        path === "/api/marketplace/packages"
+          ? [appSummary]
+          : {
+              summary: appSummary,
+              manifest: { permissions: ["records:read"], dependencies: [] },
+              audience: { revision: 1, tenants: ["a", "b"] },
+            },
+    });
+  });
+  return writes;
+}
+
+test("an app is added to the Tenant's apps and waits for approval", async ({
+  page,
+}) => {
+  await approvingTenant(page, "en-US");
+  const writes = await routeAppPackage(page);
+  await page.goto("/settings?view=marketplace");
+  await page.getByRole("button", { name: "Details", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Add to this Tenant's apps", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "The app was added." }),
+  ).toBeVisible();
+  expect(writes).toEqual([
+    {
+      path: "/api/marketplace/packages/app-a/app",
+      body: { digest: "sha256:app" },
+    },
+  ]);
+});
+
+test("a Deployment Administrator reads what a Recall does to an app", async ({
+  page,
+}) => {
+  await approvingTenant(page, "en-US");
+  const access = { kind: "deployment_administrator" };
+  await installBearerDashboard(page, "fixture");
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { access, node_id: "aidash://node" } }),
+  );
+  await page.route("**/api/state**", async (route) =>
+    route.fulfill({
+      json: {
+        access,
+        deployment: {
+          id: "aidash://node",
+          endpoint: "http://localhost",
+          protocol_version: "0.1",
+          key: null,
+        },
+        registry: [],
+        threads: [],
+        tasks: [],
+        artifacts: [],
+        events: [],
+        runs: [],
+        conversations: [],
+        next_cursors: {},
+        human_requests: [],
+        installations: [],
+      },
+    }),
+  );
+  const writes = await routeAppPackage(page);
+  await page.goto("/settings?view=marketplace");
+  await page.getByRole("button", { name: /Invoices/ }).click();
+  await page
+    .getByRole("button", { name: "Recall this version", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("withdraws the version in every Tenant");
+  await dialog.getByLabel("Reason for the Recall").fill("Leaks data");
+  await dialog
+    .getByRole("button", { name: "Recall this version", exact: true })
+    .click();
+  await expect(page.getByText("Version recalled")).toBeVisible();
+  expect(writes).toEqual([
+    {
+      path: "/api/marketplace/packages/app-a/recall",
+      body: { reason: "Leaks data" },
+    },
+  ]);
+});

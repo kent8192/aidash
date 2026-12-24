@@ -12,6 +12,32 @@ pub struct Route {
 	pub description: &'static str,
 }
 
+/// What a configuration call answers, given whether a change of it is unanswered or applied.
+/// An error that would then read as "nothing ran" becomes a receipt, and so does `Internal`,
+/// whose lost answer must not lead to the change being sent again.
+pub fn settle(
+	result: crate::Result<Value>,
+	unanswered: bool,
+	applied: bool,
+) -> crate::Result<Value> {
+	match result {
+		Err(error)
+			if (unanswered || applied)
+				&& (error.reads_as_nothing_ran() || matches!(error, crate::Error::Internal(_))) =>
+		{
+			let words = error.words();
+			Ok(if unanswered {
+				aidash_domain::coordination::Refusal::ConfigurationOutcomeUnknown { words }
+					.receipt("uncertain")
+			} else {
+				aidash_domain::coordination::Refusal::ConfigurationPartlyApplied { words }
+					.after_kept_part()
+			})
+		}
+		result => result,
+	}
+}
+
 pub fn route(name: &str) -> Option<Route> {
 	let (method, path, description) = match name {
 		"scratch_space_configure" => (
@@ -122,12 +148,12 @@ pub fn route(name: &str) -> Option<Route> {
 		"app_find" => (
 			"GET",
 			"/api/tenant-apps",
-			"Find built-in and Marketplace Tenant Apps available in this Tenant.",
+			"Find Tenant Apps: `apps` are built in or in this Tenant's Registry, `listings` are Marketplace Listings it can take in.",
 		),
 		"app_request" => (
 			"POST",
 			"/api/tenant-apps/install",
-			"Request Marketplace installation/approval for a Tenant App version.",
+			"Request approval of a Tenant App version. Pass `listing` from `app_find` to take a Marketplace app into the Registry first.",
 		),
 		"app_place" => (
 			"POST",
@@ -137,7 +163,7 @@ pub fn route(name: &str) -> Option<Route> {
 		"app_scaffold" => (
 			"GET",
 			"/api/tenant-apps",
-			"Generate a starter Tenant App package from apps/template or fork an existing built-in or installed app for customization.",
+			"Generate a starter Tenant App package: `template` starts from apps/template (needs `slug`), `existing` forks a built-in or installed app (needs `slug` and `from_app_id`), `upstream` merges the newer original into the customized app `app_id`.",
 		),
 		"app_validate" => (
 			"POST",
@@ -168,6 +194,7 @@ fn inputs(name: &str) -> Value {
 	let integer = json!({"type":"integer"});
 	let strings = json!({"type":"array","items":string});
 	let object = json!({"type":"object"});
+	let agents = json!({"type":"object","additionalProperties":string,"description":"For an app that leaves Agents open: each place id with the Agent it asks, `<id>` or `<id>@<version>`."});
 	let mut schemas = schemars::SchemaGenerator::default();
 	let approval = || {
 		json!({
@@ -239,11 +266,11 @@ fn inputs(name: &str) -> Value {
 			return json!(schemars::schema_for!(aidash_domain::registry::Entry));
 		}
 		"catalog_review_approve" => (
-			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings}),
+			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings,"agents":agents}),
 			vec!["node", "entry"],
 		),
 		"catalog_approve" => (
-			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"}}),
+			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"},"agents":agents}),
 			vec!["node", "entry", "expected_revision", "scope"],
 		),
 		"provider_binding_set" => (
@@ -299,7 +326,7 @@ fn inputs(name: &str) -> Value {
 			vec![],
 		),
 		"app_request" => (
-			json!({"app_id":string,"version":string,"node":string,"reason":string}),
+			json!({"app_id":string,"version":string,"node":string,"reason":string,"listing":string}),
 			vec!["app_id", "version", "node"],
 		),
 		"app_place" => (
@@ -319,7 +346,7 @@ fn inputs(name: &str) -> Value {
 		),
 		"app_scaffold" => (
 			json!({
-				"source":{"type":"string","enum":["template","existing"]},
+				"source":{"type":"string","enum":["template","existing","upstream"]},
 				"slug":string,
 				"app_id":string,
 				"name":string,
@@ -328,7 +355,7 @@ fn inputs(name: &str) -> Value {
 				"from_app_id":string,
 				"from_version":string
 			}),
-			vec!["slug"],
+			vec![],
 		),
 		"app_validate" => (
 			json!({
@@ -366,4 +393,51 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"tenant_overview"=>"Read Nodes, memberships, approved definitions, provider connections, Budgets and approval preferences.",
 			_=>route(name).expect("configurator route").description,
 		},schema:inputs(name)})
+}
+
+#[cfg(test)]
+mod settle_tests {
+	use super::settle;
+	use crate::Error;
+	use aidash_domain::agent_result::Explain;
+	use aidash_domain::tool::ReceiptRefusal;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::unanswered(true, false, "uncertain", "configuration_outcome_unknown")]
+	#[case::partly_applied(false, true, "refused", "configuration_partly_applied")]
+	fn a_failure_after_a_change_is_a_receipt(
+		#[case] unanswered: bool,
+		#[case] applied: bool,
+		#[case] status: &str,
+		#[case] code: &str,
+		#[values(
+			Error::Invalid("409 /api/x: {}".into()),
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+			Error::Internal("lost".into())
+		)]
+		error: Error,
+	) {
+		let receipt = settle(Err(error), unanswered, applied).unwrap();
+
+		assert_eq!(receipt["status"], status, "{receipt}");
+		let refusal: ReceiptRefusal = serde_json::from_value(receipt["refusal"].clone()).unwrap();
+		assert_eq!(refusal.explain().code().as_str(), code);
+	}
+
+	#[rstest]
+	fn a_failure_before_any_change_stays_the_calls_error() {
+		assert!(matches!(
+			settle(Err(Error::Invalid("409".into())), false, false),
+			Err(Error::Invalid(_))
+		));
+	}
+
+	#[rstest]
+	fn a_failure_the_call_is_not_recorded_with_stays_its_error() {
+		assert!(matches!(
+			settle(Err(Error::Unavailable("down".into())), false, true),
+			Err(Error::Unavailable(_))
+		));
+	}
 }

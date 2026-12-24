@@ -157,8 +157,8 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	let mut changed = input;
 	changed["command"] = json!("echo other");
 	let (status, conflict) = p.shell(run.id, changed).await;
-	assert_eq!(status, 409, "{conflict}");
-	assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+	assert_eq!(status, 400, "{conflict}");
+	assert_eq!(conflict["error"]["code"], "idempotency_conflict");
 	// A command's download endpoint only exposes artifacts listed in its receipt.
 	let unlisted_file = Uuid::new_v4();
 	let (status, denied) = request(
@@ -287,9 +287,9 @@ enum Limit {
 
 /// A time limit is checked at admission: nothing reaches the Runner (#756).
 #[rstest::rstest]
-#[case::above_the_maximum(Limit::AboveMaximum, "INVALID_SHELL_LIMIT")]
-#[case::background_without_a_limit(Limit::BackgroundUnbounded, "BACKGROUND_TIME_LIMIT_REQUIRED")]
-#[case::notice_without_background(Limit::NoticeWithoutBackground, "INVALID_BACKGROUND_OPTIONS")]
+#[case::above_the_maximum(Limit::AboveMaximum, "invalid_shell_limit")]
+#[case::background_without_a_limit(Limit::BackgroundUnbounded, "background_time_limit_required")]
+#[case::notice_without_background(Limit::NoticeWithoutBackground, "invalid_background_options")]
 #[tokio::test]
 async fn an_invalid_time_limit_is_refused_before_the_runner(
 	#[case] limit: Limit,
@@ -867,7 +867,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 				.iter()
 				.find_map(|entry| match &entry.event {
 					ContextEvent::Tool { call, result, .. } if call.name == name => {
-						Some(result.clone())
+						Some(common::tool_receipt(result))
 					}
 					_ => None,
 				}) {
@@ -1055,7 +1055,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 					.iter()
 					.find_map(|entry| match &entry.event {
 						ContextEvent::Tool { call, result, .. } if call.name == name => {
-							Some(result.clone())
+							Some(common::tool_receipt(result))
 						}
 						_ => None,
 					}) {
@@ -1225,7 +1225,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 					.iter()
 					.find_map(|entry| match &entry.event {
 						ContextEvent::Tool { call, result, .. } if call.name == name => {
-							Some(result.clone())
+							Some(common::tool_receipt(result))
 						}
 						_ => None,
 					}) {
@@ -1259,6 +1259,73 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 			.as_str()
 			.is_some_and(|out| out.contains("Skill is valid!")),
 		"{shell_result}"
+	);
+	p.close().await;
+}
+
+/// A Runner refusal only a person can fix, or one nobody has classified, pauses
+/// the Run after the short retries instead of waiting 24 h (#2188).
+#[rstest::rstest]
+#[case::image_missing("image_missing")]
+#[case::unclassified("brand_new_refusal")]
+#[tokio::test]
+async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	p.runner.lock().ensure_error = Some(refusal(409, code));
+	let ensured = p.runner.calls("/v2/pods/ensure");
+	p.runner.script([json!({
+		"role":"assistant", "content":null, "tool_calls":[{
+			"id":"patch","type":"function",
+			"function":{"name":"apply_patch","arguments":json!({
+				"idempotency_key":Uuid::new_v4(),
+				"patch":"*** Begin Patch\n*** Add File: notes.md\n+note\n*** End Patch",
+			}).to_string()}
+		}]
+	})]);
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let started = tokio::time::Instant::now();
+	// A worker that waits for the refusal to pass never returns from its step,
+	// so the deadline bounds the steps and not only the loop.
+	let driven = tokio::time::timeout(Duration::from_secs(150), async {
+		loop {
+			let worked = worker.worker_once().await.unwrap();
+			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			if current.control == aidash_domain::RunControl::Paused || current.phase().is_terminal()
+			{
+				break current;
+			}
+			if !worked {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		}
+	})
+	.await;
+	let Ok(current) = driven else {
+		let stuck = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		panic!(
+			"the Run did not pause: {:?} {:?}",
+			stuck.phase(),
+			stuck.causes
+		);
+	};
+	assert!(
+		!current.phase().is_terminal(),
+		"{:?} {:?}",
+		current.causes,
+		current.context.events().collect::<Vec<_>>()
+	);
+	assert!(started.elapsed() >= Duration::from_secs(62));
+	// The first attempt and the five short retries each reached the Runner.
+	assert_eq!(p.runner.calls("/v2/pods/ensure") - ensured, 6);
+	// A resume starts a new set of short retries.
+	assert!(current.recovery.retry.is_none(), "{:?}", current.recovery);
+	let detail = format!("{:?}", current.causes);
+	assert!(
+		detail.contains(code) && detail.contains("An operator is needed."),
+		"{detail}"
 	);
 	p.close().await;
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::generation::visibility::GenerationVisibility;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task,
 	generation::{remote::Ancestor, requests::Request},
@@ -216,7 +217,10 @@ async fn counters_require_local_origin_same_tenant_and_current_request_visibilit
 async fn invisible_run_blocks_receipt_and_counter_reads(mut scope: Scope) {
 	scope.visible = false;
 	let result = run_receipt(&mut scope, Uuid::from_u128(25)).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
 	assert_eq!(scope.receipt_reads, 0);
 	assert!(scope.requests.is_empty());
 	assert!(scope.allowances.is_empty());

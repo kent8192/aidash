@@ -11,7 +11,8 @@
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
-use super::service::open_app_access;
+use super::aidash_models::AppNotificationRow;
+use super::service::{begin_app_access, open_app_access};
 use crate::{
 	Error, Result,
 	apps::{
@@ -121,7 +122,7 @@ pub async fn audit_refusal(
 	(kind, node): (&str, &str),
 	reason: &str,
 ) {
-	let policy_revision = match open_app_access(store, identity).await {
+	let policy_revision = match begin_app_access(store, identity).await {
 		Ok(access) => {
 			let revision = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -161,7 +162,9 @@ pub async fn record_drive_entry_read(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let thread_id = thread_id.ok_or(Error::Forbidden)?;
+	let thread_id = thread_id.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("drive_run_reads"))
 		.columns(["id", "tenant", "thread_id", "run_id", "entry_id"].map(Alias::new))
@@ -626,7 +629,7 @@ where
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -639,7 +642,11 @@ where
 		.iter()
 		.find(|kind| scope.require_aidash(**kind).is_err())
 	{
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		audit_denial(
 			&f.store,
 			&tenant,
@@ -651,12 +658,18 @@ where
 			"undeclared_effect",
 		)
 		.await;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	if let Some(ref node) = requested_parsed
 		&& scope.require_node(node).is_err()
 	{
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		for kind in kinds {
 			audit_denial(
 				&f.store,
@@ -670,7 +683,9 @@ where
 			)
 			.await;
 		}
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 
 	let local_nodes = load_local_nodes(&mut access).await?;
@@ -717,7 +732,11 @@ where
 	}
 
 	if denied_requested {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)))
+			.await;
 		for kind in kinds {
 			audit_denial(
 				&f.store,
@@ -731,10 +750,16 @@ where
 			)
 			.await;
 		}
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	if requested_parsed.is_some() && readable.is_empty() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			)))
+			.await;
 		for kind in kinds {
 			audit_denial(
 				&f.store,
@@ -748,7 +773,9 @@ where
 			)
 			.await;
 		}
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 
 	if let Some(run_id) = scope.run_id {
@@ -1430,8 +1457,7 @@ pub async fn list_drive(
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
-						Err(Error::NotFound(_))
-						| Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+						Err(Error::NotFound(_)) | Err(Error::ForbiddenBecause(_)) => continue,
 						Err(err) => return Err(err),
 					};
 					let target_version = version.unwrap_or(drive.head);
@@ -2923,6 +2949,18 @@ pub struct AppNotificationView {
 	pub read_at: Option<DateTime<Utc>>,
 }
 
+/// Puts one notice in its recipient's bell.
+pub(crate) async fn insert_notification(
+	tx: &mut dyn TransactionExecutor,
+	row: &AppNotificationRow,
+) -> Result<()> {
+	AppNotificationRow::objects()
+		.insert_with_executor(tx, row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
 pub async fn send_notification(
 	f: &Federation,
@@ -2938,12 +2976,16 @@ pub async fn send_notification(
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_notify().is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		audit_denial(
 			&f.store,
 			&tenant,
@@ -2955,7 +2997,9 @@ pub async fn send_notification(
 			"undeclared_effect",
 		)
 		.await;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let id = Uuid::now_v7();
 	let now = Utc::now();
@@ -2966,59 +3010,33 @@ pub async fn send_notification(
 		AppCallerKind::ScriptRun => "script_run",
 		AppCallerKind::InlineScript => "inline_script",
 	};
-	let placement_id = scope.placement.as_ref().and_then(|p| p.placement_id());
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("app_notifications"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"recipient",
-				"node",
-				"title",
-				"body",
-				"link",
-				"source_kind",
-				"app_version_id",
-				"placement_id",
-				"run_id",
-				"duty_id",
-				"created_at",
-				"read_at",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			IntoValue::into_value(id),
-			IntoValue::into_value(tenant.as_str()),
-			IntoValue::into_value(recipient.as_str()),
-			IntoValue::into_value(node.clone()),
-			IntoValue::into_value(trimmed_title),
-			IntoValue::into_value(body),
-			IntoValue::into_value(validated_link.clone()),
-			IntoValue::into_value(source_kind),
-			IntoValue::into_value(scope.app_version_id),
-			IntoValue::into_value(placement_id),
-			IntoValue::into_value(scope.run_id),
-			IntoValue::into_value(scope.duty_id),
-			IntoValue::into_value(now),
-			IntoValue::into_value(Option::<DateTime<Utc>>::None),
-		])
-		.build(PostgresQueryBuilder);
-	let result = access
-		.tx
-		.execute(&sql, convert_values(values))
+	let row = AppNotificationRow {
+		id,
+		tenant,
+		recipient,
+		node,
+		title: trimmed_title.to_owned(),
+		body: body.to_owned(),
+		link: validated_link,
+		source_kind: source_kind.to_owned(),
+		app_version_id: scope.app_version_id,
+		placement_id: scope.placement.as_ref().and_then(|p| p.placement_id()),
+		run_id: scope.run_id,
+		duty_id: scope.duty_id,
+		created_at: now,
+		read_at: None,
+	};
+	let result = insert_notification(&mut **access.tx, &row)
 		.await
-		.map_err(framework)
-		.map(|_| AppNotificationView {
-			id,
-			node,
-			title: trimmed_title.to_owned(),
-			body: body.to_owned(),
-			link: validated_link,
-			source_kind: source_kind.to_owned(),
-			created_at: now,
-			read_at: None,
+		.map(|()| AppNotificationView {
+			id: row.id,
+			node: row.node,
+			title: row.title,
+			body: row.body,
+			link: row.link,
+			source_kind: row.source_kind,
+			created_at: row.created_at,
+			read_at: row.read_at,
 		});
 	access.finish(result).await
 }
@@ -3033,7 +3051,7 @@ pub async fn require_browser_session(
 	if scope.caller_kind == AppCallerKind::BrowserSession {
 		return Ok(());
 	}
-	let policy_revision = match open_app_access(&f.store, identity).await {
+	let policy_revision = match begin_app_access(&f.store, identity).await {
 		Ok(access) => {
 			let rev = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -3052,7 +3070,9 @@ pub async fn require_browser_session(
 		"browser_session_only",
 	)
 	.await;
-	Err(Error::Forbidden)
+	Err(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::ActorNotAllowed,
+	))
 }
 
 /// Lists notifications addressed strictly to the acting person, newest first.
@@ -3063,7 +3083,7 @@ pub async fn list_my_notifications(
 	limit: Option<usize>,
 ) -> Result<Vec<AppNotificationView>> {
 	require_browser_session(f, identity, scope, "myNotifications").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let limit = limit.unwrap_or(50).clamp(1, 100) as u64;
@@ -3118,7 +3138,7 @@ pub async fn mark_notification_read(
 	id: Uuid,
 ) -> Result<bool> {
 	require_browser_session(f, identity, scope, "markNotificationRead").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let now = Utc::now();
@@ -3140,7 +3160,7 @@ pub async fn mark_notification_read(
 }
 
 /// Resolves the single Run recorded in a Record Version's provenance directly by ID (#1866 d11).
-/// Refuses with `Error::Forbidden` if `aidash:runs` is undeclared (Decision 6).
+/// Refuses with `Error::ForbiddenBecause` if `aidash:runs` is undeclared (Decision 6).
 pub async fn load_run_for_version(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -3148,12 +3168,16 @@ pub async fn load_run_for_version(
 	run_id: Uuid,
 ) -> Result<Option<AidashRunItem>> {
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Runs).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		audit_denial(
 			&f.store,
 			&tenant,
@@ -3165,7 +3189,9 @@ pub async fn load_run_for_version(
 			"undeclared_effect",
 		)
 		.await;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let result = async {
 		let run_sql = Query::select()
@@ -3272,7 +3298,7 @@ pub async fn load_run_for_version(
 
 /// Resolves exact Drive Versions referenced in a Record Version's evidence list (#1866 d11).
 /// Queries `drive_versions JOIN drives` directly by ID (no 100-version cap and no cross-Drive collision).
-/// Refuses with `Error::Forbidden` if `aidash:drive` is undeclared (Decision 6).
+/// Refuses with `Error::ForbiddenBecause` if `aidash:drive` is undeclared (Decision 6).
 pub async fn load_evidence_drive_versions(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -3282,12 +3308,16 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Drive).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		audit_denial(
 			&f.store,
 			&tenant,
@@ -3299,10 +3329,16 @@ pub async fn load_evidence_drive_versions(
 			"undeclared_effect",
 		)
 		.await;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	if scope.require_node(&node_name).is_err() {
-		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
 		audit_denial(
 			&f.store,
 			&tenant,
@@ -3314,7 +3350,9 @@ pub async fn load_evidence_drive_versions(
 			"placement_scope",
 		)
 		.await;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let ids: Vec<Uuid> = evidence
 		.iter()
@@ -3376,7 +3414,7 @@ pub async fn load_evidence_drive_versions(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			let visible =
@@ -3704,7 +3742,7 @@ pub(super) async fn sources_visible(
 				let (drive, grant) =
 					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
 						Ok(pair) => pair,
-						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+						Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 							return Ok(false);
 						}
 						Err(error) => return Err(error),
@@ -3792,7 +3830,7 @@ pub(super) async fn sources_visible(
 		let (drive, grant) = match drive_repo::drive(access, &NodeName::parse(&name)?, false).await
 		{
 			Ok(pair) => pair,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				return Ok(false);
 			}
 			Err(error) => return Err(error),

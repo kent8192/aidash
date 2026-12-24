@@ -27,6 +27,7 @@ use super::repository::{
 use super::service::{self, CallContext, RecordsCaller, open_app_access};
 use crate::{
 	Error,
+	apps::tenant_apps::agents::{AppAgentObject, app_agents},
 	authorization::identity::{Actor, SubjectIdentity},
 	federation::Federation,
 	store::Store,
@@ -76,15 +77,24 @@ async fn enforce_records_read<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_read().is_err() {
 		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
-	Ok(RecordsCaller::app(&gql.identity, &gql.call_context, true))
+	Ok(RecordsCaller::app(
+		&gql.identity,
+		&gql.call_context,
+		Some(&gql.scope),
+		true,
+	))
 }
 
 async fn enforce_records_write<'a>(
@@ -94,13 +104,17 @@ async fn enforce_records_write<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_write().is_err() {
 		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:write", node, "placement_scope").await;
-		return Err(app_api_script::gql_error(Error::Forbidden));
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)));
 	}
 	let selection = ctx.field();
 	let reads_existing = selection.selection_set().any(|field| match field.name() {
@@ -122,7 +136,12 @@ async fn enforce_records_write<'a>(
 	if reads_existing {
 		enforce_records_read(gql, node).await
 	} else {
-		Ok(RecordsCaller::app(&gql.identity, &gql.call_context, false))
+		Ok(RecordsCaller::app(
+			&gql.identity,
+			&gql.call_context,
+			Some(&gql.scope),
+			false,
+		))
 	}
 }
 
@@ -1413,24 +1432,25 @@ impl QueryRoot {
 			return Ok(None);
 		};
 		if let Some(placement_id) = placement.placement_id() {
-			let mut access = open_app_access(&gql.store, &gql.identity)
+			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
 				.await
 				.map_err(app_api_script::gql_error)?;
-			let row_res = crate::apps::tenant_apps::repository::get_placement(
+			let spec = crate::apps::tenant_apps::trials::spec_of_place(
 				&mut **access.tx,
 				&gql.identity.tenant,
+				&gql.identity.subject,
 				placement_id,
 			)
 			.await;
-			let row = access
-				.finish(row_res)
+			let spec = access
+				.finish(spec)
 				.await
 				.map_err(app_api_script::gql_error)?;
-			return Ok(row.map(|row| PlacementSettingsObject {
-				placement_id: Some(ID(row.spec.id.to_string())),
-				node: row.spec.node.map(|node| node.to_string()),
-				name: row.spec.name,
-				settings: Json(row.spec.settings),
+			return Ok(spec.map(|spec| PlacementSettingsObject {
+				placement_id: Some(ID(spec.id.to_string())),
+				node: spec.node.map(|node| node.to_string()),
+				name: spec.name,
+				settings: Json(spec.settings),
 			}));
 		}
 		let node = match placement {
@@ -1443,6 +1463,22 @@ impl QueryRoot {
 			name: String::new(),
 			settings: Json(gql.scope.placement_settings.clone()),
 		}))
+	}
+
+	/// The Agents the calling app asks, and whether this person can use each on
+	/// `node`. A button of an unavailable one is disabled (#1658 d46).
+	async fn app_agents(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Vec<AppAgentObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let listed = async {
+			let node = app_api_script::node_of(&gql.scope, &node)?;
+			app_agents(&gql.store, &gql.identity, &gql.scope, &node).await
+		}
+		.await;
+		listed.map_err(app_api_script::gql_error)
 	}
 
 	async fn tasks(
@@ -2506,7 +2542,10 @@ pub async fn graphql(
 	request: Request,
 ) -> ViewResult<Response> {
 	let Actor::Subject(identity) = actor else {
-		return Ok(Error::Forbidden.http_response());
+		return Ok(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)
+				.http_response(),
+		);
 	};
 	if request.body().len() > MAX_VALUE_BYTES {
 		return Ok(json_error_response(

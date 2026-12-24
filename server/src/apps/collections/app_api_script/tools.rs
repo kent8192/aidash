@@ -7,7 +7,8 @@ use crate::apps::registry::repositories::script_tools::{
 use crate::apps::registry::services::screen_calls::{self, ScreenCall};
 use crate::apps::registry::services::script_calls::{self, Call, script_config};
 use crate::apps::registry::services::script_tests::COMMAND_SECONDS;
-use crate::authorization::{catalog, identity::SubjectIdentity};
+use crate::apps::tenant_apps::trials;
+use crate::authorization::identity::SubjectIdentity;
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
@@ -66,12 +67,15 @@ pub async fn script_tool(
 		id: id.to_owned(),
 		version: version.to_owned(),
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let deployment = f.config.deployment.as_str();
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_READ).await?;
 		access.set_node(node);
-		let config = script_config(&catalog::entry(&mut access, &tool, "registry.read").await?)?;
+		let config = script_config(
+			&trials::script_tool(&mut access, scope, deployment, &tool, "registry.read").await?,
+		)?;
 		let dependencies =
 			list_dependencies(&mut **access.tx, &identity.tenant, id, version).await?;
 		let tests = list_tests(&mut **access.tx, &identity.tenant, id, version).await?;
@@ -114,10 +118,19 @@ pub async fn call_script_tool(
 	};
 	let node = node_of(scope, node)?;
 	crate::http::waiting::admit(&identity.tenant)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let call = if scope.caller_kind == AppCallerKind::ViewerToken {
-		let started =
-			screen_calls::start(&mut access, scope, &node, &tool, &input, idempotency_key).await;
+		let deployment = f.config.deployment.as_str();
+		let started = screen_calls::start(
+			&mut access,
+			scope,
+			deployment,
+			&node,
+			&tool,
+			&input,
+			idempotency_key,
+		)
+		.await;
 		run_for_screen(f, identity, scope, access.finish(started).await?).await?
 	} else {
 		let started =
@@ -134,7 +147,7 @@ pub async fn call_script_tool(
 	)
 	.await?;
 	// Rights may have changed while the request waited.
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let readable = match script_calls::visible(&mut access, &ended).await {
 		Ok(true) => Ok(()),
 		Ok(false) => Err(Error::ForbiddenBecause(

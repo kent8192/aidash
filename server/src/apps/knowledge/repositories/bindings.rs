@@ -112,12 +112,16 @@ pub(crate) async fn for_run(
 		.context
 		.binding_snapshot
 		.as_ref()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let agent = snapshot
 		.definitions
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	admit(store, lease, &run.metadata(), &agent.definition).await
 }
 
@@ -151,7 +155,9 @@ pub(crate) async fn load(
 		GatewayLock::Participant(participant).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let revision: i64 = row.try_get("participant_revision")?;
 	let provider = EntityRef {
 		id: row.try_get("provider_id")?,
@@ -208,18 +214,24 @@ pub(crate) async fn admit(
 		tenant_query,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let config = configuration(lease, &tenant, agent, store.deployment.as_str()).await?;
 	let Some(provider) = config.memory else {
 		return Ok(None);
 	};
 	let builtin = provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
-	if !run.is_local(store.deployment.as_str())
-		|| agent.id != run.agent_id
-		|| agent.version != run.agent_version
-	{
-		return Err(Error::Forbidden);
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
+	}
+	if agent.id != run.agent_id || agent.version != run.agent_version {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	// Discover existing binding and task assignment before taking bank/binding/participant
 	// locks so acquisition follows banks (2660) -> task_participants (2710)
@@ -337,10 +349,7 @@ pub(crate) async fn admit(
 		(id, observed, false)
 	} else {
 		let id = candidate_participant;
-		let principal = lease.saved()?["subject"]
-			.as_str()
-			.ok_or(Error::Forbidden)?
-			.to_owned();
+		let principal = lease.principal();
 		let build_insert = |insert: &mut reinhardt::query::InsertStatement| {
 			insert
 				.columns(
@@ -497,7 +506,9 @@ pub(crate) async fn configuration(
 			_ => continue,
 		};
 		if binding.target.registry_deployment != node {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let entry = crate::semantic::native_memory::definition(
 			lease,

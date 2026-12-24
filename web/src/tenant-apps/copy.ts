@@ -21,6 +21,34 @@ export const tenantAppsCopy = {
     dutyClose: "閉じる",
     dutyCreate: "作成",
     dutyCreating: "作成しています…",
+    publish: "公開",
+    publishTitle: "Marketplace に公開",
+    publishHelp:
+      "このバージョンのファイルをそのまま公開します。最初はこのテナントだけに見えます。共有先は Marketplace の画面で広げます。",
+    publishAuthor: "表示用の作者名",
+    publishCustomizable: "導入先でのカスタマイズを許可する",
+    publishing: "公開しています…",
+    published: "Marketplace に公開しました。",
+    fromListing: "Marketplace から導入",
+    customizedFrom: "カスタマイズ元",
+    updateAvailable: (app: string, from: string, latest: string) =>
+      `カスタマイズ元の ${app} に新しいバージョン ${latest} があります（今の元は ${from}）。`,
+    updateMerge:
+      "テナント設定担当のエージェントに頼むと、変更を取り込んだ新しいバージョンを作ります。",
+    updateNotMergeable:
+      "このバージョンはカスタマイズを許可していないため、取り込めません。",
+    trial: "試す",
+    trialTitle: "バージョンを試す",
+    trialHelp:
+      "実際のデータを読み取り専用で表示します。書き込み、通知、Agent、モデル、イベントは拒否されます。",
+    trialPlace: "試す場所",
+    trialSettingsHelp: "ここでの変更は配置の設定に影響しません。",
+    trialOpen: "試す",
+    trialBanner: "お試し表示（あなただけに見えています）",
+    trialNotApproved:
+      "読み取り専用の表示です。このバージョンを配信するには、先に承認が必要です。",
+    trialServe: "このバージョンを配信",
+    trialReadOnly: "お試し表示では職務を作成できません。",
     apps: "アプリ",
     appsMenu: "アプリ一覧",
     pinnedApps: "ピン留め",
@@ -68,6 +96,16 @@ export const tenantAppsCopy = {
       "アプリは同梱されたスクリプトツールのみを呼び出せます（Tenant 独自ツールは呼び出せません）。",
     effectsBudgetHint: "画面からの呼び出しは閲覧者の予算に計上されます。",
     effectsNone: "宣言された影響はありません。",
+    permissionNodes: "使えるNode",
+    permissionEveryNode: "アプリの配置先と閲覧者が使えるすべてのNode",
+    permissionAgents: "アプリが依頼するAgent",
+    permissionAgentKept: "以前の承認で選ばれたAgentをそのまま使います。",
+    permissionAgentOpen: "承認する人がAgentを選びます。",
+    permissionChooseAgent: "Agentを選択",
+    permissionChooseFor: "「{purpose}」を担当するAgent",
+    permissionNoAgents:
+      "このNodeで承認済みのAgentがありません。先にAgentを承認してください。",
+    permissionAgentsUnreadable: "Agentの一覧を読み込めませんでした。",
     adminTitle: "アプリ管理",
     adminDescription:
       "インストール済みバージョン、配信バージョン、配置（Placement）、常時起動を管理します。",
@@ -160,6 +198,34 @@ export const tenantAppsCopy = {
     dutyClose: "Close",
     dutyCreate: "Create",
     dutyCreating: "Creating…",
+    publish: "Publish",
+    publishTitle: "Publish to the Marketplace",
+    publishHelp:
+      "Publishes this version's files as they are. Only this Tenant sees it at first; widen the audience on the Marketplace screen.",
+    publishAuthor: "Display author",
+    publishCustomizable: "Let Tenants that install it customize it",
+    publishing: "Publishing…",
+    published: "Published to the Marketplace.",
+    fromListing: "From the Marketplace",
+    customizedFrom: "Customized from",
+    updateAvailable: (app: string, from: string, latest: string) =>
+      `${app}, the app this one was customized from, has a new version ${latest} (this one started from ${from}).`,
+    updateMerge:
+      "Ask the Tenant Configurator to make a new version with those changes merged in.",
+    updateNotMergeable:
+      "That version does not allow customization, so it cannot be merged.",
+    trial: "Try",
+    trialTitle: "Try this version",
+    trialHelp:
+      "Shows real data, read-only. Writes, notices, Agents, models and events are refused.",
+    trialPlace: "Where to try it",
+    trialSettingsHelp: "Changes here do not touch the Placement.",
+    trialOpen: "Try it",
+    trialBanner: "Trial (only you see this)",
+    trialNotApproved:
+      "Read-only. This version needs approval before it can be put into service.",
+    trialServe: "Put into service",
+    trialReadOnly: "A trial cannot create a Duty.",
     apps: "Apps",
     appsMenu: "Apps menu",
     pinnedApps: "Pinned",
@@ -209,6 +275,16 @@ export const tenantAppsCopy = {
     effectsBudgetHint:
       "Calls made from a screen are charged to the viewer's Budget.",
     effectsNone: "No declared effects.",
+    permissionNodes: "Nodes it can use",
+    permissionEveryNode: "Every Node its Placement and the viewer allow",
+    permissionAgents: "Agents the app asks",
+    permissionAgentKept: "Chosen at an earlier approval and kept.",
+    permissionAgentOpen: "The approver chooses this Agent.",
+    permissionChooseAgent: "Choose an Agent",
+    permissionChooseFor: "Agent for “{purpose}”",
+    permissionNoAgents:
+      "This Node has no approved Agent. Approve an Agent first.",
+    permissionAgentsUnreadable: "The Agents could not be loaded.",
     adminTitle: "Apps",
     adminDescription:
       "Manage installed versions, the Serving Version, Placements, and always-on priority.",

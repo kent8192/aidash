@@ -79,7 +79,9 @@ pub async fn provide(#[inject] runtime: Federation) -> PolicyAdministration {
 fn tenant_subject(actor: Actor, tenant: &str) -> Result<SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -209,12 +211,7 @@ impl PendingReviews {
 				(access.node, access.node_address, access.approved_catalog) = previous;
 				match current {
 					Ok(current) => entry.insert(current),
-					Err(
-						Error::Forbidden
-						| Error::ForbiddenBecause(_)
-						| Error::NotFound(_)
-						| Error::Invalid(_),
-					) => {
+					Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Invalid(_)) => {
 						return Ok(None);
 					}
 					Err(error) => return Err(error),
@@ -303,7 +300,8 @@ async fn approve_scoped(
 		.iter()
 		.any(|item| item.scope == ApprovalScope::Deployment);
 	let nodes = if all_nodes {
-		crate::apps::identity::repositories::nodes::lock_tenant(&mut **access.tx, &tenant).await?;
+		crate::apps::identity::repositories::nodes::lock_tenant_late(&mut **access.tx, &tenant)
+			.await?;
 		crate::apps::identity::repositories::nodes::list_live(&mut **access.tx, &tenant)
 			.await?
 			.into_iter()
@@ -443,7 +441,29 @@ async fn approve_scoped(
 			.await?;
 		}
 	}
+	settle_apps(access, deployment, source, approvals).await?;
 	Ok(source_bindings)
+}
+
+/// What decided approvals mean for apps: an app version among them is served or
+/// not, and an app may lose an Agent it asks.
+async fn settle_apps(
+	access: &mut Access,
+	deployment: &aidash_domain::nodes::DeploymentId,
+	node: &aidash_domain::nodes::NodeName,
+	approvals: &[aidash_application::authorization::catalog::approvals::Approval],
+) -> Result<()> {
+	use crate::apps::tenant_apps::agents;
+	agents::settle_approvals(access, deployment, node, approvals).await?;
+	let withdrawn: Vec<_> = approvals
+		.iter()
+		.filter(|approval| !approval.enabled)
+		.map(|approval| approval.entry.clone())
+		.collect();
+	if withdrawn.is_empty() {
+		return Ok(());
+	}
+	agents::tell_about_lost_agents(access, node, &withdrawn).await
 }
 
 /// Complete a Marketplace model activation under the same policy transaction.
@@ -487,6 +507,7 @@ pub(crate) async fn finish_installed_model_approval(
 			.restriction
 			.map(|value| serde_json::from_value(value.0))
 			.transpose()?,
+		agents: Default::default(),
 	};
 	approve_scoped(
 		access,
@@ -783,12 +804,7 @@ pub(crate) async fn refresh_requests_on_node(
 		let root = crate::registry::EntityRef { id, version };
 		let current = match request_review_for(access, store, deployment, node, &root).await {
 			Ok(current) => current,
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::NotFound(_)
-				| Error::Invalid(_),
-			) => continue,
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Invalid(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		refresh_requests_for_review(access, &identity.tenant, node, &root, &current, &actor)
@@ -1218,6 +1234,7 @@ impl PolicyAdministration {
 									.restriction
 									.map(|value| serde_json::from_value(value.0))
 									.transpose()?,
+								agents: Default::default(),
 							},
 						);
 					}
@@ -1455,7 +1472,9 @@ impl PolicyAdministration {
 				.await?
 				.ok_or_else(|| Error::NotFound("catalog approval request".into()))?;
 			if request.requester != identity.subject {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.withdraw(&identity.subject, now)?;
@@ -1505,7 +1524,11 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::NotFound(_)) => return Err(Error::Forbidden),
+				Err(Error::NotFound(_)) => {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
+				}
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1518,7 +1541,9 @@ impl PolicyAdministration {
 				return Err(Error::Conflict("CATALOG_APPROVAL_REQUEST_STALE".into()));
 			}
 			if !current.items.iter().any(ReviewItem::awaits_approver) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.decline(&identity.subject, &input.reason, now)?;
@@ -1576,10 +1601,7 @@ impl PolicyAdministration {
 						Ok(current) => Some(current),
 						// An unreviewable root still lists, without a review.
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
-							| Error::NotFound(_)
-							| Error::Invalid(_),
+							Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Invalid(_),
 						) => None,
 						Err(error) => return Err(error),
 					}
@@ -1750,7 +1772,9 @@ impl PolicyAdministration {
 		let person = identity
 			.http_session
 			.as_ref()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.identity_id;
 		Access::scoped(outside, &f.store, &identity, async |access| {
 			use crate::apps::identity::models::DashboardIdentity;
@@ -1760,7 +1784,9 @@ impl PolicyAdministration {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?;
 			if let Some(change) = change {
 				person.approval_request_mail = change.enabled;
 				use reinhardt::query::{
@@ -1809,6 +1835,7 @@ impl PolicyAdministration {
 			groups: input.groups,
 			provider_warning_acknowledged: input.provider_warning_acknowledged,
 			restriction: input.restriction,
+			agents: input.agents,
 		};
 		Ok(self
 			.approve_with_withdrawal(
@@ -1851,6 +1878,7 @@ impl PolicyAdministration {
 					provider_warning_acknowledged: item.provider_warning_acknowledged,
 					groups: item.groups,
 					restriction: item.restriction,
+					agents: item.agents,
 				},
 			)
 			.collect();
@@ -1970,6 +1998,7 @@ impl PolicyAdministration {
 								provider_warning_acknowledged: false,
 								groups: None,
 								restriction: None,
+								agents: Default::default(),
 							},
 						);
 					}
@@ -2064,20 +2093,6 @@ impl PolicyAdministration {
 					.await?;
 				}
 
-				let approved_at = chrono::Utc::now();
-				for approval in approvals.iter().filter(|approval| approval.enabled) {
-					crate::apps::tenant_apps::repository::mark_app_version_approved(
-						&mut **access.tx,
-						&tenant,
-						f.config.deployment.as_str(),
-						&approval.entry.id,
-						&approval.entry.version,
-						true,
-						approved_at,
-					)
-					.await?;
-				}
-
 				if stop_carrying {
 					let binding = bindings
 						.first()
@@ -2163,6 +2178,7 @@ impl PolicyAdministration {
 										provider_warning_acknowledged: false,
 										groups: None,
 										restriction: None,
+										agents: Default::default(),
 									}
 								})
 								.collect();
@@ -2179,6 +2195,7 @@ impl PolicyAdministration {
 									&std::collections::BTreeSet::new(),
 								)
 								.await?;
+								settle_apps(access, &f.config.deployment, &other, chunk).await?;
 							}
 						}
 						if stop_carrying {
@@ -2242,11 +2259,15 @@ impl PolicyAdministration {
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.subject != input.subject || identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let mut issuer = routes
 				.issuer(&identity, super::credential_cells::Beside::Nothing)
@@ -2272,7 +2293,9 @@ impl PolicyAdministration {
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let mut issuer = routes
 				.issuer(
@@ -2304,7 +2327,9 @@ impl PolicyAdministration {
 					|| held.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				if !DashboardMapping::objects()
 					.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
@@ -2314,7 +2339,9 @@ impl PolicyAdministration {
 					.map_err(FrameworkError::from)?
 					.is_empty()
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				let kind = access
 					.snapshot
@@ -2656,7 +2683,9 @@ impl PolicyAdministration {
 					},
 				)
 				.await?;
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		self.administrations()
 			.run(actor, origin, &tenant, async |administrator| {

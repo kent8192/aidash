@@ -189,7 +189,9 @@ pub(crate) async fn require_current(
 	.await?
 	.is_none()
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	Ok(())
 }

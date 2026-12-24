@@ -156,12 +156,15 @@ async fn freeze_seats(
 	let mut references = Vec::new();
 	for task in frozen.config["tasks"]
 		.as_array_mut()
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("frozen playbook holds no tasks".into()))?
 	{
-		let task_id = task["id"].as_str().ok_or(Error::Forbidden)?.to_owned();
+		let task_id = task["id"]
+			.as_str()
+			.ok_or_else(|| Error::Internal("frozen playbook task holds no id".into()))?
+			.to_owned();
 		for seat in task["topology"]["participants"]
 			.as_array_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("frozen playbook task holds no participants".into()))?
 		{
 			if seat["kind"] != "agent" {
 				continue;
@@ -190,14 +193,14 @@ async fn freeze_seats(
 							&& agent.id == reference.id
 							&& agent.version == reference.version
 					}
-					Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
-						false
-					}
+					Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 					Err(error) => return Err(error),
 				}
 			};
 			if !available {
-				let seat_id = seat["id"].as_str().ok_or(Error::Forbidden)?;
+				let seat_id = seat["id"]
+					.as_str()
+					.ok_or_else(|| Error::Internal("frozen playbook seat holds no id".into()))?;
 				missing.push(Violation::new(
 					aidash_domain::topology::Rule::NamedEntities,
 					"missing_agent_dependency",
@@ -303,6 +306,17 @@ pub async fn playbook_usable(
 	Err(Error::Invalid(recall.refusal(reference)))
 }
 
+/// The reason a Recall of any package kind gives, trimmed.
+pub fn recall_reason(reason: &str) -> Result<&str> {
+	let reason = reason.trim();
+	if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
+		return Err(Error::Invalid(format!(
+			"a Recall gives a reason of 1 to {MAX_REASON_CHARS} characters"
+		)));
+	}
+	Ok(reason)
+}
+
 /// Recall one exact published Playbook version, telling the Requester of every
 /// Duty that starts new Tasks with it. A repeated Recall changes nothing and
 /// records no second notice.
@@ -313,12 +327,7 @@ pub async fn recall(
 	recalled_by: &str,
 	now: DateTime<Utc>,
 ) -> Result<PlaybookRecall> {
-	let reason = reason.trim();
-	if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
-		return Err(Error::Invalid(format!(
-			"a Recall gives a reason of 1 to {MAX_REASON_CHARS} characters"
-		)));
-	}
+	let reason = recall_reason(reason)?;
 	let Some(version) = scope.published_playbook(key).await? else {
 		return Err(Error::NotFound("Playbook package".into()));
 	};

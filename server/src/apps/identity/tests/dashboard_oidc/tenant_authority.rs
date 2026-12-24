@@ -2692,8 +2692,8 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
 			// Catalog Approval cannot expose a Runner-only tool on a Deployment
 			// without a Runner. The batch advances after the refusal.
-			"/error",
-			json!("unavailable tool apply_patch"),
+			"/error/message",
+			json!("This Run has no tool named apply_patch."),
 		),
 		(
 			"aidash_api_catalog",
@@ -2753,7 +2753,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			.context
 			.events()
 			.find_map(|event| match event {
-				ContextEvent::Tool { call, result, .. } if call.id == name => Some(result),
+				ContextEvent::Tool { call, result, .. } if call.id == name => {
+					Some(common::tool_receipt(result))
+				}
 				_ => None,
 			})
 			.unwrap_or_else(|| {
@@ -3206,12 +3208,116 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 	t.finish().await;
 }
 
+/// The Configurator adds a webhook, but no answer it reads holds the signing
+/// secret. The webhook refuses requests until a person issues one (#1675).
+async fn webhook_secret_stays_with_the_person(
+	t: &Team,
+	context: &aidash_server::tool::ToolContext,
+	duty: &str,
+) {
+	let tools = aidash_server::tool::builtins();
+	let api = async |method: &str, path: String, body: Value| {
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools["aidash_api"]
+					.invoke(
+						outside,
+						context,
+						json!({"method": method, "path": path.clone(), "body": body.clone()}),
+						&format!("{method} {path}"),
+					)
+					.await
+			},
+		))
+		.await
+	};
+	let send = async |url: &str, secret: &str| {
+		use hmac::{Hmac, Mac};
+		let body = br#"{"result":"failed"}"#;
+		let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+		mac.update(body);
+		let tag: String = mac
+			.finalize()
+			.into_bytes()
+			.iter()
+			.map(|byte| format!("{byte:02x}"))
+			.collect();
+		let path = &url[url.find("/hooks/duties/").expect("a webhook URL")..];
+		t.d.app
+			.api_http
+			.request("POST".parse().unwrap(), path)
+			.header("X-Hub-Signature-256", format!("sha256={tag}"))
+			.body(bytes::Bytes::from_static(body))
+			.send()
+			.await
+			.unwrap()
+			.status_code()
+	};
+	let triggers = format!("/api/duties/{duty}/triggers");
+	let webhook = async || {
+		let (status, listed) =
+			t.d.as_person(
+				&t.alice,
+				"GET",
+				&triggers,
+				Some(&t.alice_context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{listed}");
+		listed
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| row["kind"] == "webhook")
+			.cloned()
+			.expect("the webhook is listed")
+	};
+
+	let created = api("POST", triggers.clone(), json!({"kind": "webhook"}))
+		.await
+		.unwrap();
+	assert_eq!(created["secret"], Value::Null);
+	assert_eq!(created["secret_issued"], false);
+	let url = created["url"].as_str().unwrap();
+	assert_eq!(webhook().await["secret_issued"], false);
+	assert_eq!(send(url, "").await, 404);
+
+	let replace = format!(
+		"{triggers}/{}/replace-secret",
+		created["id"].as_str().unwrap()
+	);
+	assert!(
+		api("POST", replace.clone(), Value::Null).await.is_err(),
+		"the Configurator cannot issue the secret"
+	);
+	assert_eq!(webhook().await["secret_issued"], false);
+
+	let (status, issued) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&replace,
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let listed = webhook().await;
+	assert_eq!(listed["secret_issued"], true);
+	assert_eq!(listed["secret"], Value::Null);
+	assert_eq!(send(url, issued["secret"].as_str().unwrap()).await, 200);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
-	let t = Team::new(runtime).await;
+	let mut t = Team::new(runtime).await;
+	common::configure_webhook_store(&mut t.d.federation).await;
+	t.d.app = common::application(t.d.federation.clone()).await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
 	let tools = aidash_server::tool::builtins();
 	let configure = &tools["scratch_space_configure"];
@@ -3464,6 +3570,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	assert_eq!(found["node"], t.node);
 	assert_eq!(found["topic"], "deployments");
 	assert_eq!(found["while_busy"], "latest_per_key");
+	webhook_secret_stays_with_the_person(&t, &context, duty_id).await;
 	let duty_thread =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},

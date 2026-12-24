@@ -4,6 +4,8 @@
 //! No Configurator tool may choose, change, or roll back an app's `serving_version`.
 use super::{
 	builtins::{self, BuiltinAppPackage},
+	listings,
+	reach::AppApprovals,
 	repository,
 	service::{
 		self, CreatePlacementRequest, MarketplacePackageBundle, TenantAppsError,
@@ -20,6 +22,7 @@ use aidash_domain::{
 	apps::{AppManifest, AppSource, PlacementScopeKind},
 	identity::tenant_administration::{COLLECTION, MARKETPLACE_INSTALL, NODE_READ},
 	nodes::NodeName,
+	registry::EntityRef,
 };
 use chrono::Utc;
 use reinhardt::db::orm::execution::convert_values;
@@ -37,6 +40,8 @@ enum ScaffoldSource {
 	#[default]
 	Template,
 	Existing,
+	/// A customized app with the newer version of its original merged in.
+	Upstream,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,7 +49,8 @@ enum ScaffoldSource {
 struct AppScaffoldInput {
 	#[serde(default)]
 	source: ScaffoldSource,
-	slug: String,
+	#[serde(default)]
+	slug: Option<String>,
 	#[serde(default)]
 	app_id: Option<String>,
 	#[serde(default)]
@@ -96,6 +102,9 @@ struct AppRequestInput {
 	node: String,
 	#[serde(default)]
 	reason: Option<String>,
+	/// The key of the Listing that offers the version.
+	#[serde(default)]
+	listing: Option<String>,
 }
 
 fn deserialize_double_option<'de, D, T>(
@@ -175,27 +184,32 @@ pub(crate) async fn execute(
 	};
 	caller
 		.during(provider_io::run_owner(provider_io::run_root(
-			async |outside| match name {
-				"app_find" => handle_app_find(outside, f, &subject_identity, builtins, input).await,
-				"app_request" => {
-					handle_app_request(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_place" => {
-					handle_app_place(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_scaffold" => {
-					handle_app_scaffold(outside, f, &subject_identity, builtins, input).await
-				}
-				"app_validate" => handle_app_validate(input),
-				"app_register" => {
-					handle_app_register(outside, f, &subject_identity, builtins, input).await
-				}
-				other => Err(aidash_application::Error::Invalid(format!(
-					"unknown Tenant App tool '{other}'"
-				))),
-			},
+			async |outside| perform(outside, f, &subject_identity, builtins, name, input).await,
 		)))
 		.await
+}
+
+/// Does the work of tool `name` for `identity`. [`execute`] first checks that
+/// the caller is the Configurator.
+pub(crate) async fn perform(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	name: &str,
+	input: Value,
+) -> aidash_application::Result<Value> {
+	match name {
+		"app_find" => handle_app_find(outside, f, identity, builtins, input).await,
+		"app_request" => handle_app_request(outside, f, identity, builtins, input).await,
+		"app_place" => handle_app_place(outside, f, identity, builtins, input).await,
+		"app_scaffold" => handle_app_scaffold(outside, f, identity, builtins, input).await,
+		"app_validate" => handle_app_validate(input),
+		"app_register" => handle_app_register(outside, f, identity, builtins, input).await,
+		other => Err(aidash_application::Error::Invalid(format!(
+			"unknown Tenant App tool '{other}'"
+		))),
+	}
 }
 
 async fn handle_app_find(
@@ -215,6 +229,35 @@ async fn handle_app_find(
 	let apps = service::list_tenant_apps(outside, f, identity, builtins, None)
 		.await
 		.map_err(map_error)?;
+	let listings = if parsed.source == Some(AppSource::Builtin) {
+		vec![]
+	} else {
+		listings::search(outside, f, identity, needle.as_deref().unwrap_or_default()).await?
+	};
+	let listings: Vec<Value> = listings
+		.into_iter()
+		.map(|listing| {
+			let in_registry = apps.iter().any(|app| {
+				app.versions.iter().any(|version| {
+					version
+						.listing
+						.as_ref()
+						.is_some_and(|origin| origin.key == listing.key)
+				})
+			});
+			json!({
+				"listing": listing.key,
+				"app_id": listing.package_id,
+				"version": listing.version,
+				"name": listing.name,
+				"description": listing.description,
+				"author": listing.author,
+				"publisher": listing.owner_tenant,
+				"declared_effects": listing.permissions,
+				"in_registry": in_registry,
+			})
+		})
+		.collect();
 	let matches: Vec<Value> = apps
 		.into_iter()
 		.filter(|app| parsed.source.is_none_or(|src| app.source == src))
@@ -240,10 +283,11 @@ async fn handle_app_find(
 				"description": app.description,
 				"versions": app.versions,
 				"serving_version": app.serving.map(|s| s.version),
+				"upstream_update": app.upstream_update,
 			})
 		})
 		.collect();
-	Ok(json!({ "apps": matches }))
+	Ok(json!({ "apps": matches, "listings": listings }))
 }
 
 async fn handle_app_request(
@@ -260,6 +304,20 @@ async fn handle_app_request(
 		));
 	}
 	let node = NodeName::parse(&parsed.node)?;
+	if let Some(listing) = &parsed.listing {
+		take_in_once(
+			outside,
+			f,
+			identity,
+			builtins,
+			listing,
+			&EntityRef {
+				id: parsed.app_id.clone(),
+				version: parsed.version.clone(),
+			},
+		)
+		.await?;
+	}
 	Ok(Access::scoped(outside, &f.store, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let requester = access.identity.subject.clone();
@@ -303,7 +361,8 @@ async fn handle_app_request(
 				parsed.app_id, parsed.version
 			)));
 		}
-		if stored.approved {
+		let approvals = AppApprovals::of(access.tx.native_mut(), &tenant, &stored).await?;
+		if approvals.covers(&node) {
 			return Ok(json!({
 				"status": "already_approved",
 				"app_id": parsed.app_id,
@@ -365,6 +424,29 @@ async fn handle_app_request(
 		}))
 	})
 	.await?)
+}
+
+/// Takes a Listing into the Registry unless its version is there already.
+async fn take_in_once(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	listing: &str,
+	app: &EntityRef,
+) -> aidash_application::Result<()> {
+	let known = Access::scoped(outside, &f.store, identity, async |access| {
+		let tenant = access.identity.tenant.clone();
+		repository::get_app_version(access.tx.native_mut(), &tenant, &app.id, &app.version).await
+	})
+	.await?;
+	if known.is_some_and(|known| known.listing.is_some_and(|origin| origin.key == listing)) {
+		return Ok(());
+	}
+	listings::take_in(outside, f, identity, builtins, listing, None, Some(app))
+		.await
+		.map_err(map_error)?;
+	Ok(())
 }
 
 async fn handle_app_place(
@@ -573,7 +655,15 @@ async fn handle_app_scaffold(
 	input: Value,
 ) -> aidash_application::Result<Value> {
 	let parsed: AppScaffoldInput = serde_json::from_value(input)?;
-	let slug = parsed.slug.trim().to_owned();
+	if parsed.source == ScaffoldSource::Upstream {
+		return handle_upstream_merge(outside, f, identity, builtins, &parsed).await;
+	}
+	let slug = parsed
+		.slug
+		.as_deref()
+		.map(str::trim)
+		.unwrap_or_default()
+		.to_owned();
 	validate_slug(&slug)?;
 	let target_id = parsed
 		.app_id
@@ -604,6 +694,7 @@ async fn handle_app_scaffold(
 		.map(ToOwned::to_owned);
 
 	match parsed.source {
+		ScaffoldSource::Upstream => unreachable!("an upstream merge returned above"),
 		ScaffoldSource::Template => {
 			if builtins::find_builtin(builtins, &target_id).is_some() {
 				return Err(aidash_application::Error::Invalid(format!(
@@ -715,7 +806,7 @@ async fn handle_app_scaffold(
 					let versions =
 						repository::list_app_versions(access.tx.native_mut(), &tenant, from_app_id)
 							.await?;
-					Ok(versions.into_iter().next())
+					Ok(listings::newest(&versions).cloned())
 				}
 			})
 			.await?
@@ -724,6 +815,15 @@ async fn handle_app_scaffold(
 					"app '{from_app_id}' was not found in built-in apps or the Tenant Registry"
 				))
 			})?;
+			// A new version of the same app may start from a withdrawn one.
+			if target_id != from_app_id {
+				listings::require_original(&stored).map_err(map_error)?;
+			}
+			if stored.listing.is_some() && target_id == from_app_id {
+				return Err(aidash_application::Error::Invalid(format!(
+					"'{from_app_id}' came from the Marketplace; choose a derived app_id such as 'custom.{slug}'"
+				)));
+			}
 			let base_version = stored.manifest.version.clone();
 			if target_id == from_app_id && target_version == base_version {
 				return Err(aidash_application::Error::Invalid(format!(
@@ -768,6 +868,52 @@ async fn handle_app_scaffold(
 			}))
 		}
 	}
+}
+
+async fn handle_upstream_merge(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	parsed: &AppScaffoldInput,
+) -> aidash_application::Result<Value> {
+	let app_id = parsed
+		.app_id
+		.as_deref()
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.ok_or_else(|| {
+			aidash_application::Error::Invalid(
+				"app_id names the customized app when source is 'upstream'".into(),
+			)
+		})?;
+	let merged = listings::merge(
+		outside,
+		f,
+		identity,
+		builtins,
+		app_id,
+		parsed
+			.version
+			.as_deref()
+			.map(str::trim)
+			.filter(|s| !s.is_empty()),
+	)
+	.await
+	.map_err(map_error)?;
+	Ok(json!({
+		"source": "upstream",
+		"customized_from": merged.customized_from,
+		"manifest": merged.manifest,
+		"files": merged.files,
+		"taken": merged.taken,
+		"conflicts": merged.conflicts,
+		"next_steps": [
+			"Settle every conflict: `files` keeps the customized side, and each conflict shows the original before and after",
+			"Compare `app.json` in the conflicts and carry over new settings, Declared Effects and bundled tools the app needs",
+			"Run `deno test`, call `app_validate`, then `app_register` with this `customized_from`"
+		],
+	}))
 }
 
 fn handle_app_validate(input: Value) -> aidash_application::Result<Value> {

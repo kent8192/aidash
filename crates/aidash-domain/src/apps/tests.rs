@@ -28,6 +28,7 @@ fn valid_manifest() -> AppManifest {
 		entry: "server.ts".into(),
 		static_dir: "static".into(),
 		declared_effects: vec!["records:read".into(), "records:write".into()],
+		agents: Vec::new(),
 		bundled_tools: Vec::new(),
 		cdn_dependencies: vec![CdnDependency {
 			name: "htmx.org".into(),
@@ -590,4 +591,259 @@ fn a_duty_template_leaves_shell_code_alone() {
 		.unwrap();
 	let script = draft.definition.watcher.unwrap().script.unwrap();
 	assert_eq!(script.source, "echo ${HOME}");
+}
+
+fn asking_manifest(places: serde_json::Value) -> AppManifest {
+	AppManifest {
+		id: "acme.invoices".into(),
+		source: AppSource::Marketplace,
+		agents: serde_json::from_value(places).unwrap(),
+		..valid_manifest()
+	}
+}
+
+fn chosen(entries: &[(&str, &str)]) -> ChosenAgents {
+	entries
+		.iter()
+		.map(|(place, agent)| ((*place).to_owned(), (*agent).to_owned()))
+		.collect()
+}
+
+#[test]
+fn an_approver_fills_in_only_what_the_app_leaves_open() {
+	let manifest = asking_manifest(json!([
+		{ "id": "check", "purpose": "Checks an invoice" },
+		{ "id": "pay", "purpose": "Pays it", "agent": "payer@1.0.0" },
+	]));
+	let none = ChosenAgents::new();
+	let reviewer = chosen(&[("check", "reviewer@1.0.0")]);
+
+	assert!(choose_agents(&manifest.agents, &none, &none).is_err());
+	assert_eq!(
+		choose_agents(&manifest.agents, &none, &reviewer).unwrap(),
+		reviewer
+	);
+	let named = chosen(&[("check", "reviewer@1.0.0"), ("pay", "other@1.0.0")]);
+	assert!(choose_agents(&manifest.agents, &none, &named).is_err());
+	let unknown = chosen(&[("check", "reviewer@1.0.0"), ("ship", "other@1.0.0")]);
+	assert!(choose_agents(&manifest.agents, &none, &unknown).is_err());
+
+	let nameless = chosen(&[("check", "reviewer@")]);
+	assert!(choose_agents(&manifest.agents, &none, &nameless).is_err());
+
+	// The choice of an earlier version counts as filled in.
+	assert_eq!(
+		choose_agents(&manifest.agents, &reviewer, &none).unwrap(),
+		reviewer
+	);
+	assert!(
+		choose_agents(
+			&manifest.agents,
+			&reviewer,
+			&chosen(&[("check", "other@1.0.0")])
+		)
+		.is_err()
+	);
+
+	let effects = manifest.approved_effects(&reviewer).unwrap();
+	assert!(effects.allows_agent("reviewer@1.0.0"));
+	assert!(effects.allows_agent("payer@1.0.0"));
+	assert!(!effects.allows_agent("reviewer@2.0.0"));
+	assert_eq!(
+		manifest.agent_at("check", &reviewer).as_deref(),
+		Some("reviewer@1.0.0")
+	);
+	assert_eq!(manifest.agent_at("check", &none), None);
+	assert_eq!(manifest.agent_at("ship", &reviewer), None);
+}
+
+#[test]
+fn a_manifest_lists_its_agent_places_clearly() {
+	let check = |manifest: &AppManifest| {
+		validate_app_manifest(manifest, &["server.ts".to_owned()], &default_allowlist())
+	};
+	check(&asking_manifest(json!([
+		{ "id": "check", "purpose": "Checks an invoice" },
+	])))
+	.unwrap();
+	for places in [
+		json!([{ "id": "Check it", "purpose": "Checks" }]),
+		json!([{ "id": "check", "purpose": " " }]),
+		json!([{ "id": "check", "purpose": "Checks", "agent": "a@b" }]),
+		json!([{ "id": "check", "purpose": "A" }, { "id": "check", "purpose": "B" }]),
+	] {
+		assert!(check(&asking_manifest(places.clone())).is_err(), "{places}");
+	}
+	let builtin = AppManifest {
+		agents: serde_json::from_value(json!([{ "id": "check", "purpose": "Checks" }])).unwrap(),
+		..valid_manifest()
+	};
+	assert!(check(&builtin).is_err());
+}
+
+fn files(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+	entries
+		.iter()
+		.map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+		.collect()
+}
+
+fn app_listing() -> AppListing {
+	AppListing {
+		manifest: AppManifest {
+			id: "acme.board".into(),
+			source: AppSource::Marketplace,
+			..valid_manifest()
+		},
+		files_digest: files_digest(&files(&[("server.ts", "serve()")])).unwrap(),
+		customizable: false,
+	}
+}
+
+#[test]
+fn an_app_listing_survives_its_marketplace_package() {
+	let listing = app_listing();
+
+	let package = listing.package("ACME").unwrap();
+
+	assert_eq!(package.entity.kind, REGISTRY_KIND);
+	assert_eq!(package.entity.id, "acme.board");
+	assert_eq!(package.permissions, ["records:read", "records:write"]);
+	assert_eq!(AppListing::from_package(&package).unwrap(), listing);
+}
+
+#[test]
+fn an_app_package_that_disagrees_with_its_manifest_is_refused() {
+	let package = app_listing().package("ACME").unwrap();
+	let mut quieter = package.clone();
+	quieter.permissions.pop();
+	let mut renamed = package.clone();
+	renamed.entity.id = "acme.other".into();
+	let mut other_kind = package.clone();
+	other_kind.entity.kind = "duty_template".into();
+	let mut unknown = package.clone();
+	unknown.entity.config["files"] = json!({});
+
+	for refused in [quieter, renamed, other_kind, unknown] {
+		assert!(AppListing::from_package(&refused).is_err());
+	}
+}
+
+#[test]
+fn a_file_with_a_credential_is_not_listed() {
+	let leaked = files(&[(
+		"server.ts",
+		"const t = 'ghp_0123456789abcdefghijABCDEFGHIJ';",
+	)]);
+
+	assert!(refuse_secrets(&leaked).is_err());
+	// The same text, written as bytes, is the same leak.
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	let encoded = format!("base64:{}", STANDARD.encode(&leaked["server.ts"]));
+	assert!(refuse_secrets(&files(&[("static/a.bin", &encoded)])).is_err());
+	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:%")])).is_err());
+	assert!(refuse_secrets(&files(&[("static/a.bin", "base64:AJ8=")])).is_ok());
+	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
+}
+
+#[test]
+fn a_manifest_with_a_credential_is_not_listed() {
+	let mut manifest = app_listing().manifest;
+	assert!(refuse_manifest_secrets(&manifest).is_ok());
+	manifest.description = "Token:\nghp_0123456789abcdefghijABCDEFGHIJ".into();
+	assert!(refuse_manifest_secrets(&manifest).is_err());
+}
+
+fn origin(owner: &str, version: &str) -> ListingOrigin {
+	ListingOrigin {
+		key: format!("{owner}-{version}"),
+		repository: "node".into(),
+		owner_tenant: owner.into(),
+		package_id: "acme.board".into(),
+		version: version.into(),
+		customizable: false,
+	}
+}
+
+#[test]
+fn an_app_id_belongs_to_one_place() {
+	let (first, later, other) = (
+		origin("acme", "1.0.0"),
+		origin("acme", "1.1.0"),
+		origin("globex", "1.1.0"),
+	);
+
+	assert!(same_place(None, None));
+	assert!(same_place(Some(&first), Some(&later)));
+	assert!(!same_place(Some(&first), Some(&other)));
+	assert!(!same_place(Some(&first), None));
+	assert!(!same_place(None, Some(&first)));
+}
+
+#[test]
+fn versions_compare_by_number() {
+	assert!(is_later("0.9.0", "0.10.0"));
+	assert!(!is_later("1.0.0", "1.0.0"));
+	assert_eq!(
+		parse_lineage("acme.board@1.0.0").unwrap(),
+		("acme.board", "1.0.0")
+	);
+	assert!(parse_lineage("acme.board").is_err());
+	assert!(parse_lineage("@1.0.0").is_err());
+}
+
+#[test]
+fn a_merge_takes_what_only_the_upstream_app_changed() {
+	let base = files(&[
+		("app.json", "1"),
+		("README.md", "r1"),
+		("gone.ts", "g"),
+		("kept.ts", "k"),
+		("both.ts", "b"),
+		("same.ts", "s"),
+		("theirs.ts", "t"),
+	]);
+	let customized = files(&[
+		("app.json", "mine"),
+		("gone.ts", "g"),
+		("kept.ts", "k-mine"),
+		("both.ts", "b-mine"),
+		("same.ts", "s-new"),
+		("theirs.ts", "t"),
+		("own.ts", "o"),
+	]);
+	let upstream = files(&[
+		("app.json", "2"),
+		("README.md", "r2"),
+		("kept.ts", "k"),
+		("both.ts", "b-new"),
+		("same.ts", "s-new"),
+		("theirs.ts", "t-new"),
+		("added.ts", "a"),
+	]);
+
+	let merged = merge_upstream(&base, &customized, &upstream);
+
+	assert_eq!(
+		merged.files,
+		files(&[
+			("app.json", "mine"),
+			("kept.ts", "k-mine"),
+			("both.ts", "b-mine"),
+			("same.ts", "s-new"),
+			("theirs.ts", "t-new"),
+			("own.ts", "o"),
+			("added.ts", "a"),
+		])
+	);
+	assert_eq!(merged.taken, ["added.ts", "gone.ts", "theirs.ts"]);
+	assert_eq!(
+		merged
+			.conflicts
+			.iter()
+			.map(|conflict| conflict.path.as_str())
+			.collect::<Vec<_>>(),
+		["app.json", "both.ts"]
+	);
+	assert_eq!(merged.conflicts[1].upstream.as_deref(), Some("b-new"));
 }

@@ -96,10 +96,10 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 			Outcome::Refused
 		}
 		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::Refused(_)
+			| Error::ToolRefused(_)
 			| Error::ProviderRejected { .. }
 			| Error::ProviderInputTooLarge { .. }
 			| Error::BrokerRequestBodyTooLarge

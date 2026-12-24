@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::policy::{GenerationPolicies, PolicySession},
 	registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::policy::{Policy, Spec},
 	identity::Principal,
@@ -17,7 +18,8 @@ use serde_json::json;
 fn same_tenant(principal: &Principal, tenant: &str) -> Result<()> {
 	match principal {
 		Principal::Subject { tenant: caller, .. } if caller == tenant => Ok(()),
-		_ => Err(Error::Forbidden),
+		Principal::Subject { .. } => Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
+		_ => Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 }
 fn actor(principal: &Principal) -> &str {
@@ -47,7 +49,7 @@ pub async fn set(
 		move |session, _| {
 			Box::pin(async move {
 				if !session.decide(id, "generation.manage").await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 				}
 				write_in(session, tenant, id, expected, spec, &actor, validation).await
 			})
@@ -210,7 +212,7 @@ async fn write_in(
 		// Activation clones the template unchanged and relies on this check.
 		for name in aidash_domain::tenant_secrets::definition_secret_names(&spec.template) {
 			if !scope.may_use_secret(&name).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 		}
 		let snapshot = scope.bindings(&spec.template).await?;

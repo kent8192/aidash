@@ -1,4 +1,5 @@
 /** Pure Tenant App types and helpers (zero external dependencies; Node strip-types safe). */
+import { type AgentRef, agentChoices } from "../duty-templates-model.ts";
 
 export const APP_IFRAME_SANDBOX =
   "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads";
@@ -51,9 +52,30 @@ export type AppPodStatus =
 
 export type BundledScriptTool = {
   name: string;
-  runtime: "python" | "typescript";
+  runtime?: "python" | "typescript";
   description?: Record<string, string>;
   declared_effects: string[];
+};
+
+/** The Marketplace Listing an app version was taken from. */
+export type AppListingOrigin = {
+  key: string;
+  repository: string;
+  owner_tenant: string;
+  package_id: string;
+  version: string;
+  customizable: boolean;
+};
+
+/** A newer version of the app a customized app came from (#1658 d42). */
+export type UpstreamUpdate = {
+  app_id: string;
+  from: string;
+  latest: string;
+  /** The Listing that offers it, when it is not in the Registry yet. */
+  listing?: string | null;
+  /** False when its Listing does not allow customization. */
+  mergeable: boolean;
 };
 
 export type AppVersion = {
@@ -71,6 +93,9 @@ export type AppVersion = {
   withdrawn_at?: string | null;
   created_at: string;
   cdn_urls?: string[];
+  listing?: AppListingOrigin | null;
+  /** `<app id>@<version>` of the app it was customized from. */
+  customized_from?: string | null;
 };
 
 export type ServingVersion = {
@@ -132,6 +157,8 @@ export type TenantAppSummary = {
   versions: AppVersion[];
   serving: ServingVersion | null;
   placements: AppPlacement[];
+  /** Told to a Tenant Administrator only. */
+  upstream_update?: UpstreamUpdate | null;
 };
 
 export type AppTicketResponse = {
@@ -209,7 +236,7 @@ export type GroupedDeclaredEffects = {
   bundledTools: Array<{
     name: string;
     qualifiedName: string;
-    runtime: "python" | "typescript";
+    runtime?: "python" | "typescript";
     effects: GroupedDeclaredEffects;
   }>;
 };
@@ -640,6 +667,31 @@ export function groupDeclaredEffects(
   };
 }
 
+/** The Agents an approver chose, by the place in the app that asks them. */
+export type ChosenAgents = Readonly<Record<string, string>>;
+
+/** The places whose Agent the app leaves to its approver and nobody chose yet. */
+export function placesToChoose<
+  Place extends { id: string; agent?: string | null; kept?: string | null },
+>(app: { agents: readonly Place[] }): Place[] {
+  return app.agents.filter((place) => !place.agent && !place.kept);
+}
+
+/** The names of the Agents an open place may be given: the readable ones that the
+ *  Node approves or that are built in. An Agent is chosen by name, so that its
+ *  next version serves the app too. */
+export function agentsToChoose(
+  readable: AgentRef[],
+  approvals: Parameters<typeof agentChoices>[1],
+  builtIn: readonly string[] = [],
+): string[] {
+  const names = [
+    ...agentChoices(readable, approvals ?? []),
+    ...readable.filter((agent) => builtIn.includes(agent.id)),
+  ].map((agent) => agent.id);
+  return [...new Set(names)].sort((left, right) => left.localeCompare(right));
+}
+
 /** Returns the deduplicated union of app and bundled Script tool Declared Effects. */
 export function allUnifiedEffects(
   declaredEffects: readonly string[],
@@ -741,4 +793,14 @@ export function appTicketErrorKey(error: unknown): AppTicketErrorKind {
   if (status === 404) return "not_found";
   if (status === 503) return "unavailable";
   return "generic";
+}
+
+/** Only the Tenant's own, uncustomized app is published (#1658 d34). */
+export function isPublishable(app: TenantAppSummary, version: AppVersion) {
+  return (
+    app.source === "marketplace" &&
+    !version.withdrawn &&
+    !version.listing &&
+    !version.customized_from
+  );
 }

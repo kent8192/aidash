@@ -216,7 +216,9 @@ async fn save_refresh_fields(
 		.execute_generated(update.build(PostgresQueryBuilder), None)
 		.await?;
 	if result.rows_affected != 1 {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
@@ -343,7 +345,9 @@ impl NativeRepository {
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if row.tenant != owner.tenant || row.subject != owner.subject {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
@@ -793,7 +797,9 @@ impl Repository for NativeRepository {
 				// Only a connection already closed through mark_disconnected_and_cancel
 				// (which checks authority) may be removed here.
 				if contract(existing)?.state == ConnectionState::Active {
-					return Err(crate::Error::Forbidden);
+					return Err(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				Record::objects()
 					.delete_with_executor(tx.as_mut(), id)
@@ -1411,7 +1417,7 @@ pub async fn answer_pending(
 				let run_id: Uuid = serde_json::from_value(value["run_id"].clone())?;
 				let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), run_id, None)
 					.await?
-					.ok_or(crate::Error::Forbidden)?;
+					.ok_or(crate::Error::Internal("the run of a pending connection request is missing".into()))?;
 				let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
 				let response = serde_json::json!({"connected":!expired});
 				let (sql, values) = Query::update()
@@ -1434,7 +1440,7 @@ pub async fn answer_pending(
 					.iter()
 					.find(|grant| grant.run_id == run_id)
 					.map(|grant| grant.thread_id)
-					.ok_or(crate::Error::Forbidden)?;
+					.ok_or(crate::Error::Internal("a pending connection request's run has no execution grant".into()))?;
 				crate::apps::execution::models::event_records::append_run(
 					tx.as_mut(),
 					run_id,

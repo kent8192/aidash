@@ -23,66 +23,72 @@ pub(crate) struct WorkerTasks<'a> {
 	pub(crate) federation: &'a Federation,
 	pub(crate) access: &'a mut Access,
 }
+impl WorkerTasks<'_> {
+	/// The members of `thread`'s Subnode, none once it ended. `hold` takes the
+	/// row lock that membership changes and an ending take exclusively, so a
+	/// member stays one until this transaction ends.
+	async fn members(&mut self, thread: Uuid, hold: bool) -> NativeResult<Option<Vec<EntityRef>>> {
+		use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, late};
+		let tenant = self.access.identity.tenant.clone();
+		let tx = self.access.tx.native_mut();
+		let Some(subnode) =
+			crate::apps::execution::repositories::subnodes::of_thread(&mut **tx, thread).await?
+		else {
+			return Ok(None);
+		};
+		// orm-query-exception: the same statement also locks the row
+		let state = Query::select()
+			.column(Alias::new("state"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("tenant").eq(tenant.clone()))
+			.and_where(Expr::col("id").eq(Expr::value(subnode)))
+			.to_owned();
+		let row = if hold {
+			late::query_optional(
+				&mut **tx,
+				LockResource::Subnodes,
+				vec![LockKey::Uuid(subnode)],
+				LockMode::Share,
+				state,
+			)
+			.await?
+		} else {
+			crate::database::native::query(&state.to_string(PostgresQueryBuilder))
+				.fetch_optional(&mut **tx)
+				.await?
+		};
+		let Some(row) = row else {
+			return Ok(None);
+		};
+		if row.try_get::<String>("state")? != "active" {
+			return Ok(Some(vec![]));
+		}
+		let members = SubnodeMemberRecord::objects()
+			.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
+			.filter(SubnodeMemberRecord::field_subnode_id().eq(subnode))
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		Ok(Some(
+			members
+				.into_iter()
+				.map(|member| EntityRef {
+					id: member.agent_id,
+					version: member.agent_version,
+				})
+				.collect(),
+		))
+	}
+}
+
 #[async_trait]
 impl WorkerTaskScope for WorkerTasks<'_> {
 	async fn subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>> {
-		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
-		let tenant = self.access.identity.tenant.clone();
-		let result: NativeResult<Option<Vec<EntityRef>>> = async {
-			// The same exclusive row lock must guard membership changes and ending.
-			// It keeps a target a member until delegated admission commits.
-			let Some(subnode_id): Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(self.access.tx.native_mut())
-			.await?
-			else {
-				return Ok(None);
-			};
-			let Some(record) =
-				crate::database::lock_order::queries::query_optional_model::<SubnodeRecord>(
-					self.access.tx.native_mut(),
-					crate::database::lock_order::LockResource::Subnodes,
-					vec![crate::database::lock_order::LockKey::Uuid(subnode_id)],
-					crate::database::lock_order::LockMode::Update,
-					None,
-					Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("tenant").eq(tenant.clone()))
-						.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
-						.to_owned(),
-				)
-				.await?
-			else {
-				return Ok(None);
-			};
-			if record.state != "active" {
-				return Ok(Some(vec![]));
-			}
-			let members = SubnodeMemberRecord::objects()
-				.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
-				.filter(SubnodeMemberRecord::field_subnode_id().eq(record.id))
-				.all_with_executor(self.access.tx.native_mut())
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			Ok(Some(
-				members
-					.into_iter()
-					.map(|member| EntityRef {
-						id: member.agent_id,
-						version: member.agent_version,
-					})
-					.collect(),
-			))
-		}
-		.await;
-		result.map_err(Into::into)
+		self.members(thread, false).await.map_err(Into::into)
+	}
+	async fn hold_subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>> {
+		self.members(thread, true).await.map_err(Into::into)
 	}
 	fn node_id(&self) -> &str {
 		self.federation.config.deployment.as_str()
@@ -278,7 +284,7 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.await?;
 			if source_row.is_none() {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible));
 			}
 
 			crate::database::native::query(

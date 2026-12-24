@@ -12,6 +12,7 @@ import {
 import { elicitationMessage } from "./collaboration/elicitation";
 import {
   Bell,
+  Boxes,
   CalendarX2,
   CheckCircle2,
   CircleHelp,
@@ -36,6 +37,9 @@ import {
   useTenantAdministration,
   type TenantAdministration,
 } from "./tenant-administration";
+import { listTenantApps } from "./tenant-apps/api";
+import { tenantAppsCopy } from "./tenant-apps/copy";
+import type { TenantAppSummary } from "./tenant-apps/model";
 import type { ApprovalCard } from "./generated/models";
 import { ConnectionRequestActions } from "./connections/connection-actions";
 import { ApiError, apiFetch } from "./transport";
@@ -72,6 +76,7 @@ const copy = {
     duty_stopped: "職務が止まりました",
     joined: "招待による参加",
     app: "アプリからの通知",
+    app_update: "アプリの元に新しいバージョン",
     updates: (count: number) => `${count}件の更新があります`,
     view: "通知を確認",
     close: "通知を閉じる",
@@ -89,6 +94,7 @@ const copy = {
     duty_stopped: "Duty stopped",
     joined: "Invitation accepted",
     app: "App notice",
+    app_update: "New version of an app's original",
     updates: (count: number) => `${count} updates`,
     view: "View notifications",
     close: "Dismiss notification",
@@ -102,6 +108,7 @@ const icons = {
   duty_stopped: CalendarX2,
   joined: CheckCircle2,
   app: Bell,
+  app_update: Boxes,
 };
 const iconTone = {
   approval: "text-warning",
@@ -111,6 +118,7 @@ const iconTone = {
   duty_stopped: "text-warning",
   joined: "text-success",
   app: "text-brand",
+  app_update: "text-brand",
 };
 type AppNotificationItem = {
   id: string;
@@ -172,6 +180,7 @@ function frame(
   administration: TenantAdministration | undefined,
   joins: InvitationApprovalNotice[] | undefined,
   appNotices: AppNotificationItem[] | undefined,
+  apps: TenantAppSummary[] | undefined,
   ja: boolean,
 ): NoticeFrame | null {
   if (!data) return null;
@@ -364,6 +373,41 @@ function frame(
       });
     }
   }
+  // An update has no time of its own, so each is a scope that is read once.
+  if (administration?.actions?.includes("policy.update"))
+    for (const app of apps ?? []) {
+      const update = app.upstream_update;
+      if (!update) continue;
+      const scope = JSON.stringify([
+        data.deployment.id,
+        administration.tenant,
+        "app-update",
+        app.id,
+        update.app_id,
+        update.latest,
+      ]);
+      scopes.push(scope);
+      entries.push({
+        key: scope,
+        scope,
+        signature: update.latest,
+        kind: "app_update",
+        detail: tenantAppsCopy[ja ? "ja-JP" : "en-US"].updateAvailable(
+          update.app_id,
+          update.from,
+          update.latest,
+        ),
+        threadTitle: app.name[ja ? "ja" : "en"] || app.name.en || app.id,
+        occurredAt: "1970-01-01T00:00:00Z",
+        target: {
+          kind: "administration",
+          id: app.id,
+          node: data.deployment.id,
+          thread: "",
+          link: "/settings?view=apps",
+        },
+      });
+    }
   if (appNotices && data.access.kind === "subject") {
     const scope = JSON.stringify([
       data.deployment.id,
@@ -493,6 +537,16 @@ export function NotificationProvider({
     refetchInterval: 30_000,
     retry: false,
   });
+  const apps = useQuery({
+    queryKey: ["tenant-apps", "updates", tenant],
+    queryFn: ({ signal }) => listTenantApps(undefined, signal),
+    enabled:
+      tenant !== null &&
+      !administration.isError &&
+      !!administration.data?.actions?.includes("policy.update"),
+    refetchInterval: 10 * 60_000,
+    retry: false,
+  });
   const [store] = useState(
     () =>
       new NoticeStore(
@@ -539,6 +593,7 @@ export function NotificationProvider({
         administration.isError ? undefined : administration.data,
         joins.isError ? undefined : joins.data,
         appNotices.data,
+        apps.isError ? undefined : apps.data,
         locale === "ja-JP",
       ),
     );
@@ -627,6 +682,8 @@ export function NotificationProvider({
     joins.data,
     joins.isError,
     appNotices.data,
+    apps.data,
+    apps.isError,
     locale,
     store,
     toastId,

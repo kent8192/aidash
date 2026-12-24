@@ -65,7 +65,9 @@ impl InspectionRepository for Repository<'_> {
 		Box::pin(async move {
 			// Agent versions are Tenant content: only a Subject inspects them (#484).
 			let Actor::Subject(identity) = actor.clone() else {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			};
 			NativeAccess::scoped_boxed_ordinary(outside, store, &identity, move |lease, _within| {
 				Box::pin(async move {

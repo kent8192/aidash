@@ -103,7 +103,7 @@ pub async fn generate_with_model(
 	};
 	let tenant = &identity.tenant;
 	crate::http::waiting::admit(tenant)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let admitted = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_USE).await?;

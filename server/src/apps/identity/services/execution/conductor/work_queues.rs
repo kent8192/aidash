@@ -5,6 +5,12 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+use aidash_domain::agent_result::{
+	BreakerResume, NoticeText, Notify, QueueNotice, Said, TeamNotice, Writer, render_quoted,
+	render_texts,
+};
+use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::queue::QueueRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
@@ -77,6 +83,7 @@ use aidash_domain::{
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology, ValidationMode,
+		queue_items,
 		team::{
 			LoopChoice, Notice, PendingEntries, QueuedSlot, can_enqueue, check_queue_replacement,
 			enqueue_entries, note_recipients, queued_slots, source_entries,
@@ -88,6 +95,7 @@ use aidash_domain::{
 		},
 	},
 };
+use aidash_domain::{coordination, tool::ReceiptRefusal};
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
@@ -747,8 +755,16 @@ pub(crate) async fn journal_item_participant_updated(
 }
 
 fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueRuntime> {
-	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
-	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	let current = saved.state.queues.get(name).ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
+	let cached = saved
+		.runtime
+		.queues
+		.get_mut(name)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let mut next_executions = BTreeMap::new();
 	for (id, j_exec) in &current.executions {
 		let mut exec = j_exec.clone();
@@ -1268,8 +1284,8 @@ pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -
 fn group_pass_notices_by_queue(
 	state: &Saved,
 	notices: &[Notice],
-) -> BTreeMap<String, (BTreeSet<String>, Vec<String>)> {
-	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+) -> BTreeMap<String, (BTreeSet<String>, Vec<NoticeText>)> {
+	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<NoticeText>)> = BTreeMap::new();
 	for notice in notices {
 		let Some(holder) = notice.recipient.as_deref() else {
 			continue;
@@ -1312,7 +1328,7 @@ pub(super) async fn enqueue_pass_notices(
 		let item_id = format!("pass-{}", Uuid::new_v4());
 		let spec = QueueItemSpec {
 			item_id: item_id.clone(),
-			instruction: messages.join("\n\n"),
+			instruction: render_texts(&messages),
 			inputs: vec![],
 			evidence_requirements: vec![],
 			completion_criteria: None,
@@ -1367,20 +1383,24 @@ pub(super) async fn enqueue_pass_notices(
 					.runtime
 					.work
 					.bind_queue_entries(&entries, &item_id)
-					.map_err(|e| Error::Refused(e.into()))?;
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?;
 			}
 			let rounds = state.runtime.work.bound_rounds(&item_id);
 			state.runtime.work.drop_bound_item(&item_id);
-			let q = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			let rec = q.state.items.get(&original_id).ok_or(Error::Forbidden)?;
+			let q = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+				Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+			})?;
+			let rec = q.state.items.get(&original_id).ok_or_else(|| {
+				Error::Internal("the Queue journal lacks an item execution".into())
+			})?;
 			if rec.status.is_terminal() {
 				continue;
 			}
-			let exec = q.executions.get(&original_id).ok_or(Error::Forbidden)?;
+			let exec = q.executions.get(&original_id).ok_or_else(|| {
+				Error::Internal("the Queue journal lacks an item execution".into())
+			})?;
 			if !rec.awaiting_correction || exec.phase != ItemPhase::WaitingForCorrection {
 				return Err(Error::Conflict(
 					"The item is no longer waiting for this correction.".into(),
@@ -1394,7 +1414,9 @@ pub(super) async fn enqueue_pass_notices(
 					&spec.instruction,
 					rounds,
 				)
-				.map_err(|e| Error::Refused(e.into()))?;
+				.map_err(|e| {
+					Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+				})?;
 			q.update_progress(&original_id, |prog| {
 				prog.work = corrected;
 				// The item runs again from its entries. Its new output replaces the
@@ -1561,27 +1583,25 @@ pub(crate) async fn enqueue(
 	key: &str,
 ) -> Result<Value> {
 	if participant_for_task(&state.runtime, run.task_id).is_some() {
-		return Err(Error::Refused(
-			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
 	}
 	let queue_name = input["queue"]
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid("A Work Queue name is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
 	if let Some(final_val) = input.get("final").filter(|v| !v.is_null())
 		&& !final_val.is_boolean()
 	{
-		return Err(Error::Invalid("final must be a boolean.".into()));
+		return Err(Error::ToolRefused(CallRefusal::FinalNotBoolean.refused()));
 	}
 	let is_final = input.get("final").and_then(Value::as_bool).unwrap_or(false);
 	if !can_enqueue(&state.document, caller, queue_name) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	if is_final && !state.runtime.work.held_by(caller) {
-		return Err(Error::Refused(
-			"Cannot relinquish work with final: true when caller holds no delivered work.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::FinalWithoutWork.refused()));
 	}
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(input, submitted)?;
@@ -1590,7 +1610,9 @@ pub(crate) async fn enqueue(
 		.load_balancing
 		.iter()
 		.find(|lb| lb.queue == queue_name)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	for spec in &specs {
 		queue
 			.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
@@ -1598,7 +1620,9 @@ pub(crate) async fn enqueue(
 	}
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 
 	// Validate the proposed handoff without copying every other item's history.
@@ -1609,13 +1633,11 @@ pub(crate) async fn enqueue(
 			.iter()
 			.any(|piece| piece.asker.is_some())
 		{
-			return Err(Error::Refused(
-				"Reply to the outstanding Ask before submitting a final wave.".into(),
-			));
+			return Err(Error::ToolRefused(QueueRefusal::FinalWithOpenAsk.refused()));
 		}
-		preview
-			.release(&state.document, caller)
-			.map_err(|e| Error::Refused(e.into()))?
+		preview.release(&state.document, caller).map_err(|e| {
+			Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+		})?
 	} else {
 		Vec::new()
 	};
@@ -1623,10 +1645,15 @@ pub(crate) async fn enqueue(
 	if let Err(cycle) =
 		deadlock::check_proposed_enqueue(state, &preview, caller, queue_name, &preview_ids)
 	{
+		let reason = format!("Enqueuing into {queue_name:?} would create a circular wait: {cycle}");
+		let refusal = ReceiptRefusal::Coordination(coordination::Refusal::EnqueueCircularWait {
+			words: reason.clone(),
+		});
 		return Ok(json!({
 			"status": "refused",
 			"code": "circular_wait",
-			"reason": format!("Enqueuing into {queue_name:?} would create a circular wait: {cycle}"),
+			"reason": reason,
+			"refusal": refusal,
 		}));
 	}
 
@@ -1648,10 +1675,7 @@ pub(crate) async fn enqueue(
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = event.change {
-		if reason == JournalRefusal::SendHeld {
-			return Ok(teams::send_refusal(&reason));
-		}
-		return Ok(json!({"status":"refused","reason":format!("{reason:?}")}));
+		return Ok(teams::send_refusal(&reason));
 	}
 	let queue_rt = sync_queue(state, queue_name)?;
 	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
@@ -1659,7 +1683,7 @@ pub(crate) async fn enqueue(
 		.state
 		.current_wave
 		.clone()
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("a Work Queue has no current wave".into()))?;
 	queue_rt
 		.wave_waiters
 		.insert(wave_id.clone(), Some(caller.to_owned()));
@@ -1781,7 +1805,9 @@ pub(crate) async fn handoff_sources(
 			.load_balancing
 			.iter()
 			.find(|lb| lb.queue == queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		for spec in &mut specs {
 			queue
 				.validate_item_evidence(&state.document, spec, ValidationMode::Admission)
@@ -1808,7 +1834,7 @@ pub(crate) async fn handoff_sources(
 			.state
 			.current_wave
 			.clone()
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("a Work Queue has no current wave".into()))?;
 		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
 		queue_rt.wave_waiters.insert(wave_id.clone(), None);
 
@@ -1916,7 +1942,9 @@ async fn dispatch_queue_batch_at(
 	key: &str,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	let subnode_id = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
 	let Some(stream_subnode) = state.stream.as_ref().map(|stream| stream.subnode) else {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	};
@@ -1964,7 +1992,7 @@ async fn dispatch_queue_batch_at(
 		.load_balancing
 		.iter()
 		.find(|lb| lb.queue == queue_name)
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("a Work Queue has no load balancing".into()))?
 		.clone();
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
@@ -2053,7 +2081,7 @@ async fn dispatch_queue_batch_at(
 			)
 			.await?;
 		if let JournalChange::Refused(reason) = ev.change {
-			return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
+			return Err(Error::Conflict(format!("Readmission refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 		// A recovery can need a replacement Participant. Rebind it with
@@ -2125,7 +2153,14 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(Error::Refused)?;
+		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
+			Error::ToolRefused(
+				QueueRefusal::NotAccepted {
+					words: words.into(),
+				}
+				.refused(),
+			)
+		})?;
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
@@ -2149,21 +2184,33 @@ async fn dispatch_queue_batch_at(
 				let mut woke = work.absorb(&pinned_doc, carried);
 				if woke.is_empty() && !work.held_by(&primary_entry) {
 					work.start_item(&pinned_doc, &entries, &item_instruction)
-						.map_err(|e| Error::Refused(e.into()))?
+						.map_err(|e| {
+							Error::ToolRefused(
+								QueueRefusal::NotAccepted { words: e.into() }.refused(),
+							)
+						})?
 				} else {
 					for notice in &mut woke {
-						notice.messages.insert(
-							0,
-							format!(
-								"Work Queue: {queue_name}\nItem ID: {item_id}\nItem Output Folder: {output_dir}\nCriteria: {criteria}"
-							),
+						notice.messages.splice(
+							0..0,
+							[
+								QueueNotice::ItemStarted {
+									queue: queue_name.to_string(),
+									item: item_id.to_string(),
+									output_folder: output_dir.to_string(),
+								}
+								.into(),
+								NoticeText::unrecorded(criteria.to_string()),
+							],
 						);
 					}
 					woke
 				}
 			} else {
 				work.start_item_with_rounds(&pinned_doc, &entries, &item_instruction, bound_rounds)
-					.map_err(|e| Error::Refused(e.into()))?
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?
 			};
 			queue_rt.ensure_execution_with_progress(
 				&item_id,
@@ -2217,7 +2264,7 @@ async fn dispatch_queue_batch_at(
 			)
 			.await?;
 		if let JournalChange::Refused(reason) = dispatched_event.change {
-			return Err(Error::Conflict(format!("Dispatch refused: {reason:?}")));
+			return Err(Error::Conflict(format!("Dispatch refused: {reason}")));
 		}
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 
@@ -2330,7 +2377,12 @@ async fn cancel_items_failing_evidence(
 		};
 		if !attempted.insert(item_id.clone()) {
 			// Cancellation left the item runnable; refuse as before rather than loop.
-			return Err(Error::Invalid(error));
+			return Err(Error::ToolRefused(
+				CallRefusal::WaveNotAccepted {
+					words: error.to_string(),
+				}
+				.refused(),
+			));
 		}
 		let reason = format!("The current Topology rejects this item's evidence: {error}");
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
@@ -2357,7 +2409,14 @@ async fn cancel_items_failing_evidence(
 				&f.store,
 				access.tx.native_mut(),
 				conductor,
-				&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+				&[
+					QueueNotice::ItemEvidenceRejected {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+					}
+					.into(),
+					NoticeText::records(error.to_string()),
+				],
 				item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
 				state.cause(),
 			)
@@ -2409,7 +2468,9 @@ async fn deliver_pending_item_work_inner(
 	queue_name: &str,
 	item_id: &str,
 ) -> Result<bool> {
-	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	let subnode_id = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
 	let (pending, pin, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2446,7 +2507,7 @@ async fn deliver_pending_item_work_inner(
 			.unwrap_or_default();
 		let pending = queue_rt
 			.update_progress(item_id, |prog| std::mem::take(&mut prog.pending_notices))
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("the Queue journal lacks an item progress".into()))?;
 		(pending, pin, spec_info, criteria)
 	};
 
@@ -2493,17 +2554,21 @@ async fn deliver_pending_item_work_inner(
 					.runtime
 					.queues
 					.get_mut(queue_name)
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| Error::Internal("a queued notice lost its Queue".into()))?;
 				queue_rt
 					.update_progress(item_id, |prog| prog.deferred_notices.push(notice))
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item progress".into())
+					})?;
 				continue;
 			}
 			if !assigned.is_empty() {
 				readings::release(access, run_id).await?;
 			}
 			if pin.document.is_entry_point(&recipient) {
-				let task = predecessor_task.ok_or(Error::Forbidden)?;
+				let task = predecessor_task.ok_or_else(|| {
+					Error::Internal("an Entry Point delivery has no item Task".into())
+				})?;
 				admit_to_run(access, f, &recipient, task, run_id, &plan_inputs)
 					.await?
 					.require()?;
@@ -2524,7 +2589,7 @@ async fn deliver_pending_item_work_inner(
 					subnode.thread_id,
 					run_id,
 					&sender,
-					&part.messages.join("\n\n"),
+					&render_texts(&part.messages),
 					&seat_input_key(queue_name, item_id, &recipient, part.request.as_deref()),
 					Some(publisher),
 					state.cause(),
@@ -2572,12 +2637,16 @@ async fn deliver_pending_item_work_inner(
 			.participants
 			.iter()
 			.find(|p| p.id() == recipient)
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| {
+				Error::Internal("a pinned Topology lacks a Participant it routed to".into())
+			})?;
 		let external_seat = match participant_def {
 			Participant::ExternalAgent { external_agent, .. } => {
 				let reference = aidash_domain::registry::EntityRef::parse_short(external_agent)
 					.filter(|r| !r.is_latest())
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| {
+						Error::Internal("a pinned Participant reference does not parse".into())
+					})?;
 				let entry = crate::authorization::catalog::resolve(
 					access,
 					&reference,
@@ -2585,13 +2654,10 @@ async fn deliver_pending_item_work_inner(
 					"agent.execute",
 				)
 				.await?;
-				let harness: aidash_domain::external_agent::Harness = serde_json::from_value(
-					entry
-						.config
-						.get("harness")
-						.cloned()
-						.ok_or(Error::Forbidden)?,
-				)?;
+				let harness: aidash_domain::external_agent::Harness =
+					serde_json::from_value(entry.config.get("harness").cloned().ok_or_else(
+						|| Error::Internal("a pinned external Agent declares no harness".into()),
+					)?)?;
 				let model = entry
 					.config
 					.get("model")
@@ -2638,7 +2704,7 @@ async fn deliver_pending_item_work_inner(
 				&notice.pieces,
 			)
 		} else {
-			(notice.messages.join("\n\n"), Vec::new())
+			(render_quoted(&notice.messages), Vec::new())
 		};
 		let mut request_text = participant_request(
 			item_task_instruction(
@@ -2654,13 +2720,17 @@ async fn deliver_pending_item_work_inner(
 			predecessor_task.is_some(),
 		);
 		if let Some(written) = pin.playbook_instructions.get(&recipient) {
-			use std::fmt::Write as _;
-			let _ = write!(
-				request_text,
-				"\n\nPlaybook instruction for seat {recipient}\n\n{written}"
-			);
+			let instruction = render_texts(&[
+				TeamNotice::PlaybookInstruction {
+					seat: recipient.clone(),
+				}
+				.into(),
+				NoticeText::unrecorded(written.to_string()),
+			]);
+			request_text.push_str("\n\n");
+			request_text.push_str(&instruction);
 		}
-		request_text.push_str(pass_instruction(&pin.document, &recipient));
+		request_text.push_str(&pass_instruction(&pin.document, &recipient));
 		if !assigned.is_empty() {
 			// Only original source selectors cross the first-reading barrier, even on retry.
 			request_text = readings::instruction(&assigned);
@@ -2735,7 +2805,15 @@ async fn deliver_pending_item_work_inner(
 				run.context.independent_pages = assigned
 					.iter()
 					.map(|(source, page)| {
-						Ok((source.bound().ok_or(Error::Forbidden)?.clone(), *page))
+						Ok((
+							source
+								.bound()
+								.ok_or_else(|| {
+									Error::Internal("an assigned page has no bound source".into())
+								})?
+								.clone(),
+							*page,
+						))
 					})
 					.collect::<Result<Vec<_>>>()?;
 			}
@@ -2924,7 +3002,7 @@ struct StartingInput {
 fn seat_start(
 	work: &aidash_domain::topology::team::Work,
 	seat: &str,
-	messages: Vec<String>,
+	messages: Vec<NoticeText>,
 	pieces: &[u64],
 ) -> (String, Vec<StartingInput>) {
 	let mut incoming = messages;
@@ -2940,23 +3018,23 @@ fn seat_start(
 	for given in work.given(seat) {
 		if given.request.is_none() && given.author.is_none() {
 			if !incoming.iter().any(|message| message == given.text) {
-				incoming.push(given.text.to_owned());
+				incoming.push(given.text.clone());
 			}
 			continue;
 		}
 		let input = StartingInput {
 			request: given.request.map(str::to_owned),
 			author: given.author,
-			text: given.text.to_owned(),
+			text: render_texts(std::slice::from_ref(given.text)),
 		};
 		if !inputs.contains(&input) {
 			inputs.push(input);
 		}
 	}
 	if incoming.is_empty() {
-		incoming.push("The work for this seat arrives as inputs of its own.".into());
+		incoming.push(QueueNotice::WorkArrivesAsInputs.into());
 	}
-	(incoming.join("\n\n"), inputs)
+	(render_quoted(&incoming), inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3050,12 +3128,16 @@ pub(crate) async fn retry_participant_in_item(
 			);
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(participant_name.to_owned()),
-				messages: vec![format!(
-					"Retry attempt {} for {participant_name} on Work Queue {:?} item {:?} after transient failure: {reason}. Continue cleanly from the preserved Task Layer.",
-					prev_attempts + 1,
-					queue_name,
-					item_id
-				)],
+				messages: vec![
+					QueueNotice::RetryAttempt {
+						attempt: prev_attempts + 1,
+						participant: participant_name.to_string(),
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+						reason: reason.to_string(),
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			});
 		});
@@ -3322,7 +3404,9 @@ fn record_pass_routes(
 			.threads
 			.iter()
 			.find(|t| &t.id == thread_id)
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| {
+				Error::Internal("a pinned Topology lacks a Participant it routed to".into())
+			})?;
 		for to in targets {
 			let back = thread.back.iter().any(|b| b.pair == [who, to]);
 			push_progress_event(
@@ -3340,12 +3424,11 @@ fn record_pass_routes(
 	Ok(())
 }
 
-fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
-	if closes_choice_loop(doc, who) {
-		"\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing."
-	} else {
-		"\n\nWhen calling pass, supply only content. Omit the loop argument for this participant."
-	}
+fn pass_instruction(doc: &Topology, who: &str) -> String {
+	let choice = QueueNotice::LoopChoice {
+		closes: closes_choice_loop(doc, who),
+	};
+	format!("\n\n{}", choice.notice().render())
 }
 
 fn missing_loop_choice_for_participant(
@@ -3397,7 +3480,10 @@ async fn maybe_finish_card_in_tx(
 				store,
 				tx,
 				conductor,
-				&format!("Task {name} finished."),
+				&[TeamNotice::PlanTaskFinished {
+					name: name.to_string(),
+				}
+				.into()],
 				format!(
 					"{}plan-task:{name}:finished",
 					aidash_domain::run_input::TEAM_NOTICE_PREFIX
@@ -3451,7 +3537,7 @@ async fn settle_ended_bound_item_in_tx(
 		)
 		.scalar_optional(&mut **tx)
 		.await?
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("the Card of a bound Work Queue item is missing".into()))?
 	};
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, &tenant,
@@ -3461,7 +3547,7 @@ async fn settle_ended_bound_item_in_tx(
 	let mut settled = state.runtime.work.clone();
 	let pass = settled
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
-		.map_err(|e| Error::Refused(e.into()))?;
+		.map_err(|e| Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused()))?;
 	// The Journal refuses delivery into a stopped queue or to a stopped
 	// Participant, and a notice needs a live seat. A stop must still
 	// succeed, so drop the work as before in those cases.
@@ -3642,10 +3728,17 @@ fn finalize_items<'a>(
 					.and_then(|member| member.run)
 			{
 				let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
-				let msg = format!(
-					"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
-				);
-				notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+				let notice: [NoticeText; 2] = [
+					QueueNotice::ItemWithoutResult {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+						wave: Some(wave.to_string()),
+						pilot: false,
+					}
+					.into(),
+					NoticeText::unrecorded(reason.to_string()),
+				];
+				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
 			missing_result(
 				store,
@@ -3724,13 +3817,22 @@ async fn missing_result(
 				.and_then(|m| m.run)
 		})
 		.collect::<BTreeSet<_>>();
-	let msg = format!("Work Queue {queue:?} item {item:?} produced no result: {reason}");
+	let notice: [NoticeText; 2] = [
+		QueueNotice::ItemWithoutResult {
+			queue: queue.to_string(),
+			item: item.to_string(),
+			wave: None,
+			pilot: false,
+		}
+		.into(),
+		NoticeText::unrecorded(reason.to_string()),
+	];
 	for receiver in recipients {
 		notify_run_caused(
 			store,
 			tx,
 			receiver,
-			&msg,
+			&notice,
 			format!(
 				"{}missing:{queue}:{item}:{receiver}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX
@@ -3748,6 +3850,7 @@ async fn missing_result(
 			.and_then(|q| q.state.items.get(&parent))
 			.is_some_and(|rec| rec.awaiting_correction && !rec.status.is_terminal())
 	{
+		let failure = format!("Work Queue {queue:?} item {item:?} produced no result: {reason}");
 		Box::pin(fail_item_in_tx(
 			store,
 			tx,
@@ -3755,7 +3858,7 @@ async fn missing_result(
 			root_thread_id,
 			&origin,
 			&parent,
-			&msg,
+			&failure,
 			false,
 		))
 		.await?;
@@ -3946,6 +4049,10 @@ struct FailedItem {
 
 /// Tell everyone who waits for a failed item: its asker, the Conductor, the wave
 /// and the Card. The Journal already records the failure.
+///
+/// The reason can be an Agent's words (its `could_not` reason, its final answer,
+/// an External Agent's or the judge's account) and the stored text does not say
+/// whose, so a notice never quotes it as the Node's records.
 #[allow(clippy::too_many_arguments)]
 async fn after_item_failed_in_tx(
 	store: &Store,
@@ -4015,23 +4122,34 @@ async fn after_item_failed_in_tx(
 		if let Some(task) = item_task_id {
 			key.push_str(&format!(":{task}"));
 		}
-		let kind = if is_pilot { " pilot item" } else { " item" };
-		let msg = format!(
-			"Work Queue {:?}{kind} {:?} failed (no result produced): {}",
-			queue_name, item_id, reason
-		);
-		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
+		let notice: [NoticeText; 2] = [
+			QueueNotice::ItemWithoutResult {
+				queue: queue_name.to_string(),
+				item: item_id.to_string(),
+				wave: None,
+				pilot: is_pilot,
+			}
+			.into(),
+			NoticeText::unrecorded(reason.to_string()),
+		];
+		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
 	if !held
 		&& let Some(waiter) = waiter_name
 		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
 	{
 		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
-		let msg = format!(
-			"Work Queue {:?} item {:?} (wave {}) failed without a result: {}",
-			queue_name, item_id, wave_id, reason
-		);
-		notify_run_caused(store, tx, run_id, &msg, key, state.cause()).await?;
+		let notice: [NoticeText; 2] = [
+			QueueNotice::ItemWithoutResult {
+				queue: queue_name.to_string(),
+				item: item_id.to_string(),
+				wave: Some(wave_id.to_string()),
+				pilot: false,
+			}
+			.into(),
+			NoticeText::unrecorded(reason.to_string()),
+		];
+		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
 
 	if let Some(decision) = &decision {
@@ -4367,12 +4485,12 @@ async fn participate_in_item_inner(
 	file_exchange: Option<Uuid>,
 ) -> Result<Value> {
 	if op == "queue_enqueue" {
-		return Err(Error::Refused(
-			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
 	}
 	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	};
 	let waiting_reading = {
 		let exec = state
@@ -4380,16 +4498,18 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?;
 		if exec.phase.is_terminal() {
-			return Err(Error::Refused("The Work Queue item has ended.".into()));
+			return Err(Error::ToolRefused(QueueRefusal::ItemEnded.refused()));
 		}
 		if exec
 			.participants
 			.get(who)
 			.is_none_or(|seat| seat.run != Some(run.id))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		readings::waiting(exec, who)
 	};
@@ -4403,7 +4523,7 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?
 			.clone();
 		let current = readings::is_current(access, run, input).await?;
 		let readings::Submitted { receipt, outdated } = state
@@ -4415,7 +4535,7 @@ async fn participate_in_item_inner(
 					readings::submit(&exec_ro, prog, run, who, op, input, current)
 				})
 			})
-			.ok_or(Error::Forbidden)??;
+			.ok_or_else(|| Error::Internal("the Queue journal lacks an item progress".into()))??;
 		if !outdated.is_empty() {
 			let subnode = lock_for_queue(
 				&mut **access.tx,
@@ -4431,7 +4551,7 @@ async fn participate_in_item_inner(
 					subnode.thread_id,
 					reader_run,
 					"system",
-					readings::READ_AGAIN,
+					&QueueNotice::PageReadingWithdrawn.notice().render(),
 					&seat_input_key(&queue_name, &item_id, &reader, None),
 					None,
 					state.cause(),
@@ -4554,7 +4674,7 @@ async fn participate_in_item_inner(
 		.get("content")
 		.and_then(Value::as_str)
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::MessageMissing.refused()))?;
 
 	let continue_work = op == "work_return" && input["continue_work"] == true;
 	if continue_work
@@ -4565,8 +4685,8 @@ async fn participate_in_item_inner(
 				.get("question")
 				.is_some_and(|question| !question.is_null()))
 	{
-		return Err(Error::Invalid(
-			"Name the result to confirm while work continues.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::ConfirmedResultMissing.refused(),
 		));
 	}
 	if op == "work_return"
@@ -4601,7 +4721,7 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?;
 		pinned_doc
 			.threads
 			.iter()
@@ -4631,7 +4751,7 @@ async fn participate_in_item_inner(
 				prog.links.clone()
 			})
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("the Queue journal lacks an item progress".into()))?;
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -4648,12 +4768,10 @@ async fn participate_in_item_inner(
 				.get("to")
 				.and_then(Value::as_str)
 				.filter(|s| !s.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("A target recipient is required.".into()))?;
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::RecipientMissing.refused()))?;
 			let target_in_same_item = item_members.contains(to);
 			if !target_in_same_item && all_queue_members.contains(to) {
-				return Err(Error::Refused(
-					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
-				));
+				return Err(Error::ToolRefused(QueueRefusal::AskAcrossQueues.refused()));
 			}
 			let req_id = aidash_domain::topology::team::ask_request_id(run.id, key);
 			if let Err(cycle) = deadlock::check_proposed_ask(
@@ -4668,10 +4786,16 @@ async fn participate_in_item_inner(
 				let notice = format!(
 					"The ask from {who} to {to} on {written} in {queue_name}/{item_id} would deadlock: {cycle}"
 				);
+				let refusal =
+					ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+						words: notice.clone(),
+						notified: false,
+					});
 				return Ok(json!({
 					"status": "refused",
 					"code": "circular_wait",
 					"reason": notice,
+					"refusal": refusal,
 				}));
 			}
 
@@ -4701,7 +4825,11 @@ async fn participate_in_item_inner(
 						let notices = prog
 							.work
 							.ask_request(&pinned_doc, who, written, to, text, &req_id)
-							.map_err(|e| Error::Refused(e.into()))?;
+							.map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?;
 						prog.work.record_author(1, run.id);
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4726,7 +4854,9 @@ async fn participate_in_item_inner(
 						Ok(notices)
 					})
 				})
-				.ok_or(Error::Forbidden)??;
+				.ok_or_else(|| {
+					Error::Internal("the Queue journal lacks an item progress".into())
+				})??;
 			journal_item_participant_updated(
 				&f.store,
 				&mut **access.tx,
@@ -4739,7 +4869,9 @@ async fn participate_in_item_inner(
 				"ask",
 			)
 			.await?;
-			let link_thread = *item_links.get(written).ok_or(Error::Forbidden)?;
+			let link_thread = *item_links.get(written).ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let audience = state
 				.runtime
 				.queues
@@ -4774,7 +4906,11 @@ async fn participate_in_item_inner(
 							.map(|raw| {
 								EntityRef::parse_short(raw)
 									.filter(|reference| !reference.is_latest())
-									.ok_or(Error::Forbidden)
+									.ok_or_else(|| {
+										Error::Internal(
+											"a pinned Participant reference does not parse".into(),
+										)
+									})
 							})
 							.transpose()?;
 						let req_key = format!("wq-node:{queue_name}:{item_id}:{key}:{idx}");
@@ -4785,7 +4921,7 @@ async fn participate_in_item_inner(
 							task,
 							&target,
 							&req_key,
-							&notice.messages.join("\n\n"),
+							&render_texts(&notice.messages),
 							to,
 							state.revision,
 							&[],
@@ -4812,7 +4948,9 @@ async fn participate_in_item_inner(
 							.members
 							.get(to)
 							.or_else(|| state.runtime.draining_members.get(to))
-							.ok_or(Error::Forbidden)?;
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 						let delivery = expert::AskDelivery::initial(
 							&queue_name,
 							&item_id,
@@ -4863,7 +5001,7 @@ async fn participate_in_item_inner(
 						.get(to)
 						.or_else(|| state.runtime.draining_members.get(to));
 					let receiver = member.and_then(|m| m.run).ok_or_else(|| {
-						Error::Refused("Files require a local Agent recipient.".into())
+						Error::ToolRefused(QueueRefusal::FileRecipientNotLocal.refused())
 					})?;
 					files::deliver(
 						&f.store,
@@ -4930,13 +5068,13 @@ async fn participate_in_item_inner(
 				.filter(|s| !s.is_empty());
 
 			let (more, next_phase, reply_recipients) = {
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+				})?;
 				let (exec_phase, origin) = {
-					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					let exec = queue_rt.executions.get(&item_id).ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item execution".into())
+					})?;
 					(
 						exec.phase,
 						exec.participants.get(who).and_then(ItemParticipant::source),
@@ -4948,7 +5086,14 @@ async fn participate_in_item_inner(
 							req_id,
 							prog.work.ready_origins(who, None),
 						)
-						.map_err(|e| Error::Refused(e.message().into()))?;
+						.map_err(|e| {
+							Error::ToolRefused(
+								QueueRefusal::NotAccepted {
+									words: e.message().into(),
+								}
+								.refused(),
+							)
+						})?;
 						let held = prog.work.held_requests(who);
 						let reply_to = held
 							.iter()
@@ -4958,11 +5103,16 @@ async fn participate_in_item_inner(
 							Some(id) => prog
 								.work
 								.answer_request(&pinned_doc, who, id, text)
-								.map_err(|e| Error::Refused(e.into()))?,
-							None => prog
-								.work
-								.answer(&pinned_doc, who, text)
-								.map_err(|e| Error::Refused(e.into()))?,
+								.map_err(|e| {
+									Error::ToolRefused(
+										QueueRefusal::NotAccepted { words: e.into() }.refused(),
+									)
+								})?,
+							None => prog.work.answer(&pinned_doc, who, text).map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?,
 						};
 						let resolved_req = req_id
 							.map(str::to_owned)
@@ -5017,7 +5167,9 @@ async fn participate_in_item_inner(
 								.collect::<BTreeSet<_>>(),
 						))
 					})
-					.ok_or(Error::Forbidden)??
+					.ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item progress".into())
+					})??
 			};
 			let part_status = if more {
 				ItemParticipantStatus::Working
@@ -5094,21 +5246,20 @@ async fn participate_in_item_inner(
 			let choice = input
 				.get("loop")
 				.map(|choice| {
-					serde_json::from_value::<LoopChoice>(choice.clone()).map_err(|_| {
-						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
-					})
+					serde_json::from_value::<LoopChoice>(choice.clone())
+						.map_err(|_| Error::ToolRefused(CallRefusal::LoopChoiceInvalid.refused()))
 				})
 				.transpose()?;
 
 			let mut pass_body = String::new();
 			let (pass_res, next_phase) = {
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+				})?;
 				let (exec_phase, origin) = {
-					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					let exec = queue_rt.executions.get(&item_id).ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item execution".into())
+					})?;
 					(
 						exec.phase,
 						exec.participants.get(who).and_then(ItemParticipant::source),
@@ -5116,11 +5267,16 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
-						let before = prog.work.clone();pass_body=before.render_pass(who,text);
+						let before = prog.work.clone();
+						pass_body = before.render_pass(who, text);
 						let pass_res = prog
 							.work
 							.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
-							.map_err(|e| Error::Refused(e.into()))?;
+							.map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?;
 						// stage_exit keeps an open Ask in the item, so its outside
 						// holder would never be told. Refuse before consuming the work.
 						if let Some(holder) =
@@ -5128,9 +5284,14 @@ async fn participate_in_item_inner(
 								.forwarded_ask_outside(&before, &item_members, &pass_res)
 						{
 							prog.work = before;
-							return Err(Error::Refused(format!(
-								"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
-							)));
+							return Err(Error::ToolRefused(
+								QueueRefusal::PassCarriesAskOut {
+									words: format!(
+										"holder {holder:?}, Work Queue {queue_name:?} item {item_id:?}"
+									),
+								}
+								.refused(),
+							));
 						}
 						prog.work.record_author(pass_res.added, run.id);
 						let outside = prog.work.stage_exit(&item_members, &pass_res, text);
@@ -5139,7 +5300,8 @@ async fn participate_in_item_inner(
 						let mut back_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
 						let mut target_queues: Vec<(String, BTreeSet<String>)> = Vec::new();
 						for (thread_id, chosen) in &pass_res.destinations {
-							if let Some(thread) = pinned_doc.threads.iter().find(|t| &t.id == thread_id)
+							if let Some(thread) =
+								pinned_doc.threads.iter().find(|t| &t.id == thread_id)
 							{
 								for [from, to] in &thread.pass {
 									if from != who || !chosen.contains(to) {
@@ -5152,7 +5314,8 @@ async fn participate_in_item_inner(
 											.find(|lb| lb.members.contains(to))
 											.map(|lb| (lb.queue.clone(), to))
 									{
-										let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
+										let is_back =
+											thread.back.iter().any(|b| b.pair == [who, to]);
 										if is_back {
 											if let Some(entry) =
 												back_routes.iter_mut().find(|(q, _)| q == &dst_q)
@@ -5169,10 +5332,8 @@ async fn participate_in_item_inner(
 										{
 											entry.1.insert(to.clone());
 										} else {
-											target_queues.push((
-												dst_q,
-												[to.clone()].into_iter().collect(),
-											));
+											target_queues
+												.push((dst_q, [to.clone()].into_iter().collect()));
 										}
 									}
 								}
@@ -5180,9 +5341,7 @@ async fn participate_in_item_inner(
 						}
 
 						record_progress_output(prog, origin, who, text.to_owned());
-						record_pass_routes(
-							prog, &pinned_doc,who, &
-							pass_res.destinations)?;
+						record_pass_routes(prog, &pinned_doc, who, &pass_res.destinations)?;
 						if let Some((back_q, back_entries)) = back_routes.first() {
 							// Only corrective pieces leave now. Forward pieces of the
 							// same Pass wait for the Goal judgment and Fold.
@@ -5198,6 +5357,7 @@ async fn participate_in_item_inner(
 								entries: back_entries.clone(),
 								is_back: true,
 								summary: text.to_owned(),
+								report: None,
 								work: corrective,
 								source_member: Some(who.to_owned()),
 							});
@@ -5241,7 +5401,9 @@ async fn participate_in_item_inner(
 						};
 						Ok((pass_res, next_phase))
 					})
-					.ok_or(Error::Forbidden)??
+					.ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item progress".into())
+					})??
 			};
 			journal_item_participant_updated(
 				&f.store,
@@ -5289,9 +5451,10 @@ async fn participate_in_item_inner(
 						})?,
 					)
 				} else {
-					return Err(Error::Forbidden);
+					return Err(Error::Internal("a routed link has no Thread".into()));
 				};
-				let notice = stop.message();
+				let stopped = stop.notice();
+				let notice = stopped.notice().render();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
 				Message::publish_message(
 					&mut **access.tx,
@@ -5311,7 +5474,7 @@ async fn participate_in_item_inner(
 						&f.store,
 						access.tx.native_mut(),
 						conductor,
-						&notice,
+						&[stopped.into()],
 						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 						state.cause(),
 					)
@@ -5378,15 +5541,14 @@ async fn participate_in_item_inner(
 		}
 		"write_note" => {
 			let written = input["thread"].as_str().unwrap_or("");
-			let thread = pinned_doc
-				.threads
-				.iter()
-				.find(|l| l.id == written)
-				.ok_or(Error::Forbidden)?;
+			let thread = pinned_doc.threads.iter().find(|l| l.id == written).ok_or(
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+			)?;
 			let named: Vec<String> =
 				serde_json::from_value(input.get("named").cloned().unwrap_or_else(|| json!([])))?;
-			let recipients =
-				note_recipients(thread, who, &named).map_err(|e| Error::Refused(e.into()))?;
+			let recipients = note_recipients(thread, who, &named).map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5411,11 +5573,9 @@ async fn participate_in_item_inner(
 				.await?;
 			}
 			{
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+				})?;
 				queue_rt
 					.update_progress(&item_id, |prog| {
 						push_progress_event(
@@ -5432,22 +5592,31 @@ async fn participate_in_item_inner(
 							if item_members.contains(target) {
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
-									messages: vec![format!(
-										"Board note from {who} on {written}: {text}"
-									)],
+									messages: vec![
+										TeamNotice::BoardNote {
+											from: who.to_string(),
+											thread: Some(written.to_string()),
+										}
+										.into(),
+										NoticeText::agent(text.to_string()),
+									],
 									pieces: Vec::new(),
 								});
 							}
 						}
 					})
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| {
+						Error::Internal("the Queue journal lacks an item progress".into())
+					})?;
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
 			Ok(out)
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Internal(
+			"a queue item operation has no handler".into(),
+		)),
 	}
 }
 
@@ -5469,11 +5638,9 @@ pub(super) async fn answer_external_item_request(
 		.and_then(|q| q.executions.get(&target.item))
 		.and_then(|e| e.pinned_document().cloned())
 		.unwrap_or_else(|| state.document.clone());
-	let queue_rt = state
-		.runtime
-		.queues
-		.get_mut(&target.queue)
-		.ok_or(Error::Forbidden)?;
+	let queue_rt = state.runtime.queues.get_mut(&target.queue).ok_or_else(|| {
+		Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+	})?;
 	let recipient = queue_rt
 		.executions
 		.get(&target.item)
@@ -5481,10 +5648,9 @@ pub(super) async fn answer_external_item_request(
 		.and_then(ItemParticipant::source);
 	queue_rt
 		.update_progress(&target.item, |prog| -> Result<()> {
-			let notices = prog
-				.work
-				.answer_request(&doc, who, id, text)
-				.map_err(|e| Error::Refused(e.into()))?;
+			let notices = prog.work.answer_request(&doc, who, id, text).map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 			record_progress_reply(prog, recipient, id, who, run.task_id, Some(run.id), text);
 			prog.open_requests.retain(|r| &r.request_id != id);
 			push_progress_event(
@@ -5508,7 +5674,7 @@ pub(super) async fn answer_external_item_request(
 			}
 			Ok(())
 		})
-		.ok_or(Error::Forbidden)??;
+		.ok_or_else(|| Error::Internal("the Queue journal lacks an item progress".into()))??;
 	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
 	let more = !state.runtime.work.held_requests(who).is_empty()
 		|| holds_external_item_request(&state.runtime, who);
@@ -5574,7 +5740,9 @@ pub(crate) async fn answer_external_node_ask_in_item(
 		let notices = prog
 			.work
 			.answer_request(&doc, seat, &req_id, text)
-			.map_err(|e| Error::Refused(e.into()))?;
+			.map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 		record_progress_reply(prog, recipient, &req_id, seat, node_task_id, None, text);
 		prog.open_requests.retain(|r| r.request_id != req_id);
 		push_progress_event(
@@ -5624,30 +5792,40 @@ pub(super) fn resolve_participant_ref(
 		.participants
 		.iter()
 		.find(|p| p.id() == participant_id)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	let raw = match participant {
 		Participant::Agent { agent, .. } => agent.as_str(),
 		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
+		}
 	};
 	aidash_domain::registry::EntityRef::parse_short(raw)
 		.filter(|reference| !reference.is_latest())
-		.ok_or(Error::Forbidden)
+		.ok_or_else(|| Error::Internal("a pinned Participant reference does not parse".into()))
 }
 
 fn participant_request(mut instruction: String, incoming: &str, replacement: bool) -> String {
 	instruction.push_str("\n\nIncoming Work:\n");
 	instruction.push_str(incoming);
 	if replacement {
-		instruction.push_str(
-			"\n\nReplacement Participant: This is a new Run. Feedback may refer to a previous Run. \
-			 Its private history is unavailable and its observations do not count as your evidence. \
-			 Inherited files prove only their presence. Make any required, permitted reads yourself \
-			 within the item limits, even if feedback assumes you already did. If a limit prevents \
-			 a required read, report the conflict. Do not repeat external effects.",
-		);
+		instruction.push_str("\n\n");
+		instruction.push_str(&QueueNotice::ReplacementRun.notice().render());
 	}
 	instruction
+}
+
+/// Words of the item, marked because Aidash's notices stand around them.
+fn written(text: &str) -> String {
+	Said {
+		by: Writer::WorkItem,
+		text: text.to_owned(),
+	}
+	.quoted()
 }
 
 fn item_task_instruction(
@@ -5661,17 +5839,18 @@ fn item_task_instruction(
 ) -> String {
 	let mut text = format!(
 		"Work Queue: {queue_name}\nItem ID: {item_id}\nParticipant ID: {participant_id}\n\
-		 Item Output Folder: {output_dir}\n\
-		 Write this item's results in the Item Output Folder. It Folds with the item, so whoever reads the results next finds them there.\n\n\
+		 Item Output Folder: {output_dir}\n\n\
 		 Task Instruction:\n{}",
-		spec.instruction
+		written(&spec.instruction)
 	);
 	if !spec.inputs.is_empty() {
 		text.push_str("\n\nInputs:\n");
 		for input in &spec.inputs {
 			text.push_str("- ");
 			match input {
-				aidash_domain::topology::QueueItemInputValue::Text(value) => text.push_str(value),
+				aidash_domain::topology::QueueItemInputValue::Text(value) => {
+					text.push_str(&written(value))
+				}
 				aidash_domain::topology::QueueItemInputValue::Media(source) => {
 					text.push_str(&json!(source).to_string())
 				}
@@ -5680,14 +5859,15 @@ fn item_task_instruction(
 		}
 	}
 	text.push_str("\nCompletion Criteria (your Goal):\n");
-	text.push_str(criteria);
+	text.push_str(&written(criteria));
 	if !spec.evidence_requirements.is_empty() {
 		text.push_str("\nAdditional required evidence for this item: ");
 		text.push_str(
 			&serde_json::to_string(&spec.evidence_requirements).expect("serializable requirements"),
 		);
 	}
-	text.push_str("\nMeet every queue and item evidence requirement. Only structured command requirements mandate running a shell command.");
+	text.push_str("\n\n");
+	text.push_str(&QueueNotice::ItemTaskTerms.notice().render());
 	text.push_str("\n\nTeam Topology: ");
 	text.push_str(topology_json);
 	text
@@ -5700,7 +5880,7 @@ fn parse_enqueue_specs(
 	submitted: Option<Vec<QueueItemSpec>>,
 ) -> Result<Vec<QueueItemSpec>> {
 	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
-		let items: Vec<QueueItemInput> = serde_json::from_value(items_val.clone())?;
+		let items = queue_items(items_val.clone())?;
 		return listed_items(&items);
 	}
 	if let Some(source_val) = input.get("source").filter(|v| !v.is_null()) {
@@ -5710,16 +5890,12 @@ fn parse_enqueue_specs(
 				.ok_or_else(|| Error::Internal("The Work Queue source was not read".into())),
 		};
 	}
-	Err(Error::Invalid(
-		"Provide either items or source when calling queue_enqueue.".into(),
-	))
+	Err(Error::ToolRefused(CallRefusal::ItemsOrSource.refused()))
 }
 
 fn listed_items(items: &[QueueItemInput]) -> Result<Vec<QueueItemSpec>> {
 	if items.is_empty() {
-		return Err(Error::Invalid(
-			"Provide at least one item to enqueue.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::NoItemsToEnqueue.refused()));
 	}
 	Ok(items
 		.iter()
@@ -5766,13 +5942,11 @@ async fn load_space_manifest(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or_else(|| {
-			Error::Invalid("No Scratch Space files exist for this Work Queue source.".into())
-		})?;
+		.ok_or_else(|| Error::ToolRefused(CallRefusal::NoScratchFilesForSource.refused()))?;
 	let digest = version
 		.digest
 		.parse()
-		.map_err(|_| Error::Invalid("Invalid Space Base digest.".into()))?;
+		.map_err(|_| Error::ToolRefused(CallRefusal::SpaceBaseDigestInvalid.refused()))?;
 	let blobs = f.store.capabilities.blob_store().await?;
 	Ok(aidash_application::scratch::space_base::read_manifest(
 		blobs.as_ref(),
@@ -5787,7 +5961,7 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 	let trimmed = pattern.trim().trim_start_matches('/');
 	let normalized = trimmed.strip_prefix("work/").unwrap_or(trimmed);
 	if normalized.is_empty() || normalized.len() > 1024 {
-		return Err(Error::Invalid("Invalid Work Queue glob pattern.".into()));
+		return Err(Error::ToolRefused(CallRefusal::GlobInvalid.refused()));
 	}
 	let mut regex = String::from("^");
 	let mut chars = normalized.chars().peekable();
@@ -5807,7 +5981,14 @@ fn compile_glob(pattern: &str) -> Result<regex::Regex> {
 		}
 	}
 	regex.push('$');
-	regex::Regex::new(&regex).map_err(|e| Error::Invalid(e.to_string()))
+	regex::Regex::new(&regex).map_err(|e| {
+		Error::ToolRefused(
+			CallRefusal::SourceUnreadable {
+				words: e.to_string(),
+			}
+			.refused(),
+		)
+	})
 }
 
 /// The most Space Base paths a "not found" source error suggests.
@@ -5866,9 +6047,12 @@ fn glob_items<'a, I: Iterator<Item = &'a str>>(
 			Ok(name) => did_you_mean(paths(), |n| name.is_match(n)),
 			Err(_) => String::new(),
 		};
-		return Err(Error::Invalid(format!(
-			"No Scratch Space files matched Work Queue glob {pattern:?}.{hint}"
-		)));
+		return Err(Error::ToolRefused(
+			CallRefusal::GlobMatchesNothing {
+				words: format!("{pattern:?} {hint}"),
+			}
+			.refused(),
+		));
 	}
 	Ok(matches
 		.into_iter()
@@ -5881,31 +6065,30 @@ fn manifest_missing<'a>(manifest_path: &str, paths: impl Iterator<Item = &'a str
 	let wanted = work_relative(manifest_path);
 	let name = wanted.rsplit('/').next().unwrap_or(wanted);
 	let hint = did_you_mean(paths, |n| n == name);
-	Error::Invalid(format!(
-		"Work Queue manifest {manifest_path:?} was not found in the Scratch Space.{hint}"
-	))
+	Error::ToolRefused(
+		CallRefusal::ManifestNotFound {
+			words: format!("{manifest_path:?} {hint}"),
+		}
+		.refused(),
+	)
 }
 
 fn manifest_too_large() -> Error {
-	Error::Invalid("Work Queue manifest exceeds 1 MiB limit.".into())
+	Error::ToolRefused(CallRefusal::ManifestTooLarge.refused())
 }
 
 /// The items a manifest file lists.
 fn manifest_items(bytes: &[u8]) -> Result<Vec<QueueItemSpec>> {
 	let raw: Value = serde_json::from_slice(bytes)?;
-	let inputs: Vec<QueueItemInput> = if raw.is_array() {
-		serde_json::from_value(raw)?
+	let inputs = if raw.is_array() {
+		queue_items(raw)?
 	} else if let Some(items) = raw.get("items") {
-		serde_json::from_value(items.clone())?
+		queue_items(items.clone())?
 	} else {
-		return Err(Error::Invalid(
-			"Work Queue manifest must be a JSON array or {\"items\": [...]}.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::ManifestNotArray.refused()));
 	};
 	if inputs.is_empty() {
-		return Err(Error::Invalid(
-			"Work Queue manifest contains no items.".into(),
-		));
+		return Err(Error::ToolRefused(CallRefusal::ManifestEmpty.refused()));
 	}
 	listed_items(&inputs)
 }
@@ -6379,7 +6562,11 @@ pub(crate) async fn request_missing_pass(
 	let Some(state) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(false);
 	};
-	let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+	let tenant = &state
+		.stream
+		.as_ref()
+		.ok_or_else(|| Error::Internal("a Work Queue has no Work Stream".into()))?
+		.tenant;
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, tenant,
 	)
@@ -6404,21 +6591,23 @@ pub(crate) async fn request_missing_pass(
 			return Ok(false);
 		}
 		let pinned_doc = exec.pinned_document().unwrap_or(&state.document);
-		let Some(reason) = missing_loop_choice_for_participant(
+		if missing_loop_choice_for_participant(
 			exec,
 			pinned_doc,
 			&participant_name,
 			u64::from(max_rounds),
-		) else {
+		)
+		.is_none()
+		{
 			return Ok(false);
-		};
+		}
 		deliver_item_notice_in(
 			store,
 			tx,
 			run.thread_id,
 			run.id,
 			"system",
-			&format!("Before completing this queue item, choose a route. {reason}"),
+			&QueueNotice::LoopChoiceOwed.notice().render(),
 			&format!(
 				"{}queue-choice:{}:{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -6452,22 +6641,27 @@ pub(crate) async fn request_missing_pass(
 	if !state.runtime.work.holds_item(&item.entry, &item.item_id) {
 		return Ok(false);
 	}
-	let Err(reason) = state.runtime.work.check_queue_pass(
-		&state.document,
-		&item.entry,
-		&item.item_id,
-		None,
-		u64::from(max_rounds),
-	) else {
+	if state
+		.runtime
+		.work
+		.check_queue_pass(
+			&state.document,
+			&item.entry,
+			&item.item_id,
+			None,
+			u64::from(max_rounds),
+		)
+		.is_ok()
+	{
 		return Ok(false);
-	};
+	}
 	deliver_item_notice_in(
 		store,
 		tx,
 		run.thread_id,
 		run.id,
 		"system",
-		&format!("Before completing this queue item, choose a route. {reason}"),
+		&QueueNotice::LoopChoiceOwed.notice().render(),
 		&format!(
 			"{}queue-choice:{}:{}",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -6837,11 +7031,15 @@ async fn settle_in_tx_inner(
 										store,
 										tx,
 										conductor,
-										&format!(
-											"Work Queue {queue_name}/{item_id} held on profile {}: {}",
-											hold.profile.scope_key(),
-											hold.reason
-										),
+										&[
+											QueueNotice::ProfileHold {
+												queue: queue_name.to_string(),
+												item: item_id.to_string(),
+												profile: hold.profile.scope_key().to_string(),
+											}
+											.into(),
+											NoticeText::unrecorded(hold.reason.to_string()),
+										],
 										format!(
 											"{}profile-hold:{}:{}",
 											aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -6959,9 +7157,14 @@ async fn settle_in_tx_inner(
 								store,
 								tx,
 								conductor,
-								&format!(
-									"Work Queue {queue_name}/{item_id} needs recovery: {reason}"
-								),
+								&[
+									QueueNotice::RecoveryNeeded {
+										queue: queue_name.to_string(),
+										item: item_id.to_string(),
+									}
+									.into(),
+									NoticeText::unrecorded(reason.to_string()),
+								],
 								format!(
 									"{}reconcile:{}",
 									aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -7004,7 +7207,11 @@ async fn settle_in_tx_inner(
 			}
 		} else {
 			// Normal Participant Run completion: check if Host Return (#1524) applies.
-			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let tenant = &state
+				.stream
+				.as_ref()
+				.ok_or_else(|| Error::Internal("a Work Queue has no Work Stream".into()))?
+				.tenant;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 					&mut **tx, tenant,
@@ -7100,8 +7307,11 @@ async fn settle_in_tx_inner(
 												rid,
 												Some(completion.text.clone()),
 											);
-											for notice in notices {
+											for mut notice in notices {
 												if notice.recipient.is_some() {
+													notice
+														.messages
+														.extend(completion.report_delivery());
 													prog.pending_notices.push(PendingItemNotice {
 														recipient: notice.recipient,
 														messages: notice.messages,
@@ -7156,11 +7366,14 @@ async fn settle_in_tx_inner(
 												if let Some(run) = author {
 													prog.work.record_author(pass_res.added, run);
 												}
-												let outside = prog.work.stage_exit(
+												let mut outside = prog.work.stage_exit(
 													&members,
 													&pass_res,
 													&completion.text,
 												);
+												if let Some(report) = completion.report_delivery() {
+													outside.annotate(&report);
+												}
 												let mut back_target: Option<(
 													String,
 													BTreeSet<String>,
@@ -7210,6 +7423,7 @@ async fn settle_in_tx_inner(
 															entries: back_entries,
 															is_back: true,
 															summary: completion.text.clone(),
+															report: completion.report_delivery(),
 															work: corrective,
 															source_member: Some(
 																participant_name.clone(),
@@ -7243,10 +7457,13 @@ async fn settle_in_tx_inner(
 													None,
 													Some(completion.text.clone()),
 												);
-												for notice in pass_res.notices {
+												for mut notice in pass_res.notices {
 													if let Some(rec) = &notice.recipient
 														&& members.contains(rec)
 													{
+														notice
+															.messages
+															.extend(completion.report_delivery());
 														prog.pending_notices.push(
 															PendingItemNotice {
 																recipient: notice.recipient,
@@ -7304,7 +7521,7 @@ async fn settle_in_tx_inner(
 								(host_err, part_upd)
 							})
 						})
-						.ok_or(Error::Forbidden)?;
+						.ok_or_else(|| Error::Internal("a Participant Run has no item progress".into()))?;
 					host_return_error = err_out;
 					part_update = upd_out;
 				}
@@ -7526,7 +7743,11 @@ async fn settle_in_tx_inner(
 				.cloned()
 				.unwrap_or_else(|| queue_rt.waiter.clone());
 			if state.runtime.work.holds_item(&item.entry, w_item_id) {
-				let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+				let tenant = &state
+					.stream
+					.as_ref()
+					.ok_or_else(|| Error::Internal("a Work Queue has no Work Stream".into()))?
+					.tenant;
 				let max_rounds =
 					crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 						&mut **tx, tenant,
@@ -7536,15 +7757,16 @@ async fn settle_in_tx_inner(
 				if item.status == QueueItemStatus::Completed
 					&& let Some(pass) = &item.pass
 				{
-					content.push_str("\n\n");
-					content.push_str(&pass.content);
+					content.push(NoticeText::agent(pass.content.clone()));
 				}
 				let item = item.clone();
 				let pass = state
 					.runtime
 					.work
 					.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
-					.map_err(|e| Error::Refused(e.into()))?;
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?;
 				state.runtime.work.drop_bound_item(w_item_id);
 				if state.stream.is_some()
 					&& state.state.work.holds_item(&item.entry, w_item_id)
@@ -7570,7 +7792,11 @@ async fn settle_in_tx_inner(
 				}
 				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
 				for link in pass.destinations.keys() {
-					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+					let thread = *state
+						.runtime
+						.links
+						.get(link)
+						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 					let pass_key =
 						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
 					Message::publish_message(
@@ -7578,7 +7804,7 @@ async fn settle_in_tx_inner(
 						NewMessage {
 							thread,
 							sender: "system",
-							content: &content,
+							content: &render_texts(&content),
 							key: Some(&pass_key),
 							publisher: pass_producer
 								.map_or(Publisher::System, Publisher::SystemRelay),
@@ -7593,8 +7819,9 @@ async fn settle_in_tx_inner(
 						.runtime
 						.links
 						.get(&stop.thread)
-						.ok_or(Error::Forbidden)?;
-					let notice = stop.message();
+						.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+					let stopped = stop.notice();
+					let notice = stopped.notice().render();
 					let key =
 						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
 					Message::publish_message(
@@ -7615,7 +7842,7 @@ async fn settle_in_tx_inner(
 							store,
 							tx,
 							conductor,
-							&notice,
+							&[stopped.into()],
 							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 							state.cause(),
 						)
@@ -7715,11 +7942,9 @@ async fn settle_in_tx_inner(
 		.map(|i| i.wave.clone())
 		.unwrap_or_default();
 	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+		})?;
 		let entry_primary = queue_rt
 			.state
 			.items
@@ -7851,11 +8076,9 @@ async fn settle_in_tx_inner(
 			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
 		}
 
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+		})?;
 		// A retry keeps its parent binding and carried inputs. Reporting a
 		// missing result here would close the work before its next attempt.
 		if !queue_rt.state.items[&item_id].status.is_terminal() {
@@ -7898,11 +8121,9 @@ async fn settle_in_tx_inner(
 			)
 			.await?;
 		}
-		let queue_rt = state
-			.runtime
-			.queues
-			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
+			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
+		})?;
 		let pinned_doc = queue_rt.executions[&item_id]
 			.pinned_document()
 			.unwrap_or(&state.document)
@@ -7972,10 +8193,14 @@ async fn settle_in_tx_inner(
 				store,
 				tx,
 				conductor,
-				&format!(
-					"Work Queue {:?} item {:?} did not settle: {err}",
-					queue_name, item_id
-				),
+				&[
+					QueueNotice::ItemNotSettled {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+					}
+					.into(),
+					NoticeText::unrecorded(err.to_string()),
+				],
 				format!(
 					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
 					task.id
@@ -8031,7 +8256,7 @@ async fn settle_in_tx_inner(
 			.iter()
 			.map(|entry| Notice {
 				recipient: Some(entry.clone()),
-				messages: vec![cross.summary.clone()],
+				messages: cross.messages(),
 				pieces: Vec::new(),
 			})
 			.collect();
@@ -8086,28 +8311,36 @@ async fn settle_in_tx_inner(
 
 	if let Some(manifest) = &decision.wave_completed {
 		if state.runtime.work.holds_item(&entry_primary, &item_id) {
-			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let tenant = &state
+				.stream
+				.as_ref()
+				.ok_or_else(|| Error::Internal("a Work Queue has no Work Stream".into()))?
+				.tenant;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 					&mut **tx, tenant,
 				)
 				.await?;
 			let item = state.runtime.queues[&queue_name].state.items[&item_id].clone();
-			let mut content = completion.text.clone();
-			if content.trim().is_empty() {
-				content = manifest_content(manifest)?;
-			}
+			let mut content = if completion.text.trim().is_empty() {
+				let mut content = manifest_content(manifest)?;
+				content.extend(completion.report_delivery());
+				content
+			} else {
+				vec![completion.delivery()]
+			};
 			if item.status == QueueItemStatus::Completed
 				&& let Some(pass) = &item.pass
 			{
-				content.push_str("\n\n");
-				content.push_str(&pass.content);
+				content.push(NoticeText::agent(pass.content.clone()));
 			}
 			let pass = state
 				.runtime
 				.work
 				.settle_queue(&pinned_doc, &item, &content, u64::from(max_rounds))
-				.map_err(|e| Error::Refused(e.into()))?;
+				.map_err(|e| {
+					Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+				})?;
 			state.runtime.work.drop_bound_item(&item_id);
 			if state.stream.is_some()
 				&& state.state.work.holds_item(&item.entry, &item_id)
@@ -8133,7 +8366,11 @@ async fn settle_in_tx_inner(
 			}
 			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
 			for link in pass.destinations.keys() {
-				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+				let thread = *state
+					.runtime
+					.links
+					.get(link)
+					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 				let pass_key =
 					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
 				Message::publish_message(
@@ -8141,7 +8378,7 @@ async fn settle_in_tx_inner(
 					NewMessage {
 						thread,
 						sender: "system",
-						content: &content,
+						content: &render_texts(&content),
 						key: Some(&pass_key),
 						publisher: pass_producer.map_or(Publisher::System, Publisher::SystemRelay),
 						cause: state.cause(),
@@ -8155,8 +8392,9 @@ async fn settle_in_tx_inner(
 					.runtime
 					.links
 					.get(&stop.thread)
-					.ok_or(Error::Forbidden)?;
-				let notice = stop.message();
+					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+				let stopped = stop.notice();
+				let notice = stopped.notice().render();
 				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
 				Message::publish_message(
 					&mut **tx,
@@ -8176,7 +8414,7 @@ async fn settle_in_tx_inner(
 						store,
 						tx,
 						conductor,
-						&notice,
+						&[stopped.into()],
 						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 						state.cause(),
 					)
@@ -8243,13 +8481,15 @@ async fn settle_in_tx_inner(
 	Ok(())
 }
 
-fn manifest_content(manifest: &AggregatedManifest) -> Result<String> {
-	Ok(format!(
-		"Work Queue {:?} wave {:?} settled:\n{}",
-		manifest.queue,
-		manifest.wave,
-		serde_json::to_string_pretty(manifest)?
-	))
+fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+	Ok(vec![
+		QueueNotice::WaveSettled {
+			queue: manifest.queue.to_string(),
+			wave: manifest.wave.to_string(),
+		}
+		.into(),
+		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?),
+	])
 }
 
 async fn deliver_manifest_in(
@@ -8303,21 +8543,21 @@ pub(crate) async fn notify_run(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 ) -> Result<()> {
-	notify_run_caused(store, tx, run_id, content, key, None).await
+	notify_run_caused(store, tx, run_id, texts, key, None).await
 }
 
 pub(super) async fn notify_run_caused(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	notify_run_if_open(store, tx, run_id, content, key, cause)
+	notify_run_if_open(store, tx, run_id, texts, key, cause)
 		.await
 		.map(|_| ())
 }
@@ -8328,7 +8568,7 @@ async fn notify_run_if_open(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<bool> {
@@ -8337,6 +8577,7 @@ async fn notify_run_if_open(
 		return Ok(false);
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
+	let content = &render_texts(texts);
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
 	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut **tx, run_id, thread)
@@ -8380,7 +8621,7 @@ pub(super) async fn relay_run_text(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	producer: Uuid,
 	cause: Option<(i64, &str, Uuid)>,
@@ -8389,16 +8630,7 @@ pub(super) async fn relay_run_text(
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
-	deliver_notice_in(
-		store,
-		&mut **tx,
-		run_id,
-		content,
-		key,
-		Some(producer),
-		cause,
-	)
-	.await
+	deliver_notice_in(store, &mut **tx, run_id, texts, key, Some(producer), cause).await
 }
 
 /// The Thread where a system notice for `run` must live so the Run can read
@@ -8454,7 +8686,7 @@ pub(crate) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
@@ -8465,6 +8697,7 @@ pub(crate) async fn deliver_notice_in(
 	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut *tx, run_id, thread)
 		.await?;
+	let content = &render_texts(texts);
 	let message = Message::publish_message(
 		&mut *tx,
 		NewMessage {
@@ -8523,7 +8756,7 @@ async fn prepare_node_deliveries(
 	}
 	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("the Card of a bound Work Queue item is missing".into()))?;
 	for (key, delivery) in state.runtime.pending_nodes.clone() {
 		let PendingNode::Notice {
 			seat,
@@ -8536,17 +8769,23 @@ async fn prepare_node_deliveries(
 		let Some(Participant::Node { node, agent, .. }) =
 			state.document.participants.iter().find(|p| p.id() == seat)
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"a Node delivery does not match the pinned Topology".into(),
+			));
 		};
 		if NodeAddress::parse(node)? != target {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"a Node delivery does not match the pinned Topology".into(),
+			));
 		}
 		let agent = agent
 			.as_deref()
 			.map(|raw| {
 				EntityRef::parse_short(raw)
 					.filter(|reference| !reference.is_latest())
-					.ok_or(Error::Forbidden)
+					.ok_or_else(|| {
+						Error::Internal("a pinned Participant reference does not parse".into())
+					})
 			})
 			.transpose()?;
 		// A Host Return reaching a Node pins each Completion Message and its
@@ -8559,7 +8798,7 @@ async fn prepare_node_deliveries(
 			&root,
 			&target,
 			&key,
-			&content,
+			&render_texts(&content),
 			&seat,
 			state.revision,
 			&inputs,
@@ -8615,13 +8854,17 @@ async fn dispatch_node(
 		agent,
 	} = delivery
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"a dispatched delivery is not a Node delivery".into(),
+		));
 	};
 	let metadata = creator.metadata();
 	let open = super::super::DeliveryGuard::begin(f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
-		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
+		let authority = guard
+			.local_authority()
+			.ok_or_else(|| Error::Internal("a dispatch guard holds no local authority".into()))?;
 		authority
 			.delegate_selected(
 				f,
@@ -9557,25 +9800,23 @@ async fn notify_breaker_hold(
 		})
 		.collect::<Vec<_>>()
 		.join("\n");
-	let next = if person {
-		let why = if hold.person_required {
-			"You have used your resumes."
-		} else {
-			"You cannot resume a queue."
-		};
-		format!(
-			"{why} A person resumes or closes this queue from its Card. Tell them what you found and what you would change."
-		)
+	let resume = if !person {
+		BreakerResume::Conductor {
+			left: hold.conductor_resumes_left,
+		}
+	} else if hold.person_required {
+		BreakerResume::ResumesUsed
 	} else {
-		format!(
-			"Read what the failed items wrote in their Item Output Folders. Change the team or the plan first if the failures call for it. Then call queue_resume with this queue to retry the failed items first, from their saved work. Resumes left: {}.",
-			hold.conductor_resumes_left
-		)
+		BreakerResume::NotPermitted
 	};
-	let notice = format!(
-		"Work Queue {queue_name:?} is in a Breaker Hold. {}\nNo new item starts. Running items go on, and a success resumes the queue.\nFailed items:\n{failures}\n{next}",
-		hold.reason
-	);
+	let notice: [NoticeText; 2] = [
+		QueueNotice::BreakerHold {
+			queue: queue_name.to_owned(),
+			resume,
+		}
+		.into(),
+		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason)),
+	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(
 			"{}wq-breaker-hold:{root_thread_id}:{queue_name}:{trip}",
@@ -9748,6 +9989,7 @@ pub(crate) mod pass_tests;
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::HostNotice;
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
@@ -9770,9 +10012,9 @@ mod tests {
 
 		let next = participant_request("Read once.".into(), feedback, true);
 		assert!(next.starts_with(&first));
-		assert!(next.ends_with("Do not repeat external effects."));
+		assert!(next.ends_with("External effects of the previous Run already happened."));
 		assert!(next.contains("new Run"));
-		assert!(next.contains("permitted reads"));
+		assert!(next.contains("A required read counts"));
 		assert!(next.contains("item limits"));
 	}
 
@@ -9800,14 +10042,28 @@ mod tests {
 			[StartingInput {
 				request: Some("req-1".into()),
 				author: Some(author),
-				text: "[request_id: req-1]\nq1".into(),
+				text: NoticeText::Work {
+					aidash: vec![HostNotice::Team(TeamNotice::AskRequest {
+						request_id: "req-1".into(),
+					})],
+					words: vec![aidash_domain::agent_result::Said {
+						by: aidash_domain::agent_result::Writer::Unrecorded,
+						text: "q1".into(),
+					}],
+				}
+				.render(),
 			}]
 		);
 		// A replacement Run is asked again although its notice is only the retry text.
 		let retry = "Retry attempt 2".to_owned();
 		assert_eq!(
-			seat_start(&work, "worker", vec![retry.clone()], &[]),
-			(retry, asks)
+			seat_start(
+				&work,
+				"worker",
+				vec![NoticeText::records(retry.clone())],
+				&[]
+			),
+			(render_quoted(&[NoticeText::records(retry)]), asks)
 		);
 		// Two Runs that passed the same text on are both named, also without an Ask.
 		let mut passed = aidash_domain::topology::team::Work::default();
@@ -9823,8 +10079,11 @@ mod tests {
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
 		// A note with that text is no work of the seat, so it stays the host's.
-		let (noted, again) = seat_start(&passed, "worker", vec!["same".into()], &[]);
-		assert_eq!((noted.as_str(), &again), ("same", &inputs));
+		let (noted, again) = seat_start(&passed, "worker", vec![NoticeText::agent("same")], &[]);
+		assert_eq!(
+			(noted, &again),
+			(render_quoted(&[NoticeText::agent("same")]), &inputs)
+		);
 		assert_eq!(
 			inputs,
 			authors.map(|author| StartingInput {
@@ -9898,7 +10157,7 @@ mod tests {
 		exec.initial_work = Some(exec.work.clone());
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("reviewer".into()),
-			messages: vec!["late".into()],
+			messages: vec![NoticeText::agent("late")],
 			pieces: Vec::new(),
 		});
 		exec.participant_outputs
@@ -10754,7 +11013,7 @@ mod tests {
 					result.notices,
 					[Notice {
 						recipient: None,
-						messages: vec![manifest],
+						messages: manifest,
 						pieces: Vec::new(),
 					}]
 				);
@@ -11081,6 +11340,7 @@ mod tests {
 			deliverable: Default::default(),
 			// Words about a conflict, such as a quoted report, decide nothing.
 			text: "The other report said: Fold conflict: src/lib.rs".into(),
+			report: Vec::new(),
 			message_id: Uuid::new_v4(),
 			verdict: Some(judgment(Verdict::Met, "ok")),
 			outcome: Some(TaskOutcome::Done),
@@ -11306,7 +11566,7 @@ mod tests {
 	#[test]
 	fn pass_instruction_matches_the_receiving_participants_back_pass() {
 		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
-		assert!(ordinary.contains("Omit the loop argument"));
+		assert!(ordinary.contains("the loop argument does not apply"));
 
 		let mut doc = queued_doc();
 		assert_eq!(pass_instruction(&doc, "worker"), ordinary);
@@ -11315,7 +11575,7 @@ mod tests {
 		assert_eq!(pass_instruction(&doc, "lead"), ordinary);
 		let closer = pass_instruction(&doc, "worker");
 		assert!(closer.contains("continue or break"));
-		assert!(!closer.contains("Omit the loop argument"));
+		assert!(!closer.contains("the loop argument does not apply"));
 	}
 
 	#[test]
@@ -11511,7 +11771,7 @@ mod tests {
 		let mut exec = ItemExecution::new("p1", entries.clone());
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some("reader".into()),
-			messages: vec!["Revise".into()],
+			messages: vec![NoticeText::agent("Revise")],
 			pieces: Vec::new(),
 		});
 		cached.executions.insert("p1".into(), exec);

@@ -86,3 +86,29 @@ fn queue_full_is_a_short_command_admission_wait() {
 		other => panic!("queue_full became {other:?}"),
 	}
 }
+
+/// A code nobody has classified, or one only a person can fix, never joins the
+/// 24 h service outage, whichever way the refusal left the Runner port (#2188).
+#[test]
+fn a_refusal_that_needs_a_person_never_joins_the_24_hour_outage() {
+	use aidash_application::ports::capabilities::execution_pod::{PodOutage, RunnerRefusal};
+	for code in ["brand_new_refusal", "image_missing", "crash_loop"] {
+		let outage = NativeError::PodOutage(PodOutage {
+			code: PodCode::from(code),
+			message: "refused".into(),
+			may_have_run: false,
+		});
+		let refusal = NativeError::Runner(Box::new(RunnerRefusal {
+			code: PodCode::from(code),
+			message: "refused".into(),
+			call: None,
+		}));
+		for error in [outage, refusal] {
+			let failure = classify_failure(&error);
+			assert!(
+				matches!(failure, ExecutionFailure::OperatorNeeded(_)),
+				"{code}: {failure:?}"
+			);
+		}
+	}
+}

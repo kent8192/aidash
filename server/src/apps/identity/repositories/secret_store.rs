@@ -23,7 +23,7 @@ use reinhardt::query::{
 	QueryStatementBuilder, SimpleExpr,
 };
 use secrecy::{ExposeSecret, SecretString};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
@@ -77,7 +77,7 @@ async fn run_scoped<T, E: Send>(
 	// Any error makes the scope roll back; the caller gets the exact one kept here.
 	let roll_back = |error| {
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-		crate::Error::Forbidden
+		crate::Error::Internal("the scoped work was rolled back".into())
 	};
 	let result = match outside {
 		Some(outside) => {
@@ -211,6 +211,29 @@ impl PostgresStore {
 		Ok(())
 	}
 
+	/// Which of these triggers have a signing secret in this Store.
+	pub(crate) async fn issued_webhooks(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		triggers: &[Uuid],
+	) -> Result<BTreeSet<Uuid>> {
+		let resources: Vec<String> = triggers.iter().copied().map(webhook_resource).collect();
+		let held: BTreeSet<String> = Resource::objects()
+			.filter(Resource::field_tenant().eq(tenant.to_owned()))
+			.filter(Resource::field_resource().is_in(resources))
+			.all_with_executor(tx)
+			.await
+			.map_err(db_error)?
+			.into_iter()
+			.map(|row| row.resource)
+			.collect();
+		Ok(triggers
+			.iter()
+			.copied()
+			.filter(|trigger| held.contains(&webhook_resource(*trigger)))
+			.collect())
+	}
+
 	pub(crate) async fn verify_webhook(
 		&self,
 		tenant: &str,
@@ -308,14 +331,23 @@ impl PostgresStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<Option<Resource>> {
+		// A Duty's secret is written once the Duty itself is locked.
+		let keys = vec![crate::database::lock_order::LockKey::Text(
+			resource.to_owned(),
+		)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::CredentialStoreResources,
+			&keys,
+		)
+		.await
+		.map_err(native_db_error)?;
 		let row = crate::database::lock_order::queries::query_optional_model::<Resource>(
 			tx,
 			crate::database::lock_order::LockResource::CredentialStoreResources,
-			vec![crate::database::lock_order::LockKey::Text(
-				resource.to_owned(),
-			)],
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new(Resource::table_name()))
