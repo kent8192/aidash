@@ -418,7 +418,7 @@ impl GrantScope for SourceSession {
 		self.repository.call("live");
 		Ok(self.live)
 	}
-	async fn locked_task(&mut self, _: Uuid) -> Result<Task> {
+	async fn locked_task(&mut self, _: Uuid, _: bool) -> Result<Task> {
 		self.repository.call("locked_task");
 		Ok(self.task.clone())
 	}

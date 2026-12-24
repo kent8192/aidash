@@ -5,7 +5,7 @@
 pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 mod survey;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
@@ -674,7 +674,11 @@ impl Tracker {
 			};
 			if !allowed {
 				#[cfg(test)]
-				if !self.production && survey::note(entry.resource, &self.history) {
+				let surveyed = !self.production;
+				#[cfg(all(not(test), debug_assertions))]
+				let surveyed = true;
+				#[cfg(any(test, debug_assertions))]
+				if surveyed && survey::note(entry.resource, &self.history) {
 					continue;
 				}
 				let _ = request.reply.set(Err(Error::LockOrderViolation));
