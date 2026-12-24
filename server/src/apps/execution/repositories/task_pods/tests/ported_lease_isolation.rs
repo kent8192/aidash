@@ -354,13 +354,10 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 			json!({"name": "node-iso-stale", "uid": "node-iso-stale-uid", "boot_id": "boot-2"}),
 		],
 	);
-	tokio::time::timeout(
-		std::time::Duration::from_secs(10),
-		observations::poll(&rig.store),
-	)
-	.await
-	.expect("poll proceeds while copy verification blocks")
-	.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), poll(&rig.store))
+		.await
+		.expect("poll proceeds while copy verification blocks")
+		.unwrap();
 
 	let after = rig.slot(lapsed_layer).await.pod.unwrap();
 	assert_eq!(after.state, PodState::Lost);
@@ -440,7 +437,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 
 	let after_stale = rig.slot(layer).await;
 	let pod_after_stale = after_stale.pod.as_ref().unwrap();
@@ -516,7 +513,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		vec![json!({"task_layer_id": layer, "claim_uid": "claim-ho", "bytes": 21474836480_u64})],
 		vec![json!({"name": "node-iso-ho", "uid": "node-iso-ho-uid", "boot_id": "boot-3"})],
 	);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let active_after = rig.slot(layer).await.pod.unwrap();
 	assert_eq!(active_after.state, PodState::Running);
 	assert_eq!(active_after.generation, resumed.fence.pod_generation);
@@ -581,7 +578,7 @@ async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: 
 	};
 	// Another ensure started 46 s ago and has not returned.
 	*reply.lock().unwrap() = reply_at((now - chrono::Duration::seconds(47)).timestamp());
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let pod = rig.slot(listed).await.pod.unwrap();
 	assert_eq!(pod.state, PodState::Running);
 	assert!(
@@ -595,7 +592,7 @@ async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: 
 	assert_eq!(waiting.generation, pending_placed.fence.pod_generation);
 	// The call returned and the Pod is still not listed: now it is gone.
 	*reply.lock().unwrap() = reply_at(now.timestamp());
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let gone = rig.slot(pending).await.pod.unwrap();
 	assert!(
 		gone.state == PodState::Lost || gone.generation > pending_placed.fence.pod_generation,
@@ -624,7 +621,7 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;
 	let store = rig.store.clone();
-	let earlier = tokio::spawn(async move { observations::poll(&store).await });
+	let earlier = tokio::spawn(async move { poll(&store).await });
 	tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
 		.await
 		.unwrap();
@@ -670,7 +667,7 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 		)
 	};
 	*reply.lock().unwrap() = inventory(vec![listed(old, &first, "a")], "before");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
 	let mut next = inventory(vec![listed(new, &second, "b")], "after");
 	next["observations"] = json!([Observation {
@@ -687,7 +684,7 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 	}]);
 	*reply.lock().unwrap() = next;
 	for _ in 0..2 {
-		observations::poll(&rig.store).await.unwrap();
+		poll(&rig.store).await.unwrap();
 		assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
 		let current = rig.slot(new).await.pod.unwrap();
 		assert_eq!(current.state, PodState::Running);
@@ -738,9 +735,9 @@ async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory
 		},
 	};
 	*reply.lock().unwrap() = snapshot(vec![listed(old, &first, "a")], "before", true);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	*reply.lock().unwrap() = snapshot(vec![listed(new, &second, "b")], "after", false);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
 	assert_eq!(rig.slot(new).await.pod.unwrap().state, PodState::Running);
 	// A bare name proves nothing about a recorded boot, and another Node
@@ -752,7 +749,7 @@ async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory
 		gone(Some("same-node"), Some("before")),
 	]);
 	*reply.lock().unwrap() = next;
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
 	let current = rig.slot(new).await.pod.unwrap();
 	assert_eq!(current.state, PodState::Running);
@@ -812,7 +809,7 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 		)
 	};
 	*reply.lock().unwrap() = inventory("node-object", "boot-1");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
 	assert_eq!(
 		recorded_node(&rig, placed.fence.pod_id).await,
@@ -821,7 +818,7 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	// The same Pod reports again: it learns the Node object, not the boot
 	// the node runs now, which may be later than the one it started on.
 	*reply.lock().unwrap() = inventory("node-object", "boot-2");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(
 		recorded_node(&rig, placed.fence.pod_id).await,
 		json!({"name":"worker","uid":"node-object","boot_id":null})
@@ -829,10 +826,10 @@ async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 	// A reboot cannot be attributed to it, but a replaced Node object can.
 	*reply.lock().unwrap() = inventory("node-object", "boot-3");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 	*reply.lock().unwrap() = inventory("replacement", "boot-4");
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Lost);
 }
 
@@ -860,7 +857,7 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 		)
 	};
 	*reply.lock().unwrap() = inventory(vec![pod]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	record_bare_node(&rig, placed.fence.pod_id, "worker").await;
 	// The Pod is not listed, so its own report cannot rename the record
 	// first. A name-only loss the Runner replays may be about an earlier
@@ -881,7 +878,7 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 	for complete in [false, true] {
 		next["complete"] = json!(complete);
 		*reply.lock().unwrap() = next.clone();
-		observations::poll(&rig.store).await.unwrap();
+		poll(&rig.store).await.unwrap();
 		assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
 		assert_eq!(
 			recorded_node(&rig, placed.fence.pod_id).await,

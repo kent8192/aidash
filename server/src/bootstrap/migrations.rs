@@ -399,7 +399,7 @@ pub async fn run_local(
 ) -> Result<()> {
 	let settings = crate::config::startup::load_settings()?;
 	let _issuer = super::workload::prepare_migration(&settings).await?;
-	run(context).await
+	outside.exclusive(async || run(context).await).await
 }
 
 /// Reuse Reinhardt's argument grammar and selected settings. Other management
@@ -511,9 +511,12 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
 			for (alias, url) in targets {
 				context.set_option("database".into(), url);
-				run(&context).await.map_err(|error| {
-					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
-				})?;
+				outside
+					.exclusive(async || run(&context).await)
+					.await
+					.map_err(|error| {
+						CommandError::ExecutionError(format!("migration on {alias}: {error}"))
+					})?;
 			}
 			Ok(())
 		}

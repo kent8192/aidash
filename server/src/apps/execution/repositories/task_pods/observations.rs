@@ -205,19 +205,8 @@ fn evidence_window(
 	Ok(Some((observed_at, settled_at.min(observed_at))))
 }
 
-/// [`poll_with`] on a task that holds no root yet.
-pub(crate) async fn poll(store: &Store) -> Result<()> {
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| poll_with(outside, store).await,
-	))
-	.await
-}
-
 /// Poll the Runner once and apply what it saw.
-pub(crate) async fn poll_with(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<()> {
+pub(crate) async fn poll(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("pod_observations");
 	let (boot, after) = (*CURSOR.lock().expect("cursor")).unwrap_or((Uuid::nil(), 0));
 	// Capture candidates before asking the Runner. An overlapping poll can

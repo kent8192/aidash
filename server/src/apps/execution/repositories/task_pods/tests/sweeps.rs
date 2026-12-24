@@ -416,7 +416,7 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 		*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":1,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":receipts});
 	};
 	publish(vec![receipt(busy, 1), receipt(free, 1)]);
-	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+	let error = timeout(Duration::from_secs(5), poll(&rig.store))
 		.await
 		.unwrap()
 		.unwrap_err();
@@ -428,14 +428,14 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	assert!(occupied(&charged).cpu_millis > 0);
 	holder.rollback().await.unwrap();
 	publish(vec![receipt(busy, 2)]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(
 		rig.pods().await,
 		charged,
 		"a different generation cannot free the reservation"
 	);
 	publish(vec![receipt(busy, 1), receipt(free, 1)]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert!(rig.pods().await.is_empty());
 }
 
@@ -497,7 +497,7 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 		.len(),
 		1
 	);
-	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+	let error = timeout(Duration::from_secs(5), poll(&rig.store))
 		.await
 		.unwrap()
 		.unwrap_err();
@@ -507,7 +507,7 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 	assert_eq!(after[0], pods[0]);
 	assert_eq!(after[1].state, PodState::Lost.as_str());
 	holder.rollback().await.unwrap();
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let mut replay = rig.pods().await;
 	replay.sort_by_key(|pod| pod.id);
 	assert_eq!(replay[0].state, PodState::Lost.as_str());

@@ -610,7 +610,7 @@ impl Cells {
 			.and_where(Expr::col("cell").ne(Expr::col("home_cell")))
 			.to_string(PostgresQueryBuilder);
 		let rows = native::query(&sql)
-			.fetch_all(directory.in_scope(&scope))
+			.fetch_all(directory.in_scope_with(outside, &scope))
 			.await?;
 		// One unavailable Cell must not consume every other Node's five-second
 		// lease. Run the independent renewals in isolated tasks and bound each.

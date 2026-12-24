@@ -690,14 +690,9 @@ impl RuntimeTasks {
 			let (runtime, stopping) = (federation.clone(), receiver.clone());
 			tasks.spawn_service(
 				"marketplace recalls",
-				runtime_task(crate::database::run_owner(crate::database::run_root(
-					async move |outside| {
-						crate::apps::registry::services::marketplace_recalls::run(
-							outside, runtime, stopping,
-						)
-						.await
-					},
-				))),
+				runtime_task(crate::apps::registry::services::marketplace_recalls::run(
+					runtime, stopping,
+				)),
 			);
 		}
 		for (name, service) in build::current()

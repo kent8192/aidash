@@ -108,7 +108,6 @@ pub(crate) async fn peer_run_admission(
 /// The ticket use case's authority and transaction.
 pub(crate) struct Scope<'a> {
 	pub access: &'a mut Access,
-	pub store: &'a Store,
 	pub domain: Option<&'a str>,
 	pub public_port: Option<u16>,
 	pub origin: &'a str,

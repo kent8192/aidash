@@ -918,7 +918,7 @@ pub(crate) async fn pod_start(
 	if let Err(error) = outbox::run_layer_now(outside, store, placement.layer_id).await {
 		tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
 	}
-	if let Err(error) = observations::poll_with(outside, store).await {
+	if let Err(error) = observations::poll(outside, store).await {
 		tracing::debug!(%error, "Task Pod observation poll failed");
 	}
 	seen_start(outside, store, placement).await
@@ -1051,7 +1051,7 @@ pub(crate) async fn maintain(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 ) -> Result<()> {
-	let polled = observations::poll_with(outside, store).await;
+	let polled = observations::poll(outside, store).await;
 	let ticked = events::tick(outside, store).await;
 	polled.and(ticked)
 }
