@@ -10,8 +10,8 @@ use reinhardt::db::{
 	orm::{Model, QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, Func, IntoValue, OnConflict, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, Func, IntoValue, JoinType, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -1353,6 +1353,64 @@ pub(crate) async fn mark_task_failed(
 	Ok(())
 }
 
+/// Puts back the events a Router delivered to `task` that its Run ended without
+/// reading, so that the Router decides about them again (#1659). A finished Run
+/// keeps the position it had read its events to.
+pub(crate) async fn requeue_unread(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+) -> Result<()> {
+	let (events, runs, wakes) = ("duty_events", "task_executions", "run_activations");
+	let read = Query::select()
+		.expr(Expr::value(1))
+		.from(Alias::new(wakes))
+		.join(
+			JoinType::InnerJoin,
+			Alias::new(runs),
+			Expr::col((runs, "id")).equals((wakes, "run_id")),
+		)
+		.and_where(Expr::col((wakes, "run_id")).equals((events, "run_id")))
+		.and_where(Expr::cust("run_activations.reason = 'duty_event:' || duty_events.id::text"))
+		.and_where(Expr::cust(
+			"run_activations.generation <= COALESCE((task_executions.pending->'recovery'->>'thread_event_cursor')::bigint, 0)",
+		))
+		.to_owned();
+	// orm-query-exception: takes row locks and compares with another table
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.and_where(Expr::col("outcome").eq("delivered"))
+		.and_where(Expr::col("router").is_not_null())
+		.and_where(Expr::exists(read).not())
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let rows = crate::database::lock_order::queries::query_all_models::<DutyEventRecord>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		Some("id"),
+	)
+	.await?;
+	for mut row in rows {
+		row.outcome = EventOutcome::Pending.as_str().to_owned();
+		row.reason = None;
+		row.router = None;
+		row.task_id = None;
+		row.run_id = None;
+		DutyEventRecord::objects()
+			.save_with_executor(tx, &row)
+			.await
+			.map_err(framework)?;
+	}
+	Ok(())
+}
+
 /// Locks one still-pending event row for processing.
 pub(crate) async fn lock_pending_event(
 	tx: &mut dyn TransactionExecutor,
@@ -1459,12 +1517,16 @@ pub(crate) async fn head_pending_event(
 	duty: Uuid,
 ) -> Result<Option<Uuid>> {
 	native::query_scalar(
+		// orm-query-exception: orders by a condition
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duty_events"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.and_where(Expr::col("outcome").eq("pending"))
+			// What the Duty's own work reached comes before what was seen while it
+			// ran: an observation routed first would start the work again (#1659).
+			.order_by_expr(Expr::col("source").eq("conductor_result"), Order::Desc)
 			.order_by(Alias::new("seq"), Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -2008,6 +2070,23 @@ pub(crate) async fn event_by_id(
 		})
 		.await?;
 	row.map(event_of).transpose()
+}
+
+/// [`event_by_id`] inside the caller's transaction, without a lock.
+pub(crate) async fn peek_event(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<DutyEvent>> {
+	DutyEventRecord::objects()
+		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyEventRecord::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(event_of)
+		.transpose()
 }
 
 /// Events of a Duty, newest first, optionally paged strictly before `before_seq`.

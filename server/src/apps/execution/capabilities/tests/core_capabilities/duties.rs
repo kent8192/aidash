@@ -2187,10 +2187,33 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	assert_eq!(duty_event_wakes(&c, task).await, 1);
 	assert_eq!(ticks(&c, id).await.len(), 1, "one piece of work");
 
-	// Its result comes back to the Router, with the key.
+	// Another one is with the Router while the work ends without reading the last.
+	let (status, receipt) = send_delivery(
+		&c,
+		&url,
+		Some(&secret),
+		br#"{"shelf":7,"count":1}"#,
+		Some("fourth"),
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	let (router, _) = script_task(&c, id, "router").await;
 	finish_task(&c, task).await;
+	finish_script(&c, router, &decision.to_string()).await;
 	pass(&c.f, Utc::now()).await.unwrap();
-	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let of = |id: &Value| events.iter().find(|event| event["id"] == *id).unwrap();
+	for waiting in [&receipt["event_id"], &changed["id"]] {
+		assert_eq!(of(waiting)["outcome"], "pending", "{events:?}");
+		assert!(of(waiting)["task_id"].is_null(), "{events:?}");
+	}
+	assert_eq!(
+		ticks(&c, id).await.len(),
+		1,
+		"nothing starts before the result was read"
+	);
+
+	// Its result comes back to the Router first, with the key.
 	let (router, stdin) = script_task(&c, id, "router").await;
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
@@ -2199,18 +2222,29 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	assert_eq!(stdin["event"]["goal"], goal);
 	assert_eq!(stdin["event"]["status"], "completed");
 	assert_eq!(stdin["open_tasks"], json!([]));
-
-	// The key is free, so the Router may start again; the chain goes on.
-	finish_script(&c, router, &decision.to_string()).await;
+	finish_script(&c, router, r#"{"action":"act"}"#).await;
 	pass(&c.f, Utc::now()).await.unwrap();
 	let result = events_of(&c, id)
 		.await
 		.into_iter()
 		.find(|event| event["source"] == "conductor_result")
 		.unwrap();
-	assert_eq!(result["outcome"], "started", "{result}");
-	assert_ne!(result["task_id"], json!(task));
+	assert_eq!(result["outcome"], "acted", "{result}");
 	assert!(result["chain_depth"].as_i64().unwrap() > 0, "{result}");
+
+	// The key is free now. What the ended work never read starts the next.
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"], json!({"shelf":7,"count":2}), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let again = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == changed["id"])
+		.unwrap();
+	assert_eq!(again["outcome"], "started", "{again}");
+	assert_ne!(again["task_id"], json!(task));
 	c.close().await;
 }
 
@@ -2261,6 +2295,79 @@ async fn a_router_hands_one_case_to_the_conductor(#[future] capability_fixture: 
 			None => assert_eq!(entry_run(&c, task).await.agent_id, "research"),
 		}
 	}
+	c.close().await;
+}
+
+/// A Duty for the Conductor may leave its model to the Tenant, and its Router runs
+/// all the same. The Router reads a result only while the Requester may read the
+/// Thread the Conductor worked in (#1659 decision 20).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_reads_no_result_the_requester_may_not_read(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	let model = body.as_object_mut().unwrap().remove("task_model").unwrap();
+	let (status, stored) = request(
+		&c.app,
+		&c.token,
+		"PUT",
+		"/api/tenants/acme/conductor-model",
+		json!({"task_model": model}),
+	)
+	.await;
+	assert_eq!(status, 200, "{stored}");
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"shelf":7}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing", "{receipt}");
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_script(&c, router, r#"{"action":"task","title":"Restock"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let started = events_of(&c, id).await.remove(0);
+	assert_eq!(started["outcome"], "started", "{started}");
+	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let worked_in = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+
+	// Act: the work ends after the Requester lost the Thread it was done in.
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-work", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	finish_task(&c, task).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert: no script was given it.
+	let result = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["source"] == "conductor_result")
+		.unwrap();
+	assert_eq!(result["outcome"], "failed", "{result}");
+	assert_eq!(
+		result["reason"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	assert!(result["payload"].is_null(), "{result}");
+	let routed: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(routed, 1, "only the first event was routed");
 	c.close().await;
 }
 

@@ -26,6 +26,7 @@ use aidash_domain::{
 	},
 };
 use chrono::{DateTime, Utc};
+use reinhardt::db::backends::TransactionExecutor;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -567,6 +568,17 @@ async fn settle_failed(
 		.await
 }
 
+/// Whether `task` ended, holding its row so that it cannot end before the caller
+/// commits what it hands to it.
+async fn ended(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<bool> {
+	Ok(
+		crate::apps::workspaces::repositories::goals::task(tx, task, true)
+			.await?
+			.status
+			.is_terminal(),
+	)
+}
+
 /// Applies a Router's decision about one event, as the Duty's Requester, in
 /// the lease that settles the Router's Task.
 async fn decide(
@@ -605,6 +617,29 @@ async fn decide(
 				Some(key) => repository::open_work(lease.tx(), &tenant, duty.id, key).await?,
 				None => None,
 			};
+			// Work that ends now settles after this decision, since both hold the
+			// Duty's row: until its result was routed, the key is not free.
+			let ending = match key {
+				Some(key) => {
+					(match &open {
+						Some(open) => ended(lease.tx(), open.task).await?,
+						None => false,
+					}) || repository::unsettled_work(lease.tx(), &tenant, duty.id, key, event.id)
+						.await?
+				}
+				None => false,
+			};
+			if ending {
+				return event_repository::conclude(
+					lease.tx(),
+					&tenant,
+					event.id,
+					(EventOutcome::Pending, None),
+					None,
+					(None, None),
+				)
+				.await;
+			}
 			if let Some(open) = open {
 				// One piece of work per key: the event goes to the open Task, and
 				// one that says nothing new costs no model call (#1659).
@@ -674,7 +709,9 @@ async fn decide(
 		}
 		RouterAction::Deliver { task_id, .. } => {
 			let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
-			let run = if open.iter().any(|task| task.task_id == *task_id) {
+			let run = if open.iter().any(|task| task.task_id == *task_id)
+				&& !ended(lease.tx(), *task_id).await?
+			{
 				repository::active_run(lease.tx(), *task_id).await?
 			} else {
 				None

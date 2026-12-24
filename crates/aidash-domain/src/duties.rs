@@ -1126,6 +1126,10 @@ pub mod skip {
 		"the Conductor's result is recorded; the Duty has no Router to act on it";
 	/// A Duty Seat takes no event after its Thread ended (#1659, ADR 0264).
 	pub const THREAD_ENDED: &str = "the Thread that created this Duty ended";
+	/// The Requester may not read the Thread the Conductor worked in, so its
+	/// result reaches no Router (#1659 decision 20).
+	pub const RESULT_UNREADABLE: &str =
+		"the Requester cannot read the Thread the Conductor worked in";
 	/// The Thread opened under the Router's key already has this observation
 	/// (#1659 decision 15).
 	pub const UNCHANGED: &str = "the open Thread with this key already has the same event";
