@@ -312,19 +312,21 @@ pub(crate) async fn execute(
 	range: Option<(u64, u64)>,
 	key: &str,
 ) -> Result<Value> {
+	let mut sent = false;
 	let first = Box::pin(attempt(
-		store, outside, run, tenancy, code, target_run, range, key,
+		store, outside, run, tenancy, code, target_run, range, key, &mut sent,
 	))
 	.await;
-	match first {
+	let ended = match first {
 		Err(error) if isolated::lost(&error) => {
 			Box::pin(attempt(
-				store, outside, run, tenancy, code, target_run, range, key,
+				store, outside, run, tenancy, code, target_run, range, key, &mut sent,
 			))
 			.await
 		}
-		settled => settled,
-	}
+		ended => ended,
+	};
+	aidash_application::tools::knowledge::settle_cell(sent, ended)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,6 +339,7 @@ async fn attempt(
 	target_run: Option<Uuid>,
 	range: Option<(u64, u64)>,
 	key: &str,
+	sent: &mut bool,
 ) -> Result<Value> {
 	use aidash_application::{
 		capabilities::{
@@ -520,6 +523,8 @@ async fn attempt(
 	};
 	// Digest the export once; every chunk and poll below reuses the manifest.
 	let prepared = cell.prepare();
+	// From here the Runner may have run the cell.
+	*sent = true;
 	let mut observed = match runner::submit(outside, &transport, &prepared).await {
 		Ok(observed) => observed,
 		Err(error) => {

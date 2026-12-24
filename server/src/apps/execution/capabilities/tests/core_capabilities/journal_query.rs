@@ -871,6 +871,43 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	let cells = || {
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|call| call["body"]["chunk"].is_object())
+			.count()
+	};
+	let sent = cells();
+	let inactive =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(
+				outside,
+				&context,
+				json!({"code":"journal()"}),
+				"journal-inactive",
+			)
+			.await
+		}))
+		.await
+		.unwrap();
+	let seen = serde_json::to_value(aidash_domain::tool::builtin_result(
+		"journal_query",
+		inactive,
+		true,
+	))
+	.unwrap();
+	assert_eq!(
+		(
+			seen["status"].as_str(),
+			seen["error"]["may_have_run"].as_bool(),
+			seen["error"]["code"].as_str()
+		),
+		(Some("rejected"), Some(false), Some("run_not_active")),
+		"{seen}"
+	);
+	assert_eq!(cells(), sent);
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let count: i64 = sqlx::query_scalar(

@@ -12,11 +12,31 @@ pub fn settle(tool: &str, result: Result<Value>) -> Result<Value> {
 	if !is_knowledge_tool(tool) {
 		return result;
 	}
-	let error = match result {
-		Ok(value) => return Ok(receipt(tool, value)),
-		Err(error) => error,
-	};
-	let refusal = match &error {
+	match result {
+		Ok(value) => Ok(receipt(tool, value)),
+		Err(error) => {
+			let settlement = settlement(tool, &error);
+			Ok(refusal_of(tool, error)?.receipt(settlement))
+		}
+	}
+}
+
+/// How a Journal Query call ended, told where it is known whether its cell was sent to the
+/// Runner: before that nothing ran, and after it the cell may have.
+pub fn settle_cell(sent: bool, result: Result<Value>) -> Result<Value> {
+	result.or_else(|error| {
+		let settlement = if sent {
+			Settlement::Failed
+		} else {
+			Settlement::Rejected
+		};
+		Ok(refusal_of("journal_query", error)?.receipt(settlement))
+	})
+}
+
+/// The typed refusal that says what `error` says, or `error` itself where it stays an error.
+fn refusal_of(tool: &str, error: Error) -> Result<KnowledgeRefusal> {
+	Ok(match &error {
 		// A journal cell may already have run when its refusal is raised, so this tool's
 		// typed refusals become receipts that say what is known.
 		Error::ToolRefused(refusal) | Error::Domain(aidash_domain::Error::ToolRefused(refusal))
@@ -58,31 +78,12 @@ pub fn settle(tool: &str, result: Result<Value>) -> Result<Value> {
 		},
 		Error::JournalExpired => KnowledgeRefusal::JournalExpired,
 		_ => return Err(error),
-	};
-	let settlement = settlement(tool, &error, &refusal);
-	Ok(refusal.receipt(settlement))
+	})
 }
 
-/// What is known about the effect of a call that ended in `error`.
-fn settlement(tool: &str, error: &Error, refusal: &KnowledgeRefusal) -> Settlement {
-	use KnowledgeRefusal as Refusal;
-	if tool == "journal_query" {
-		// Only these are raised before the cell is sent to the Runner.
-		// `JournalExpired` is also raised after it, by the recheck of what the cell read.
-		return if matches!(
-			refusal,
-			Refusal::JournalQueryUnavailable
-				| Refusal::JournalOutputLimit
-				| Refusal::JournalExportLimit
-				| Refusal::JournalInputChanged
-				| Refusal::JournalSessionBusy
-				| Refusal::JournalReceiptPending
-		) {
-			Settlement::Rejected
-		} else {
-			Settlement::Failed
-		};
-	}
+/// What is known about the effect of a call that ended in `error`. A Journal Query that
+/// reached its cell was already settled by [`settle_cell`].
+fn settlement(tool: &str, error: &Error) -> Settlement {
 	// A stored change answers with a value this Node reads; when that fails, the change
 	// may be kept.
 	if matches!(error, Error::Json(_)) && tool == "memory_amend" {
@@ -157,12 +158,6 @@ mod tests {
 		"rejected",
 		"journal_session_busy"
 	)]
-	#[case::after_the_cell(
-		"journal_query",
-		Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed()),
-		"failed",
-		"journal_generation_changed"
-	)]
 	fn a_refusal_leaves_the_tool_as_its_own_receipt(
 		#[case] tool: &str,
 		#[case] error: Error,
@@ -173,6 +168,21 @@ mod tests {
 
 		assert_eq!(result["status"], status, "{result}");
 		assert_eq!(result["error"]["code"], code, "{result}");
+	}
+
+	#[rstest]
+	#[case::inactive_run(false, KnowledgeRefusal::RunNotActive, "rejected")]
+	#[case::source_changed(true, KnowledgeRefusal::JournalGenerationChanged, "failed")]
+	#[case::inactive_after_the_cell(true, KnowledgeRefusal::RunNotActive, "failed")]
+	fn a_cell_that_was_not_sent_ran_nothing(
+		#[case] sent: bool,
+		#[case] refusal: KnowledgeRefusal,
+		#[case] status: &str,
+	) {
+		let result = envelope(settle_cell(sent, Err(Error::ToolRefused(refusal.boxed()))));
+
+		assert_eq!(result["status"], status, "{result}");
+		assert_eq!(result["error"]["may_have_run"], sent, "{result}");
 	}
 
 	#[rstest]
