@@ -5,15 +5,27 @@ use crate::{
 	Error, Result, apps::identity::services::configurator::Caller, federation::Federation,
 };
 use aidash_application::tools::configurator::{normalize_nodes, route};
-use aidash_domain::{Run, tool::configurator::permits};
+use aidash_domain::{
+	Run,
+	agent_result::Explain,
+	coordination::{Refusal, configuration::ConfiguratorRefusal},
+	tool::{ReceiptRefusal, configurator::permits},
+};
 use futures_util::StreamExt;
 use reinhardt::{InjectionContext, Request, http::Handler};
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+	Arc, OnceLock,
+	atomic::{AtomicBool, Ordering},
+};
 
 struct Api<'a> {
 	runtime: &'a Federation,
 	caller: Caller,
+	/// Set once a request that changes something has succeeded.
+	applied: AtomicBool,
+	/// Set while a request that changes something has no answer other than a server error.
+	unanswered: AtomicBool,
 }
 
 impl Api<'_> {
@@ -27,8 +39,8 @@ impl Api<'_> {
 		// A Tenant Secret's hosts decide where its value is sent. A prompt-injected
 		// Configurator must not redirect one, so the person changes them (ADR 0151).
 		if secrets && method != "GET" && body.get("hosts").is_some() {
-			return Err(Error::Invalid(
-				"The Tenant Configurator cannot change a Tenant Secret's hosts. Ask the person with setting_request using a secret form that names the Secret and its hosts.".into(),
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::SecretHostsChange.refused(),
 			));
 		}
 		if !permits(self.caller.tenant(), method, path)
@@ -38,7 +50,9 @@ impl Api<'_> {
 				.is_some_and(|t| t != self.caller.tenant())
 			|| secrets && body.get("value").is_some()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		let bytes = if body.is_null() {
 			Vec::new()
@@ -56,10 +70,13 @@ impl Api<'_> {
 		bytes: Vec<u8>,
 	) -> Result<Value> {
 		if !permits(self.caller.tenant(), method, path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		let method = http::Method::from_bytes(method.as_bytes())
-			.map_err(|_| Error::Invalid("invalid HTTP method".into()))?;
+			.map_err(|_| Error::ToolRefused(ConfiguratorRefusal::HttpMethodInvalid.refused()))?;
+		let writes = method != http::Method::GET;
 		let mut request = Request::builder()
 			.method(method)
 			.uri(path)
@@ -77,10 +94,19 @@ impl Api<'_> {
 		let context = Arc::new(InjectionContext::builder(services).build());
 		request.set_di_context(context.clone());
 		let router = crate::routes().into_server().with_di_context(context);
+		if writes {
+			self.unanswered.store(true, Ordering::SeqCst);
+		}
 		self.caller
 			.during(async {
 				let mut response = router.handle(request).await?;
 				let status = response.status;
+				if writes && !status.is_server_error() {
+					self.unanswered.store(false, Ordering::SeqCst);
+					if status.is_success() {
+						self.applied.store(true, Ordering::SeqCst);
+					}
+				}
 				if status == http::StatusCode::NO_CONTENT {
 					return Ok(Value::Null);
 				}
@@ -93,18 +119,27 @@ impl Api<'_> {
 					.and_then(|value| value.split(';').next())
 					.is_some_and(|mime| mime != "application/json" && !mime.ends_with("+json"))
 				{
-					return Err(Error::Invalid(format!("{status} {path}: expected JSON")));
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::ResponseNotJson {
+							words: format!("{status} {path}"),
+						}
+						.refused(),
+					));
 				}
 				const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 				if response.body.len() > MAX_JSON_BYTES {
-					return Err(Error::Invalid("API response exceeds 8 MiB".into()));
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::ResponseTooLarge.refused(),
+					));
 				}
 				let mut bytes = response.body.to_vec();
 				if let Some(mut stream) = response.take_stream_body() {
 					while let Some(chunk) = stream.next().await {
 						let chunk = chunk.map_err(|error| Error::Internal(error.to_string()))?;
 						if bytes.len().saturating_add(chunk.len()) > MAX_JSON_BYTES {
-							return Err(Error::Invalid("API response exceeds 8 MiB".into()));
+							return Err(Error::ToolRefused(
+								ConfiguratorRefusal::ResponseTooLarge.refused(),
+							));
 						}
 						bytes.extend_from_slice(&chunk);
 					}
@@ -112,12 +147,23 @@ impl Api<'_> {
 				let value = if bytes.is_empty() {
 					Value::Null
 				} else {
-					serde_json::from_slice(&bytes)
-						.map_err(|_| Error::Invalid(format!("{status} {path}: expected JSON")))?
+					serde_json::from_slice(&bytes).map_err(|_| {
+						Error::ToolRefused(
+							ConfiguratorRefusal::ResponseNotJson {
+								words: format!("{status} {path}"),
+							}
+							.refused(),
+						)
+					})?
 				};
 				if !status.is_success() {
 					// Keep the complete error envelope in the tool failure, including code and details.
-					return Err(Error::Invalid(format!("{status} {path}: {value}")));
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::ApiRefused {
+							words: format!("{status} {path}: {value}"),
+						}
+						.refused(),
+					));
 				}
 				Ok(value)
 			})
@@ -147,7 +193,9 @@ impl Api<'_> {
 		] {
 			out[name] = match self.call("GET", &path, Value::Null).await {
 				Ok(v) => v,
-				Err(e) => json!({"error":e.to_string()}),
+				Err(e) => json!({"error":
+					Refusal::ConfigurationUnread { words: e.words() }.explain()
+				}),
 			};
 		}
 		Ok(out)
@@ -207,8 +255,8 @@ impl Api<'_> {
 			|| !draft["entry"]["config"].is_object()
 			|| !input["approval"].is_object()
 		{
-			return Err(Error::Invalid(
-				"provide an agent draft and its Catalog Approval".into(),
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::DraftOrApprovalMissing.refused(),
 			));
 		}
 		let config = &mut draft["entry"]["config"];
@@ -219,7 +267,11 @@ impl Api<'_> {
 					json!(format!("{LANGUAGE}\n\n{instructions}"))
 				}
 				None | Some(Value::String(_)) => json!(LANGUAGE),
-				Some(_) => return Err(Error::Invalid("agent instructions must be text".into())),
+				Some(_) => {
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::InstructionsNotText.refused(),
+					));
+				}
 			};
 		}
 		let management = crate::apps::registry::services::management::RegistryManagement {
@@ -232,8 +284,8 @@ impl Api<'_> {
 				|| !skill["config"].is_object()
 				|| !input["skill_approval"].is_object()
 			{
-				return Err(Error::Invalid(
-					"provide a Skill definition and its Catalog Approval".into(),
+				return Err(Error::ToolRefused(
+					ConfiguratorRefusal::SkillOrApprovalMissing.refused(),
 				));
 			}
 			if let Some(source) = input.get("source") {
@@ -280,7 +332,7 @@ impl Api<'_> {
 			.await?;
 		let id = saved["id"]
 			.as_str()
-			.ok_or_else(|| Error::Invalid("draft has no id".into()))?;
+			.ok_or_else(|| Error::ToolRefused(ConfiguratorRefusal::DraftWithoutId.refused()))?;
 		let registered = self
 			.call(
 				"POST",
@@ -288,22 +340,22 @@ impl Api<'_> {
 				json!({"expected_revision":saved["revision"]}),
 			)
 			.await
-			.map_err(|error| match error {
-				Error::Invalid(reason) => Error::Invalid(format!(
-					"Draft {id} at revision {} was saved. Correct this draft and retry registration: {reason}",
+			.map_err(|error| match api_answer(error) {
+				Ok(reason) => Error::Invalid(format!(
+					"Draft {id} at revision {} was saved. Registration was refused: {reason}",
 					saved["revision"]
 				)),
-				other => other,
+				Err(other) => other,
 			})?;
 		let approved = self
 			.approve(&registered["entry"], input["approval"].clone())
 			.await
-			.map_err(|error| match error {
-				Error::Invalid(reason) => Error::Invalid(format!(
-					"Draft {id} was registered as {}@{}. Retry approval of the registered version: {reason}",
+			.map_err(|error| match api_answer(error) {
+				Ok(reason) => Error::Invalid(format!(
+					"Draft {id} was registered as {}@{}. Approval of the registered version was refused: {reason}",
 					registered["entry"]["id"], registered["entry"]["version"]
 				)),
-				other => other,
+				Err(other) => other,
 			})?;
 		Ok(json!({"draft":id,"registered":registered,"approval":approved}))
 	}
@@ -322,24 +374,43 @@ impl Api<'_> {
 	async fn attachment(&self, input: &Value) -> Result<Value> {
 		use base64::Engine;
 		let thread: uuid::Uuid = serde_json::from_value(input["thread"].clone())?;
-		let filename = input["filename"]
-			.as_str()
-			.ok_or_else(|| Error::Invalid("missing attachment filename".into()))?;
-		let media = input["media_type"]
-			.as_str()
-			.ok_or_else(|| Error::Invalid("missing attachment media type".into()))?;
+		let filename = input["filename"].as_str().ok_or_else(|| {
+			Error::ToolRefused(
+				ConfiguratorRefusal::AttachmentFieldMissing {
+					words: "filename".into(),
+				}
+				.refused(),
+			)
+		})?;
+		let media = input["media_type"].as_str().ok_or_else(|| {
+			Error::ToolRefused(
+				ConfiguratorRefusal::AttachmentFieldMissing {
+					words: "media_type".into(),
+				}
+				.refused(),
+			)
+		})?;
 		let key: uuid::Uuid = serde_json::from_value(input["idempotency_key"].clone())?;
-		let data = input["data"]
-			.as_str()
-			.ok_or_else(|| Error::Invalid("missing attachment data".into()))?;
+		let data = input["data"].as_str().ok_or_else(|| {
+			Error::ToolRefused(
+				ConfiguratorRefusal::AttachmentFieldMissing {
+					words: "data".into(),
+				}
+				.refused(),
+			)
+		})?;
 		if data.len() > 8 * 1024 * 1024 * 4 / 3 + 4 {
-			return Err(Error::Invalid("attachment exceeds 8 MiB".into()));
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::AttachmentTooLarge.refused(),
+			));
 		}
 		let bytes = base64::engine::general_purpose::STANDARD
 			.decode(data)
-			.map_err(|_| Error::Invalid("invalid base64 attachment".into()))?;
+			.map_err(|_| Error::ToolRefused(ConfiguratorRefusal::AttachmentNotBase64.refused()))?;
 		if bytes.len() > 8 * 1024 * 1024 {
-			return Err(Error::Invalid("attachment exceeds 8 MiB".into()));
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::AttachmentTooLarge.refused(),
+			));
 		}
 		let media = if media == "application/octet-stream" {
 			aidash_domain::provider::generated_file_media_type(filename, &bytes).unwrap_or(media)
@@ -368,20 +439,26 @@ impl Api<'_> {
 		if matches!(name, "agent_create" | "skill_add" | "agent_plugin_add") {
 			return self.publish(name, &input).await;
 		}
-		let route =
-			route(name).ok_or_else(|| Error::Invalid("unknown configuration tool".into()))?;
+		let route = route(name).ok_or_else(|| {
+			Error::ToolRefused(ConfiguratorRefusal::UnknownConfigurationTool.refused())
+		})?;
 		let mut method = route.method;
 		let mut path = route.path.replace("{tenant}", self.caller.tenant());
 		let args = input
 			.as_object_mut()
-			.ok_or_else(|| Error::Invalid("expected a JSON object".into()))?;
+			.ok_or_else(|| Error::ToolRefused(ConfiguratorRefusal::ArgumentsNotObject.refused()))?;
 		for segment in route.path.split('/') {
 			if let Some(key) = segment.strip_prefix('{').and_then(|v| v.strip_suffix('}'))
 				&& key != "tenant"
 			{
-				let value = args
-					.remove(key)
-					.ok_or_else(|| Error::Invalid(format!("missing {key}")))?;
+				let value = args.remove(key).ok_or_else(|| {
+					Error::ToolRefused(
+						ConfiguratorRefusal::ArgumentMissing {
+							words: key.to_string(),
+						}
+						.refused(),
+					)
+				})?;
 				let param = value
 					.as_str()
 					.filter(|v| {
@@ -389,20 +466,34 @@ impl Api<'_> {
 							&& v.bytes()
 								.all(|b| b.is_ascii_alphanumeric() || b"-._@".contains(&b))
 					})
-					.ok_or_else(|| Error::Invalid(format!("invalid {key}")))?;
+					.ok_or_else(|| {
+						Error::ToolRefused(
+							ConfiguratorRefusal::ArgumentInvalid {
+								words: key.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				path = path.replace(segment, param);
 			}
 		}
 		let mut body = input;
 		if !body.is_object() {
-			return Err(Error::Invalid("expected an object body".into()));
+			return Err(Error::ToolRefused(
+				ConfiguratorRefusal::ArgumentsNotObject.refused(),
+			));
 		}
 		match name {
 			"mcp_server_add"
 				if body["config"]["transport"] != "mcp"
 					&& body["config"]["transport"]["transport"] != "mcp" =>
 			{
-				return Err(Error::Invalid("expected an MCP tool definition".into()));
+				return Err(Error::ToolRefused(
+					ConfiguratorRefusal::DefinitionExpected {
+						words: "MCP tool".into(),
+					}
+					.refused(),
+				));
 			}
 			"catalog_approve" => body["enabled"] = json!(true),
 			"node_update" => {
@@ -418,19 +509,35 @@ impl Api<'_> {
 						method = "PUT";
 						path.push_str("/instructions");
 					}
-					_ => return Err(Error::Invalid("unknown Node update".into())),
+					_ => {
+						return Err(Error::ToolRefused(
+							ConfiguratorRefusal::NodeUpdateUnknown.refused(),
+						));
+					}
 				}
 			}
 			"budget_set" => {
 				if let Some(id) = body.as_object_mut().and_then(|o| o.remove("budget")) {
-					let budget = uuid::Uuid::parse_str(id.as_str().unwrap_or(""))
-						.map_err(|_| Error::Invalid("invalid Budget id".into()))?;
+					let budget =
+						uuid::Uuid::parse_str(id.as_str().unwrap_or("")).map_err(|_| {
+							Error::ToolRefused(
+								ConfiguratorRefusal::ArgumentInvalid {
+									words: "budget".into(),
+								}
+								.refused(),
+							)
+						})?;
 					method = "PUT";
 					path.push_str(&format!("/{budget}"));
 					let revision = body["expected_revision"].take();
 					body = body["definition"].take();
 					if !body.is_object() {
-						return Err(Error::Invalid("expected a Budget definition".into()));
+						return Err(Error::ToolRefused(
+							ConfiguratorRefusal::DefinitionExpected {
+								words: "Budget".into(),
+							}
+							.refused(),
+						));
 					}
 					body["expected_revision"] = revision;
 				} else {
@@ -452,18 +559,37 @@ impl Api<'_> {
 						.await?;
 				}
 				if out == json!({}) {
-					return Err(Error::Invalid(
-						"provide registration or peer_mapping".into(),
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::RegistrationOrMappingMissing.refused(),
 					));
 				}
 				return Ok(out);
 			}
 			"tool_add" | "mcp_server_add" if body["kind"] != "tool" => {
-				return Err(Error::Invalid("expected a tool definition".into()));
+				return Err(Error::ToolRefused(
+					ConfiguratorRefusal::DefinitionExpected {
+						words: "tool".into(),
+					}
+					.refused(),
+				));
 			}
 			_ => {}
 		}
 		self.call(method, &path, body).await
+	}
+}
+
+/// The words of an API answer that a later step reports with what was kept.
+fn api_answer(error: Error) -> std::result::Result<String, Error> {
+	match error {
+		Error::Invalid(reason) => Ok(reason),
+		Error::ToolRefused(refusal) => match *refusal {
+			ReceiptRefusal::Coordination(Refusal::Configurator(
+				ConfiguratorRefusal::ApiRefused { words },
+			)) => Ok(words),
+			other => Err(Error::ToolRefused(Box::new(other))),
+		},
+		other => Err(other),
 	}
 }
 
@@ -476,7 +602,14 @@ fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 				.or_insert_with(|| json!([]))
 				.as_array_mut()
 		})
-		.ok_or_else(|| Error::Invalid(format!("invalid {field}")))?;
+		.ok_or_else(|| {
+			Error::ToolRefused(
+				ConfiguratorRefusal::ArgumentInvalid {
+					words: field.to_string(),
+				}
+				.refused(),
+			)
+		})?;
 	if !items.contains(&value) {
 		items.push(value);
 	}
@@ -492,7 +625,8 @@ pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value)
 		perform(&f, &run, &name, input).await
 	})
 	.await
-	.map_err(|error| Error::Conflict(error.to_string()))?;
+	// The task may have applied a change before it was lost, so its outcome is unknown.
+	.map_err(|error| Error::Internal(error.to_string()))?;
 	done.apply_refusal_note();
 	done.value
 }
@@ -504,9 +638,11 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 			Caller::from_run(outside, f, run).await
 		}))
 		.await?,
+		applied: AtomicBool::new(false),
+		unanswered: AtomicBool::new(false),
 	};
 	normalize_nodes(&f.store.deployment, name, &mut input)?;
-	match name {
+	let result = match name {
 		"aidash_api" => {
 			api.call(
 				input["method"].as_str().unwrap_or(""),
@@ -521,7 +657,22 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		"data_protection_set" => api.set_data_protection(input).await,
 		"catalog_review_approve" => api.review_approve(serde_json::from_value(input)?).await,
 		_ => api.typed(name, input).await,
-	}
+	};
+	settle(
+		result,
+		api.unanswered.load(Ordering::SeqCst),
+		api.applied.load(Ordering::SeqCst),
+	)
+}
+
+/// [`aidash_application::tools::configurator::settle`] for this adapter's errors.
+fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
+	aidash_application::tools::configurator::settle(
+		result.map_err(super::kept_step_error),
+		unanswered,
+		applied,
+	)
+	.map_err(Into::into)
 }
 
 fn catalog(tenant: &str, query: &str) -> Result<Value> {

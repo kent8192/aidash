@@ -80,7 +80,9 @@ impl OutboundRepository for Repository {
 		})
 	}
 	async fn check_withdrawn(&self, _outside: &mut OutsideTx, _: &Record) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn admit_attempt(
 		&self,
@@ -89,7 +91,9 @@ impl OutboundRepository for Repository {
 		_: chrono::DateTime<chrono::Utc>,
 		_: chrono::DateTime<chrono::Utc>,
 	) -> Result<Option<Record>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn complete_attempt(
 		&self,
@@ -99,7 +103,9 @@ impl OutboundRepository for Repository {
 		_: &[u8],
 		_: &str,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn fail(
 		&self,
@@ -120,7 +126,9 @@ impl OutboundTransport for Repository {
 		_: &Value,
 		_: &FetchPolicy,
 	) -> Result<(u16, Vec<u8>, String)> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 

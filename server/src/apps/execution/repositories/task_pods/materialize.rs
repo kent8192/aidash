@@ -131,9 +131,10 @@ impl Failure {
 			{
 				Self::Busy(message)
 			}
-			error @ (Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => {
-				Self::Failed(kind, error.to_string())
-			}
+			error @ (Error::NotFound(_)
+			| Error::Conflict(_)
+			| Error::Invalid(_)
+			| Error::ToolRefused(_)) => Self::Failed(kind, error.to_string()),
 			error => Self::Failed(MaterializationErrorKind::Transient, error.to_string()),
 		}
 	}

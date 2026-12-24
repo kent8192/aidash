@@ -160,10 +160,9 @@ impl RunControlScope for Scope<'_> {
 		// it: a dependency restricted to the Agent that uses it, or an Agent version restricted to
 		// its delegating parent, would otherwise refuse the person (ADR 0095). The grant is
 		// already locked by the resume's ownership check.
-		let grant = self
-			.lock_execution_grant(run.id)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let grant = self.lock_execution_grant(run.id).await?.ok_or_else(|| {
+			aidash_application::Error::Internal("the resumed Run has no execution grant".into())
+		})?;
 		let person = std::mem::replace(&mut self.access.subjects, grant.subject_chain);
 		let blocked = super::guard::use_block(self.access, &metadata, true).await;
 		// Who may be told its name is decided as the person, so restore their subjects first.
@@ -190,23 +189,52 @@ impl RunControlScope for Scope<'_> {
 		.await
 		.map(Some)
 	}
-	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
+	async fn hold_own_grant(&mut self, id: Uuid) -> Result<()> {
+		// orm-query-exception: the same statement also locks the row.
 		let query = Query::select()
-			.column(Asterisk)
+			.column(Alias::new("run_id"))
 			.from(Alias::new("authorization_execution"))
 			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.and_where(
+				Expr::col(Alias::new("tenant"))
+					.eq(Expr::value(self.access.identity.tenant.clone())),
+			)
+			.and_where(
+				Expr::col(Alias::new("root_subject"))
+					.eq(Expr::value(self.access.identity.subject.clone())),
+			)
 			.to_owned();
-		crate::database::lock_order::queries::query_optional_as::<Grant>(
+		crate::database::lock_order::query_optional(
 			&mut **self.access.tx,
 			crate::database::lock_order::LockResource::AuthorizationExecution,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
 			None,
 			query,
+			None,
 		)
 		.await
-		.map(|grant| grant.map(Into::into))
+		.map(drop)
 		.map_err(Into::into)
+	}
+	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
+		let query = Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.to_owned();
+		let row = crate::database::lock_order::late::query_optional(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			query,
+		)
+		.await?;
+		row.map(|row| <Grant as crate::database::native::Decode>::decode(&row, &[]))
+			.transpose()
+			.map(|grant| grant.map(Into::into))
+			.map_err(Into::into)
 	}
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {

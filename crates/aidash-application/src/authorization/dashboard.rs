@@ -6,6 +6,7 @@ use crate::{
 		authorization::dashboard::{AccountStatus, Accounts},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::dashboard::{Account, SignIn, session_revoked};
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
@@ -80,11 +81,17 @@ impl DashboardAuthority {
 						.await?;
 				}
 			}
-			return Err(Error::Forbidden);
+			let reason = if status.is_some_and(|status| status.disabled) {
+				ForbiddenReason::AccountSuspended
+			} else {
+				// The session was revoked after it signed in.
+				ForbiddenReason::AuthorityChanged
+			};
+			return Err(Error::ForbiddenBecause(reason));
 		}
 		let account = scope.register(outside, sign_in).await?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended));
 		}
 		if let Some(authority) = &policy.authority {
 			authority.validate_origin(account.id).await?;
@@ -126,7 +133,7 @@ impl DashboardAuthority {
 		recheck: Recheck,
 	) -> Result<()> {
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended));
 		}
 		let policy = self
 			.accounts
@@ -138,7 +145,7 @@ impl DashboardAuthority {
 			if policy.issuers.retires_refused() {
 				self.disable(outside, account.id, None).await?;
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
 		if let Some(authority) = &policy.authority {
 			if matches!(recheck, Recheck::WithinT) {
@@ -169,7 +176,7 @@ impl DashboardAuthority {
 			}
 			Ok(_) => {
 				self.disable(outside, account.id, Some(now)).await?;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 			}
 			Err(_)
 				if account
@@ -237,7 +244,7 @@ impl DashboardAuthority {
 				.await?
 				.disabled
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended));
 		}
 		scope.restore(outside, identity, started).await
 	}
@@ -268,8 +275,7 @@ impl DashboardAuthority {
 			Err(error)
 				if !matches!(
 					error,
-					Error::Forbidden
-						| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 						| Error::IdentityDisabled
 						| Error::AccountSuspended { .. }
 						| Error::IdentityStatusUnavailable

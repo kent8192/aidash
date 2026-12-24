@@ -16,9 +16,7 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{
-	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};

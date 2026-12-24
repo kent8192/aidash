@@ -50,7 +50,9 @@ async fn admit(
 	tool: &str,
 ) -> Result<Admission> {
 	if !matches!(tool, "thread_message" | "completion_attachments") {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Invalid(
+			"this tool cannot deliver to another Node".into(),
+		));
 	}
 	let node = admitted.sender.to_string();
 	let (mut access, description) =
@@ -92,7 +94,9 @@ async fn admit(
 			&node,
 		)
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		let node_id = f
 			.config
 			.deployment
@@ -313,7 +317,9 @@ pub(crate) async fn commit(
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node = admitted.sender.to_string();
 	let repository = repository(&f, &admitted, input.grant_id, description);
@@ -348,7 +354,9 @@ pub(crate) async fn commit(
 		descriptions,
 	} = &input.purpose
 	else {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	};
 	let (description, files) =
 		match receiver::staged_parts(outside, &repository, &node, identity.clone()).await? {
@@ -390,12 +398,12 @@ async fn post_message(
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 	let id = description.transfer_id;
-	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+	let (mutaccess, _) = crate::database::native::Open::lending(outside, async |outside| {
 		super::super::delivery_lease(outside, f, node, input.grant_id).await
 	})
 	.await?
 	.split();
-	let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
+	let mut lease = crate::collaboration::access::Lease::from_borrowed(&mutaccess);
 	let result: Result<Value> = async {
 		let thread = admission.thread;
 		let resource = lease.access_mut().thread(thread).await?;

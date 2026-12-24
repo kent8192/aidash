@@ -371,7 +371,9 @@ impl OperationWithdrawalRepository for Repository<'_> {
 			}
 		}
 		// A retired writer cannot supply a stop proof.
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))
 	}
 }
 
@@ -391,7 +393,9 @@ async fn pod_cancel(
 	};
 	let space = row.input["scratch_space_id"]
 		.as_str()
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Internal(
+			"a Pod operation has no Scratch Space id".into(),
+		))?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	runner
 		.cancel_waiting(outside, space, &row.run_id.to_string())

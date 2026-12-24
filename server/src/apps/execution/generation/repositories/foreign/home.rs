@@ -68,7 +68,9 @@ impl NativeHome {
 	fn tenancy(&self) -> crate::Result<TenancyScope> {
 		match &self.actor {
 			Some(Actor::Subject(identity)) => identity.tenancy(),
-			Some(Actor::DeploymentAdministrator) => Err(crate::Error::Forbidden),
+			Some(Actor::DeploymentAdministrator) => Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 			None => Ok(TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::FederationInbound,
 			)),
@@ -113,7 +115,9 @@ impl HomeGenerationRepository for NativeHome {
 			.fetch_optional(f.store.pool.in_scope_with(outside, &self.tenancy()?))
 			.await?
 		}
-		.ok_or(Error::Forbidden);
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 		Ok(row?.into())
 	}
 	fn with_scope<'o>(
@@ -129,7 +133,11 @@ impl HomeGenerationRepository for NativeHome {
 		>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
+			return Box::pin(async {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
 		let fut = Access::scoped_boxed_mode(
 			outside,
@@ -186,7 +194,9 @@ impl HomeGenerationRepository for NativeHome {
 	}
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(Error::Forbidden.into());
+			return Err(
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed).into(),
+			);
 		};
 		let home = aidash_domain::nodes::NodeAddress::parse(home)?;
 		peer::authority_request(
@@ -266,7 +276,9 @@ impl HomeGenerationScope for Scope<'_> {
 		crate::bootstrap::run_visibility_scope(self.access)
 			.task_any(id)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))
 	}
 	async fn insert(&mut self, intent: &Intent) -> Result<()> {
 		let access = &mut self.access;

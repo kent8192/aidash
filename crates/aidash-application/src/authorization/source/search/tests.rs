@@ -14,6 +14,7 @@ use crate::{
 	},
 	semantic::retrieval,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Message, Task,
 	federation::execution::{Description, Inspection, home::HomeBinding},
@@ -691,7 +692,9 @@ impl SemanticSearchRepository for Repository {
 			.revoked_after
 			.is_some_and(|leases| authority.opened >= leases)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
 		}
 		authority.opened += 1;
 		authority.active += 1;
@@ -965,7 +968,7 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	if matches!(denied, "disabled" | "input") {
 		assert!(matches!(result, Err(Error::RemoteSemantic(_))));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();
@@ -1142,7 +1145,9 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 	}
 	assert!(matches!(
 		run_search(&repo, "aidash://receiver", operation()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();

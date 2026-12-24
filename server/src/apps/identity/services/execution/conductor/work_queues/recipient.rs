@@ -37,7 +37,9 @@ impl<'a> Recipient<'a> {
 			|| (run.context.is_external_agent_seat()
 				&& initial.matches_external_worker(store.deployment.as_str(), &metadata));
 		if tx.scope() != Some(&identity.tenancy()?) || !grant_matched {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 
 		// Take the loan before any online checks. A cancelled future must
@@ -72,7 +74,9 @@ impl<'a> Recipient<'a> {
 				if let Some(retire) = retire {
 					retire.insert(id);
 				}
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			if same_credential {
 				identity

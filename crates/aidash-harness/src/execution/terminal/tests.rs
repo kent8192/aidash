@@ -98,7 +98,9 @@ impl FailureScope for Scope {
 	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		} else {
 			Ok(())
 		}
@@ -258,7 +260,10 @@ fn refusal() -> AuthorityRefusal {
 }
 
 #[rstest]
-#[case(Error::Forbidden, unnamed_failure())]
+#[case(
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+	unnamed_failure()
+)]
 #[case(Error::Unauthorized, unnamed_failure())]
 #[case(
 	Error::IdentityStatusUnavailable,

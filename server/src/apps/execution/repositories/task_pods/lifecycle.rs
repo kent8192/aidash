@@ -10,6 +10,7 @@
 use super::*;
 use crate::apps::execution::models::task_pods::{LayerCheckpoint, TaskLayerCommand};
 use crate::database::native::Transaction;
+use aidash_domain::agent_result::PodNotice;
 use aidash_domain::scratch::lifecycle::{
 	self, Checkpoint, CheckpointKey, CheckpointState, CheckpointTree, Command, Event, Ignored,
 	Incarnation, Layer, LayerState, Materialization, MaterializationError,
@@ -991,9 +992,6 @@ pub(crate) async fn apply_rows(
 	Ok(Applied { step, rows })
 }
 
-/// The stint notice of a Layer that starts over from the Space Base.
-pub(crate) const FRESH_START_NOTICE: &str = "The earlier work of this Task Layer was lost or discarded and no copy of it exists; this Stint starts from the Space Base.";
-
 /// Carry out a server-only command in this transaction, or queue a Runner or
 /// blob-store command in the outbox.
 async fn carry_out(
@@ -1041,14 +1039,14 @@ async fn carry_out(
 			}
 		}
 		Command::NoticeFreshStart => {
-			let mut notices: Vec<String> = rows
+			let mut notices: Vec<PodNotice> = rows
 				.layer
 				.stint_notices
 				.as_ref()
 				.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())
 				.unwrap_or_default();
-			if !notices.iter().any(|n| n == FRESH_START_NOTICE) {
-				notices.push(FRESH_START_NOTICE.to_owned());
+			if !notices.contains(&PodNotice::FreshStart) {
+				notices.push(PodNotice::FreshStart);
 				rows.layer.stint_notices = Some(Json(serde_json::to_value(notices)?));
 				TaskLayer::objects()
 					.save_with_executor(&mut *tx, &rows.layer)

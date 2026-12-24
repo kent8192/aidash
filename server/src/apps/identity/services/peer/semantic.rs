@@ -38,7 +38,9 @@ pub(crate) async fn admission(
 		.scalar_optional(f.store.pool.in_scope_with(outside, tenancy))
 		.await?
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	Ok(serde_json::from_value(description)?)
 }
 
@@ -274,7 +276,9 @@ pub(crate) async fn verify_operation(
 ) -> Result<bool> {
 	let source = admitted.sender.to_string();
 	if input.home_node != source {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	input.validate()?;
 	// Read before the lease, which keeps the token until it ends.
@@ -300,6 +304,7 @@ pub(crate) async fn verify_operation(
 }
 
 /// What this Node durably holds of `input` and the Run it was admitted for.
+
 pub(crate) async fn evidence(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

@@ -3,6 +3,7 @@ use crate::{
 	Error, OutsideTx, Result, TaskGroup,
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
@@ -96,11 +97,11 @@ pub async fn drive(
 				if check_withdrawn(outside, repository, &record, &mut waiting).await {
 					// Wait until the fetch has stopped before recording the outcome.
 					fetch.abort_and_join().await;
-					break Err(Error::Forbidden);
+					break Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 			}
 		}
-		None => Err(Error::Forbidden),
+		None => Err(Error::Internal("outbound record holds no URL".into())),
 	};
 	let (status, bytes, final_url) = match outcome {
 		Ok(result) => result,

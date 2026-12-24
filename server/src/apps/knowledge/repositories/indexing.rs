@@ -835,7 +835,9 @@ impl SwitchSource {
 		if !lease.permits(&self.entry, "semantic.write").await?
 			|| !lease.permits(&self.entry, "semantic.read").await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -856,14 +858,18 @@ impl SwitchSource {
 				|| !saved.tenant.is_empty()
 				|| !saved.subjects.is_empty()
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			return self
 				.verify_input(&mut Lease::BorrowedWithoutSubject(tx), digest)
 				.await;
 		};
 		if saved.tenant != tenant || !saved.subjects.contains(&saved.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let identity = SubjectIdentity {
 			http_session: None,
@@ -906,7 +912,9 @@ impl SwitchSource {
 				lease
 					.source(thread, &Source::Message { id: message_id })
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				let mut query = Query::select();
 				query
 					.columns(["sha256", "description"].map(Alias::new))
@@ -928,12 +936,9 @@ impl SwitchSource {
 					.await?;
 				image_digest(&sha, description.as_deref())
 			}
-			_ => content_digest(
-				&lease
-					.source(thread, &source)
-					.await?
-					.ok_or(Error::Forbidden)?,
-			),
+			_ => content_digest(&lease.source(thread, &source).await?.ok_or(
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+			)?),
 		};
 		if digest != expected {
 			return Err(Error::Conflict(
@@ -984,7 +989,9 @@ pub(super) async fn reembed(
 						let Some(IndexImageRead::Planned(planned)) =
 							session.image(thread, &input, spec.max_image_bytes).await?
 						else {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						};
 						let image: IndexImage = match held {
 							Some((read, bytes)) if read == planned => planned.with_bytes(bytes),
@@ -1002,10 +1009,9 @@ pub(super) async fn reembed(
 							.await?;
 						(call, digest)
 					} else {
-						let text = session
-							.source(thread, &input)
-							.await?
-							.ok_or(Error::Forbidden)?;
+						let text = session.source(thread, &input).await?.ok_or(
+							Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+						)?;
 						aidash_domain::semantic::indexing::validate_text(
 							&text,
 							spec.max_input_bytes,

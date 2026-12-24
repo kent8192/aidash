@@ -1,4 +1,5 @@
 use super::AbandoningWait;
+use crate::agent_result::GoalNotice;
 use crate::{
 	conductor_request::ConductorRequestId,
 	topology::team::deadlock::{HypotheticalCycle, UnprovenWait, format_cycle},
@@ -115,18 +116,18 @@ impl ConductorWaitDenial {
 			// §3), so each kind gets the tools that settle it.
 			if self.proposals.is_empty() {
 				reasons.push(
-					"Answer or decline each with request_reply, or name it in resolves of the change that settles it."
+					"request_reply answers or declines each one; a change that settles one names it in resolves."
 						.to_owned(),
 				);
 			} else if !plain.is_empty() {
 				reasons.push(format!(
-					"Answer or decline {} with request_reply, or name it in resolves of the change that settles it.",
+					"request_reply answers or declines {}; a change that settles one names it in resolves.",
 					join_ids(&plain)
 				));
 			}
 			for (id, proposal) in &self.proposals {
 				reasons.push(format!(
-					"{id} is a Task Plan proposal: adopt it with task_plan_apply(proposal=\"{proposal}\") or reject it with task_plan_reject(proposal=\"{proposal}\", reason)."
+					"{id} is a Task Plan proposal: task_plan_apply(proposal=\"{proposal}\") adopts it and task_plan_reject(proposal=\"{proposal}\", reason) rejects it."
 				));
 			}
 		}
@@ -161,9 +162,11 @@ impl ConductorWaitDenial {
 		)
 	}
 
-	/// The instruction for Goal feedback at a refused turn end.
-	pub fn goal_feedback(&self) -> String {
-		format!("{} Act on these before ending the turn.", self.message())
+	/// The Goal feedback of a refused turn end.
+	pub fn goal_feedback(&self) -> GoalNotice {
+		GoalNotice::ConductorRefused {
+			findings: self.message(),
+		}
 	}
 }
 

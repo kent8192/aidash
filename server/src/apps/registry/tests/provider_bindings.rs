@@ -695,7 +695,10 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 	assert_eq!(
 		mail,
 		BTreeMap::from([
-			("create_draft".into(), ToolEffect::Unsafe),
+			(
+				"create_draft".into(),
+				ToolEffect::Unsafe(aidash_domain::tool::Settles::Person)
+			),
 			("get_draft".into(), ToolEffect::ReadOnly),
 			("get_message".into(), ToolEffect::ReadOnly),
 			("get_thread".into(), ToolEffect::ReadOnly),

@@ -159,7 +159,9 @@ async fn check(
 	crate::bootstrap::require_migrated(&settings).await?;
 	let open = async |url: &str| -> Result<Pool> {
 		let db = crate::database::runtime::connect_maintenance(url, 1).await?;
-		Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+		Ok(Pool::from(db.into_postgres().ok_or_else(|| {
+			Error::Internal("the command's database connection is not PostgreSQL".into())
+		})?))
 	};
 	let scope = TenancyScope::tenant(tenant)?;
 	let source = open(&source).await?;

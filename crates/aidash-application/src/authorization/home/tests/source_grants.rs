@@ -7,6 +7,7 @@ use crate::{
 		grants::{GrantRepository, GrantScope},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::policy::{PolicyBundle, SubjectKind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct SourceRepository {
@@ -174,7 +175,7 @@ impl HomeScope for SourceSession {
 		_: Uuid,
 		_: Value,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 
 	fn identity(&self) -> ExecutionPrincipal {
@@ -216,7 +217,7 @@ impl HomeScope for SourceSession {
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
 		if self.repository.state.lock().unwrap().denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -233,6 +234,10 @@ impl HomeScope for SourceSession {
 	}
 	async fn requester_grant(&mut self, _: Uuid, _: Uuid) -> Result<Option<Grant>> {
 		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
+	}
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
+		self.repository.call("binding_for_update");
+		self.binding(grant).await
 	}
 	async fn binding(&mut self, _: Uuid) -> Result<Option<HomeBinding>> {
 		if self.unadmitted {
@@ -421,13 +426,15 @@ impl GrantScope for SourceSession {
 	}
 	async fn current_grant(&mut self, _: Uuid) -> Result<Grant> {
 		self.repository.call("current_grant");
-		self.current.clone().ok_or(Error::Forbidden)
+		self.current
+			.clone()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn live(&mut self, _: Uuid) -> Result<bool> {
 		self.repository.call("live");
 		Ok(self.live)
 	}
-	async fn locked_task(&mut self, _: Uuid) -> Result<Task> {
+	async fn locked_task(&mut self, _: Uuid, _: bool) -> Result<Task> {
 		self.repository.call("locked_task");
 		Ok(self.task.clone())
 	}
@@ -508,7 +515,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 		_ => panic!("unknown invalid input"),
 	}
 	assert!(
-		matches!(crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository,task().id,input).await).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
+		matches!(crate::OutsideTx::test_root(async |outside|use_case::prepare(outside,&repository,task().id,input).await).await,Err(Error::Invalid(ref text)) if text=="invalid remote grant destination or lifetime")
 	);
 	assert!(repository.repository.calls().is_empty());
 }
@@ -517,7 +524,7 @@ async fn invalid_preparation_never_opens_authority_or_persists(#[case] invalid: 
 async fn preparation_inherits_original_authority_before_checking_assignment() {
 	let repository = SourceRepository::new();
 	assert!(
-		matches!(crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository,task().id,input()).await).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
+		matches!(crate::OutsideTx::test_root(async |outside|use_case::prepare(outside,&repository,task().id,input()).await).await,Err(Error::Conflict(ref text)) if text=="task is already assigned")
 	);
 	assert_eq!(
 		repository.repository.calls(),
@@ -558,7 +565,8 @@ async fn a_long_delegation_chain_is_not_refused_for_its_length() {
 	repository.subjects = (0..64).map(|n| format!("subject-{n}")).collect();
 	// #1012, ADR 0143: chains are not capped; any refusal comes from authority.
 	assert!(!matches!(
-		crate::OutsideTx::test_root(async |outside| use_case::prepare(outside, &repository, task().id, input()).await).await,
+		crate::OutsideTx::test_root(async |outside|
+		use_case::prepare(outside,&repository, task().id, input()).await).await,
 		Err(Error::Invalid(ref text)) if text.contains("depth")
 	));
 }
@@ -651,7 +659,9 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
 	));
 	assert_eq!(
 		repository
@@ -683,7 +693,7 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(
 		repository
@@ -711,7 +721,7 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(
 		repository.repository.calls(),
@@ -732,7 +742,7 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed))
 	));
 	assert!(
 		repository
@@ -860,7 +870,7 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	assert_eq!(inspections(&repository), 1);
 }

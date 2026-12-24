@@ -701,7 +701,7 @@ pub(crate) fn classify_transaction<T: DeserializeOwned>(
 			E::Invalid(format!("transaction participant rejected request: {label}"))
 		}
 		401 => E::Unauthorized,
-		403 => E::Forbidden,
+		403 => E::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 		409 => E::Conflict("transaction participant rejected its state precondition".into()),
 		503 if outcome.transaction_pending => E::TransactionPending,
 		_ => E::upstream(

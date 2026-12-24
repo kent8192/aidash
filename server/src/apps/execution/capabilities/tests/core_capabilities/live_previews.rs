@@ -1062,7 +1062,11 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 	store.preview_pod_port = Some(3000);
 	let error = start_live(&c, &store, &run, port).await.unwrap_err();
 	assert!(
-		error.to_string().contains("PREVIEW_PORT_NOT_ALLOWED"),
+		matches!(&error, aidash_server::Error::ToolRefused(refusal)
+		if refusal.pod_fault()
+			== Some(&aidash_domain::capabilities::faults::PodFault::PreviewPortNotAllowed {
+				port: 3000
+			})),
 		"{error}"
 	);
 	store.preview_pod_port = None;

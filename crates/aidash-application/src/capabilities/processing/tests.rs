@@ -5,6 +5,7 @@ use crate::ports::capabilities::pod_usage::{
 use crate::ports::capabilities::reconciliation::{
 	OperationReconciliationRepository, OperationReconciliationScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::operations::{processing::Receipt, reconciliation::Snapshot};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -64,7 +65,7 @@ impl OperationReconciliationRepository for Repository {
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		let mut trace = self.0.lock().unwrap();
@@ -90,7 +91,7 @@ impl OperationReconciliationRepository for Repository {
 				+ 'o,
 		>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
-		Box::pin(async { Err(Error::Forbidden) })
+		Box::pin(async { Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)) })
 	}
 	async fn withdraw(&self, _outside: &mut crate::OutsideTx, _: &Snapshot) -> Result<()> {
 		self.0.lock().unwrap().calls.push("withdraw".into());
@@ -412,14 +413,14 @@ impl PodUsageRepository for Repository {
 		_outside: &mut crate::OutsideTx,
 		_: crate::usage::PodTime,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn acknowledge_allocation(
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_: &AllocationReceipt,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 }
 

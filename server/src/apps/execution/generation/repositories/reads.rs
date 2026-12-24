@@ -79,7 +79,11 @@ impl GenerationReads for NativeReads {
 		>,
 	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
+			return Box::pin(async {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
 		let fut = Access::scoped_boxed_mode(
 			outside,

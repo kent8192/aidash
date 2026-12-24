@@ -230,6 +230,7 @@ async fn a_router_on_a_node_only_team_runs_here_and_hands_its_work_to_the_node(
 		verdict: None,
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),
+		report: Vec::new(),
 	};
 	let message = Query::insert()
 		.into_table(Alias::new("messages"))

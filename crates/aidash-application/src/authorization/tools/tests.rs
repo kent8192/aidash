@@ -1,5 +1,7 @@
 use super::*;
 use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
+use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	HumanRequest, RunControl, RunPhase, Task, TaskStatus,
 	policy::Resource,
@@ -90,7 +92,10 @@ async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
 
 #[rstest]
 #[case::policy(Some(Error::Unauthorized), RefusalCheck::Policy)]
-#[case::catalog(Some(Error::Forbidden), RefusalCheck::Catalog)]
+#[case::catalog(
+	Some(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
+	RefusalCheck::Catalog
+)]
 #[tokio::test]
 async fn catalog_refusals_keep_policy_apart_from_catalog_approval(
 	mut repository: Repository,
@@ -252,19 +257,19 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	repository.direction = Some((Some(message), "Create an editable deck.".into()));
 	assert!(matches!(
 		gate(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	call.arguments["direction"] = json!("Use Claude Code for the slides.");
 	repository.direction = None;
 	// An alias and a believable model-supplied quote grant nothing by themselves.
 	assert!(matches!(
 		gate(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "> Use Claude Code for the slides.".into()));
 	assert!(matches!(
 		gate(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 	repository.direction = Some((Some(message), "Use Claude Code for the slides.".into()));
 	gate(&repository, &run, &agent, &call, &contract)
@@ -287,7 +292,7 @@ async fn external_agent_alias_checks_its_admitted_source_before_dispatch(
 	call.arguments["harness"] = json!("codex");
 	assert!(matches!(
 		gate(&repository, &run, &agent, &call, &contract).await,
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 }
 
@@ -353,7 +358,7 @@ async fn authorize(
 	});
 	let Some(contract) = contract else {
 		crate::OutsideTx::test_root(async |outside| refresh(outside, repository).await).await?;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	};
 	gate(repository, run, config, call, &contract).await
 }
@@ -628,7 +633,9 @@ impl AgentToolScope for Scope<'_> {
 		self.0.record(format!("catalog:{}:{action}", reference.id));
 		self.0.check("catalog")?;
 		match &self.0.catalog_denial {
-			Some(Error::Forbidden) => return Err(Error::Forbidden),
+			Some(Error::ForbiddenBecause(_)) => {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+			}
 			// Any other denial stands for a Tenant policy denial met inside the Catalog check.
 			Some(_) => return Err(crate::authorization::catalog::policy_refusal(tool, action)),
 			None => {}
@@ -647,7 +654,7 @@ impl AgentToolScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
-			Some(Outcome::Forbidden) => Err(Error::Forbidden),
+			Some(Outcome::Forbidden) => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other(
@@ -671,7 +678,7 @@ impl AgentToolScope for Scope<'_> {
 		self.0.check("task_read")?;
 		if self.0.unreadable_task {
 			// A task that is missing or not visible answers alike.
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(Task {
 			id: key,
@@ -877,7 +884,7 @@ async fn unknown_builtin_is_denied_after_its_invoke_decision(
 ) {
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call("unknown", json!({}))).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(repository.calls(), Vec::<&str>::new());
 }
@@ -910,7 +917,7 @@ async fn unavailable_aliases_are_rejected_before_tool_authorization(
 ) {
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call(name, json!({}))).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.calls(), expected);
 }
@@ -1216,8 +1223,27 @@ async fn task_delegation_checks_target_catalog_before_saved_task_visibility(
 	);
 }
 #[rstest]
-#[case::missing_policy("task_assign",json!({}),"missing generation policy")]
-#[case::invalid_task("task_delegate",json!({"task_id":"invalid"}),"invalid task id")]
+#[tokio::test]
+async fn a_task_id_that_is_no_uuid_is_a_typed_refusal(
+	repository: Repository,
+	run: RunMetadata,
+	agent: AgentConfig,
+) {
+	let result = authorize(
+		&repository,
+		&run,
+		&agent,
+		&call("task_delegate", json!({"task_id":"invalid"})),
+	)
+	.await;
+
+	assert!(
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == CallRefusal::TaskIdInvalid.refused()),
+		"{result:?}"
+	);
+}
+#[rstest]
+#[case::missing_policy("task_assign",json!({}),CallRefusal::GenerationPolicyMissing)]
 #[tokio::test]
 async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
 	repository: Repository,
@@ -1225,10 +1251,10 @@ async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
 	agent: AgentConfig,
 	#[case] name: &str,
 	#[case] arguments: Value,
-	#[case] message: &str,
+	#[case] expected: CallRefusal,
 ) {
 	assert!(
-		matches!(authorize(&repository,&run,&agent,&call(name,arguments)).await,Err(Error::Invalid(ref actual)) if actual==message)
+		matches!(authorize(&repository,&run,&agent,&call(name,arguments)).await,Err(Error::ToolRefused(ref actual)) if *actual==expected.refused())
 	);
 	assert_eq!(repository.decisions().len(), 1);
 }
@@ -1272,8 +1298,7 @@ async fn a_task_that_does_not_exist_is_a_rejected_call(
 	)
 	.await;
 	assert!(
-		matches!(result, Err(Error::Invalid(ref message))
-			if message.contains(&id(9).to_string()) && message.contains("task_create")),
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == TaskRefusal::NotVisible.refused()),
 		"{result:?}"
 	);
 }
@@ -1353,7 +1378,7 @@ async fn malformed_delegate_agent_is_a_rejected_call(
 			)
 		)
 		.await,
-		Err(Error::Invalid(message)) if message.starts_with("invalid arguments: /agent: ")
+		Err(Error::ToolRefused(_))
 	));
 	assert_eq!(repository.decisions().len(), 1);
 }
@@ -1498,7 +1523,7 @@ async fn a_remote_grant_run_hands_on_only_a_task_its_grant_created(
 	)
 	.await;
 	assert!(
-		matches!(result, Err(Error::Invalid(ref message)) if message.contains("was not found")),
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == TaskRefusal::NotVisible.refused()),
 		"{result:?}"
 	);
 	assert!(repository.decisions().is_empty());
@@ -1576,7 +1601,7 @@ async fn a_remote_grant_run_names_a_home_task_only_by_its_id(
 		),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 	assert!(
 		!repository
 			.decisions()
@@ -1981,7 +2006,10 @@ fn remote_identifiers_enforce_the_admitted_scope(
 			format!("aidash://home/{kind}s/{}", id(key))
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	}
 }
 
@@ -2017,7 +2045,7 @@ async fn invalid_explicit_task_id_is_forbidden_before_reading_a_task(
 ) {
 	assert!(matches!(
 		action(&repository, &run, "task.update", "task", "invalid").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(repository.calls(), vec!["lease", "release"]);
 }
@@ -2059,7 +2087,7 @@ async fn explicit_remote_actions_cannot_escape_the_admitted_resource(
 	repository.remote = true;
 	assert!(matches!(
 		action(&repository, &run, "read", kind, &id(9).to_string()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(repository.calls(), vec!["replace", "lease", "release"]);
 	assert!(repository.decisions().is_empty());
@@ -2073,7 +2101,7 @@ async fn remote_human_reads_are_denied_before_acquiring_or_refreshing_authority(
 	repository.remote = true;
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::LocalRunOnly))
 	));
 	assert!(repository.calls().is_empty());
 }
@@ -2111,7 +2139,7 @@ async fn a_missing_scoped_request_is_forbidden_without_constructing_a_resource(
 	repository.missing_request = true;
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(repository.decisions().is_empty());
 	assert!(!repository.calls().contains(&"human_resource".into()));
@@ -2128,7 +2156,7 @@ async fn human_request_denial_releases_authority_after_the_exact_read_decision(
 		.insert((id(9).to_string(), "human.read".into()), Outcome::Forbidden);
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.decisions()[0].1, "human.read");
 	assert_eq!(repository.calls().last().unwrap(), "release");

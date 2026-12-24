@@ -64,7 +64,9 @@ async fn run(
 	crate::bootstrap::require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
 	let database = crate::database::runtime::connect_command(&config.database_url, 4).await?;
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+	let pool = Pool::from(database.into_postgres().ok_or_else(|| {
+		Error::Internal("the command's database connection is not PostgreSQL".into())
+	})?);
 	let changed = set(outside, &pool, tenant, embedding).await;
 	pool.close().await;
 	changed

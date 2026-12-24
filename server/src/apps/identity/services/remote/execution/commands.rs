@@ -52,7 +52,11 @@ async fn handle_once(
 						route.trace_id,
 					)
 			}) {
-			return access.finish(Err(crate::Error::Forbidden)).await;
+			return access
+				.finish(Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				)))
+				.await;
 		}
 		if journal {
 			batch::begin(&mut **access.tx).await?;
@@ -106,13 +110,15 @@ async fn handle_once(
 			&& let Some(pin) = handoff.input_record(kind, id)
 		{
 			let check = async {
-				let binding = super::binding(&mut access, input.grant_id)
-					.await?
-					.ok_or(crate::Error::Forbidden)?;
+				let binding = super::binding(&mut access, input.grant_id).await?.ok_or(
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+				)?;
 				if binding.admission_id != input.admission_id
 					|| binding.task_id != description.task.id
 				{
-					return Err(crate::Error::Forbidden);
+					return Err(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				require_mapped_record(&mut access, f, admitted, pin.thread, kind, id).await
 			}
@@ -214,11 +220,15 @@ async fn handle_once(
 				saved
 					.scoped_boxed(outside, &store, Uuid::nil(), move |lease, _| {
 						Box::pin(async move {
-							let access = lease.access().ok_or(crate::Error::Forbidden)?;
+							let access = lease.access().ok_or_else(|| {
+								crate::Error::Internal("the saved lease holds no authority".into())
+							})?;
 							if crate::authorization::remote::live(access, grant_id).await? {
 								Ok(value)
 							} else {
-								Err(crate::Error::Forbidden)
+								Err(crate::Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::AuthorityChanged,
+								))
 							}
 						})
 					})
@@ -255,7 +265,9 @@ async fn handle_once(
 			return saved
 				.scoped_boxed(outside, &f.store, Uuid::nil(), move |lease, _| {
 					Box::pin(async move {
-						let access = lease.access().ok_or(crate::Error::Forbidden)?;
+						let access = lease.access().ok_or_else(|| {
+							crate::Error::Internal("the saved lease holds no authority".into())
+						})?;
 						let mut scope = crate::bootstrap::remote_command_scope(f, access);
 						scope.bindings = Some(bindings);
 						effects::settle_connection(&mut scope, command, result)
@@ -554,7 +566,9 @@ async fn allow_attachment(
 ) -> Result<AllowedAttachment> {
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		if admitted.subject().is_none() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let (mut access, description) =
 			crate::database::native::Open::lending(outside, async |outside| {
@@ -576,14 +590,18 @@ async fn allow_attachment(
 			.as_ref()
 			.and_then(|handoff| handoff.input_record("attachment", input.attachment_id));
 		let thread = pin.map_or(description.task.thread_id, |result| result.thread);
-		let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
+		let mut lease = crate::collaboration::access::Lease::from_borrowed(&mutaccess);
 		let result: Result<AllowedAttachment> = async {
 			let binding = super::binding(lease.access_mut(), input.grant_id)
 				.await?
-				.ok_or(crate::Error::Forbidden)?;
+				.ok_or(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			if binding.admission_id != input.admission_id || binding.task_id != description.task.id
 			{
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			require_mapped_record(
 				lease.access_mut(),
@@ -617,7 +635,11 @@ async fn allow_attachment(
 							)
 							.await?
 					}
-					_ => return Err(crate::Error::Forbidden),
+					_ => {
+						return Err(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
+					}
 				}
 			}
 			let (attachment, _) = aidash_application::threads::channels::authorize_download(
@@ -634,7 +656,9 @@ async fn allow_attachment(
 				));
 			}
 			if !super::super::live(lease.access_mut(), input.grant_id).await? {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			Ok(AllowedAttachment {
 				bytes: AttachmentBytes::of(&lease.access_mut().identity.tenant, &attachment)?,

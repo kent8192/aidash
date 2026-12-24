@@ -77,7 +77,9 @@ fn validate_owner(owner: &Owner) -> Result<TenancyScope> {
 /// Refuses to write a connection under another owner than its own.
 fn require_row_of(owner: &Owner, value: &PlanConnection) -> Result<()> {
 	if value.tenant != owner.tenant || value.subject != owner.subject {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }
@@ -92,7 +94,7 @@ async fn run_scoped<T>(
 	// Any error makes the scope roll back; the caller gets the exact one kept here.
 	let roll_back = |error| {
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-		crate::Error::Forbidden
+		crate::Error::Internal("the scoped work was rolled back".into())
 	};
 	let result = pool
 		.scoped_with(outside, scope, async |tx| match work(tx).await {
@@ -1660,7 +1662,9 @@ pub async fn pinned(
 			aidash_domain::plan_connections::Failure::NotConnected,
 		))?;
 	if !tenant.is_empty() && pin.tenant != tenant {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(Pin {
 		connection: pin.plan_connection_id,

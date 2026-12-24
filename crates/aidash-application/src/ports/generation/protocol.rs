@@ -42,8 +42,15 @@ impl OperationEvidence {
 					&& stored.digest == required.digest
 			})
 		});
-		if self.step != operation.boundary.step || !known {
-			return Err(crate::Error::Forbidden);
+		if self.step != operation.boundary.step {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		if !known {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}

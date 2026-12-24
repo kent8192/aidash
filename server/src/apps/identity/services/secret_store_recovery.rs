@@ -47,8 +47,9 @@ async fn recover(
 	// Do not migrate or initialize the node: even a dry run must leave the database unchanged.
 	let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
 	let database = crate::database::runtime::connect_command(&url, 8).await?;
-	let pool =
-		crate::database::native::Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+	let pool = crate::database::native::Pool::from(database.into_postgres().ok_or_else(|| {
+		Error::Internal("the command's database connection is not PostgreSQL".into())
+	})?);
 	let store =
 		Arc::new(PostgresStore::for_recovery(outside, pool.clone(), current, retired).await?);
 	let inventory = store.recovery_inventory(outside).await?;

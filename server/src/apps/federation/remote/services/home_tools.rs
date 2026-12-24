@@ -77,7 +77,9 @@ impl Home {
 		delivery_ref: uuid::Uuid,
 	) -> Result<serde_json::Value> {
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Internal(
+				"a local Run forwarded a queue delivery read".into(),
+			));
 		}
 		self.command(
 			outside,
@@ -104,7 +106,9 @@ impl Home {
 		let key = validate_decision_key(key)?;
 		let args = parse_decide_args(input)?;
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Internal(
+				"a local Run forwarded a queue delivery decision".into(),
+			));
 		}
 		let mut payload = json!({
 			"run_id": self.run.id,

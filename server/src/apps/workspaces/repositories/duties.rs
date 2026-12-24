@@ -665,13 +665,14 @@ pub(crate) async fn count(tx: &mut dyn TransactionExecutor, tenant: &str) -> Res
 	.await
 }
 
-/// Takes the transaction lock that serializes a Tenant's registrations.
+/// Takes the transaction lock that serializes a Tenant's registrations. An
+/// Agent registers under its Run's lease, whose locks come later.
 pub(crate) async fn lock_registrations(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
 	use reinhardt::query::{IntoIden, SimpleExpr};
-	crate::database::lock_order::advisory_xact(
+	crate::database::lock_order::queries::advisory_xact_late(
 		tx,
 		crate::database::lock_order::LockResource::AdvisoryDutyRegistration,
 		crate::database::lock_order::LockKey::Text(tenant.to_owned()),

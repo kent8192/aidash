@@ -797,7 +797,9 @@ fn episode_facts(doc: &Document, refs: &Sources, nodes: &BTreeSet<String>) -> Re
 		.iter()
 		.enumerate()
 		.map(|(i, fact)| {
-			let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+			let text = fact["text"]
+				.as_str()
+				.ok_or_else(|| Error::Internal("stored memory fact has no text".into()))?;
 			Ok(Fact {
 				id: serde_json::from_value(meta["fact_ids"][i].clone()).unwrap_or_default(),
 				contradicted: fact["verification"] == "contradicted",

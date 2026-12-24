@@ -1,5 +1,6 @@
 //! Channel use cases preserve admission, visibility, replay, and write ordering.
 use crate::{Error, Result, ports::channels::ChannelScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	nonempty,
 	threads::channels::*,
@@ -260,7 +261,7 @@ pub async fn describe(
 	}
 	if attachment.uploaded_by != scope.principal() {
 		return Err(if attachment.message_id.is_some() {
-			Error::Forbidden
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
 		} else {
 			Error::NotFound("attachment unavailable".into())
 		});

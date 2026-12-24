@@ -202,6 +202,16 @@ impl World {
 	}
 }
 
+/// The result a Declined Call of this `kind` records.
+fn declined(kind: RefusalKind) -> Value {
+	aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(&kind),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap()
+}
+
 #[rstest]
 #[case::no_row("none", RefusalCheck::Policy, true, true)]
 #[case::refused_row("refused", RefusalCheck::Policy, true, true)]
@@ -288,10 +298,9 @@ async fn declining_completes_the_call_with_the_fixed_sentence_and_resumes_the_ru
 	w.pause(&w.refusal(RefusalCheck::Policy, true)).await;
 	w.decline(&w.key, "alice").await.unwrap();
 
-	let sentence = RefusalKind::Policy.declined_sentence();
 	let (status, result) = w.row().await.expect("a declined call has a row");
 	assert_eq!(status, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence})));
+	assert_eq!(result, Some(declined(RefusalKind::Policy)));
 	// Nothing started, so there is no start event; the call shows as answered.
 	let events = w.events().await;
 	assert!(!events.contains(&"tool.started".to_owned()) || row == "refused");
@@ -589,10 +598,7 @@ async fn standing_decline_only_answers_matching_later_refusals(
 		assert_eq!(run.control, aidash_domain::RunControl::Active);
 		assert_eq!(
 			w.row().await,
-			Some((
-				"COMPLETED".into(),
-				Some(json!({"error":RefusalKind::Policy.declined_sentence()}))
-			))
+			Some(("COMPLETED".into(), Some(declined(RefusalKind::Policy))))
 		);
 		let event: Value = sqlx::query_scalar(
 			"SELECT data FROM events WHERE data->>'run_id' = $1 AND data->>'standing_decline' = 'true'",

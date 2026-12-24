@@ -26,6 +26,7 @@ use crate::apps::{
 	},
 };
 use aidash_application::ports::blob_store::BlobStore as _;
+use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	NewTask,
 	provenance::Audience,
@@ -2238,11 +2239,14 @@ fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
 		assert!(matches!(other, Err(Error::NotFound(_))));
 		call.as_object_mut().unwrap().remove("team");
 		let unnamed = decide_as_conductor(&mut access, &card.federation, &conductor, &call).await;
-		assert!(matches!(unnamed, Err(Error::Invalid(_))));
+		assert!(matches!(
+			unnamed,
+			Err(Error::ToolRefused(refusal)) if refusal == CallRefusal::PilotTeamMissing.refused()
+		));
 		access.finish(Ok(())).await.unwrap();
 		assert_eq!(card.gate().await.epoch(), Some(epoch));
 		assert_eq!(
-			card.conductor_notices(&format!("with team {}", card.thread))
+			card.conductor_notices(&format!("for team {}", card.thread))
 				.await,
 			1
 		);

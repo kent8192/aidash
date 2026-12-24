@@ -125,7 +125,9 @@ pub(crate) struct UnshareResult {
 fn require_person(actor: Actor) -> Result<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(person) => Ok(person),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
 
@@ -140,7 +142,9 @@ async fn authorize_target(
 				.node_resource(node)
 				.await
 				.map_err(|error| match error {
-					Error::NotFound(_) => Error::Forbidden,
+					Error::NotFound(_) => {
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+					}
 					other => other,
 				})?;
 			access.require(&resource, NODE_USE).await?;
@@ -154,7 +158,9 @@ async fn authorize_target(
 			) {
 				Ok(())
 			} else {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
 			}
 		}
 		MemoryScope::Personal(_) => Err(Error::Invalid(
@@ -245,7 +251,9 @@ pub(crate) async fn preview(
 			.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		access.require_thread(thread_id, "thread.read").await?;
 		let tenant = access.identity.tenant.clone();
@@ -255,7 +263,9 @@ pub(crate) async fn preview(
 			repo::load_source_context(tx, &tenant, &subject, thread_id, input.source).await?
 		};
 		if !access.run_visible(ctx.run.metadata()).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		let target_scope = input.target.resolve_scope(&ctx.node);
 		authorize_target(&mut access, store, &target_scope).await?;
@@ -303,7 +313,9 @@ pub(crate) async fn promote(
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		access.require_thread(thread_id, "thread.read").await?;
 		let subject = access.identity.subject.clone();
@@ -312,7 +324,9 @@ pub(crate) async fn promote(
 			repo::load_source_context(tx, &tenant, &subject, thread_id, input.source).await?
 		};
 		if !access.run_visible(ctx.run.metadata()).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		let target_scope = input.target.resolve_scope(&ctx.node);
 		authorize_target(&mut access, store, &target_scope).await?;
@@ -397,7 +411,9 @@ pub(crate) async fn list_grants(
 			.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let tenant = access.identity.tenant.clone();
 		let rows = {
@@ -459,7 +475,9 @@ pub(crate) async fn unshare(
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let grant = {
 			let tx = access.tx.native_mut();
@@ -474,7 +492,9 @@ pub(crate) async fn unshare(
 		)
 		.await?;
 		if !allowed {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let revoked_at = {
 			let tx = access.tx.native_mut();

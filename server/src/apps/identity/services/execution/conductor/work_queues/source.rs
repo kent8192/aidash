@@ -18,6 +18,7 @@ use aidash_application::{
 		pod_operations::PodContext,
 	},
 };
+use aidash_domain::coordination::call::CallRefusal;
 
 /// Files one Runner listing page holds.
 const PAGE_FILES: u32 = 800;
@@ -142,9 +143,12 @@ async fn list(outside: &mut OutsideTx, pod: &PodContext, root: &str) -> Result<V
 		let next = page.files.last().map(|file| file.path.clone());
 		found.extend(page.files);
 		if found.len() > LISTED_FILES {
-			return Err(Error::Invalid(format!(
-				"The Scratch Space has more than {LISTED_FILES} files. Name them in a manifest file instead of a glob."
-			)));
+			return Err(Error::ToolRefused(
+				CallRefusal::SourceListsTooManyFiles {
+					limit: LISTED_FILES as u64,
+				}
+				.refused(),
+			));
 		}
 		if !page.truncated {
 			return Ok(found);

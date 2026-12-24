@@ -343,14 +343,8 @@ async fn missing_pod_runner_refuses_operation_at_either_mount_budget(
 		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
 	)
 	.await;
-	assert_eq!(status, 409, "{denied}");
-	assert!(
-		denied["error"]["code"]
-			.as_str()
-			.unwrap()
-			.starts_with("RUNTIME_UNAVAILABLE"),
-		"{denied}"
-	);
+	assert_eq!(status, 400, "{denied}");
+	assert_eq!(denied["error"]["code"], "runtime_unavailable", "{denied}");
 	let (_, area) = request(
 		&c.app,
 		&c.token,
@@ -888,7 +882,7 @@ async fn node_deletion_due_cursor_visits_later_jobs_after_a_failed_page(
 	#[with(35)]
 	command_cleanup_fixture: (CoreFixture, Uuid, Uuid),
 ) {
-	let (mut c, area, id) = Box::pin(command_cleanup_fixture).await;
+	let (mut c, area, _id) = Box::pin(command_cleanup_fixture).await;
 	let (_runner, requests, instance) = cleanup_runner(&mut c).await;
 	*instance.lock().unwrap() = "replacement".into();
 	sqlx::query(&Query::update().table(Alias::new("core_operations"))

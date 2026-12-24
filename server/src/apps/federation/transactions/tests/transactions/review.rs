@@ -495,7 +495,7 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 		.await
 	};
 	assert!(
-		matches!(result, Err(aidash_server::Error::Forbidden)),
+		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
 	);
 	// No mutation reached the Thread: its title is still its own.

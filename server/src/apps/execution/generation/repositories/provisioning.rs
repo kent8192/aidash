@@ -342,7 +342,9 @@ impl GenerationActivationScope for Activation<'_> {
 			.map_err(Into::into)
 	}
 	async fn current_policy(&mut self, job: &Request) -> aidash_application::Result<Policy> {
-		crate::generation::policy::load(&mut self.access.tx, &job.tenant, &job.policy_id, true)
+		// The activation only reads the policy. Its writers hold the Tenant's
+		// authorization policy, which this transaction holds exclusively.
+		crate::generation::policy::read(&mut self.access.tx, &job.tenant, &job.policy_id)
 			.await
 			.map_err(Into::into)
 	}
@@ -382,24 +384,27 @@ impl GenerationActivationScope for Activation<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn transition(
+	async fn activate(
 		&mut self,
 		job: &Request,
-		status: &str,
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {
-		crate::generation::lifecycle::transition(
-			self.runtime,
-			&mut self.access.tx,
+		aidash_application::generation::lifecycle::activate(
+			&mut crate::bootstrap::generation_lifecycle_scope(self.runtime, &mut self.access.tx),
 			job,
-			status,
 			actor,
 			reason,
 		)
 		.await
-		.map(|_| ())
-		.map_err(Into::into)
+	}
+	async fn announce_active(&mut self, job: &Request) -> aidash_application::Result<()> {
+		aidash_application::generation::lifecycle::announce(
+			&mut crate::bootstrap::generation_lifecycle_scope(self.runtime, &mut self.access.tx),
+			job,
+			"ACTIVE",
+		)
+		.await
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
 		execution::delegate_in(self.runtime, self.access, task, agent).await?;

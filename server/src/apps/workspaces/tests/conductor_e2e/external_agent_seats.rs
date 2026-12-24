@@ -208,7 +208,7 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
-			Some(result.clone())
+			Some(super::receipt(result))
 		}
 		_ => None,
 	});
@@ -934,9 +934,9 @@ async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1119,9 +1119,9 @@ async fn a_feeder_submits_the_files_in_its_own_layer(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(runner.clone(), runner_storage.clone())]
+	#[with(runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1195,9 +1195,9 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1279,9 +1279,9 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1408,9 +1408,9 @@ async fn queue_items_recover_from_a_disconnect_a_used_up_allowance_and_a_rate_li
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1513,9 +1513,9 @@ async fn a_declined_sign_in_ends_every_item_that_waits_for_it(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]

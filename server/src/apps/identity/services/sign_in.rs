@@ -82,7 +82,9 @@ pub use oidc::{no_store, return_path};
 /// Refuse a request that did not come from the dashboard's own origin.
 pub fn require_origin(headers: &HeaderMap, public_origin: &str) -> Result<()> {
 	if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(public_origin) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	Ok(())
 }

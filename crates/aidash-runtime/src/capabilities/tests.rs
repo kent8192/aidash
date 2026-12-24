@@ -30,7 +30,9 @@ impl OperationReconciliationRepository for Repository {
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn snapshot(
 		&self,
@@ -52,10 +54,16 @@ impl OperationReconciliationRepository for Repository {
 				+ 'o,
 		>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
-		Box::pin(async { Err(Error::Forbidden) })
+		Box::pin(async {
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		})
 	}
 	async fn withdraw(&self, _: &mut aidash_application::OutsideTx, _: &Snapshot) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[async_trait]
@@ -86,7 +94,9 @@ impl OperationProcessingRepository for Repository {
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn storage_blocked(
 		&self,
@@ -94,7 +104,9 @@ impl OperationProcessingRepository for Repository {
 		_: Uuid,
 		_: Value,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn runner_request(
 		&self,
@@ -103,7 +115,9 @@ impl OperationProcessingRepository for Repository {
 		_: &str,
 		_: Option<Value>,
 	) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[async_trait]
@@ -115,7 +129,9 @@ impl RunnerTransport for Repository {
 		_: &str,
 		_: Option<&Value>,
 	) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 #[rstest]
@@ -216,35 +232,45 @@ impl ReadRecheckRepository for StuckRechecks {
 		_outside: &mut aidash_application::OutsideTx,
 		_: Target,
 	) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_refused(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Target,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn withhold(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn serve_again(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_unconfirmed(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
@@ -306,34 +332,44 @@ impl ReadRecheckRepository for Repository {
 		_outside: &mut aidash_application::OutsideTx,
 		_: Target,
 	) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_refused(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Target,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn withhold(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn serve_again(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	async fn stop_unconfirmed(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 	) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }

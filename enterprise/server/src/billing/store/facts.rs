@@ -76,7 +76,9 @@ async fn lifecycle(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<(i6
 		.to_owned();
 	let policy = fetch::<TenantRow>(tx, &policy).await?;
 	if policy.iter().any(|row| row.tenant != tenant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	aidash_server::authorization::services::nodes::lock_capacity(tx, tenant).await?;
 	let root = select("tenants", &["created_at"])

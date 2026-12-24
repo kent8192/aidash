@@ -58,7 +58,9 @@ impl DutyAccess {
 			|| context.is_decision()
 			|| context.maintenance != Some(MaintenancePurpose::MemoryRetention)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(())
 	}
@@ -71,7 +73,9 @@ impl DutyAccess {
 			identity,
 		} = self.payer
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"memory provider payer is not a plan connection".into(),
+			));
 		};
 		let service = self.inner.store.plan_service().map_err(Failure::from)?;
 		Ok((
@@ -115,7 +119,11 @@ impl DutyAccess {
 					.keyless
 					.data_protection_destination(endpoint)?
 					== Destination::DeploymentHosted => {}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
+			}
 		}
 		Ok(pinned)
 	}

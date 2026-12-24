@@ -745,7 +745,9 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	// Secondary episode carrying grant_a is revoked.
 	assert!(matches!(
 		fences::read_revision(&mut tx, TENANT, "other", secondary_id, 1, None).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		))
 	));
 	// Original Personal episode (grant_id = None) stays intact and readable.
 	let personal_doc = MemoryDocument::objects()
@@ -1141,7 +1143,9 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed
+		))
 	));
 
 	// Multi-party thread (other holds thread.read) blocks direct promotion even for Node scope.
@@ -1180,7 +1184,7 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -1225,7 +1229,9 @@ async fn tenant_admin_can_promote_to_tenant_and_unshare(#[future] database: Data
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed
+		))
 	));
 	let res = test_root(async |outside| {
 		unshare(

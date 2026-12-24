@@ -78,7 +78,7 @@ async fn run_scoped<T, E: Send>(
 	// Any error makes the scope roll back; the caller gets the exact one kept here.
 	let roll_back = |error| {
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-		crate::Error::Forbidden
+		crate::Error::Internal("the scoped work was rolled back".into())
 	};
 	let result = pool
 		.scoped_with(outside, scope, async |tx| match work(tx).await {
@@ -306,14 +306,23 @@ impl PostgresStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<Option<Resource>> {
+		// A Duty's secret is written once the Duty itself is locked.
+		let keys = vec![crate::database::lock_order::LockKey::Text(
+			resource.to_owned(),
+		)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::CredentialStoreResources,
+			&keys,
+		)
+		.await
+		.map_err(native_db_error)?;
 		let row = crate::database::lock_order::queries::query_optional_model::<Resource>(
 			tx,
 			crate::database::lock_order::LockResource::CredentialStoreResources,
-			vec![crate::database::lock_order::LockKey::Text(
-				resource.to_owned(),
-			)],
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new(Resource::table_name()))

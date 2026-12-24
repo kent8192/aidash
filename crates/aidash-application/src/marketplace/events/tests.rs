@@ -1,6 +1,7 @@
 use super::*;
 use crate::marketplace::installations;
 use crate::marketplace::installations::tests::{input, published, validation};
+use aidash_domain::ForbiddenReason;
 use chrono::{TimeZone, Utc};
 use rstest::rstest;
 use serde_json::json;
@@ -75,7 +76,10 @@ async fn oversized_utf8_recipient_frame_is_rejected_after_current_authorization(
 		json!({"key":"package","content":"💡".repeat(16_384)}),
 	);
 	let result = frame(&mut scope, &source, "node").await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
 	assert!(scope.calls.iter().any(|c| c == "marketplace.read"));
 }
 #[rstest]

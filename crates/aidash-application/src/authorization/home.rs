@@ -3,6 +3,8 @@ use crate::{
 	Error, OutsideTx, Result, TaskGroup,
 	ports::authorization::home::{HomeRepository, HomeScope},
 };
+use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::task::TaskRefusal;
 use aidash_domain::{
 	NewTask, Task, TaskStatus,
 	federation::{
@@ -88,7 +90,9 @@ async fn with_description<'o, R: HomeRepository, T: Send + 'static>(
 fn subject<R: HomeRepository>(
 	repository: &R,
 ) -> Result<aidash_domain::identity::execution::ExecutionPrincipal> {
-	repository.identity().ok_or(Error::Forbidden)
+	repository
+		.identity()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 }
 async fn managed_task(scope: &mut dyn HomeScope, id: Uuid, read: bool) -> Result<Task> {
 	if read {
@@ -97,7 +101,7 @@ async fn managed_task(scope: &mut dyn HomeScope, id: Uuid, read: bool) -> Result
 	let task = scope
 		.control_task(id, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let resource = scope.task_resource(&task).await?;
 	scope.require(&resource, "task.delegate").await?;
 	Ok(task)
@@ -117,7 +121,7 @@ async fn requester<R: HomeRepository>(
 			scope
 				.requester_grant(task, grant)
 				.await?
-				.ok_or(Error::Forbidden)
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 		})
 	})
 	.await
@@ -140,7 +144,10 @@ pub async fn message<R: HomeRepository>(
 			let task = scope.task_read(task).await?;
 			let resource = scope.thread(task.thread_id).await?;
 			scope.require(&resource, "message.create").await?;
-			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let binding = scope
+				.binding(id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			let run = scope.resource("run", binding.admission_id, resource.attributes);
 			scope.require(&run, "run.message").await?;
 			Ok(binding.admission_id)
@@ -157,7 +164,7 @@ pub async fn message<R: HomeRepository>(
 		)
 		.await?;
 	if receipt.id != input.id || receipt.run_id != admission || !receipt.accepted {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(receipt)
 }
@@ -179,7 +186,7 @@ pub async fn decline_call<R: HomeRepository>(
 		Box::pin(async move { scope.task_grant(task, id).await })
 	})
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let own = grant.tenant == identity.tenant && grant.root_subject == identity.subject;
 	if own {
 		requester(repository, task, id, true).await?;
@@ -192,7 +199,10 @@ pub async fn decline_call<R: HomeRepository>(
 				scope.task_read(task).await?
 			};
 			let resource = scope.task_resource(&task).await?;
-			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let binding = scope
+				.binding(id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			let run = scope.resource("run", binding.admission_id, resource.attributes);
 			scope
 				.require(
@@ -243,7 +253,7 @@ pub async fn decline_call<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// The receiver's event does not name the person; this one does.
 	let call = call.to_owned();
@@ -283,8 +293,14 @@ async fn answered_grant<R: HomeRepository>(
 	subject(repository)?;
 	with_scope(repository, move |scope| {
 		Box::pin(async move {
-			let grant = scope.task_grant(task, id).await?.ok_or(Error::Forbidden)?;
-			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let grant = scope
+				.task_grant(task, id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+			let binding = scope
+				.binding(id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			Ok((grant, binding.admission_id))
 		})
 	})
@@ -330,7 +346,7 @@ async fn resume_grant<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(activation)
 }
@@ -403,7 +419,7 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let thread_id = grant.thread_id;
 	let call = call.to_owned();
@@ -504,7 +520,7 @@ pub async fn control<R: HomeRepository>(
 				let current = scope
 					.control_task(task, true)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 				let resource = scope.task_resource(&current).await?;
 				scope.require(&resource, "task.delegate").await?;
 				let run = scope.resource("run", admission, resource.attributes);
@@ -536,10 +552,7 @@ fn semantic_failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		// The error comes from the peer's status reply, whose 404 used to read as `Forbidden`.
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::Unauthorized
-		| Error::NotFound(_) => Failure::Authority,
+		Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_) => Failure::Authority,
 		Error::Invalid(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -562,7 +575,7 @@ pub async fn list<R: HomeRepository + 'static>(
 	.await
 	{
 		Ok(grants) => (grants, false),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => (vec![], true),
+		Err(Error::ForbiddenBecause(_)) => (vec![], true),
 		Err(error) => return Err(error),
 	};
 	let has_requester_grants = !grants.is_empty();
@@ -585,7 +598,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			tracing::warn!(%error, "holder grant lookup failed");
 			vec![]
 		}
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) if task_read_denied => vec![],
+		Err(Error::ForbiddenBecause(_)) if task_read_denied => vec![],
 		Err(error) => return Err(error),
 	};
 	let semaphore = Arc::new(Semaphore::new(HOME_GRANT_PAGE));
@@ -608,7 +621,11 @@ pub async fn list<R: HomeRepository + 'static>(
 							scope
 								.requester_grant(task, grant.id)
 								.await?
-								.ok_or(Error::Forbidden)?;
+								.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+							// The requests are shown under the Thread, which ranks before
+							// the binding (ADR 0256).
+							let read = scope.task_read(task).await?;
+							scope.thread(read.thread_id).await?;
 							match scope.binding(grant.id).await? {
 								Some(bound) => Ok((
 									Some(bound.admission_id),
@@ -706,7 +723,9 @@ pub async fn list<R: HomeRepository + 'static>(
 				});
 				let cleanup_failed = if ended.is_some() {
 					let closed = tokio::time::timeout_at(deadline, async {
-						let admission = ended_admission.ok_or(Error::Forbidden)?;
+						let admission = ended_admission.ok_or_else(|| {
+							Error::Internal("an ended Run has no admission".into())
+						})?;
 						let grant_id = grant.id;
 						with_scope(repository.as_ref(), move |scope| {
 							Box::pin(async move {
@@ -782,7 +801,10 @@ pub async fn list<R: HomeRepository + 'static>(
 						Box::pin(async move {
 							let task = scope.task_read(task).await?;
 							let resource = scope.task_resource(&task).await?;
-							let binding = scope.binding(grant_id).await?.ok_or(Error::Forbidden)?;
+							let binding = scope
+								.binding(grant_id)
+								.await?
+								.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 							let run =
 								scope.resource("run", binding.admission_id, resource.attributes);
 							scope.may(&run, "run.control").await
@@ -897,7 +919,7 @@ pub async fn list<R: HomeRepository + 'static>(
 		Err(error) => return Err(error),
 	}
 	if (requester_denied || task_read_denied) && result.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(result)
 }
@@ -934,20 +956,25 @@ async fn holder_may_decline<R: HomeRepository>(
 	})
 	.await
 	{
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_)) => Ok(false),
 		result => result,
 	}
 }
-/// A check that fails after the target Node has acted. The `task_delegate` tool tells the model
-/// the delegation may have partly happened, where pausing would resume into a second admission;
-/// the management endpoint keeps `Forbidden`.
+/// A check that fails after the target Node has acted. A delegating tool answers it as an unknown
+/// outcome (`tools::after_remote_effect`), where pausing would resume into a second admission; the
+/// management endpoint keeps `Forbidden`. It is the one `ToolRefused` raised after an effect, so
+/// every tool that delegates must pass it through that function.
 fn after_effect(by_tool: bool, what: &str) -> Error {
 	if by_tool {
-		Error::Refused(format!(
-			"{what}, so the delegation may have partly happened. Do not repeat this call; check the task first"
-		))
+		Error::ToolRefused(
+			TaskRefusal::DelegationUnrecorded {
+				task: None,
+				words: what.into(),
+			}
+			.refused(),
+		)
 	} else {
-		Error::Forbidden
+		Error::ForbiddenBecause(ForbiddenReason::WrongScope)
 	}
 }
 /// What the model hears when this Node, not the target, refuses a step after the target admitted.
@@ -968,8 +995,7 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 		Error::RemoteExecutionRefused(reason) => {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
@@ -1091,7 +1117,7 @@ pub async fn activation_binding<R: HomeRepository>(
 			Ok(scope
 				.binding(grant)
 				.await?
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?
 				.admission_id)
 		})
 	})
@@ -1126,9 +1152,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 		Box::pin(async move {
 			// For the model, a missing task and one the Run may not see read the same.
 			let task = scope.task_read(task).await.map_err(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
-					super::worker_tasks::task_not_visible(task)
-				}
+				Error::ForbiddenBecause(_) if by_tool => super::worker_tasks::task_not_visible(),
 				error => error,
 			})?;
 			let resource = scope.task_resource(&task).await?;
@@ -1191,7 +1215,10 @@ pub async fn follow_up<R: HomeRepository>(
 			let prior = managed_task(scope, task, false).await?;
 			let thread = scope.thread(prior.thread_id).await?;
 			scope.require(&thread, "task.create").await?;
-			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let binding = scope
+				.binding(id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			let run = scope.resource("run", binding.admission_id, thread.attributes);
 			scope.require(&run, "run.control").await?;
 			let key = format!("remote-follow-up:{}:{}", grant_id, input.id);
@@ -1220,7 +1247,7 @@ pub async fn provenance<R: HomeRepository>(
 	with_scope(repository, move |scope| {
 		Box::pin(async move {
 			if !scope.grant_output_visible(id).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			let receipt = scope.receipt(id).await?;
 			scope.provenance(receipt).await
@@ -1245,8 +1272,11 @@ pub async fn answer_human<R: HomeRepository>(
 			let current = scope
 				.requester_grant(task, grant)
 				.await?
-				.ok_or(Error::Forbidden)?;
-			let bound = scope.binding(grant).await?.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+			let bound = scope
+				.binding_for_update(grant)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 			// A Run asleep on this question keeps its grant while its Task is open
 			// (#1013), however long the person takes to answer.
 			if !Liveness::of(&current, Some(&bound), Some(&read)).live(chrono::Utc::now()) {
@@ -1267,7 +1297,7 @@ pub async fn answer_human<R: HomeRepository>(
 								== Some("run_ended")
 					});
 				if !closed {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 			}
 			scope

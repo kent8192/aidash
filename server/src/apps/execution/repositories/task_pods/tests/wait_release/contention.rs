@@ -19,6 +19,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	RunMetadata, TaskStatus,
+	capabilities::faults::PodFault,
 	registry::EntityRef,
 	subnodes::{Allowance, SubnodeId},
 };
@@ -626,9 +627,15 @@ async fn a_space_wiped_while_its_pod_is_placed_is_refused_on_return(
 		})
 		.await;
 		match changed {
-			Err(Error::Conflict(message)) => assert!(
-				message.contains("SCRATCH_CONTEXT_CHANGED") && message.contains("wipe generation"),
-				"{message}"
+			Err(Error::ToolRefused(refusal)) => assert!(
+				matches!(
+					refusal.pod_fault(),
+					Some(PodFault::SpaceChangedBeforePlacement)
+				) || matches!(
+					refusal.pod_fault(),
+					Some(PodFault::PlacementContextChanged { what }) if what.contains("wipe generation")
+				),
+				"{refusal:?}"
 			),
 			other => panic!("a wiped Space is refused, got {:?}", other.err()),
 		}

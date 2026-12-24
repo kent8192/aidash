@@ -1,5 +1,6 @@
 //! Account status writes retain their compare-and-update and authority transactions.
 use crate::Result;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::dashboard::{Account, AccountState, SignIn};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -69,7 +70,9 @@ impl AccountPolicy {
 	}
 	pub fn require_identity(&self, issuer: &str) -> Result<()> {
 		if !self.issuers.admits(issuer) {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(())
 	}
@@ -80,7 +83,9 @@ impl AccountPolicy {
 			.restriction(issuer)
 			.is_some_and(|restricted| restricted != tenant)
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(())
 	}

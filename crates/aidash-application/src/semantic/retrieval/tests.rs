@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{EmbeddingConfig, Point, VectorConfig};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -150,7 +151,7 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(thread, index().thread_id);
 		assert_eq!(action, "semantic.search");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -221,7 +222,7 @@ impl SemanticRetrievalSession for Scope {
 	) -> Result<PlannedImage> {
 		self.touch("query_attachment");
 		if self.attachment_reads == 0 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		self.attachment_reads -= 1;
 		Ok(PlannedImage {
@@ -607,7 +608,7 @@ async fn denied_thread_stops_before_configuration_or_external_effects() {
 	scope.denied = true;
 	assert!(matches!(
 		run_search(&mut scope, &vector, index().thread_id, &input(), None, None).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		*calls.lock().unwrap(),
@@ -1493,7 +1494,10 @@ async fn a_run_cannot_query_with_another_runs_selection(#[case] invoking_run: Op
 	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	assert!(!calls.lock().unwrap().contains(&"attachment_seen"));
 	assert!(!scope.image_embedded);
 }
@@ -1562,7 +1566,13 @@ async fn an_attachment_withdrawn_during_the_point_check_is_never_embedded() {
 	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		),
+		"{result:?}"
+	);
 	assert!(calls.lock().unwrap().contains(&"present"));
 	assert!(!scope.image_embedded);
 }

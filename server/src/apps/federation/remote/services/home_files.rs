@@ -32,7 +32,9 @@ impl Home {
 			&self.run,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let sender = self
 			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;
@@ -163,7 +165,9 @@ impl Home {
 			&self.run,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let sender = self
 			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;
@@ -202,7 +206,9 @@ impl Home {
 				let mut source = blobs
 					.get(tenant, digest, None)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Internal(
+						"a delivered attachment has no stored blob".into(),
+					))?;
 				let mut offset = 0;
 				while offset < file.size {
 					let length = (file.size - offset).min(CHUNK_BYTES) as usize;
@@ -233,7 +239,7 @@ impl Home {
 		}
 		let ids = receipt["receipt"]["files"]
 			.as_array()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Conflict("INVALID_DELIVERY_RECEIPT".into()))?;
 		ids.iter()
 			.map(|file| serde_json::from_value(file["attachment_id"].clone()).map_err(Into::into))
 			.collect()

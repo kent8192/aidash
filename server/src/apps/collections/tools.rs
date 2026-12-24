@@ -2,8 +2,7 @@
 //!
 //! Resolves the calling Run's execution grant and chain-root person (matching
 //! `duty_events::caller_access`), delegates authorization and persistence to
-//! `collections::service`, and surfaces structured domain errors back to the
-//! model.
+//! `collections::service`, and answers a refusal with a receipt that names it.
 use super::repository::{
 	AggregateParams, BatchOp, CollectionRef, CollectionRuleSpec, CollectionsError,
 	CollectionsErrorCode, RecordQueryParams,
@@ -16,65 +15,123 @@ use aidash_application::collections::{
 	RecordWriteOp, RuleKindInput, RuleSetAction,
 };
 use aidash_application::ports::authorization::ExecutionGrantRepository;
+use aidash_domain::collections::refusal::{CollectionArguments, CollectionRefusal};
+use aidash_domain::drive::refusal::DataRefusal;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn map_tool_error(err: CollectionsError) -> aidash_application::Error {
+/// Why a collection tool call ends without its result.
+enum Stop {
+	/// The call is answered with a receipt that names the refusal.
+	Refused(CollectionRefusal),
+	/// An authority refusal or a failure, which is not this tool's to answer.
+	Error(aidash_application::Error),
+}
+
+impl From<aidash_application::Error> for Stop {
+	fn from(error: aidash_application::Error) -> Self {
+		Self::Error(error)
+	}
+}
+
+impl From<serde_json::Error> for Stop {
+	fn from(error: serde_json::Error) -> Self {
+		Self::Error(error.into())
+	}
+}
+
+impl From<CollectionArguments> for Stop {
+	fn from(arguments: CollectionArguments) -> Self {
+		Self::Refused(CollectionRefusal::Arguments(arguments))
+	}
+}
+
+fn map_tool_error(err: CollectionsError) -> Stop {
 	match err {
-		CollectionsError::Domain {
-			code: CollectionsErrorCode::Forbidden,
-			message,
-			..
-		} => {
-			tracing::debug!(%message, "collection tool refused");
-			aidash_application::Error::Forbidden
-		}
 		CollectionsError::Domain {
 			code,
 			message,
 			details,
 		} => {
-			let payload = match details {
-				Some(details) => json!({
-					"code": code.as_str(),
-					"message": message,
-					"details": details,
-				}),
-				None => json!({
-					"code": code.as_str(),
-					"message": message,
-				}),
-			};
-			aidash_application::Error::Invalid(payload.to_string())
+			let text = details.as_ref().map(Value::to_string);
+			Stop::Refused(match code {
+				CollectionsErrorCode::Forbidden => {
+					tracing::debug!(%message, "collection tool refused");
+					return Stop::Error(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
+				}
+				CollectionsErrorCode::NotFound => CollectionRefusal::NotFound,
+				CollectionsErrorCode::VersionConflict => version_conflict(message, details),
+				CollectionsErrorCode::DuplicateKey => CollectionRefusal::DuplicateKey {
+					message,
+					details: text,
+				},
+				CollectionsErrorCode::BrokenReference => CollectionRefusal::BrokenReference {
+					message,
+					details: text,
+				},
+				CollectionsErrorCode::RuleViolation => CollectionRefusal::RuleViolation {
+					message,
+					details: text,
+				},
+				CollectionsErrorCode::QuotaExceeded => CollectionRefusal::QuotaExceeded { message },
+				CollectionsErrorCode::Invalid => CollectionRefusal::Invalid {
+					message,
+					details: text,
+				},
+			})
 		}
-		CollectionsError::Server(server_err) => server_err.into(),
+		CollectionsError::Server(error) => match error {
+			crate::Error::Invalid(message) | crate::Error::Unprocessable(message) => {
+				Stop::Refused(CollectionRefusal::Invalid {
+					message,
+					details: None,
+				})
+			}
+			crate::Error::NotFound(_) => Stop::Refused(CollectionRefusal::NotFound),
+			crate::Error::Conflict(message) => {
+				Stop::Refused(CollectionRefusal::Conflict { message })
+			}
+			error => Stop::Error(error.into()),
+		},
 	}
+}
+
+/// The record and versions of a conflict, which its details carry.
+fn version_conflict(message: String, details: Option<Value>) -> CollectionRefusal {
+	let read = || {
+		let details = details.as_ref()?;
+		Some(CollectionRefusal::VersionConflict {
+			record: Uuid::parse_str(details["record_id"].as_str()?).ok()?,
+			expected: details["expected_version"].as_i64()?,
+			actual: details["actual_version"].as_i64()?,
+		})
+	};
+	read().unwrap_or(CollectionRefusal::Conflict { message })
 }
 
 async fn resolve_caller_identity(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
-) -> aidash_application::Result<SubjectIdentity> {
+) -> Result<SubjectIdentity, Stop> {
 	if !run.is_local(f.config.deployment.as_str()) {
-		return Err(aidash_application::Error::Invalid(
-			"a Run that arrived through Federation cannot access collections".into(),
-		));
+		return Err(Stop::Refused(CollectionRefusal::RemoteRun));
 	}
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(outside, run.id)
 		.await?
-		.ok_or(aidash_application::Error::Forbidden)?;
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
 		outside, &f.store, run,
 	)
-	.await?
+	.await
+	.map_err(aidash_application::Error::from)?
 	.map(|owner| owner.subject)
-	.ok_or_else(|| {
-		aidash_application::Error::Invalid(
-			"this Run's delegation chain does not start at a person".into(),
-		)
-	})?;
+	.ok_or(Stop::Refused(CollectionRefusal::NoPerson))?;
 	Ok(SubjectIdentity {
 		http_session: None,
 		credential_id: grant.credential_id,
@@ -89,7 +146,7 @@ async fn resolve_collection_id<'a>(
 	caller: impl Into<service::RecordsCaller<'a>>,
 	node: &str,
 	collection: &str,
-) -> aidash_application::Result<Uuid> {
+) -> Result<Uuid, Stop> {
 	service::get_collection(
 		outside,
 		f,
@@ -108,7 +165,7 @@ async fn resolve_collection_id_for_write(
 	identity: &SubjectIdentity,
 	node: &str,
 	collection: &str,
-) -> aidash_application::Result<Uuid> {
+) -> Result<Uuid, Stop> {
 	service::get_collection_for_write(
 		outside,
 		f,
@@ -127,7 +184,7 @@ async fn resolve_collection_id_for_admin(
 	identity: &SubjectIdentity,
 	node: &str,
 	collection: &str,
-) -> aidash_application::Result<Uuid> {
+) -> Result<Uuid, Stop> {
 	service::get_collection_for_admin(
 		outside,
 		f,
@@ -178,6 +235,19 @@ pub(crate) async fn execute(
 	name: &str,
 	input: Value,
 ) -> aidash_application::Result<Value> {
+	match dispatch(f, run, name, input).await {
+		Ok(value) => Ok(value),
+		Err(Stop::Refused(refusal)) => Ok(DataRefusal::Collections(refusal).receipt()),
+		Err(Stop::Error(error)) => Err(error),
+	}
+}
+
+async fn dispatch(
+	f: &Federation,
+	run: &aidash_domain::Run,
+	name: &str,
+	input: Value,
+) -> Result<Value, Stop> {
 	let identity = resolve_caller_identity(outside, f, run).await?;
 	let call_ctx = CallContext {
 		run_id: Some(run.id),
@@ -222,59 +292,41 @@ pub(crate) async fn execute(
 			};
 			match parsed.action {
 				RuleSetAction::Add => {
-					let field_path = parsed.field_path.ok_or_else(|| {
-						aidash_application::Error::Invalid(
-							"collection_rule_set action 'add' requires field_path".into(),
-						)
-					})?;
-					let rule_kind = parsed.rule_kind.ok_or_else(|| {
-						aidash_application::Error::Invalid(
-							"collection_rule_set action 'add' requires rule_kind".into(),
-						)
-					})?;
+					let field_path = parsed
+						.field_path
+						.ok_or(CollectionArguments::AddWithoutFieldPath)?;
+					let rule_kind = parsed
+						.rule_kind
+						.ok_or(CollectionArguments::AddWithoutRuleKind)?;
 					let spec = match rule_kind {
 						RuleKindInput::Unique => {
 							if parsed.value_type.is_some() || parsed.target_collection.is_some() {
-								return Err(aidash_application::Error::Invalid(
-									"unique rule does not accept value_type or target_collection"
-										.into(),
-								));
+								return Err(CollectionArguments::UniqueWithExtras.into());
 							}
 							CollectionRuleSpec::Unique
 						}
 						RuleKindInput::Required => {
 							if parsed.value_type.is_some() || parsed.target_collection.is_some() {
-								return Err(aidash_application::Error::Invalid(
-									"required rule does not accept value_type or target_collection"
-										.into(),
-								));
+								return Err(CollectionArguments::RequiredWithExtras.into());
 							}
 							CollectionRuleSpec::Required
 						}
 						RuleKindInput::Type => {
 							if parsed.target_collection.is_some() {
-								return Err(aidash_application::Error::Invalid(
-									"type rule does not accept target_collection".into(),
-								));
+								return Err(CollectionArguments::TypeWithTarget.into());
 							}
-							let value_type = parsed.value_type.ok_or_else(|| {
-								aidash_application::Error::Invalid(
-									"type rule requires value_type".into(),
-								)
-							})?;
+							let value_type = parsed
+								.value_type
+								.ok_or(CollectionArguments::TypeWithoutValueType)?;
 							CollectionRuleSpec::Type(value_type)
 						}
 						RuleKindInput::Reference => {
 							if parsed.value_type.is_some() {
-								return Err(aidash_application::Error::Invalid(
-									"reference rule does not accept value_type".into(),
-								));
+								return Err(CollectionArguments::ReferenceWithValueType.into());
 							}
-							let target = parsed.target_collection.ok_or_else(|| {
-								aidash_application::Error::Invalid(
-									"reference rule requires target_collection".into(),
-								)
-							})?;
+							let target = parsed
+								.target_collection
+								.ok_or(CollectionArguments::ReferenceWithoutTarget)?;
 							CollectionRuleSpec::Reference {
 								target_collection: CollectionRef::Name(target),
 							}
@@ -294,11 +346,9 @@ pub(crate) async fn execute(
 					Ok(serde_json::to_value(rule)?)
 				}
 				RuleSetAction::Remove => {
-					let rule_id = parsed.rule_id.ok_or_else(|| {
-						aidash_application::Error::Invalid(
-							"collection_rule_set action 'remove' requires rule_id".into(),
-						)
-					})?;
+					let rule_id = parsed
+						.rule_id
+						.ok_or(CollectionArguments::RemoveWithoutRuleId)?;
 					service::remove_rule(outside, f, &identity, &parsed.node, col_id, rule_id)
 						.await
 						.map_err(map_tool_error)?;
@@ -334,9 +384,7 @@ pub(crate) async fn execute(
 					|| parsed.sort.is_some()
 					|| parsed.include_references.is_some()
 				{
-					return Err(aidash_application::Error::Invalid(
-						"versions_of cannot be combined with record_id, filter, sort, group_by, aggregates, or include_references".into(),
-					));
+					return Err(CollectionArguments::VersionsOfCombined.into());
 				}
 				let versions = service::list_record_versions(
 					outside,
@@ -359,9 +407,7 @@ pub(crate) async fn execute(
 					|| parsed.sort.is_some()
 					|| parsed.include_references.is_some()
 				{
-					return Err(aidash_application::Error::Invalid(
-						"record_id cannot be combined with filter, sort, group_by, aggregates, or include_references".into(),
-					));
+					return Err(CollectionArguments::RecordIdCombined.into());
 				}
 				let record = service::get_record(
 					outside,
@@ -378,10 +424,7 @@ pub(crate) async fn execute(
 			}
 			if parsed.aggregates.is_some() || parsed.group_by.is_some() {
 				if parsed.sort.is_some() || parsed.include_references.is_some() {
-					return Err(aidash_application::Error::Invalid(
-						"aggregate queries cannot be combined with sort or include_references"
-							.into(),
-					));
+					return Err(CollectionArguments::AggregateCombined.into());
 				}
 				let params = AggregateParams {
 					filter: parsed.filter,
@@ -522,8 +565,11 @@ pub(crate) async fn execute(
 				}
 			}
 		}
-		other => Err(aidash_application::Error::Invalid(format!(
+		other => Err(Stop::Error(aidash_application::Error::Invalid(format!(
 			"unknown collection tool '{other}'"
-		))),
+		)))),
 	}
 }
+
+#[cfg(test)]
+mod tests;

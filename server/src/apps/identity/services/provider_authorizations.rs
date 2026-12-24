@@ -107,12 +107,16 @@ impl ProviderAuthorizations {
 		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != origin.session()?.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.to_owned();
 		let return_to =
 			oidc::return_path(input.return_to.as_deref().or(Some(DEFAULT_RETURN)))?.to_owned();
@@ -298,9 +302,7 @@ impl ProviderAuthorizations {
 						let reason = match error {
 							Error::Invalid(_) => "rejected",
 							Error::Conflict(_) => "conflict",
-							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
-								"forbidden"
-							}
+							Error::ForbiddenBecause(_) | Error::Unauthorized => "forbidden",
 							_ => "unavailable",
 						};
 						tracing::warn!(

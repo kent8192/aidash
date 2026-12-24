@@ -4099,139 +4099,37 @@ class WaitResolverTests(unittest.TestCase):
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
 
-class ForbiddenReasonTests(unittest.TestCase):
-    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
+class AgentResultTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs"):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(path, textwrap.dedent(source)).commit()
-        if baseline is None:
-            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
-            baseline = sum(constructed for _, constructed, _ in uses)
-        with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
-            return static_checks.check_forbidden_reasons(tree.root)
+        return static_checks.check_agent_results(tree.root)
 
-    def lines(self, source, **options):
-        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
-
-    def test_each_pattern_that_misses_a_reason_fails(self):
-        long = " ".join(f"let value_{number} = {number};" for number in range(60))
-        for name, source in {
-            "arm": "match e { Error::Forbidden => a(), _ => b() }",
-            "arm after a block arm": "match e { Ok(()) => { a() } Err(Error::Forbidden) => b(), _ => c() }",
-            "arm after an if arm": "match e { Ok(_) => if a { b } else { c }, Err(Error::Forbidden) => d, _ => c }",
-            "guarded arm": "match e { Err(Error::Forbidden) if early => a(), other => b(other) }",
-            "or-pattern": "match e { Err(Error::NotFound(_) | Error::Forbidden) => a(), _ => b() }",
-            "binding": "match e { Err(error @ (Error::Forbidden | Error::Unauthorized)) => a(), _ => b() }",
-            "tuple": "match (e, n) { (Error::Forbidden, Some(node)) => a(node), _ => b() }",
-            "struct field": "match e { Failure { error: Error::Forbidden, .. } => a(), _ => b() }",
-            "nested match": "match a { X => match e { Error::Forbidden => b(), _ => c() }, _ => d() }",
-            "select": "tokio::select! { Err(Error::Forbidden) = call() => a(), else => b() }",
-            "if let": "if let Err(Error::Forbidden) = e { a() }",
-            "let chain": "if ready && let Err(Error::Forbidden) = call(1) { a() }",
-            "let else": "let Err(Error::Forbidden) = e else { return };",
-            "while let": "while let Err(Error::Forbidden) = next() { a() }",
-            "matches()": "let _ = matches!(e, Err(Error::Forbidden));",
-            "matches{}": "let _ = matches!{e, Err(Error::Forbidden)};",
-            "matches[]": "let _ = matches![e, Err(Error::Forbidden)];",
-            "matches with a turbofish": "let _ = matches!(e.map::<A, B>(f), Err(Error::Forbidden));",
-            "matches in a guard": "match e { x if matches!(x, Error::Forbidden) => a(), _ => b() }",
-            "long scrutinee": f"let _ = matches!({{ {long} e }}, Err(Error::Forbidden));",
-            "long arm": f"match e {{ Ok(()) => {{ {long} }} Err(Error::Forbidden) => a(), _ => b() }}",
-            "qualified": "if let Err(aidash_application::Error::Forbidden) = e { a() }",
-            "one reason only": (
-                "match e { Error::Forbidden | Error::ForbiddenBecause(ForbiddenReason::PolicyDenied) => a(), _ => b() }"
-            ),
-            "reason in another place": "match e { (Err(Error::Forbidden), Err(Error::ForbiddenBecause(_))) => a(), _ => b() }",
-            "guarded arm with a covered sibling": (
-                "match e { Error::Forbidden if early => a(), Error::Forbidden | Error::ForbiddenBecause(_) => b(), _ => c() }"
-            ),
-            "reason only in a guarded arm": (
-                "match e { Error::Forbidden => a(), Error::ForbiddenBecause(_) if early => a(), _ => b() }"
-            ),
-        }.items():
-            with self.subTest(name):
-                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}}\n"), [2])
-
-    def test_multi_line_patterns_report_the_line_of_the_variant(self):
-        source = """\
-            fn f() -> bool {
-                matches!(
-                    e,
-                    Err(
-                        Error::Unauthorized
-                            // A comment naming Error::ForbiddenBecause(_) covers nothing.
-                            | Error::Forbidden
-                            | Error::NotFound(_),
-                    )
+    def test_an_explanation_names_every_case(self):
+        for arm in ("_", "other"):
+            with self.subTest(arm):
+                source = (
+                    "impl<'a> Explain for Lost<'a> {\n\tfn explain(&self) -> Explanation {\n"
+                    f"\t\tmatch self {{\n\t\t\tSelf::Gone => gone(),\n\t\t\t{arm} => other(),\n"
+                    "\t\t}\n\t}\n}\n"
                 )
-            }
-            """
-        self.assertEqual(self.lines(source), [7])
+                self.assertEqual([error.split(":")[1] for error in self.errors(source)], ["5"])
 
-    def test_aliases_and_self_are_the_same_error(self):
+    def test_other_impls_and_named_cases_may_match_freely(self):
         self.assertEqual(
-            self.lines("use crate::{Error as NativeError, Result};\nfn f() { if let Err(NativeError::Forbidden) = e {} }\n"),
-            [2],
-        )
-        self.assertEqual(
-            self.lines("impl Error {\nfn f(&self) -> bool { matches!(self, Self::Forbidden) }\n}\n"), [2]
-        )
-        self.assertEqual(self.lines("impl Destination {\nfn f(&self) { matches!(self, Self::Forbidden) }\n}\n"), [])
-
-    def test_patterns_that_take_every_reason_pass(self):
-        for source in (
-            "match e { Err(Error::Forbidden | Error::ForbiddenBecause(_)) => a(), _ => b() }",
-            "match e { Err(Error::Forbidden) | Err(Error::ForbiddenBecause(_)) => a(), _ => b() }",
-            "match e { Error::Forbidden => Self::Forbidden, Error::ForbiddenBecause(why) => Self::ForbiddenBecause(why) }",
-            "match e { Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) if early => a(), _ => b() }",
-            "if let Err(Error::ForbiddenBecause(..) | Error::Forbidden) = e { a() }",
-            "matches!(e, Error::Forbidden | Error::ForbiddenBecause(_))",
-            "match why { Destination::Forbidden => a(), Reason::Forbidden => b() }",
-        ):
-            with self.subTest(source):
-                self.assertEqual(self.errors(f"fn f() {{ {source} }}\n"), [])
-
-    def test_only_production_patterns_are_checked(self):
-        pattern = "assert!(matches!(e, Err(Error::Forbidden)));"
-        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/new/tests/a.rs"), [])
-        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/read_tests/a.rs"), [])
-        source = f"""\
-            #[cfg(test)]
-            mod tests {{ const OPEN: &str = "{{"; fn f() {{ {pattern} }} }}
-            fn production() {{ {pattern} }}
-            """
-        self.assertEqual(self.lines(source), [3])
-
-    def test_crates_with_an_error_of_their_own_only_answer_for_the_shared_one(self):
-        source = """\
-            match e {
-                Error::Forbidden => a(),
-                Error::Application(aidash_application::Error::Forbidden) => b(),
-            }
-            """
-        self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
-
-    def test_constructions_match_the_baseline_exactly(self):
-        # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
-        source = """\
-            /// Error::Forbidden /* nested /* Error::Forbidden */ */
-            fn f() -> Result<()> {
-                let _ = (r#"Error::Forbidden"#, '"', "\\"Error::Forbidden");
-                let _ = matches!(named(Error::Forbidden), Error::Forbidden | Error::ForbiddenBecause(_));
-                match e {
-                    Error::Forbidden | Error::ForbiddenBecause(_) => Err(Error::Forbidden),
-                    Error::NotFound(_) => row.ok_or(Error::Forbidden)?,
-                    x if x == Error::Forbidden => |a, b| Error::Forbidden,
+            self.errors(
+                """\
+                impl fmt::Display for Lost {
+                    fn fmt(&self) { match self { Self::Gone => a(), _ => b() } }
                 }
-            }
-            """
-        self.assertEqual(self.errors(source, baseline=5), [])
-        [error] = self.errors(source, baseline=4)
-        self.assertIn("constructed 5 times, up from 4", error)
-        [error] = self.errors(source, baseline=6)
-        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
-        test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
-        self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
+                impl Explain for Lost {
+                    fn explain(&self) { match (self, flag) { (Self::Gone, true) => a(), (_, false) => b() } }
+                }
+                """
+            ),
+            [],
+        )
 
 
 class TerminalWriteTests(unittest.TestCase):

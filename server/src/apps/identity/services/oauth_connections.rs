@@ -56,7 +56,9 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 				subject: i.subject.clone(),
 			})
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 impl Connections {
@@ -73,7 +75,9 @@ impl Connections {
 	/// record it writes must still have when it commits.
 	fn authorized_service(&self, actor: &Actor, check: Check) -> Result<(Service, Authority)> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let store = &self.runtime.store;
 		let authority = Authority::new(store, identity, check);
@@ -160,7 +164,9 @@ impl Connections {
 					return Ok(());
 				}
 			}
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		})
 		.await
 	}
@@ -236,7 +242,9 @@ impl Connections {
 			if !access.decide(&registry, "registry.create").await?
 				&& !access.decide(&secret, "secret.use").await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			Ok(())
 		})
@@ -273,12 +281,16 @@ impl Connections {
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
 		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != origin.session()?.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|v| v.to_str().ok())
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.to_owned();
 		let return_to = dashboard_path(
 			input

@@ -705,7 +705,9 @@ impl ChannelScope for NativeChannels<'_, '_> {
 			.execute(&mut **self.lease.tx())
 			.await?;
 		if updated.rows_affected() != 1 {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		// The words are embedded with the image, so its entry is queued again.
 		let mut lease =

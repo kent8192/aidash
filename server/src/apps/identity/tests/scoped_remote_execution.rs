@@ -3681,7 +3681,7 @@ async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
 	.await
 	.unwrap();
 	assert!(
-		matches!(may_act().await, Err(aidash_server::Error::Forbidden)),
+		may_act().await.is_err_and(|error| error.is_forbidden()),
 		"a withdrawal on the executing Node stops a foreign Run's actions"
 	);
 	p.close().await;
@@ -4327,7 +4327,7 @@ async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
 	let run = p.run().await;
 	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	let history = json!(run.context);
-	let result = &first_result(&history)["event"]["result"];
+	let result = aidash_domain::agent_result::payload(&first_result(&history)["event"]["result"]);
 	assert!(result.get("error").is_none(), "{history}");
 	assert_eq!(result["task_id"], json!(child.id), "{history}");
 	assert_eq!(
@@ -5317,6 +5317,12 @@ async fn the_home_answers_the_tool_ask_of_a_run_that_slept_past_its_grants_lifet
 	assert_eq!(ask["id"], json!(p.grant), "{listed}");
 	assert_eq!(ask["call"], json!(call), "{listed}");
 	assert_eq!(ask["key"], "task_delegate", "{listed}");
+	let audited = "SELECT count(*) FROM authorization_decisions WHERE tenant = 'acme' \
+		 AND action = 'node.federation_tools.manage' AND (decision->>'allowed')::boolean";
+	let before: i64 = sqlx::query_scalar(audited)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let (status, answered) = administrator
 		.send(
 			"POST",
@@ -5326,6 +5332,11 @@ async fn the_home_answers_the_tool_ask_of_a_run_that_slept_past_its_grants_lifet
 		.await;
 	assert_eq!(status, 200, "{answered}");
 	assert_eq!(answered["resumed"], true, "{answered}");
+	let after: i64 = sqlx::query_scalar(audited)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(after - before, 1, "one answer leaves one audit record");
 	let additions: Value = sqlx::query_scalar(
 		"SELECT tool_request_additions FROM authorization_remote_grants WHERE id = $1",
 	)
@@ -6201,8 +6212,15 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 		1
 	);
 
-	// The receiver's row holds the sentence the model gets, and the call is not offered again.
-	let sentence = aidash_domain::tool::RefusalKind::OtherNode.declined_sentence();
+	// The receiver's row holds the result the model gets, and the call is not offered again.
+	let declined = aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(
+			&aidash_domain::tool::RefusalKind::OtherNode,
+		),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap();
 	let (status, result): (String, Option<Value>) =
 		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
 			.bind(&key)
@@ -6210,7 +6228,7 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 			.await
 			.unwrap();
 	assert_eq!(status, "COMPLETED");
-	assert_eq!(result, Some(json!({"error": sentence})));
+	assert_eq!(result, Some(declined));
 	let (status, stale) = request(
 		&p.aa,
 		&p.token,

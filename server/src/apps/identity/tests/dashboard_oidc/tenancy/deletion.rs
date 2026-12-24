@@ -589,6 +589,99 @@ async fn one_tenants_administrator_neither_deletes_nor_restores_another(
 	d.finish().await;
 }
 
+/// Restoring takes the policy exclusively, which stops the Tenant's work. A
+/// member whose Mapping cannot restore must not cause that (#2243).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_who_cannot_restore_does_not_wait_for_the_tenants_work(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let bob = d.person("bob").await;
+	let (team, _) = d.tenant_of(&alice, "Team").await;
+	let member = d.admit(&team, &bob, "member", json!([])).await;
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&team).unwrap();
+	// Work holds the policy shared until it commits.
+	let mut work = d.federation.store.pool.begin(&scope).await.unwrap();
+	let _: String = aidash_server::database::lock_order::scalar_one(
+		work.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+		vec![aidash_server::database::lock_order::LockKey::Text(
+			team.clone(),
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("tenant"))
+			.from(reinhardt::query::Alias::new("authorization_bundles"))
+			.and_where(
+				reinhardt::query::Expr::col("tenant").eq(reinhardt::query::Expr::value(&team)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		d.restore(&bob, &member, &team),
+	)
+	.await
+	.expect("the refusal does not wait for the Tenant's work");
+
+	assert_eq!(status, 403, "{body}");
+	work.rollback().await.unwrap();
+	d.finish().await;
+}
+
+/// The policy lock makes a Tenant's work wait, so somebody without the grant is
+/// refused before it (#2243).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_person_without_the_grant_never_waits_for_a_deleted_tenants_policy(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let mallory = d.person("mallory").await;
+	let (team, context) = d.tenant_of(&alice, "Team").await;
+	let (status, body) = d.delete(&alice, &context, &team).await;
+	assert_eq!(status, 200, "{body}");
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&team).unwrap();
+	let mut holder = d.federation.store.pool.begin(&scope).await.unwrap();
+	let _: String = aidash_server::database::lock_order::scalar_one(
+		holder.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+		vec![aidash_server::database::lock_order::LockKey::Text(
+			team.clone(),
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("tenant"))
+			.from(reinhardt::query::Alias::new("authorization_bundles"))
+			.and_where(
+				reinhardt::query::Expr::col("tenant").eq(reinhardt::query::Expr::value(&team)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		d.restore(&mallory, "deployment_administrator", &team),
+	)
+	.await
+	.expect("the refusal does not wait for the policy");
+
+	assert_eq!(status, 403, "{body}");
+	holder.rollback().await.unwrap();
+	assert_eq!(d.deletions(&team, "restored_at IS NULL").await, 1);
+	d.finish().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn only_a_deployment_administrator_restores_a_tenant_one_deleted(

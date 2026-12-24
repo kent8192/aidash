@@ -61,7 +61,9 @@ impl Management {
 		verb: &str,
 	) -> Result<(Service, Authority)> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let store = &self.runtime.store;
 		let authority = Authority::new(
@@ -99,7 +101,9 @@ impl Management {
 		if let Actor::Subject(identity) = actor
 			&& identity.tenant != tenant
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Ok(())
 	}
@@ -130,7 +134,9 @@ impl Management {
 				.await
 			}
 			// Tenant content: the boundary refuses administrators first (#484).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 		}
 	}
 	/// An authorized mutation attempt may commit preliminary metadata even
@@ -175,7 +181,9 @@ impl Management {
 				}
 			}
 			// Tenant content: the boundary refuses administrators first (#484).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 		}
 	}
 	fn actor(actor: &Actor) -> &str {
@@ -412,7 +420,11 @@ impl Management {
 		self.tenant(&actor, &tenant)?;
 		let identity = match &actor {
 			Actor::Subject(identity) => identity,
-			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
+			}
 		};
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let limit = page.limit.clamp(1, 200);

@@ -121,7 +121,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
 		_list: bool,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
@@ -181,7 +183,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	/// A Thread search on the Home, text only. The Home authorizes `semantic.search` and
 	/// `semantic.disclose` for the delegation chain. (ADR 0139)
 	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Run-start L0 index fetch for a Remote Grant Run, limited to what the
 	/// grant authorizes on the Home (ADR 0126, 0241, 0242).
@@ -206,7 +210,9 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_operation: &str,
 		_input: Value,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// A memory write via Internal Preinstalled `Memory Edit`. It goes to the
 	/// Agent's participant scope only. (ADR 0126, 0139, 0241, 0242)
@@ -217,6 +223,8 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 }

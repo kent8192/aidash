@@ -120,7 +120,9 @@ impl Tenants {
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
 			if !super::deployment_administrator_token::recognizes(token) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let origin = super::deployment_administrator_token::origin(outside, f, token).await?;
 			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
@@ -128,7 +130,9 @@ impl Tenants {
 		let config = required_config(f)?;
 		let session = session_from_headers(outside, f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let identity = session.identity_id();
 		let context = headers
@@ -196,7 +200,9 @@ impl Tenants {
 							.dashboard_policy()
 							.is_some_and(|policy| policy.unrestricted(&account.issuer))
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::ActorNotAllowed,
+						));
 					}
 					// The session, after the identity as at the write boundary:
 					// a logout committing meanwhile waits, or is seen here.
@@ -221,7 +227,9 @@ impl Tenants {
 		page: PageQuery,
 	) -> Result<Vec<TenantRecord>> {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 		let (tenants, mut deletions, now) = self
@@ -261,7 +269,9 @@ impl Tenants {
 		// A desktop session is accepted as by ordinary Tenant creation;
 		// `csrf_allowed` requires its access token.
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let origin = BrowserOrigin::unmapped(config, &session);
 		let identity = session.identity_id();
@@ -278,7 +288,9 @@ impl Tenants {
 				.dashboard_policy()
 				.is_some_and(|policy| policy.provisions_personal(&account.issuer))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(personal_tenant::recreate(
 			outside,
@@ -304,10 +316,14 @@ impl Tenants {
 		validate(&input)?;
 		aidash_domain::policy::identifier(&tenant)?;
 		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let label = crate::authorization::access::Access::scoped(
 			outside,

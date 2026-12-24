@@ -343,7 +343,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let config = Config::from_settings(&settings)?;
 			let connection =
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
-			let pool = Pool::from(connection.into_postgres().ok_or(Error::Forbidden)?)
+			let pool = Pool::from(connection.into_postgres().ok_or_else(|| Error::Internal("the command's database connection is not PostgreSQL".into()))?)
 				.with_dashboard_policy(config.dashboard_policy());
 			let outcome = bootstrap(outside, &pool, &config, email, tenant).await;
 			pool.close().await;

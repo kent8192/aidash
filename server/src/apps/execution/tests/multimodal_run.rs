@@ -1996,7 +1996,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 			.iter()
 			.rev()
 			.find(|entry| entry["event"]["call"]["id"] == call)
-			.map(|entry| entry["event"]["result"].clone())
+			.map(|entry| common::tool_receipt(&entry["event"]["result"]))
 		{
 			return result;
 		}

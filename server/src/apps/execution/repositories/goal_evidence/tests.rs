@@ -988,7 +988,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
 	let denied_drive = item_record(&env.store, &env.scope, &mut bob_access, &run, &[]).await;
 	let denied_drive = bob_access.finish(denied_drive).await;
-	assert!(matches!(denied_drive, Err(Error::Forbidden)));
+	assert!(matches!(&denied_drive, Err(error) if error.is_forbidden()));
 
 	// Alice can read her own private Drive file.
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
@@ -1003,7 +1003,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let wrong_tenant = item_record(&env.store, &other_scope, &mut alice_access, &run, &[]).await;
 	let wrong_tenant = alice_access.finish(wrong_tenant).await;
-	assert!(matches!(wrong_tenant, Err(Error::Forbidden)));
+	assert!(matches!(&wrong_tenant, Err(error) if error.is_forbidden()));
 
 	// Case 3: Denied message.read forbids run attachment collection.
 	let run_msg = env
@@ -1040,7 +1040,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let denied_attachment =
 		item_record(&env.store, &env.scope, &mut bob_access, &run_msg, &[]).await;
 	let denied_attachment = bob_access.finish(denied_attachment).await;
-	assert!(matches!(denied_attachment, Err(Error::Forbidden)));
+	assert!(matches!(&denied_attachment, Err(error) if error.is_forbidden()));
 
 	// Case 4: Denied file.read on Working Area forbids command collection.
 	let area_id = env.create_area(&run_msg, "alice").await;
@@ -1086,5 +1086,5 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	)
 	.await;
 	let denied_commands = alice_area_denied.finish(denied_commands).await;
-	assert!(matches!(denied_commands, Err(Error::Forbidden)));
+	assert!(matches!(&denied_commands, Err(error) if error.is_forbidden()));
 }

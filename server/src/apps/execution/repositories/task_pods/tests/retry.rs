@@ -3,6 +3,7 @@ use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::Notify as _;
 use aidash_domain::{NewTask, Task, Thread};
 use serde_json::json;
 
@@ -173,7 +174,8 @@ impl RetryFixture {
 			publication =
 				crate::apps::execution::repositories::store::Publication::by(run_id, false);
 		}
-		self.store
+		let completion = self
+			.store
 			.complete_from_run(
 				&self.scope,
 				task.id,
@@ -186,8 +188,8 @@ impl RetryFixture {
 			)
 			.await
 			.unwrap()
-			.1
-			.text
+			.1;
+		completion.delivery().render()
 	}
 }
 
@@ -276,7 +278,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 			.unwrap()
 			.unwrap();
 	assert!(
-		notice.is_some_and(|notice| notice.contains("previous attempt")),
+		notice.is_some_and(|notice| notice.notice().render().contains("previous attempt")),
 		"the retry states where its tree came from"
 	);
 	let new = new_layer(
@@ -334,7 +336,10 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 			.await
 			.unwrap()
 			.unwrap();
-	let notice = notice.expect("the retry states that its tree is gone");
+	let notice = notice
+		.expect("the retry states that its tree is gone")
+		.notice()
+		.render();
 	assert!(notice.contains(&failed.id.to_string()), "{notice}");
 	assert!(notice.contains("starts from an empty base"), "{notice}");
 	assert!(inherited.is_none());
@@ -498,7 +503,7 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 		restored_inherited.as_ref().map(|v| v.id),
 		Some(inherited.id)
 	);
-	assert!(notice.is_some_and(|n| n.contains("saved tree")));
+	assert!(notice.is_some_and(|n| n.notice().render().contains("saved tree")));
 	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&f.store,
@@ -693,7 +698,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	f.complete(&reader).await;
 
 	let item_text = f.complete(&item).await;
-	assert!(!item_text.contains("Fold conflict"), "{item_text}");
+	assert!(!item_text.contains("fold_conflicts"), "{item_text}");
 
 	let current = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
 		.await

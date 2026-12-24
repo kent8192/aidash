@@ -73,7 +73,9 @@ pub(crate) fn execute(
 async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		use crate::apps::execution::repositories::task_pods::inspection;
 		enum Response {
@@ -357,7 +359,9 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 						// asking them to confirm Tasks. `app::delete` checks again
 						// under the row lock.
 						if space.is_default || space.creator != scope.person() {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let running = running_tasks_in_named(scope.access, &space).await?;
 						let confirmed = input
@@ -423,7 +427,9 @@ pub(crate) async fn changes(
 	use base64::Engine as _;
 	use std::collections::{BTreeMap, BTreeSet};
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -658,7 +664,9 @@ pub(crate) async fn allocation(
 ) -> Result<crate::apps::execution::capabilities::serializers::capacity::AllocationHealth> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -829,7 +837,9 @@ pub(crate) async fn reset_system(
 	input: super::super::serializers::scratch::SystemReset,
 ) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {

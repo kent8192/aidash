@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::registry::CoreToolCatalog;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::CoreCapabilities, provider::ToolSpec, tool::providers::requires_runner,
 };
@@ -150,7 +151,7 @@ fn owners_cannot_declare_research_node_providers() {
 	};
 	assert!(matches!(
 		crate::registry::system::reject_owner_definition(&entry),
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 }
 
@@ -201,7 +202,9 @@ fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() 
 	use aidash_domain::{
 		external_agent::{GROUP, PROVIDER, TOOL},
 		registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS},
-		tool::{Continuation, DisclosureBoundary, ToolEffect, ToolReach, builtin_contract},
+		tool::{
+			Continuation, DisclosureBoundary, Settles, ToolEffect, ToolReach, builtin_contract,
+		},
 	};
 
 	let validation = validation(true);
@@ -225,7 +228,10 @@ fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() 
 	let contract = builtin_contract(TOOL).unwrap();
 	assert_eq!(contract.reach, ToolReach::Never);
 	assert_eq!(contract.disclosure, DisclosureBoundary::External);
-	assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+	assert_eq!(
+		contract.behavior.effect,
+		ToolEffect::Idempotent(Settles::Record)
+	);
 	assert_eq!(contract.behavior.continuation, Continuation::Operation);
 	assert!(contract.behavior.tool_call_approval);
 	assert!(contract.replay_safe());

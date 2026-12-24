@@ -94,6 +94,17 @@ pub struct State {
 	pub missing_layer: Option<String>,
 	/// An error `/v2/layer/checkpoint` answers instead of the archive.
 	pub checkpoint_error: Option<(u16, Value)>,
+	/// Patch receipts by claim id, as the helper keeps them; null until the
+	/// patch has finished.
+	pub patch_receipts: BTreeMap<String, Value>,
+	/// The next patch is applied, but its reply is lost (#2188).
+	pub patch_reply_lost: bool,
+	/// The helper stops after saving the next patch's null receipt.
+	pub patch_stops_midway: bool,
+	/// The next patch is lost before it reaches the helper.
+	pub patch_request_lost: bool,
+	/// Thread wipes of the volume, which keep its claim and its receipts.
+	pub clears: u64,
 }
 
 impl State {
@@ -384,8 +395,12 @@ impl FakeRunner {
 				state.script.pop_front()
 			} else {
 				// As in conductor_e2e, the participant's own id precedes any quoted ones.
-				let messages = body["messages"].to_string();
-				let seat = ["Your Participant id is ", "Participant ID: "]
+				// A request body may nest the text in several layers of JSON strings.
+				let mut messages = body["messages"].to_string();
+				while messages.contains("\\\"") {
+					messages = messages.replace("\\\"", "\"");
+				}
+				let seat = [r#"{"participant_id":""#, "Participant ID: "]
 					.into_iter()
 					.filter_map(|marker| messages.split_once(marker))
 					.min_by_key(|(prefix, _)| prefix.len())
@@ -484,7 +499,10 @@ impl FakeRunner {
 					"claim_uid": claim, "ready": true,
 				}),
 			);
-			reply(json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim}))
+			reply(
+				json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim,"claim_uid":claim,
+					"clears": state.clears}),
+			)
 		});
 		self.route("/v2/layer/quiesce", |state, body| {
 			let pod_id = body["placement"]["pod_id"].as_str().unwrap_or_default();
@@ -760,9 +778,30 @@ impl FakeRunner {
 			reply(json!({"size": size}))
 		});
 		self.route("/v2/files/patch", |state, body| {
-			if body["apply"] == true {
-				state.applied_patches += 1;
+			// The Runner answers `layer_gone` for a patch claimed on another volume.
+			let layer = body["placement"]["layer_id"].as_str().unwrap_or_default();
+			if state.claims.get(layer).map(String::as_str) != body["claim_uid"].as_str()
+				|| body["clears"].as_u64().unwrap_or(0) != state.clears
+			{
+				return error(refusal(409, "layer_gone"));
 			}
+			let claim = body["claim_id"].as_str().unwrap_or_default().to_owned();
+			match state.patch_receipts.get(&claim) {
+				Some(Value::Null) => return error(refusal(409, "patch_receipt_incomplete")),
+				Some(result) => return reply(result.clone()),
+				None if body["apply"] != true => {
+					return error(refusal(409, "patch_receipt_unavailable"));
+				}
+				None => {}
+			}
+			if std::mem::take(&mut state.patch_request_lost) {
+				return error(refusal(409, "file_helper_failed"));
+			}
+			if std::mem::take(&mut state.patch_stops_midway) {
+				state.patch_receipts.insert(claim, Value::Null);
+				return error(refusal(409, "file_helper_failed"));
+			}
+			state.applied_patches += 1;
 			let patch = body["patch"].as_str().unwrap_or_default();
 			let mut changed = vec![];
 			let mut current: Option<String> = None;
@@ -770,24 +809,23 @@ impl FakeRunner {
 				if let Some(path) = line.strip_prefix("*** Add File: ") {
 					current = Some(path.to_owned());
 					changed.push(path.to_owned());
-					if body["apply"] == true {
-						state.files.insert(path.to_owned(), vec![]);
-					}
+					state.files.insert(path.to_owned(), vec![]);
 				} else if let Some(path) = line.strip_prefix("*** Delete File: ") {
 					current = None;
 					changed.push(path.to_owned());
-					if body["apply"] == true {
-						state.files.remove(path);
-					}
-				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+'))
-					&& body["apply"] == true
-				{
+					state.files.remove(path);
+				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+')) {
 					let file = state.files.get_mut(path).unwrap();
 					file.extend_from_slice(text.as_bytes());
 					file.push(b'\n');
 				}
 			}
-			reply(json!({"changed": changed}))
+			let result = json!({"changed": changed});
+			state.patch_receipts.insert(claim, result.clone());
+			if std::mem::take(&mut state.patch_reply_lost) {
+				return error(refusal(409, "file_helper_failed"));
+			}
+			reply(result)
 		});
 	}
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::stream::AuthorityRecord;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use rstest::{fixture, rstest};
@@ -125,7 +126,7 @@ async fn idle_authority_on_a_duty_thread_evaluates_its_duty(
 	.await;
 	assert_eq!(result.is_ok(), allowed, "{result:?}");
 	if !allowed {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 }
 /// An idle stream on a Thread reads as a read of that Thread does (#1008,
@@ -163,7 +164,10 @@ async fn a_node_administrator_streams_every_thread_of_their_node(
 	// Assert
 	assert_eq!(result.is_ok(), allowed, "{result:?}");
 	if !allowed {
-		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(_))),
+			"{result:?}"
+		);
 	}
 }
 #[rstest]
@@ -195,7 +199,7 @@ async fn disabled_dashboard_mapping_denies_before_policy_decoding(
 			async |outside| authority(outside, &authority_store, None).await
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
 #[rstest]
@@ -218,7 +222,7 @@ async fn incomplete_dashboard_status_denies_idle_streams(
 			async |outside| authority(outside, &authority_store, None).await
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
 #[rstest]
@@ -283,7 +287,7 @@ async fn invalid_or_revoked_subject_authority_denies_idle_streams(
 			async |outside| authority(outside, &authority_store, None).await
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -306,7 +310,7 @@ async fn selected_stream_requires_both_current_thread_actions(
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -323,7 +327,7 @@ async fn absent_ownership_denies_selected_streams_but_does_not_expand_global_idl
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, None).await)
 		.await
@@ -424,7 +428,7 @@ impl StreamSession for Session {
 		self.touch("require")?;
 		self.calls.push(action.into());
 		if self.deny_action == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -517,7 +521,7 @@ async fn selected_stream_denial_precedes_query_notification_and_event_rows(mut s
 		stream_page(&mut session, 0, Some(Uuid::from_u128(1)), || queried
 			.set(true))
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(!queried.get());
 	assert!(session.queries.is_empty());
@@ -629,7 +633,7 @@ async fn replay_thread_denial_keeps_queries_unstarted(
 	session.deny_action = Some(action);
 	assert!(matches!(
 		read_events(&mut session, 0, Some(Uuid::from_u128(1)), 1).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(session.queries.is_empty());
 	assert_eq!(session.calls.last().unwrap(), action);

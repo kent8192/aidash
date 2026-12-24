@@ -53,7 +53,9 @@ fn owner(actor: &Actor, origin: Option<&BrowserOrigin>, tenant: &str) -> Result<
 				subject: identity.subject.clone(),
 			})
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -124,7 +126,9 @@ impl PlanConnections {
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.to_owned();
 		// Refuses a shared subject before OpenAI issues anything.
 		let saved_client = service.check(outside, &owner, origin.identity_id).await?;

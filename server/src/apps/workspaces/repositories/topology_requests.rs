@@ -6,6 +6,7 @@ use crate::{
 	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	policy::SubjectKind,
 	topology::migration::{Mode, Plan},
@@ -115,7 +116,7 @@ async fn post_locked(
 	let (run, _) = channels::root_execution(lease, thread)
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Conflict("this Thread has no Conductor Run".into()))?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
 	// An admitted Graph View edit opens a Conductor Request under the
 	// contract (ADR 0240 §1).
@@ -359,7 +360,9 @@ async fn authorize_migration_controls(
 		super::topology::require_hold_person(access).await?;
 		let card = access.thread(thread).await?;
 		if card.attributes["owner"].as_str() != Some(access.identity.subject.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 	}
 	if let Some(plan) = &edit.migration {
@@ -621,19 +624,13 @@ pub(crate) async fn require_proposed_mappings(
 		return Ok(());
 	}
 	if !from_is_previous(input) {
-		return Err(Error::Refused(
-			"Preserve the person's explicit migration mappings instead of resetting from fresh."
-				.into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::FreshWithMappings.refused(),
 		));
 	}
 	let actual = parse_plan_value(input.get("migration"))
-		.map_err(|()| Error::Refused("Invalid migration plan.".into()))?
-		.ok_or_else(|| {
-			Error::Refused(
-				"Preserve the person's explicit migration mappings from the Topology Request."
-					.into(),
-			)
-		})?;
+		.map_err(|()| Error::ToolRefused(MigrationRefusal::PlanInvalid.refused()))?
+		.ok_or_else(|| Error::ToolRefused(MigrationRefusal::MappingsNotPreserved.refused()))?;
 	if proposed
 		.mappings
 		.iter()
@@ -641,15 +638,13 @@ pub(crate) async fn require_proposed_mappings(
 	{
 		let saved = crate::authorization::execution::conductor::saved(access, run.thread_id)
 			.await?
-			.ok_or_else(|| {
-				Error::Refused("Apply an initial Topology before a migration.".into())
-			})?;
+			.ok_or_else(|| Error::ToolRefused(MigrationRefusal::WithoutTopology.refused()))?;
 		let pieces = saved.runtime.work.pieces();
 		for mapping in &mut proposed.mappings {
 			if let Some(holder) = mapping.select_holder.take() {
 				if !mapping.sources.is_empty() {
-					return Err(Error::Refused(
-						"Specify either sources or select_holder.".into(),
+					return Err(Error::ToolRefused(
+						MigrationRefusal::SourcesOrHolder.refused(),
 					));
 				}
 				mapping.sources = pieces
@@ -665,8 +660,8 @@ pub(crate) async fn require_proposed_mappings(
 		.iter()
 		.any(|mapping| !actual.mappings.contains(mapping))
 	{
-		return Err(Error::Refused(
-			"Preserve the person's explicit migration mappings from the Topology Request.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::MappingsNotPreserved.refused(),
 		));
 	}
 	Ok(())
@@ -1015,10 +1010,9 @@ mod tests {
 
 		// Non-owner bob is forbidden.
 		let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Child Run credential (parent_id IS NOT NULL) is forbidden even for alice.
@@ -1050,10 +1044,9 @@ mod tests {
 			subject: "alice".into(),
 		};
 		let mut child_access = Access::begin(&env.store, &child_alice).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut child_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut child_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.
@@ -1320,7 +1313,7 @@ mod tests {
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		assert!(matches!(
 			require_proposed_mappings(&mut access, &run, &json!({"request": msg.id})).await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		assert!(matches!(
 			require_proposed_mappings(
@@ -1333,7 +1326,7 @@ mod tests {
 				})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		assert!(matches!(
 			require_proposed_mappings(
@@ -1345,7 +1338,7 @@ mod tests {
 				})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		let mut selected = sample_move_plan("m-select", &piece_id, "b");
@@ -1356,7 +1349,7 @@ mod tests {
 				&json!({"request": msg.id, "migration": selected})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		selected["mappings"][0]["destinations"][0]["instruction"] = json!("Take over");

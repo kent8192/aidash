@@ -169,7 +169,7 @@ pub(crate) async fn run_watchers(
 			}
 			Err(error) => {
 				tracing::warn!(%error, duty = %id, "a Duty's Watcher could not start");
-				let reason = error.to_string();
+				let reason = error.words();
 				outside.continue_after(error)?;
 				if let Err(error) = watcher_failed(outside, f, &tenant, id, now, &reason).await {
 					tracing::warn!(%error, duty = %id, "a Watcher failure could not be recorded");

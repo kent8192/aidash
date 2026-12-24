@@ -7,6 +7,7 @@ use crate::{
 		registry::CoreToolCatalog,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::CoreCapabilities, generation::policy::Policy, provider::ToolSpec,
 };
@@ -48,7 +49,7 @@ impl Failure {
 	fn error(self) -> Error {
 		match self {
 			Self::Unauthorized => Error::Unauthorized,
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::Invalid => Error::Invalid("rejected".into()),
 			Self::Conflict => Error::Conflict("rejected".into()),
 			Self::DomainInvalid => aidash_domain::Error::Invalid("rejected".into()).into(),
@@ -449,14 +450,11 @@ impl GenerationActivationScope for Session {
 		point(&self.state, &format!("catalog:{}:{action}", reference.id)).await?;
 		Ok(self.state.lock().unwrap().spec.template.clone())
 	}
-	async fn transition(
-		&mut self,
-		_: &Request,
-		status: &str,
-		actor: &str,
-		reason: &str,
-	) -> Result<()> {
-		Session::transition(self, status, actor, reason).await
+	async fn activate(&mut self, _: &Request, actor: &str, reason: &str) -> Result<()> {
+		Session::transition(self, "ACTIVE", actor, reason).await
+	}
+	async fn announce_active(&mut self, _: &Request) -> Result<()> {
+		self.effect("announce").await
 	}
 	async fn delegate(&mut self, task: Uuid, reference: &EntityRef) -> Result<()> {
 		assert_eq!(task, Uuid::from_u128(2));
@@ -526,6 +524,7 @@ async fn activation_rechecks_authority_and_publishes_the_pinned_spec_in_one_scop
 			"catalog_history",
 			"transition:ACTIVE:registered approved definition",
 			"delegate",
+			"announce",
 			"activation_commit"
 		]
 	);

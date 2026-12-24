@@ -376,9 +376,10 @@ async fn only_a_person_discards_an_unsaved_layer_and_a_read_names_who_and_when(#
 	let read = result_of(&results, "file_read").to_string();
 	assert!(
 		read.contains(&format!(
-			"The Task Layer of Task {} was discarded by bob at ",
+			"The Task Layer of Task {} was discarded",
 			ended.run.task_id
-		)) && read.contains("no copy exists"),
+		)) && read.contains("bob")
+			&& read.contains("no copy exists"),
 		"{read}"
 	);
 	p.close().await;
@@ -721,7 +722,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	.unwrap();
 	assert!(
 		notices.to_string().contains(&format!(
-			"This Task continues in the Task Layer of Task {old_task}, which the Topology restart replaced."
+			"This Task continues in the Task Layer of Task {old_task}, which a Topology restart replaced."
 		)),
 		"{notices}"
 	);

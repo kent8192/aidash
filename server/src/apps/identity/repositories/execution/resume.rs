@@ -44,7 +44,9 @@ impl WorkerResumeRepository for Resume<'_> {
 			.map_err(aidash_application::authorization::worker_entry::scratch_refusal)?;
 		if current != self.scratch_space_id {
 			return Err(
-				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden),
+				aidash_application::authorization::worker_entry::scratch_refusal(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
+				),
 			);
 		}
 		Ok(())
@@ -79,7 +81,9 @@ impl WorkerResumeScope for Scope<'_> {
 			.map_err(aidash_application::authorization::worker_entry::scratch_refusal)?;
 		if current != self.scratch_space_id {
 			return Err(
-				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden),
+				aidash_application::authorization::worker_entry::scratch_refusal(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
+				),
 			);
 		}
 		Ok(())
@@ -106,6 +110,11 @@ impl WorkerResumeScope for Scope<'_> {
 		)
 	}
 	async fn discard_failed_refresh(&mut self) {
-		self.lease.discard(crate::Error::Forbidden).await;
+		// The refresh keeps the error it failed with; the lease only has to end unwritten.
+		self.lease
+			.discard(crate::Error::Internal(
+				"the authority refresh failed".into(),
+			))
+			.await;
 	}
 }

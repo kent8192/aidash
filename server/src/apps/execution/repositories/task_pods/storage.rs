@@ -301,7 +301,9 @@ async fn history(
 		layer
 			.storage_history
 			.as_ref()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Internal(
+				"a Task Layer has no storage history".into(),
+			))?
 			.0
 			.clone(),
 	)?;

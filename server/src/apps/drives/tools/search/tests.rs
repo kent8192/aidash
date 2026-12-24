@@ -16,11 +16,11 @@ fn a_cursor_round_trips_for_the_same_query_only() {
 	assert_eq!(SearchCursor::decode(&encoded, "q").unwrap(), cursor());
 	assert!(matches!(
 		SearchCursor::decode(&encoded, "other"),
-		Err(Error::Conflict(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert!(matches!(
 		SearchCursor::decode("%%%", "q"),
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 }
 

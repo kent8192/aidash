@@ -24,9 +24,11 @@ use crate::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	ControlSource,
+	agent_result::{AgentReply, AgentResult},
 	context::recovery::Failure as ContextFailure,
 	run_state::{ContextRetryIntervention, ContextRetryResolver},
 	settlement::SettlementRecord,
+	tool::AdmissionPause,
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::OnConflict;
@@ -432,7 +434,7 @@ impl Store {
 			.await?
 			.tenant_name()
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::Internal("a Run has no Tenant scope".into()))
 	}
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
@@ -1260,7 +1262,12 @@ impl Store {
 		owner: &str,
 		title: &str,
 	) -> Result<Thread> {
-		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
+		let tenant = scope
+			.tenant_name()
+			.ok_or(Error::Internal(
+				"a Thread is created without a Tenant scope".into(),
+			))?
+			.as_str();
 		nonempty(title, "title")?;
 		retry_publication(|| async {
 			let store = self.clone();
@@ -1591,7 +1598,9 @@ impl Store {
 			)?
 			.is_some()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		self.insert_task_in(tx, thread, input, creator, key, duty)
 			.await
@@ -2174,10 +2183,15 @@ impl Store {
 			let new_run_id = Uuid::new_v4();
 			let address_str = address.to_string();
 			let context_json = serde_json::to_value(&context)?;
-			crate::database::lock_order::execute_checked_insert_for(
+			// A Topology claims a Task it just created with the Subnode held.
+			crate::database::lock_order::execute_checked_child_insert_for(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::TaskExecutions,
 				crate::database::lock_order::LockKey::Uuid(new_run_id),
+				(
+					crate::database::lock_order::LockResource::Tasks,
+					crate::database::lock_order::LockKey::Uuid(id),
+				),
 				|insert| {
 					insert
 						.columns([
@@ -2530,10 +2544,15 @@ impl Store {
 		context.role_prompt = parked_role_prompt;
 		let run_uuid = Uuid::new_v4();
 		let context = serde_json::to_value(&context)?;
-		crate::database::lock_order::execute_checked_insert_for(
+		// A Topology claims a Task it just created with the Subnode held.
+		crate::database::lock_order::execute_checked_child_insert_for(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::TaskExecutions,
 			crate::database::lock_order::LockKey::Uuid(run_uuid),
+			(
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(id),
+			),
 			|insert| {
 				insert
 					.columns([
@@ -3486,6 +3505,8 @@ impl Store {
 		}
 		finalization::terminal(tx, &t).await?;
 		let mut completion = completion.clone();
+		// Before anything reads it: the report is the Home's alone.
+		completion.begin_report();
 		// The completion's own failure is why the attempt ended. Work it left
 		// without a holder is a consequence of that.
 		let already_failed = completion.failed();
@@ -3513,6 +3534,7 @@ impl Store {
 			} else if completion.outcome_reason.is_none() {
 				completion.outcome_reason = Some(reason.clone());
 			}
+			completion.begin_report();
 		}
 		let impossible = completion.failed();
 		if t.parent_id.is_none()
@@ -3586,8 +3608,9 @@ impl Store {
 						handed_over: false,
 					})
 					.collect();
-			completion.text =
-				aidash_domain::unassigned::answer_with_abandoned(&completion.text, &given_up);
+			completion
+				.report
+				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
 		let unresolved: bool = {
 			let query_bind_1 = id;
@@ -3646,10 +3669,13 @@ impl Store {
 			// Fold, which may still conflict. The transaction that ends the Fold
 			// does both.
 			awaits_fold = fold.pending && super::task_pods::fold::settles_item(tx, t.id).await?;
-			for child in &fold.failed_children {
-				completion.text.push_str("\n\n");
-				completion.text.push_str(child);
-			}
+			completion
+				.report
+				.extend(fold.failed_children.iter().cloned().map(|child| {
+					aidash_domain::agent_result::CompletionNotice::Files(
+						super::task_pods::fold::withheld_child(child),
+					)
+				}));
 			if !fold.failed_children.is_empty() {
 				completion.fold = Some(
 					aidash_domain::scratch::fold::FoldResult::Published
@@ -4641,7 +4667,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let read_kind = if kind == "delegated_task" {
 			"task"
@@ -4700,7 +4728,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Self::insert_output_in_to(tx, member, thread, "message", message, audience).await
 	}
@@ -5599,6 +5629,10 @@ impl Store {
 				"account_suspended",
 				Some(json!({"account_suspension_epoch":epoch})),
 			),
+			// The retries are spent; a resume starts a new set of them.
+			aidash_application::recovery::Pause::OperatorNeeded => {
+				(reason, Some(json!({"retry":null})))
+			}
 			_ => (reason, None),
 		};
 		self.pause_for_execution_reason(
@@ -6468,7 +6502,9 @@ tx.as_mut(),
 		key: &str,
 	) -> Result<()> {
 		if request.run_id != run.id || request.thread_id != run.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let store = self.clone();
 		let scope = scope.clone();
@@ -6524,7 +6560,9 @@ tx.as_mut(),
 			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
 				|| !run.is_local(self.deployment.as_str())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
 		} else {
@@ -6785,6 +6823,23 @@ tx.as_mut(),
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<Invocation> {
+		let (invocation, _) = self
+			.invocation_open(scope, run, worker, key, tool, input, replay_safe)
+			.await?;
+		Ok(invocation)
+	}
+	/// As `invocation_start`, also telling whether nothing was sent for this call yet.
+	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
+	pub(crate) async fn invocation_open(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		key: &str,
+		tool: &str,
+		input: &Value,
+		replay_safe: bool,
+	) -> Result<(Invocation, bool)> {
 		let store = self.clone();
 		let scope = scope.clone();
 		let run = run.clone();
@@ -6857,10 +6912,34 @@ tx.as_mut(),
 							.await?;
 						}
 						store.persist_tool_input_in(tx, &run, worker).await?;
-						let (invocation, _) = store
+						store
 							.start_invocation_in(tx, &run, &key, &tool, &input, replay_safe)
-							.await?;
-						Ok(invocation)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
+	}
+	/// Whether an earlier attempt of call `key` may have reached its effect.
+	pub(crate) async fn invocation_dispatched(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		key: &str,
+	) -> Result<bool> {
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.id;
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						InvocationRecord::dispatched(tx.as_mut(), run, &key).await
 					})
 					.await
 			})
@@ -7204,16 +7283,27 @@ tx.as_mut(),
 				"tool idempotency key reused with different input".into(),
 			));
 		}
-		let unexecuted = created || invocation.status == "REFUSED";
+		// Nothing was sent for a new or refused call, nor for one whose only attempt
+		// was not delivered.
+		let unexecuted = created
+			|| invocation.status == "REFUSED"
+			|| (invocation.status == "STARTED"
+				&& invocation.delivery_pending
+				&& invocation.uncertain_reason.is_none());
 		if !created
 			&& invocation.status == "STARTED"
 			&& (invocation.delivery_pending || invocation.replay_safe)
 		{
+			// The row outlives this attempt: keep that an earlier one may have been sent.
 			crate::database::native::query(
+				// orm-query-exception: the ORM updates by filter only on an `OrmExecutor`
 				&Query::update()
 					.table(Alias::new("invocations"))
 					.value(Alias::new("delivery_pending"), false)
-					.value(Alias::new("uncertain_reason"), Option::<String>::None)
+					.value(
+						Alias::new("uncertain_reason"),
+						(!unexecuted).then(|| "dispatched".to_owned()),
+					)
 					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
 					.to_string(PostgresQueryBuilder),
 			)
@@ -7345,12 +7435,16 @@ tx.as_mut(),
 		undispatched: &[&str],
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
+		let stored = |pause: AdmissionPause<'_>| {
+			AgentReply::new(AgentResult::rejected(&pause), std::time::Duration::ZERO).stored()
+		};
+		let refused = stored(AdmissionPause::Refused(refusal))?;
+		let sibling = stored(AdmissionPause::Sibling)?;
 		let store = self.clone();
 		let scope = scope.clone();
 		let run = run.clone();
 		let refused_key = refused_key.to_owned();
 		let undispatched: Vec<String> = undispatched.iter().map(|key| (*key).to_owned()).collect();
-		let refusal = refusal.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
 				store
@@ -7361,8 +7455,6 @@ tx.as_mut(),
 								"worker lease lost while recording tool refusal".into(),
 							));
 						}
-						let refused = json!({"error":{"kind":"authority_refused","message":refusal.to_string()}});
-						let sibling = json!({"error":{"kind":"batch_admission_paused"}});
 						for key in &undispatched {
 							let result = if key == &refused_key {
 								&refused

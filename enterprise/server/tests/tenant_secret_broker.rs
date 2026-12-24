@@ -756,6 +756,7 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 		))
 		.await
 		.unwrap();
+	let result = &result[aidash_domain::agent_result::OUTSIDE_BODY];
 	assert_eq!(result["path"], "/v1/tools/invoke");
 	assert!(!result.to_string().contains(VALUE));
 
@@ -955,7 +956,11 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 				},
 				None,
 			),
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
+			}
 		};
 		Ok(aidash_application::egress::ExternalAdmission::Admitted(
 			Box::new(aidash_application::egress::Admission {

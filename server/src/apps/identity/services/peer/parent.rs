@@ -39,7 +39,9 @@ pub(crate) struct Prepared {
 fn pinned(record: &Record, run: &RunMetadata) -> Result<Description> {
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) || record.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(description)
 }
@@ -146,7 +148,9 @@ async fn mapped_in<'a>(
 		if source.is_mapped() {
 			if let Some(id) = identity.removed_binding_in(&mut access.tx).await? {
 				*retire = Some(id);
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			identity
 				.lock_under_policy(&mut access.tx, &access.snapshot)
@@ -192,7 +196,9 @@ async fn worker_lease_in(
 				&& proof.source == run.home_node
 				&& proof.grant == stored.grant_id
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let classify = |error| admission::worker_lease_error(&original, error);
 	let Described {
 		description,
@@ -233,7 +239,9 @@ async fn worker_lease_in(
 		if run.agent_id == aidash_domain::tool::conductor::ID {
 			let root = conducted::received_root(scope.access, run.id)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			scope.access.context["thread_id"] = serde_json::json!(root.thread_id);
 		}
 		Ok(())
@@ -288,16 +296,15 @@ pub(crate) async fn require(
 	id: Uuid,
 	prepared: Option<Box<Prepared>>,
 ) -> Result<Access> {
-	let parent = match RunInput::read_run(&mut **owner.tx, id).await {
-		Ok(parent) => parent,
-		Err(error) => {
-			return Err(owner
-				.reject_worker(error)
-				.await
-				.err()
-				.unwrap_or(Error::Forbidden));
-		}
-	};
+	let parent =
+		match RunInput::read_run(&mut **owner.tx, id).await {
+			Ok(parent) => parent,
+			Err(error) => {
+				return Err(owner.reject_worker(error).await.err().unwrap_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
+				));
+			}
+		};
 	let run = &parent.metadata();
 	let mut retire = None;
 	let result = native::borrowed(Box::pin(worker_lease_in(
@@ -315,5 +322,7 @@ pub(crate) async fn require(
 	if let Some(id) = retire {
 		SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
 	}
-	Err(rejected.err().unwrap_or(Error::Forbidden))
+	Err(rejected.err().unwrap_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	)))
 }

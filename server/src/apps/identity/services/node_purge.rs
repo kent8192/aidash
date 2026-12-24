@@ -204,6 +204,14 @@ pub async fn run_step(
 				let mut snapshot =
 					AuthorizationBundle::lock_snapshot(&mut **tx, &deletion.tenant, true).await?;
 				nodes::lock_tenant(&mut **tx, &deletion.tenant).await?;
+				// The retained registrations below need the name, which ranks
+				// before the deletion (ADR 0256).
+				crate::apps::identity::repositories::node_recovery::hold_name(
+					&mut **tx,
+					&deletion.tenant,
+					&deletion.node,
+				)
+				.await?;
 				if progress::hold(&mut **tx, deletion).await?.as_deref() != Some(step.as_str()) {
 					return Err(Error::Conflict(
 						"Node purge step changed; reload its progress before retrying".into(),

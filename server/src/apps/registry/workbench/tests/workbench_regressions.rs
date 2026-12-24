@@ -2496,7 +2496,7 @@ async fn deferred_sandbox_replays_loads_and_unloads_only_between_model_requests(
 	assert_eq!(found["loaded"], false);
 	let digest = evidence[1]["result"]["digest"].as_str().unwrap();
 	assert_eq!(found["digest"], digest);
-	assert_eq!(evidence[2]["result"]["error"], "CAPABILITY_CHANGED");
+	assert_eq!(evidence[2]["result"]["error"], "capability_changed");
 	assert_eq!(
 		evidence[3]["result"]["error"],
 		"capability plugin_0 is not loaded; use capability_load"

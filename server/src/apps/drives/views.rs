@@ -117,7 +117,9 @@ async fn with_subject<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	Access::scoped(outside, &f.store, &identity, work).await
 }
@@ -465,7 +467,9 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 	let (path, base_version, change, restored, producer) = match input {
 		Mutation::Close { closed } => {
 			if !grant.administrator {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			db::update(
 				access.tx.as_mut(),
@@ -515,7 +519,9 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 				.pop()
 				.ok_or_else(|| Error::NotFound("trash entry not found".into()))?;
 			if !db::source_visible(access, entry.id).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			let producer = db::producer_run(
 				access.tx.as_mut(),

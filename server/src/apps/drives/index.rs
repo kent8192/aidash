@@ -4,6 +4,7 @@ use crate::apps::execution::{
 	capabilities::services::extraction::StagedText, repositories::stored_files::StoredBlob,
 };
 use crate::apps::knowledge::repositories::paid;
+use aidash_domain::drive::refusal::DriveReason;
 pub(super) mod consent;
 mod staging;
 use crate::{
@@ -1216,7 +1217,9 @@ impl Embedding<'_> {
 						})
 						.await?
 					else {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						));
 					};
 					let prepared = transport
 						.embedding
@@ -1257,7 +1260,9 @@ impl Embedding<'_> {
 						dispatch.received(Some(&mut *outside), vector).await?;
 					}
 					ended?;
-					vector.ok_or(aidash_application::Error::Forbidden)
+					vector.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))
 				} else {
 					transport.embedding.dispatch = Some(Arc::new(dispatch));
 					transport
@@ -1636,7 +1641,7 @@ pub(crate) async fn prepare_search(
 
 	let limit = input.limit.unwrap_or(20);
 	if input.query.len() > 4096 || input.query.trim().is_empty() || !(1..=100).contains(&limit) {
-		return Err(Error::Invalid("invalid Drive search query or limit".into()));
+		return Err(super::tools::because(DriveReason::SemanticSearchLimit));
 	}
 	let tenant = access.identity.tenant.clone();
 	let query = search_query(store, &tenant, input.node.as_deref())?;
@@ -1708,9 +1713,7 @@ pub(crate) async fn finish_search(
 	match config(access.tx.as_mut(), &tenant).await {
 		Ok((now, current)) if now == key && current == *embedding => {}
 		Ok(_) | Err(Error::NotFound(_)) => {
-			return Err(Error::Conflict(
-				"Drive embedding changed during the query; retry".into(),
-			));
+			return Err(super::tools::because(DriveReason::EmbeddingChanged));
 		}
 		Err(error) => return Err(error),
 	}
@@ -1749,7 +1752,7 @@ async fn ranked_hits(
 		let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
 		let grant = match db::grant(access, &node).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(_) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				continue;
 			}
 			Err(error) => return Err(error),

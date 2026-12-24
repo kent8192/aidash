@@ -8,7 +8,12 @@ use aidash_domain::agent_plugin::interaction::{
 	CallCheckpoint, ElicitationRequest, InputRequest, RequiredInput, SamplingRequest,
 	SamplingTarget, SentRound, ToolRound,
 };
+use aidash_domain::agent_result::Recorded;
 use aidash_domain::provider::{ModelContext, ModelRequest, SamplingContext};
+use aidash_domain::tool::{
+	ReceiptRefusal,
+	outside::{OutsideRefusal, mcp::McpFailure},
+};
 use async_trait::async_trait;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -34,15 +39,50 @@ impl PluginInputs for LiveInputs {
 		let (reply, response) = oneshot::channel();
 		self.0
 			.try_send(LiveInput { id, request, reply })
-			.map_err(|_| Error::Invalid("MCP_INPUT_OVERLAP".into()))?;
+			.map_err(|_| Error::from(McpFailure::InputOverlap.error()))?;
 		response
 			.await
-			.map_err(|_| Error::Invalid("MCP_INPUT_CLOSED".into()))?
+			.map_err(|_| Error::from(McpFailure::InputClosed.error()))?
 	}
 }
 enum Input {
 	Ready(Value),
 	Wait(WaitingState),
+}
+
+/// What the journal row of an MCP round holds: the transport's round, or the envelope of a
+/// result Aidash typed itself (its refusal of a send or a person's reconciliation answer).
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum StoredRound {
+	Transport(ToolRound),
+	Typed(Value),
+}
+
+impl StoredRound {
+	/// The envelope is recognized first: the two shapes share no key, and nothing else is read
+	/// as a typed result.
+	fn read(row: Value) -> Result<Self> {
+		if Recorded::read(&row).is_some() {
+			return Ok(Self::Typed(row));
+		}
+		Ok(Self::Transport(serde_json::from_value(row)?))
+	}
+}
+
+/// The cause a request of an MCP server, or the call's continuation, failed for, if it is one
+/// Aidash names.
+fn mcp_failure(error: &Error) -> Option<McpFailure> {
+	let (Error::ToolRefused(refusal) | Error::Domain(aidash_domain::Error::ToolRefused(refusal))) =
+		error
+	else {
+		return None;
+	};
+	if let Some(OutsideRefusal::Mcp(failure)) = OutsideRefusal::named(refusal) {
+		Some(*failure)
+	} else {
+		None
+	}
 }
 
 impl Executor<'_> {
@@ -52,7 +92,7 @@ impl Executor<'_> {
 		run: &mut Run,
 		token: Uuid,
 		mut call: Call<'_>,
-	) -> Result<Option<Value>> {
+	) -> Result<Option<Outcome>> {
 		let store = self.environment.store();
 		let mut checkpoint = run
 			.state
@@ -140,7 +180,14 @@ impl Executor<'_> {
 						}
 						Err(error) => {
 							return self
-								.mcp_error(outside, run, token, &checkpoint, error)
+								.mcp_error(
+									outside,
+									run,
+									token,
+									&checkpoint,
+									call.tool.replay_safe(),
+									error,
+								)
 								.await
 								.map(Some);
 						}
@@ -153,7 +200,14 @@ impl Executor<'_> {
 					&& let Err(error) = checkpoint.continue_call(self.environment.mcp_limits())
 				{
 					return self
-						.mcp_error(outside, run, token, &checkpoint, error.into())
+						.mcp_error(
+							outside,
+							run,
+							token,
+							&checkpoint,
+							call.tool.replay_safe(),
+							error.into(),
+						)
 						.await
 						.map(Some);
 				}
@@ -216,7 +270,7 @@ impl Executor<'_> {
 				let raw = invocation
 					.result
 					.ok_or_else(|| Error::Conflict("MCP round has no saved result".into()))?;
-				serde_json::from_value::<ToolRound>(raw)?
+				StoredRound::read(raw)?
 			} else {
 				enum McpRoundEvent {
 					Finished {
@@ -324,18 +378,14 @@ impl Executor<'_> {
 									input.request,
 								)
 								.await;
-							if answer.as_ref().is_err_and(|error| {
-								!matches!(
-									error,
-									Error::Invalid(code)
-										| Error::Domain(aidash_domain::Error::Invalid(code))
-										if code.starts_with("MCP_")
-								)
-							}) {
+							if answer
+								.as_ref()
+								.is_err_and(|error| mcp_failure(error).is_none())
+							{
 								let error = answer.expect_err("failed input");
 								let _ = input
 									.reply
-									.send(Err(Error::Invalid("MCP_INPUT_CLOSED".into())));
+									.send(Err(McpFailure::InputClosed.error().into()));
 								round_group.abort_and_join().await;
 								self.environment
 									.close_plugin_sessions(outside, run.id)
@@ -378,13 +428,29 @@ impl Executor<'_> {
 					index: run.state.tool()?.cursor,
 					replay_safe: call.tool.replay_safe(),
 				};
-				let result = match Self::tool_step_result(run, &round_key, delivered, result) {
+				let result = match Self::tool_step_result(
+					run,
+					&round_key,
+					delivered,
+					Phase::Dispatch,
+					result,
+				) {
 					Ok(Ok(result)) => {
-						if matches!(&result, ToolRound::Complete(_)) {
+						// A receipt that names a refusal is not a call that went through.
+						if matches!(&result, ToolRound::Complete(value) if ReceiptRefusal::result(value).is_none())
+						{
 							self.checkpoint_connection_success(run, token, &call.call.name)
 								.await?;
 						}
-						result
+						StoredRound::Transport(result)
+					}
+					// A round sent before has no unexecuted call to wait with.
+					Err(Error::Connection(cause)) if !invocation.unexecuted => {
+						StoredRound::Typed(boundary::sealed(
+							boundary::connection_refused(&cause, None).after_earlier_attempt(),
+							false,
+							std::time::Duration::ZERO,
+						)?)
 					}
 					Err(Error::Connection(cause)) => {
 						self.checkpoint_connection_refusal(
@@ -401,7 +467,16 @@ impl Executor<'_> {
 						.await?;
 						return Err(Error::Connection(cause));
 					}
-					Ok(Err(message)) => ToolRound::Complete(json!({"error": message})),
+					Ok(Err(refused)) => StoredRound::Typed(boundary::sealed(
+						// A continuation round follows rounds the server already received.
+						if invocation.unexecuted && checkpoint.continuation_sends == 0 {
+							refused
+						} else {
+							refused.after_earlier_attempt()
+						},
+						false,
+						std::time::Duration::ZERO,
+					)?),
 					Err(Error::ToolNotDelivered {
 						message,
 						retry_after,
@@ -452,17 +527,29 @@ impl Executor<'_> {
 				let saved = store
 					.invocation_finish(run, token, &round_key, &serde_json::to_value(&result)?)
 					.await?;
-				serde_json::from_value(saved)?
+				StoredRound::read(saved)?
 			};
 			match round {
 				// The immutable journal result and the caller's atomic tool event /
 				// cursor save consume this logical result once across worker loss.
-				ToolRound::Complete(value) => return Ok(Some(value)),
-				ToolRound::InputRequired(input) => {
+				StoredRound::Transport(ToolRound::Complete(value)) => {
+					return Ok(Some(Outcome::Receipt(value)));
+				}
+				StoredRound::Typed(envelope) => {
+					return Outcome::stored(Some(envelope)).map(Some);
+				}
+				StoredRound::Transport(ToolRound::InputRequired(input)) => {
 					checkpoint.sent = None;
 					if let Err(error) = checkpoint.accept(input) {
 						return self
-							.mcp_error(outside, run, token, &checkpoint, error.into())
+							.mcp_error(
+								outside,
+								run,
+								token,
+								&checkpoint,
+								call.tool.replay_safe(),
+								error.into(),
+							)
 							.await
 							.map(Some);
 					}
@@ -479,15 +566,11 @@ impl Executor<'_> {
 		run: &Run,
 		_token: Uuid,
 		checkpoint: &CallCheckpoint,
+		replay_safe: bool,
 		error: Error,
-	) -> Result<Value> {
-		let code = match error {
-			Error::Invalid(code) | Error::Domain(aidash_domain::Error::Invalid(code))
-				if code.starts_with("MCP_") =>
-			{
-				code
-			}
-			other => return Err(other),
+	) -> Result<Outcome> {
+		let Some(failure) = mcp_failure(&error) else {
+			return Err(error);
 		};
 		self.environment
 			.store()
@@ -495,10 +578,15 @@ impl Executor<'_> {
 				outside,
 				Some(run.thread_id),
 				"mcp.input_failed",
-				json!({"run_id":run.id,"call":checkpoint.key,"code":code}),
+				json!({"run_id":run.id,"call":checkpoint.key,"code":failure.wire()}),
 			)
 			.await?;
-		Ok(json!({"error":code}))
+		// The server answered an earlier send, so part of the call may have happened.
+		Ok(Outcome::Refused(if replay_safe {
+			AgentResult::failed(&failure, true)
+		} else {
+			AgentResult::uncertain(&failure)
+		}))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -545,7 +633,8 @@ impl Executor<'_> {
 						run,
 						token,
 						&checkpoint,
-						Error::Invalid("MCP_INPUT_DENIED".into()),
+						call.tool.replay_safe(),
+						McpFailure::InputDenied.error().into(),
 					)
 					.await?;
 					return Err(error);
@@ -655,7 +744,7 @@ impl Executor<'_> {
 					self.environment.store().checkpoint_mcp(run, token).await?;
 				}
 				let ToolIdentity::AgentPlugin(tool) = call.tool.contract().identity else {
-					return Err(Error::Invalid("MCP_SAMPLING_TARGET_INVALID".into()));
+					return Err(McpFailure::SamplingTargetInvalid.error().into());
 				};
 				let target = SamplingTarget {
 					agent: run.agent_id.clone(),
@@ -701,18 +790,16 @@ impl Executor<'_> {
 							.map(Input::Ready)
 					}
 					ToolCallApproval::Refused(Refusal::Expired) => {
-						Err(Error::Invalid("MCP_SAMPLING_EXPIRED".into()))
+						Err(McpFailure::SamplingExpired.error().into())
 					}
-					ToolCallApproval::Refused(_) => {
-						Err(Error::Invalid("MCP_SAMPLING_REFUSED".into()))
-					}
+					ToolCallApproval::Refused(_) => Err(McpFailure::SamplingRefused.error().into()),
 					ToolCallApproval::Pending { approval_id, .. } if deadline > now => {
 						Ok(Input::Wait(WaitingState::Approval {
 							approval: ApprovalRef::Capability { approval_id },
 							resume: Box::new(run.state.tool()?.clone()),
 						}))
 					}
-					_ => Err(Error::Invalid("MCP_SAMPLING_EXPIRED".into())),
+					_ => Err(McpFailure::SamplingExpired.error().into()),
 				}
 			}
 			"elicitation/create" => {
@@ -774,7 +861,7 @@ impl Executor<'_> {
 					})),
 				}
 			}
-			_ => Err(Error::Invalid("MCP_INPUT_UNSUPPORTED".into())),
+			_ => Err(McpFailure::InputUnsupported.error().into()),
 		}
 	}
 
@@ -795,7 +882,7 @@ impl Executor<'_> {
 			.invocation_start(run, token, key, "mcp.sampling", &input, false)
 			.await?;
 		if journal.status == "UNCERTAIN" {
-			return Err(Error::Invalid("MCP_SAMPLING_OUTCOME_UNKNOWN".into()));
+			return Err(McpFailure::SamplingOutcomeUnknown.error().into());
 		}
 		if journal.status == "COMPLETED" {
 			let value = journal
@@ -987,7 +1074,7 @@ impl Executor<'_> {
 			// A check that already started still decides, whoever won the race.
 			let mut checked = recheck.finish().await;
 			let result = match winner.value {
-				SamplingRace::Interrupted => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
+				SamplingRace::Interrupted => Err(McpFailure::SamplingCancelled.error().into()),
 				SamplingRace::Revoked => Err(refused(std::mem::replace(&mut checked, Ok(())))),
 				SamplingRace::Completed { result, retry } => {
 					plan_retry = retry;
@@ -1066,7 +1153,7 @@ impl Executor<'_> {
 				self.close_inference(run, token, attempt, ProgressOutcome::Interrupted(reason))
 					.await?;
 				store
-					.invocation_finish(run, token, key, &json!({"mcp_error":"provider"}))
+					.invocation_finish(run, token, key, &failed_sampling()?)
 					.await?;
 				return Err(error);
 			}
@@ -1098,22 +1185,39 @@ impl Executor<'_> {
 					)
 					.await?;
 				store
-					.invocation_finish(run, token, key, &json!({"mcp_error":"provider"}))
+					.invocation_finish(run, token, key, &failed_sampling()?)
 					.await?;
-				return Err(Error::Invalid("MCP_SAMPLING_FAILED".into()));
+				return Err(McpFailure::SamplingFailed.error().into());
 			}
 		};
 		let value = json!({"role":"assistant","content":{"type":"text","text":response.text},"model":model.model_id,"stopReason":stop_reason});
-		store
-			.finish_sampling(run, token, key, &value, attempt)
-			.await
+		let answer = boundary::sealed(
+			AgentResult::Done { data: value },
+			false,
+			std::time::Duration::ZERO,
+		)?;
+		let saved = store
+			.finish_sampling(run, token, key, &answer, attempt)
+			.await?;
+		sampled(saved)
 	}
 }
 
-fn sampled(value: Value) -> Result<Value> {
-	match value.get("mcp_error").and_then(Value::as_str) {
-		Some("budget") => Err(Error::Invalid("MCP_SAMPLING_BUDGET".into())),
-		Some(_) => Err(Error::Invalid("MCP_SAMPLING_FAILED".into())),
-		None => Ok(value),
-	}
+/// The row of a model call for sampling that gave no answer. The provider may have run.
+fn failed_sampling() -> Result<Value> {
+	boundary::sealed(
+		AgentResult::failed(&McpFailure::SamplingFailed, true),
+		false,
+		std::time::Duration::ZERO,
+	)
+}
+
+/// The answer a finished sampling row holds for the MCP server.
+fn sampled(row: Value) -> Result<Value> {
+	let recorded =
+		Recorded::read(&row).ok_or_else(|| Error::Conflict("sampling result is missing".into()))?;
+	recorded
+		.data()
+		.cloned()
+		.ok_or_else(|| McpFailure::SamplingFailed.error().into())
 }

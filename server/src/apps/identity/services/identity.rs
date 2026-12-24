@@ -79,14 +79,30 @@ pub(crate) async fn require_live_subject(
 /// Validate the delegation chain before checking each Node's current state.
 pub(crate) fn subject_nodes<'a>(snapshot: &'a Snapshot, subject: &str) -> Result<Vec<&'a str>> {
 	if !enabled(snapshot, subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let mut nodes = Vec::new();
 	let mut current = Some(subject);
 	while let Some(id) = current {
-		let subject = snapshot.bundle.subjects.get(id).ok_or(Error::Forbidden)?;
+		let subject = snapshot
+			.bundle
+			.subjects
+			.get(id)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User {
-			nodes.push(subject.node.as_ref().ok_or(Error::Forbidden)?.as_str());
+			nodes.push(
+				subject
+					.node
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?
+					.as_str(),
+			);
 		}
 		current = subject.delegated_by.as_deref();
 	}
@@ -275,7 +291,9 @@ impl Actor {
 	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
 		match self {
 			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			)),
 		}
 	}
 }
@@ -317,7 +335,11 @@ impl SubjectIdentity {
 		Self::refuse_missing(self.missing_binding(pool).await?)
 	}
 	fn refuse_missing(binding: Option<Uuid>) -> Result<()> {
-		binding.map_or(Ok(()), |_| Err(Error::Forbidden))
+		binding.map_or(Ok(()), |_| {
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
+		})
 	}
 	async fn missing_binding(&self, pool: &crate::database::native::Pool) -> Result<Option<Uuid>> {
 		let row = pool
@@ -442,18 +464,6 @@ impl SubjectIdentity {
 		self.lock_holder(tx, snapshot, policy).await
 	}
 
-	/// [`Self::lock_native`] for restoring a deleted Tenant: the same checks
-	/// of this subject, against the policy the Tenant was deleted with.
-	pub(crate) async fn lock_deleted(
-		&self,
-		tx: &mut dyn TransactionExecutor,
-		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	) -> Result<Snapshot> {
-		super::policy::identifier(&self.tenant)?;
-		let snapshot = AuthorizationBundle::lock_frozen(tx, &self.tenant, true).await?;
-		self.lock_holder(tx, snapshot, policy).await
-	}
-
 	/// A moved Node owns its non-user credentials. Keep Tenant-wide
 	/// credentials and browser sessions on the separate authority connection
 	/// through the Node commit. Never trust an unrelated local user record.
@@ -471,7 +481,9 @@ impl SubjectIdentity {
 		if owners.iter().any(|owner| *owner != node)
 			|| (!owners.is_empty() && self.http_session.is_some())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let local_bearer = !owners.is_empty();
 		if read && local_bearer {
@@ -716,7 +728,9 @@ pub(crate) fn validate_dashboard_status(validity: Option<IdentityValidity>) -> R
 	use aidash_domain::identity::authority::DashboardStatusFailure;
 	aidash_domain::identity::authority::dashboard_status(validity, Utc::now(), reports_status)
 		.map_err(|reason| match reason {
-			DashboardStatusFailure::Forbidden => Error::Forbidden,
+			DashboardStatusFailure::Forbidden => {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)
+			}
 			DashboardStatusFailure::Unavailable => Error::IdentityStatusUnavailable,
 		})
 }
@@ -736,7 +750,9 @@ pub(crate) fn validate_local_status(
 	if policy.is_some_and(|policy| policy.authority.is_some()) {
 		return match validity {
 			Some((_, _, None)) => Ok(()),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 		};
 	}
 	validate_dashboard_status(validity)
@@ -775,6 +791,8 @@ pub(crate) fn require_dashboard_mapping(
 	match policy {
 		Some(policy) => policy.require_mapping(issuer, tenant).map_err(Into::into),
 		None if admits_identity(None, issuer) => Ok(()),
-		None => Err(Error::Forbidden),
+		None => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }

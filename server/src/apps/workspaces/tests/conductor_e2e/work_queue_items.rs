@@ -4,6 +4,7 @@
 //! HTTP LLM provider (`StubRouter`), PostgreSQL, and the authenticated HTTP APIs.
 //! No test mocks the routing, isolation, or authorization behavior it asserts.
 
+use super::conductor_requests::{seat_marker, unquoted};
 use super::*;
 use aidash_domain::{
 	RunControl, Task, nodes::NodeName, policy::PolicyBundle, scratch::execution_pod::PodCapacity,
@@ -167,11 +168,12 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 }
 
 pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+	let text = &unquoted(text);
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
 		.filter_map(|id| {
-			let marker = format!("Your Participant id is {id}.");
+			let marker = seat_marker(id);
 			let ordinary = text.find(&marker);
 			let queued = own
 				.filter(|name| *name == id)
@@ -185,12 +187,17 @@ pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Opti
 #[test]
 fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
 	let names = ["feed", "feeder", "read", "reader"].map(String::from);
-	let incoming = json!({"description": "Your Participant id is feeder.\nUse ask."}).to_string();
+	let incoming =
+		json!({"description": format!("{}\nUse ask.", seat_marker("feeder"))}).to_string();
 	assert_eq!(
 		participant_from_text(&incoming, &names).as_deref(),
 		Some("feeder")
 	);
-	let item = json!({"description": "Work Queue: pages\nItem ID: page-2\nParticipant ID: reader\nYour Participant id is feeder."}).to_string();
+	let item = json!({"description": format!(
+		"Work Queue: pages\nItem ID: page-2\nParticipant ID: reader\n{}",
+		seat_marker("feeder")
+	)})
+	.to_string();
 	assert_eq!(
 		participant_from_text(&item, &names).as_deref(),
 		Some("reader")
@@ -244,12 +251,15 @@ pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 		}
 		if tools.iter().any(|name| name == "goal_propose") {
 			plan.conductor_calls += 1;
-			let request = messages_text.split("Topology Request ").find_map(|tail| {
-				tail.split_once(" from collector: Revise the queue rationale")?
-					.0
-					.parse::<Uuid>()
-					.ok()
-			});
+			let notices = unquoted(&messages_text);
+			let request = notices
+				.split("Aidash notice [topology_requested]")
+				.skip(1)
+				.filter(|notice| notice.contains("Revise the queue rationale"))
+				.find_map(|notice| {
+					let (_, message) = notice.split_once(r#""message":""#)?;
+					message.get(..36)?.parse::<Uuid>().ok()
+				});
 			plan.conductor_prompts.push(messages_text);
 			if let Some(id) = request
 				&& let Some(document) = plan.requested_revision.take()
@@ -446,7 +456,7 @@ fn conductor_tool_results(run: &Run, name: &str) -> Vec<Value> {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == name =>
 			{
-				Some(result.clone())
+				Some(receipt(result))
 			}
 			_ => None,
 		})
@@ -1249,7 +1259,7 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			guard
 				.conductor_prompts
 				.iter()
-				.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
+				.all(|prompt| !prompt.contains("work_queue_wave_settled")),
 			"cross-queue passes must not wake the Conductor with a second manifest",
 		);
 		let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
@@ -2027,8 +2037,8 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 		assert_eq!(prompts.len(), 2);
 		assert!(!prompts[0].contains("Replacement Participant:"));
 		assert!(prompts[1].contains("Replacement Participant:"));
-		assert!(prompts[1].contains("Retry attempt 2"));
-		assert!(prompts[1].contains("permitted reads"));
+		assert!(prompts[1].contains("this is retry attempt 2"));
+		assert!(prompts[1].contains("A required read counts"));
 		assert_eq!(
 			guard.calls[&("reader".into(), Some("retry-part".into()))],
 			2,
@@ -2101,7 +2111,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 		&scenario,
 		&shared,
 		"collector collects good-page and notes bad-page",
-		&["Good-page reviewed.", "produced no result"],
+		&["Good-page reviewed.", "failed without a result"],
 	)
 	.await;
 	let q_c = queue_summary(&settled, PAGES_QUEUE);
@@ -2229,7 +2239,7 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 		&scenario,
 		&shared,
 		"collector collects ok-page and notes fail-page",
-		&["Ok-page verified output.", "produced no result"],
+		&["Ok-page verified output.", "failed without a result"],
 	)
 	.await;
 
@@ -2738,12 +2748,10 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	{
 		let guard_a = shared_a.lock().unwrap();
 		if revoke {
-			assert!(
-				guard_a
-					.conductor_prompts
-					.iter()
-					.any(|p| p.contains("Judgment Hold for pages/c1"))
-			);
+			assert!(guard_a.conductor_prompts.iter().any(|p| {
+				let p = unquoted(p);
+				p.contains("Aidash notice [judgment_hold]") && p.contains(r#""item":"c1""#)
+			}));
 		}
 		for id in ["c1", "c2"] {
 			assert_eq!(guard_a.calls[&("reader".into(), Some(id.into()))], 2);
@@ -3496,14 +3504,14 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 		guard_b
 			.conductor_prompts
 			.iter()
-			.all(|prompt| !prompt.contains(r#"Work Queue \"pages\" wave"#)),
+			.all(|prompt| !prompt.contains("work_queue_wave_settled")),
 		"a direct Pass must not deliver a manifest to the Conductor",
 	);
 	let reader = (
 		"reader".into(),
 		Some(pass_item["item_id"].as_str().unwrap().to_owned()),
 	);
-	assert!(guard_b.seen_prompts[&reader][0].contains("Omit the loop argument"));
+	assert!(guard_b.seen_prompts[&reader][0].contains("the loop argument does not apply"));
 	assert!(guard_b.seen_prompts[&("collector".into(), None)][0].contains("Direct pass reviewed."));
 }
 
@@ -3822,7 +3830,7 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 	// Downstream members receive a missing-result notice. The three
 	// unverified Pass payloads must stay out of the Collector's input.
 	let collector = guard.seen_prompts[&("collector".into(), None)].join("\n");
-	assert!(collector.contains("missing-1") && collector.contains("produced no result"));
+	assert!(collector.contains("missing-1") && collector.contains("failed without a result"));
 	for claim in [
 		"Reader claims missing.txt",
 		"Retry 1: Reader",

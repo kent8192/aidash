@@ -103,7 +103,9 @@ pub(crate) async fn connection(
 		.tenant_name()
 		.is_none_or(|tenant| tenant.as_str() != owner.tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let auth = for_owner(outside, store, &owner, resource, call).await?;
 	let (CallSecret::Connection { record, .. } | CallSecret::BrokeredConnection { record, .. }) =
@@ -240,7 +242,10 @@ impl Sessions {
 		timeout: chrono::Duration,
 		operation: impl std::future::Future<Output = Result<T>> + Send,
 	) -> Result<T> {
-		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
+		let tenant = self
+			.scope
+			.tenant_name()
+			.ok_or(Error::Internal("a Run store has no Tenant scope".into()))?;
 		let credential = match auth {
 			Some(
 				CallSecret::Connection { record, .. }
@@ -314,7 +319,10 @@ impl Sessions {
 	}
 
 	fn local_sessions(&self) -> Result<aidash_integrations::plugin_sessions::McpPluginSessions> {
-		let tenant = self.scope.tenant_name().ok_or(Error::Forbidden)?;
+		let tenant = self
+			.scope
+			.tenant_name()
+			.ok_or(Error::Internal("a Run store has no Tenant scope".into()))?;
 		Ok(session_manager(&self.store).scoped(tenant.as_str()))
 	}
 
@@ -333,7 +341,9 @@ impl Sessions {
 	) -> Result<Option<Value>> {
 		use aidash_domain::identity::commands::connections::{self, ConnectionCall, Kind, ToolKey};
 		if run != self.run.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if self.home.local() {
 			return Ok(None);
@@ -403,7 +413,9 @@ impl Sessions {
 		key: &str,
 	) -> Result<(Option<CallSecret>, RemoteServer)> {
 		if run != self.run.id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let call = |attach| -> Result<SecretCall> {
 			Ok(SecretCall {
@@ -611,7 +623,11 @@ impl PluginSessions for Sessions {
 			&& checkpoint.is_some_and(|c| c.input.is_some() || c.continuation_sends > 0)
 		{
 			return Ok(ToolRound::Complete(
-				serde_json::json!({"error":"connection_remote_refused"}),
+				aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionRefused.mark(
+					// An earlier round of this call reached the server.
+					aidash_domain::tool::outside::Ended::sent(replay_safe),
+					serde_json::json!({"error":"connection_remote_refused"}),
+				),
 			));
 		}
 		if let Some(value) = self

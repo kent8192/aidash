@@ -321,6 +321,9 @@ impl ExecutionStore for HarnessBackend {
 			unexecuted: true,
 		})
 	}
+	async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
+		Ok(false)
+	}
 	async fn invocation_start_batch(
 		&self,
 		_: &Run,
@@ -715,7 +718,9 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -814,7 +819,9 @@ impl ExecutionEnvironment for HarnessBackend {
 		_: &Value,
 	) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		Ok(())
 	}
@@ -1776,6 +1783,13 @@ struct FakePageReadTool;
 
 #[async_trait]
 impl ExecutionTool for FakePageReadTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "file_read".into(),
@@ -1866,6 +1880,7 @@ async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
 		})
 		.collect();
 	run.state = RunState::ToolCall(Box::new(ToolCallState {
+		waiting_since: None,
 		wait_result: None,
 		connection: None,
 		response: ModelResponse {

@@ -65,12 +65,7 @@ pub async fn process(
 			.await
 			{
 				Ok(outcome) => outcome,
-				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::NotFound(_),
-				) => {
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 					repository.revoke(outside, thread, id, authority).await?;
 					return Ok(true);
 				}
@@ -137,12 +132,7 @@ pub async fn process(
 	.await
 	{
 		Ok(result) => Ok(result),
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::Unauthorized
-			| Error::NotFound(_),
-		) => Ok(true),
+		Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => Ok(true),
 		Err(error) => Err(error),
 	}
 }
@@ -208,7 +198,7 @@ async fn prepare_index(
 ) -> Result<PreparedIndexOutcome> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
+		Err(Error::ForbiddenBecause(_)) => false,
 		Err(error) => return Err(error),
 	};
 	let plan = scope.plan(thread).await?;
@@ -262,12 +252,9 @@ async fn prepare_index(
 				};
 				match image {
 					Ok(image) => image.map(|(planned, image)| IndexContent::Image(planned, image)),
-					Err(
-						Error::Forbidden
-						| Error::ForbiddenBecause(_)
-						| Error::Unauthorized
-						| Error::NotFound(_),
-					) => None,
+					Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
+						None
+					}
 					Err(_) => {
 						let (attempts, delay) = indexing::retry(entry.attempts);
 						scope.failed(id, attempts, delay).await?;
@@ -506,7 +493,7 @@ async fn unchanged(
 	}
 	match scope.thread_write(thread).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(false),
+		Err(Error::ForbiddenBecause(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	Ok(scope.permits("semantic.write").await? && scope.permits("semantic.read").await?)

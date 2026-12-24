@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::transactions::admission::{AdmissionRepository, AdmissionScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{
 	Manifest,
 	authority::{Origin, Status},
@@ -47,7 +48,9 @@ pub async fn submit_in(
 	let holder = scope.node_tenant(&manifest.coordinator).await?;
 	match (holder, origin) {
 		(None, _) => return Err(Error::Invalid("submit to the named coordinator".into())),
-		(Some(holder), Some(origin)) if holder != origin.tenant => return Err(Error::Forbidden),
+		(Some(holder), Some(origin)) if holder != origin.tenant => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
 		_ => {}
 	}
 	match scope.status(manifest.id).await {
@@ -79,7 +82,7 @@ pub async fn submit_in(
 				.trusted(&manifest.coordinator, &node.node_id, origin)
 				.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 	}
 	let derived;

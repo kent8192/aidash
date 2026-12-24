@@ -387,7 +387,7 @@ mod tests {
 					name: name.into(),
 					arguments: json!({}),
 				},
-				result,
+				json!(crate::agent_result::AgentResult::from_transport(result)),
 			),
 		)
 	}

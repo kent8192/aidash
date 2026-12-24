@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::generation::dispatch::DispatchVisibility;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::remote::{Purpose, Usage},
 	registry::EntityRef,
@@ -19,7 +20,7 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			Self::ProviderContract => Error::RemoteSemantic(Failure::ProviderContract),
 			Self::External => Error::Port(Box::new(std::io::Error::other("adapter unavailable"))),
 		}
@@ -401,7 +402,10 @@ async fn admission_boundary_retains_encoded_byte_limit(
 	let result = prepare(&repository, &input, "aidash://home").await;
 	assert_eq!(result.is_ok(), allowed);
 	if !allowed {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
 		assert_eq!(repository.calls(), Vec::<String>::new());
 	}
 }
@@ -428,7 +432,7 @@ async fn admission_rejects_identity_or_contract_before_transaction(
 			Err(Error::RemoteSemantic(Failure::ProviderContract))
 		));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 	}
 	assert_eq!(repository.calls(), Vec::<String>::new());
 }
@@ -483,7 +487,7 @@ async fn bound_denies_missing_or_mismatched_admission(
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| bound(outside, &repository, &input).await)
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.calls(), ["record"]);
 }
@@ -657,7 +661,10 @@ async fn corrupt_terminal_payload_releases_lease_without_refund(
 	})
 	.await;
 	if field == "missing_finalization" {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
 	} else {
 		assert!(matches!(result, Err(Error::Json(_))));
 	}
@@ -685,7 +692,7 @@ async fn local_failure_still_delivers_peer_decision_but_never_acknowledges(
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		repository.calls(),

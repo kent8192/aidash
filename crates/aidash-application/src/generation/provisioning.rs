@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::provisioning::{GenerationActivationScope, GenerationProvisioning},
 	registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{policy::Spec, requests::Request},
 	registry::{EntityRef, Entry},
@@ -54,7 +55,7 @@ async fn activate_once(
 					activate_in(scope, requested, validation)
 						.await
 						.map_err(|error| match error {
-							Error::Forbidden | Error::ForbiddenBecause(_) => {
+							Error::ForbiddenBecause(_) => {
 								Error::Conflict("generated agent admission denied".into())
 							}
 							error => error,
@@ -79,12 +80,12 @@ pub async fn activate_in(
 	}
 	scope.replace_subjects(job.subject_chain.clone());
 	if !scope.visible_row(&job).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	scope.require_request(&job).await?;
 	let current = scope.current_policy(&job).await?;
 	if !current.spec.enabled {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
 	let _config = policy::validate(validation, &spec, &scope.snapshot().bundle)?;
@@ -112,12 +113,7 @@ pub async fn activate_in(
 	publication::publish(scope, &job, &spec).await?;
 	let entry: Entry = serde_json::from_value(job.definition.clone())?;
 	scope
-		.transition(
-			&job,
-			"ACTIVE",
-			"generation-service",
-			"registered approved definition",
-		)
+		.activate(&job, "generation-service", "registered approved definition")
 		.await?;
 	scope
 		.delegate(
@@ -127,7 +123,8 @@ pub async fn activate_in(
 				version: entry.version,
 			},
 		)
-		.await
+		.await?;
+	scope.announce_active(&job).await
 }
 
 pub async fn terminal(
@@ -298,7 +295,6 @@ fn admission_rejected(error: &Error) -> bool {
 	matches!(
 		error,
 		Error::Unauthorized
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)

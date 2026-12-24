@@ -147,7 +147,9 @@ impl GenerationProtocolLease for Lease {
 	async fn semantic_sources_current(&mut self, grant: Uuid) -> Result<()> {
 		let access = &mut self.reservation.access;
 		if !crate::authorization::remote::live(access, grant).await? {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			));
 		}
 		access
 			.remote_semantic_sources(grant)
@@ -214,10 +216,12 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 		grant: Uuid,
 		admission: Uuid,
 	) -> Result<Box<dyn GenerationProtocolLease>> {
-		let receiver = self
-			.receiver
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let receiver =
+			self.receiver
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let (access, description) = crate::authorization::peer::admission::leaf_lease(
 			outside,
 			&self.federation,

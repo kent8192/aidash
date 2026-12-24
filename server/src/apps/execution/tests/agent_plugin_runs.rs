@@ -442,7 +442,7 @@ fn results(run: &Run) -> Vec<(String, Value)> {
 		.events()
 		.filter_map(|event| match event {
 			aidash_server::context::ContextEvent::Tool { call, result, .. } => {
-				Some((call.name.clone(), result.clone()))
+				Some((call.name.clone(), common::tool_receipt(result)))
 			}
 			_ => None,
 		})
@@ -1867,8 +1867,8 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 }
 
 #[rstest::rstest]
-#[case::denied("deny", "MCP_SAMPLING_REFUSED", 0)]
-#[case::provider_unavailable("allow_once", "MCP_SAMPLING_FAILED", 1)]
+#[case::denied("deny", "mcp_sampling_refused", 0)]
+#[case::provider_unavailable("allow_once", "mcp_sampling_failed", 1)]
 #[tokio::test]
 async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	#[future(awt)]
@@ -1904,7 +1904,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	let (status, value) = request(&world.app, &world.token, "POST", &format!("/api/capabilities/approvals/{approval}/decide"), json!({"idempotency_key":uuid::Uuid::new_v4(),"expected_revision":card["revision"],"choice":choice})).await;
 	assert_eq!(status, 200, "{value}");
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], error);
+	assert_eq!(results(&after)[0].1["error"]["code"], error);
 	assert_eq!(world.model.sampling.lock().unwrap().len(), sample_requests);
 	assert_eq!(world.mcp.calls().len(), 1);
 	let persisted: Vec<(String, bool)> = sqlx::query_as(
@@ -1944,7 +1944,10 @@ async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_prov
 		federation: world.f.clone(),
 	};
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], "MCP_SAMPLING_INVALID");
+	assert_eq!(
+		results(&after)[0].1["error"]["code"],
+		"mcp_sampling_invalid"
+	);
 	assert_eq!(world.mcp.calls().len(), 1);
 	assert!(world.model.sampling.lock().unwrap().is_empty());
 	let approvals: i64 =
@@ -1971,7 +1974,10 @@ async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetti
 		federation: world.f.clone(),
 	};
 	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
-	assert_eq!(results(&after)[0].1["error"], "MCP_CONTINUATION_LIMIT");
+	assert_eq!(
+		results(&after)[0].1["error"]["code"],
+		"mcp_continuation_limit"
+	);
 	assert_eq!(
 		world.mcp.calls().len(),
 		11,

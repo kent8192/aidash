@@ -155,7 +155,9 @@ impl AccessBoundary {
 			token.filter(|token| crate::apps::collections::scope_token::recognizes(token))
 		{
 			if !matches!(request.uri.path(), "/api/app" | "/api/app/drive/content") {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let (identity, scope) = crate::apps::collections::scope_token::verify(runtime, token)?;
 			request.extensions.insert(scope);
@@ -171,7 +173,9 @@ impl AccessBoundary {
 				self.requirement,
 				Requirement::Administered | Requirement::DeploymentAdministrator
 			) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			request.extensions.insert(origin);
 			Actor::DeploymentAdministrator
@@ -201,7 +205,9 @@ impl AccessBoundary {
 			if matches!(actor, Actor::DeploymentAdministrator)
 				&& !browser_deployment_administrator_allowed(&request.method, request.uri.path())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			request.extensions.insert(origin);
 			actor
@@ -215,12 +221,16 @@ impl AccessBoundary {
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if matches!(self.requirement, Requirement::Authenticated)
 			&& matches!(actor, Actor::DeploymentAdministrator)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		request.extensions.insert(actor);
 		Ok(())
@@ -278,7 +288,9 @@ impl Middleware for AccessBoundary {
 					== Some(origin.identity_id)
 			});
 			if self_identity_write && request.method != Method::GET {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let registration_decision = request
 				.uri
@@ -307,7 +319,9 @@ impl Middleware for AccessBoundary {
 					}))
 					.await?;
 				if identity == Some(origin.identity_id) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 			}
 			let _visibility = if self.visibility {

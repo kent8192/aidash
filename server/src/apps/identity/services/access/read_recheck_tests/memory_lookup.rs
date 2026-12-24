@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::knowledge::repositories::memory_documents::phase2::fences::withdraw;
 use crate::apps::knowledge::services::memory_lookup::local;
+use aidash_domain::agent_result::Explain as _;
 use aidash_domain::memory::{
 	documents::{PersonalOwner, SourceRevocationKind},
 	lookup::{Lookup, PAGE_OUTPUT_BYTES, READ_BYTES},
@@ -160,6 +161,48 @@ async fn memory_lookup_filters_and_reauthorizes_every_page(#[future] database: D
 
 #[rstest]
 #[tokio::test]
+async fn memory_lookup_names_what_the_agent_can_correct_and_nothing_hidden(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	f.document(1, "ops/a", "one line").await;
+	let other = f.document(2, "ops/private", "one line").await;
+	sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject',owner_id='viewer' WHERE id=$1").bind(other).execute(f.driver()).await.unwrap();
+	let code = |result: Result<Value>| match result {
+		Err(Error::ToolRefused(refusal)) => refusal.explain().code().as_str().to_owned(),
+		Err(Error::ForbiddenBecause(reason)) => format!("{reason:?}"),
+		other => panic!("{other:?}"),
+	};
+	for cursor in [
+		"not a cursor",
+		r#"["2000-01-01T00:00:00Z","00000000-0000-0000-0000-000000000001","x"]"#,
+	] {
+		let result = f
+			.lookup("memory_list", json!({"scope":"tenant","cursor":cursor}))
+			.await;
+		assert_eq!(code(result), "memory_cursor_invalid");
+	}
+	let read = |scope: &str, path: &str| json!({"scope":scope,"path":path,"from_line":9});
+	assert_eq!(
+		code(f.lookup("memory_read", read("tenant", "ops/a")).await),
+		"memory_read_range_invalid"
+	);
+	// A hidden document answers as an absent one, whatever range was asked.
+	assert_eq!(
+		code(
+			f.lookup("memory_read", read("personal", "ops/private"))
+				.await
+		),
+		"NotVisible"
+	);
+	assert_eq!(
+		code(f.lookup("memory_read", read("personal", "ops/none")).await),
+		"NotVisible"
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_pages_stay_within_the_output_limit(#[future] database: DatabaseFixture) {
 	let f = fixture(database.await, 0).await;
 	let line = "東京".repeat(200);
@@ -282,7 +325,7 @@ async fn memory_lookup_refuses_revoked_explicit_revision_and_live_disable(
 		ere,
 	)
 	.await;
-	assert!(matches!(data, Err(Error::Forbidden)));
+	assert!(data.is_err_and(|error| error.is_forbidden()));
 }
 
 impl Fixture {
@@ -380,7 +423,7 @@ async fn memory_lookup_refuses_a_withdrawn_revision_and_reads_the_current_one(
 		)
 		.await
 	};
-	assert!(matches!(read(1).await, Err(Error::Forbidden)));
+	assert!(matches!(read(1).await, Err(Error::ForbiddenBecause(_))));
 	assert_eq!(read(2).await.unwrap()["text"], "current");
 }
 
@@ -408,7 +451,10 @@ async fn memory_lookup_and_recheck_follow_the_ledger_after_a_restored_backup(
 	f.withdraw(unshared, SourceRevocationKind::Unshare { grant_id }, true)
 		.await;
 	for path in ["erased", "unshared"] {
-		assert!(matches!(read(path).await, Err(Error::Forbidden)), "{path}");
+		assert!(
+			matches!(read(path).await, Err(Error::ForbiddenBecause(_))),
+			"{path}"
+		);
 	}
 	let found = f
 		.lookup("memory_grep", json!({"scope":"tenant","query":"secret"}))
@@ -525,7 +571,7 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 	f.replace_policy(revision, denied).await;
 	assert!(matches!(
 		f.lookup("memory_read", read.clone()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let list = f
 		.lookup("memory_list", json!({"scope":"personal"}))

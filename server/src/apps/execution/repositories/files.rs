@@ -1,6 +1,7 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
 use super::operations::pods::{OutsideDone, context_under_lease, settle_file_context};
 use crate::apps::execution::capabilities::{
+	models::CoreRequest,
 	serializers::contracts::{Area as NativeArea, FileEntry},
 	services::{approvals, extraction, operations, sessions},
 };
@@ -17,7 +18,11 @@ use aidash_application::{
 		scratch_access_denied,
 		stored::{Attempt, StoredAnswer, StoredQuery},
 	},
-	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, SeatPart},
+	ports::capabilities::files::{
+		Action, ClaimVolume, FileScopePort, Limits, PatchClaims, PendingPatch, SeatFile, SeatPart,
+		VolumeIdentity,
+	},
+	tenancy::TenancyScope,
 };
 use aidash_domain::{
 	RunMetadata,
@@ -26,6 +31,7 @@ use aidash_domain::{
 	policy::Resource,
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, IntoValue as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
@@ -70,7 +76,9 @@ impl Scope<'_> {
 		)
 		.await?
 		.filter(|row| row.message_id == Some(message))
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 	}
 	async fn page(
 		&mut self,
@@ -274,7 +282,9 @@ impl FileScopePort for Scope<'_> {
 					});
 				}
 				// Kept in the row before attachments were stored objects.
-				let content = row.content.ok_or(Error::Forbidden)?;
+				let content = row.content.ok_or(Error::Internal(
+					"a legacy attachment has no stored content".into(),
+				))?;
 				let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size);
 				source.legacy_content(content.clone())?;
 				let start = usize::try_from(offset)
@@ -333,7 +343,9 @@ impl FileScopePort for Scope<'_> {
 					// `outbound_to_home`, before any record is made here (ADR 0139, decision 22).
 					// This scope never approves for them, so a call that reached it is refused.
 					if !run.is_local(store.deployment.as_str()) {
-						return Err(NativeError::Forbidden);
+						return Err(NativeError::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::LocalRunOnly,
+						));
 					}
 					// A Subnode member of such a Run is a Run of this Node, but asking this
 					// Tenant's approvers would bypass the Home's person, and the member cannot
@@ -344,9 +356,11 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 					{
-						return Err(NativeError::Refused(
-							"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-								.into(),
+						return Err(NativeError::ToolRefused(
+							aidash_domain::coordination::Refusal::Subnode(
+								aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+							)
+							.refused(),
 						));
 					}
 					approvals::prepare(
@@ -501,9 +515,13 @@ impl FileScopePort for Scope<'_> {
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
 		let store = self.store.ok_or_else(missing)?;
-		let run = self.run.ok_or(Error::Forbidden)?;
+		let run = self.run.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		if !run.is_local(store.deployment.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		let record = self
 			.access
@@ -511,8 +529,12 @@ impl FileScopePort for Scope<'_> {
 			.await?;
 		let row = ChannelAttachment::state_in(&mut **self.access.tx, run.thread_id, id)
 			.await?
-			.ok_or(Error::Forbidden)?;
-		let message_id = row.message_id.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
+		let message_id = row.message_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if record["message_id"] != serde_json::json!(message_id)
 			|| record["sha256"] != row.sha256
 			|| expected.is_some_and(|d| d != row.sha256)
@@ -524,7 +546,9 @@ impl FileScopePort for Scope<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size);
 		if row.object_id.is_none() {
-			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+			source.legacy_content(row.content.ok_or(Error::Internal(
+				"a legacy attachment has no stored content".into(),
+			))?)?;
 		}
 		let Some(view) = self.page(source, target).await? else {
 			return Ok(None);
@@ -602,11 +626,12 @@ impl FileScopePort for Scope<'_> {
 		&mut self,
 		key: Uuid,
 		digest: &str,
-		claim: Uuid,
+		claim: &PendingPatch,
 		result: &Value,
 	) -> Result<()> {
 		let access = &mut *self.access;
 		let updated = crate::database::native::query(
+			// orm-query-exception: the row count of the condition on `result` reports a lost claim.
 			&Query::update()
 				.table(Alias::new("core_requests"))
 				.value(Alias::new("result"), result.clone().into_value())
@@ -614,7 +639,7 @@ impl FileScopePort for Scope<'_> {
 				.and_where(Expr::col("principal").eq(Expr::value(&access.identity.subject)))
 				.and_where(Expr::col("key").eq(Expr::value(key)))
 				.and_where(Expr::col("digest").eq(Expr::value(digest)))
-				.and_where(Expr::col("result").eq(serde_json::json!(claim).into_value()))
+				.and_where(Expr::col("result").eq(claim.row().into_value()))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **access.tx)
@@ -624,5 +649,83 @@ impl FileScopePort for Scope<'_> {
 			return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into()));
 		}
 		Ok(())
+	}
+}
+
+/// Writes to a pending Scratch patch claim in their own short transaction: the
+/// Runner calls around them run with the Run's authority released.
+pub(crate) struct RequestPatchClaims<'a> {
+	pub(crate) store: &'a Store,
+	pub(crate) tenant: &'a str,
+	pub(crate) principal: &'a str,
+}
+
+#[async_trait]
+impl PatchClaims for RequestPatchClaims<'_> {
+	async fn record_volume(
+		&self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		volume: VolumeIdentity,
+	) -> Result<ClaimVolume> {
+		let unrecorded = PendingPatch {
+			claim,
+			volume: None,
+		};
+		let recorded = PendingPatch {
+			claim,
+			volume: Some(volume.clone()),
+		};
+		// orm-query-exception: the row count of the condition on `result` reports that another dispatch recorded first.
+		let update = Query::update()
+			.table(Alias::new("core_requests"))
+			.value(Alias::new("result"), recorded.row().into_value())
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant)))
+			.and_where(Expr::col("principal").eq(Expr::value(self.principal)))
+			.and_where(Expr::col("key").eq(Expr::value(key)))
+			.and_where(Expr::col("digest").eq(Expr::value(digest)))
+			.and_where(Expr::col("result").eq(unrecorded.row().into_value()))
+			.to_string(PostgresQueryBuilder);
+		let scope = TenancyScope::tenant(self.tenant)?;
+		let held = self
+			.store
+			.control_pool
+			.atomic(&scope, async |tx| {
+				let updated = crate::database::native::query(&update)
+					.execute(&mut *tx)
+					.await?
+					.rows_affected();
+				if updated == 1 {
+					return Ok(ClaimVolume::Recorded(volume.clone()));
+				}
+				// Another dispatch of this claim recorded its volume first.
+				let row = CoreRequest::objects()
+					.filter(CoreRequest::field_tenant().eq(self.tenant))
+					.filter(CoreRequest::field_principal().eq(self.principal))
+					.filter(CoreRequest::field_key().eq(key))
+					.filter(CoreRequest::field_digest().eq(digest))
+					.all_with_db(&mut *tx)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(NativeError::from)?
+					.into_iter()
+					.next()
+					.map(|request| request.result.0);
+				match row
+					.as_ref()
+					.map(PendingPatch::from_row)
+					.transpose()?
+					.flatten()
+				{
+					Some(PendingPatch {
+						claim: held,
+						volume: Some(volume),
+					}) if held == claim => Ok(ClaimVolume::Found(volume)),
+					_ => Err(NativeError::Conflict("PATCH_CLAIM_CHANGED".into())),
+				}
+			})
+			.await?;
+		Ok(held)
 	}
 }

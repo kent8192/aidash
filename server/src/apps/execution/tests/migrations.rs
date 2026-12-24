@@ -5398,7 +5398,7 @@ async fn escaped_whitespace_checks_still_reject_blank_content(
 	// Arrange: SQL source uses escapes, while the row contains the actual character.
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
-	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	let _lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
 	let workspace = direct_thread(scratch_space_id, whitespace);

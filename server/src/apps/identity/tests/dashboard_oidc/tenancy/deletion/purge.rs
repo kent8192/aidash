@@ -246,6 +246,13 @@ async fn a_purged_tenant_stays_a_tombstone_that_nobody_restores(
 	assert!(body.to_string().contains("tenant_purged"), "{body}");
 	let (status, body) = d.restore(&alice, &context, &tenant).await;
 	assert!(status == 403 || status == 409, "{status} {body}");
+	// Somebody without the grant does not learn that the Tenant was purged (#2243).
+	let mallory = d.person("mallory").await;
+	let (status, body) = d
+		.restore(&mallory, "deployment_administrator", &tenant)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	assert!(!body.to_string().contains("tenant_purged"), "{body}");
 	let (status, body) = d
 		.as_deployment_administrator("POST", &format!("/api/tenants/{tenant}/purge"), Value::Null)
 		.await;

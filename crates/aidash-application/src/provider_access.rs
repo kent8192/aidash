@@ -1,5 +1,6 @@
 //! Per-call provider access. Key Material never crosses Registry or federation metadata.
 use crate::{Error, Result};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::keyless::{Destination, PermittedOrigins};
 use async_trait::async_trait;
 use secrecy::SecretString;
@@ -294,7 +295,7 @@ impl ProviderAccess for KeylessAccess {
 			tracing::warn!(
 				"Keyless endpoint refused: a non-public address outside the permitted private origins"
 			);
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		context
 			.data_protection
@@ -403,7 +404,7 @@ impl TenantAccess {
 				.provider_credential_id
 				.is_some_and(|pinned| pinned != id)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		let row = outside
 			.exclusive(async || self.repository.get(&context.tenant, id).await)

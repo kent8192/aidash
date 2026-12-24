@@ -431,7 +431,7 @@ async fn fixture_origin(node: &Node) -> Value {
 	let credential = test_root(async |outside| aidash_server::authorization::Authorization {
 		pool: node.f.store.control_pool.clone(),
 	}
-	.credentials(outside, "acme")
+	.credentials(outside,"acme")
 	.await).await
 	.unwrap()
 	.into_iter()
@@ -2165,7 +2165,7 @@ async fn mapped_transaction_admission_and_revocation(
 			pool: c.f.store.control_pool.clone(),
 		};
 		let credential = test_root(async |outside| auth
-			.credentials(outside, "acme")
+			.credentials(outside,"acme")
 			.await).await
 			.unwrap()
 			.into_iter()
@@ -2956,14 +2956,12 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	assert!(
 		matches!(
 			{
-				let before = common::share(&a.f, &manifest, &a.address).await;
+				let before =common::share(&a.f, &manifest, &a.address).await;
 				test_root(async |outside| {
 					participant::reserve(outside, &a.f, None, &a.address, &before).await
-				})
-				.await
-			},
-			Err(Error::Forbidden)
-		),
+})
+.await
+}, Err(error) if error.is_forbidden()),
 		"a fresh retry must observe the closed Node"
 	);
 	a.cleanup().await;

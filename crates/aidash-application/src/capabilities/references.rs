@@ -429,7 +429,10 @@ impl Extraction<'_> {
 	async fn update(&mut self, outside: &mut crate::OutsideTx, record: &mut Record) -> Result<()> {
 		let output = match self.output.take() {
 			Some(text) => {
-				let digest = self.digest.take().ok_or(Error::Forbidden)?;
+				let digest = self
+					.digest
+					.take()
+					.ok_or_else(|| Error::Internal("reference output holds no digest".into()))?;
 				Some((text, self.size, digest))
 			}
 			None => None,
@@ -480,7 +483,7 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("reference output is not open".into()))?
 			.write(bytes)
 			.await
 	}
@@ -488,7 +491,7 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("reference output is not open".into()))?
 			.finish(digest)
 			.await?;
 		self.scope.digest = Some(digest.to_owned());
@@ -541,7 +544,10 @@ pub async fn drive(
 	} else {
 		scope.request(outside, "GET", "/v1/health", None).await?
 	};
-	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
+	let image = limits
+		.runner_image
+		.as_deref()
+		.ok_or_else(|| Error::Internal("capability limits name no Runner image".into()))?;
 	if health["verified"] != true || health["image"] != image {
 		return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
 	}

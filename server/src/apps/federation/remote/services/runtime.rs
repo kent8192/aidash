@@ -565,12 +565,16 @@ impl Home {
 				})
 				.await?;
 			if remote_member {
-				return Err(Error::Refused(
-					"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-						.into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+					)
+					.refused(),
 				));
 			}
-			let run = self.execution.as_ref().ok_or(Error::Forbidden)?;
+			let run = self.execution.as_ref().ok_or(Error::Internal(
+				"a Run Home without an execution asked a person".into(),
+			))?;
 			self.federation
 				.store
 				.human_request(&scope, run, kind, prompt, key)
@@ -595,7 +599,9 @@ impl Home {
 					.store
 					.cache_home_human(
 						&scope,
-						self.execution.as_ref().ok_or(Error::Forbidden)?,
+						self.execution.as_ref().ok_or(Error::Internal(
+							"a Run Home without an execution cached a request".into(),
+						))?,
 						&request,
 						key,
 					)
@@ -687,7 +693,9 @@ impl Home {
 		search: &Search,
 	) -> Result<Discovery> {
 		let Some(authority) = &self.authority else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		};
 		authority.discover(outside, &self.federation, search).await
 	}
@@ -711,7 +719,9 @@ impl Home {
 		if self.run.agent_id == aidash_domain::tool::conductor::ID {
 			let authority = match self.receiving_card(outside).await? {
 				Some((authority, _)) => authority,
-				None => self.authority.as_ref().ok_or(Error::Forbidden)?,
+				None => self.authority.as_ref().ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?,
 			};
 			return Ok(aidash_domain::federation::DiscoveryCards::from(
 				&authority
@@ -769,7 +779,10 @@ impl Home {
 		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
 	)> {
 		let scope = self.tenancy(outside).await?;
-		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
+		let tenant = scope
+			.tenant_name()
+			.ok_or(Error::Internal("a Run Home has no Tenant scope".into()))?
+			.clone();
 		let (node, handoff): (String, Option<Value>) = self
 			.federation
 			.store
@@ -791,7 +804,9 @@ impl Home {
 				let row = crate::database::native::query(&sql)
 					.fetch_optional(&mut *tx)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				Ok((row.try_get("node")?, row.try_get("handoff")?))
 			})
 			.await?;
@@ -844,12 +859,7 @@ impl Home {
 		{
 			Ok(Some(grant)) => grant,
 			Ok(None)
-			| Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::Unauthorized
-				| Error::NotFound(_),
-			) => {
+			| Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -871,7 +881,9 @@ impl Home {
 					.subject_chain
 					.first()
 					.cloned()
-					.ok_or(Error::Forbidden)?,
+					.ok_or(Error::Internal(
+						"an admission record has no subject chain".into(),
+					))?,
 			),
 		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
@@ -890,12 +902,7 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::NotFound(_),
-				) => {
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -924,30 +931,31 @@ impl Home {
 				&self.run,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 			let (sender, handoff) = self.admitted_origin(outside, op, &data).await?;
 			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;
-		let (grant, sender, handoff) = preflight.map_err(|error| {
-			if op == aidash_domain::identity::commands::connections::CALL
-				&& !matches!(
-					error,
-					Error::Forbidden
-						| Error::ForbiddenBecause(_)
-						| Error::TenantDeleted
-						| Error::Unauthorized
-						| Error::AuthorityRefused(_)
-						| Error::Refused(_)
-				) {
-				Error::ToolNotDelivered {
-					message: "remote execution authority unavailable".into(),
-					retry_after: None,
+		let (grant, sender, handoff) =
+			preflight.map_err(|error| {
+				if op == aidash_domain::identity::commands::connections::CALL
+					&& !matches!(
+						error,
+						Error::ForbiddenBecause(_)
+							| Error::TenantDeleted
+							| Error::Unauthorized | Error::AuthorityRefused(_)
+							| Error::Refused(_) | Error::ToolRefused(_)
+					) {
+					Error::ToolNotDelivered {
+						message: "remote execution authority unavailable".into(),
+						retry_after: None,
+					}
+				} else {
+					error
 				}
-			} else {
-				error
-			}
-		})?;
+			})?;
 		let mut command =
 			json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data});
 		if let Some(route) = handoff
@@ -982,7 +990,9 @@ impl Home {
 		if self.local() || self.run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
 		}
-		let authority = self.receiver.as_ref().ok_or(Error::Forbidden)?;
+		let authority = self.receiver.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		Ok(Some((
 			authority,
 			authority.receiving_card(outside, self.run.id).await?,
@@ -1044,17 +1054,23 @@ impl Home {
 		let record = crate::bootstrap::peer_admission_records(&home.federation.store)
 			.record(outside, home.run.id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let mut sender = home.admitted_sender(outside, operation, &data).await?;
 		if record.source_node != home.run.home_node {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		sender.subject = Some(
 			record
 				.subject_chain
 				.first()
 				.cloned()
-				.ok_or(Error::Forbidden)?,
+				.ok_or(Error::Internal(
+					"an admission record has no subject chain".into(),
+				))?,
 		);
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&home.federation,
@@ -1090,11 +1106,15 @@ impl Home {
 			return Ok(None);
 		};
 		let message = serde_json::from_value(record["message_id"].clone())?;
-		let digest = record["sha256"].as_str().ok_or(Error::Forbidden)?;
+		let digest = record["sha256"]
+			.as_str()
+			.ok_or(Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		let Some((filename, media_type, bytes)) =
 			self.thread_attachment(outside, id, message, digest).await?
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		};
 		if record["attachment"]["filename"] != filename
 			|| record["attachment"]["media_type"] != media_type
@@ -1410,7 +1430,9 @@ impl Home {
 			.parse::<Uuid>()
 			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 		// The creating Run, remote or not, reads its own Subnode's Thread on this Node.
-		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
+		let authority = self.tool_authority().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let record = authority
 			.subnode_thread_record(outside, self.execution_run()?, thread, kind, id)
 			.await?;
@@ -1512,7 +1534,9 @@ impl Home {
 			return Ok(task.clone());
 		}
 		if self.local() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		self.command(
 			outside,
@@ -1772,7 +1796,7 @@ impl Home {
 			output.apply_refusal_note();
 			output.value
 		} else {
-			self.command(outside, "goal_verdict", json!({
+			self.command(outside,"goal_verdict", json!({
 				"run_id": self.run.id,
 				"key": format!("{}:goal-verdict:{}:{}", self.run.id, verdict.response_epoch, crate::registry::digest(&json!(verdict.goal))),
 				"verdict": verdict
@@ -1872,7 +1896,9 @@ impl Home {
 			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
 				self.receiver
 					.as_ref()
-					.ok_or(Error::Forbidden)?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?
 					.complete_receiving_card(
 						outside,
 						&self.federation,
@@ -1912,7 +1938,9 @@ impl Home {
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>> {
 		if parent != self.run.task_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let scope = self.tenancy(outside).await?;
 		if self.local() {
@@ -1945,7 +1973,9 @@ impl Home {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<crate::generation::Assignment> {
-		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
+		let authority = self.authority.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		))?;
 		authority
 			.assign(
 				outside,
@@ -1966,7 +1996,9 @@ impl Home {
 	) -> Result<Value> {
 		// The Subnode, its Thread and its members live on this Node, so a remote creator acts
 		// under its receiver authority, never the Home's (ADR 0110, ADR 0139).
-		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
+		let authority = self.tool_authority().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		authority
 			.subnode_command(
 				outside,
@@ -1983,7 +2015,9 @@ impl Home {
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
-		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
+		let authority = self.tool_authority().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		authority
 			.create_subnode(outside, &self.federation, self.execution_run()?, key, input)
 			.await
@@ -2038,7 +2072,9 @@ impl Home {
 				pool.scoped_with(outside, &scope, async |tx| {
 					let task = goals::locked_task(&mut **tx, child).await?;
 					if task.parent_id != Some(parent_task_id) || task.thread_id != thread_id {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						));
 					}
 					goals::change(
 						&mut **tx,
@@ -2141,7 +2177,9 @@ impl Home {
 				});
 		}
 		if self.local() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let mut command = json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent});
 		// The Home applies the inherited model only to a child without its own,

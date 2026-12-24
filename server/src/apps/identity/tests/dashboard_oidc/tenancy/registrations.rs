@@ -849,6 +849,17 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	assert_eq!(state["quarantined"], true);
 	assert_eq!(state["keys_revision"], 2);
 	assert_eq!(state["authorization_revision"], 1);
+	// A source without a registration is not found, to its administrator only (#2243).
+	let mut unknown = quarantine.clone();
+	unknown["source_node"] = json!("aidash://calm-heron/lost-elm-5678dcba");
+	let (status, body) = d
+		.as_person(&alice, "POST", &route, Some(&context), unknown.clone())
+		.await;
+	assert_eq!(status, 404, "{body}");
+	let (status, body) = d
+		.as_person(&bob, "POST", &route, Some(&member), unknown)
+		.await;
+	assert_eq!(status, 403, "{body}");
 	for (person, acting) in [(&bob, &member), (&eve, &foreign)] {
 		let (status, body) = d
 			.as_person(person, "POST", &route, Some(acting), quarantine.clone())

@@ -65,7 +65,7 @@ pub async fn request(
 	let destination = request.target.allow_target();
 	let target = resource(scope, &request.target, run.id);
 	let direct = match ordinary(scope, &target, SAMPLE_UNAPPROVED) {
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+		Err(Error::ForbiddenBecause(_)) => {
 			return Ok(ToolCallApproval::Refused(Refusal::Forbidden));
 		}
 		other => other?,

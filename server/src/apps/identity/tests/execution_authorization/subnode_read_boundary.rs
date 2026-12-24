@@ -168,7 +168,7 @@ impl SubnodeRig {
 		)
 	}
 
-	async fn run_of_task(&self, task: Uuid) -> Uuid {
+	pub(super) async fn run_of_task(&self, task: Uuid) -> Uuid {
 		aidash_server::database::test_root(async |outside| {
 			self.f.store.runs(outside, &TEST_FIXTURE).await
 		})
@@ -803,11 +803,12 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 			"helper-names-subnode",
 		)
 		.await;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "record_outside_thread", "{result}");
 	assert_eq!(
-		result,
-		json!({"error": format!(
-			"task {root} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."
-		)})
+		result["error"]["quotes"][0]["text"],
+		format!("task {root}"),
+		"{result}"
 	);
 
 	let run = aidash_server::database::test_root(async |outside| {
@@ -911,11 +912,9 @@ async fn subnode_runs_cannot_delegate_to_a_federation_peer(
 	assert!(
 		outcomes.iter().all(|(_, control, result, reasons, grant)| {
 			*control == aidash_domain::RunControl::Active
-				&& result["error"].as_str().is_some_and(|error| {
-					error.contains(
-						"Subnode members can delegate Tasks only to members of their own Subnode",
-					)
-				}) && reasons.iter().any(|reason| reason == "subnode_delegation")
+				&& result["error"].to_string().contains(
+					"Subnode members can delegate Tasks only to members of their own Subnode",
+				) && reasons.iter().any(|reason| reason == "subnode_delegation")
 				&& !grant
 		}),
 		"{outcomes:#?}"

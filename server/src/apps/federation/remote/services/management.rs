@@ -26,7 +26,9 @@ impl RemoteManagement {
 		input: DelegateInput,
 	) -> Result<Delegation> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		execution::delegate_with_model(
 			outside,

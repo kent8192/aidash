@@ -31,7 +31,7 @@ use uuid::Uuid;
 pub fn failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => Failure::Authority,
+		Error::ForbiddenBecause(_) | Error::Unauthorized => Failure::Authority,
 		Error::Invalid(_)
 		| Error::NotFound(_)
 		| Error::Domain(aidash_domain::Error::Invalid(_)) => Failure::Configuration,
@@ -61,7 +61,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 ) -> Result<Receipt> {
 	operation.validate()?;
 	if operation.home_node != repository.home_address() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// Read: every authority and input check precedes the journal, and the lease
 	// is committed before it. The journal, the provider and native memory each
@@ -79,7 +79,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		.verify_operation(outside, node, &operation)
 		.await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let (mut access, description) = repository
 		.description(outside, node, operation.grant_id)
@@ -161,7 +161,7 @@ async fn admitted_query<S: SemanticSearchScope>(
 		|| operation.boundary.inputs_digest != digest(&json!(operation.inputs))
 		|| task.revision != operation.boundary.task_revision
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	Ok((task, authorized))
 }
@@ -236,9 +236,9 @@ async fn admitted_task<S: SemanticSearchScope>(
 	let bound = access
 		.admission_binding(operation.grant_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if bound.admission_id != operation.admission_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	access.disclosure_mode(operation.grant_id)?;
 	access.disclosure_task(task).await
@@ -350,7 +350,10 @@ async fn answer<R: SemanticSearchRepository + ?Sized>(
 		thread_id: reading.task.thread_id,
 		grant_id: operation.grant_id,
 		admission_id: operation.admission_id,
-		executor: reading.input.agent.ok_or(Error::Forbidden)?,
+		executor: reading
+			.input
+			.agent
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?,
 		binding: reading.description.semantic,
 		retrieved_at: chrono::Utc::now(),
 		query_truncated: reading.query_truncated,
@@ -388,7 +391,7 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 		..
 	} = &reading.description.semantic
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	let admission = Input {
 		usage: remote::Usage {

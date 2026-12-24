@@ -1697,7 +1697,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
 	// Another Tenant's ID differs from this Tenant's binding and is refused.
-	assert!(matches!(
+	assert!(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| access
@@ -1710,9 +1710,9 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 				.await
 		))
 		.await
-		.unwrap_err(),
-		aidash_application::Error::Forbidden
-	));
+		.unwrap_err()
+		.is_forbidden()
+	);
 	// This Tenant's own pin reaches the credential broker.
 	maintenance.provider_credential_id = Some(b.id);
 	let error =

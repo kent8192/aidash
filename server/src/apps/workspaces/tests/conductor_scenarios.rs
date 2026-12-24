@@ -1,4 +1,5 @@
 //! Real worker, local scripted provider, and authenticated Card APIs.
+use crate::common::tool_receipt as receipt;
 use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
@@ -206,10 +207,10 @@ fn call(name: &str, args: Value) -> Value {
 		"function":{"name":name,"arguments":args.to_string()}}]})
 }
 
-fn root_tool_result<'a>(run: &'a Run, name: &str) -> Option<&'a Value> {
+fn root_tool_result(run: &Run, name: &str) -> Option<Value> {
 	run.context.events().rev().find_map(|event| match event {
 		aidash_domain::context::ContextEvent::Tool { call, result, .. } if call.name == name => {
-			Some(result)
+			Some(receipt(result))
 		}
 		_ => None,
 	})
@@ -1160,7 +1161,7 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -1281,7 +1282,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("Omit participant")
+			.contains("there is no participant to ask")
 	);
 }
 
@@ -1560,7 +1561,7 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 				aidash_domain::context::ContextEvent::Tool { call, result, .. }
 					if call.name == name =>
 				{
-					Some(result.clone())
+					Some(receipt(result))
 				}
 				_ => None,
 			}) {
@@ -2279,13 +2280,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		);
 		// A direct Pass carries a delivery reference. The wave belongs to
 		// the source queue and is not a second manifest sent to the Node.
-		let delivery: Uuid = source_task
-			.description
-			.lines()
-			.find_map(|line| line.strip_prefix("delivery_ref: "))
-			.expect("Node receives the released result reference")
-			.parse()
-			.unwrap();
+		let delivery: Uuid = *conductor_requests::delivery_refs(&source_task.description)
+			.first()
+			.expect("Node receives the released result reference");
 		let route: Value = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column("node_handoff")
@@ -2405,7 +2402,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		})
 		.await
 		.unwrap();
-		let reference: Value = serde_json::from_str(&handed.description).unwrap();
+		let reference =
+			conductor_requests::quoted_fields(&handed.description, "host_returned").unwrap();
 		assert_eq!(reference["returned_by"], "host");
 		let selected = &reference["completion_message_id"];
 		let worker = aidash_server::database::test_root(async |outside| {
@@ -2673,16 +2671,18 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		})
 		.expect("question in the asking Participant's inbox");
 	assert!(question.is_data);
-	let note: Value = serde_json::from_str(&question.content).unwrap();
-	assert_eq!(note["prompt"], "Which currency applies?");
+	let note = conductor_requests::quoted_fields(&question.content, "node_question").unwrap();
+	assert!(question.content.contains("> Which currency applies?"));
 	assert_eq!(note["question"]["task"], json!(child));
-	assert_eq!(
-		note["reply_tool"],
-		if by_member {
-			"work_return"
-		} else {
-			"work_handoff"
-		}
+	let reply_tool = if by_member {
+		"work_return"
+	} else {
+		"work_handoff"
+	};
+	assert!(
+		question
+			.content
+			.contains(&format!("{reply_tool} answers it"))
 	);
 	let reply = if by_member {
 		call(
@@ -3293,7 +3293,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 		.events()
 		.find_map(|event| match event {
 			ContextEvent::Tool { call, result, .. } if call.name == "tenant_overview" => {
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -3703,7 +3703,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
-			Some(result.clone())
+			Some(receipt(result))
 		}
 		_ => None,
 	});
@@ -4196,7 +4196,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		.await
 		.unwrap()
 		.iter()
-		.any(|input| input.content == "Collected summary 2.")
+		.any(|input| input.content.contains("Collected summary 2."))
 		{
 			break;
 		}
@@ -4213,7 +4213,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	.unwrap();
 	for summary in ["Collected summary 1.", "Collected summary 2."] {
 		assert!(
-			inputs.iter().any(|input| input.content == summary),
+			inputs.iter().any(|input| input.content.contains(summary)),
 			"{summary}"
 		);
 	}
@@ -4501,7 +4501,8 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert!(root.context.events().any(|event| matches!(
 		event,
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
-			if call.name == "task_plan_read" && result["plan"]["revision"] == 0
+			if call.name == "task_plan_read"
+				&& aidash_domain::agent_result::payload(result)["plan"]["revision"] == 0
 	)));
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
@@ -5718,22 +5719,22 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	// so only the three refusals are certain to be in the context yet.
 	assert!(results.len() >= 3, "{results:?}");
 	for (result, field) in results.iter().zip(["task", "grant", "request"]) {
-		let expected = format!(
-			"question.{field} must be a nonzero UUID from an open Node question. For ordinary handoff, omit question or use null."
+		assert!(
+			result.contains("node_question_invalid") && result.contains(field),
+			"{field}: {result}"
 		);
-		assert!(result.contains(&expected), "{field}: {result}");
 	}
 	if let Some(last) = results.get(3) {
-		assert!(!last.contains("nonzero UUID"), "{last}");
+		assert!(!last.contains("node_question_invalid"), "{last}");
 	}
 	// The model saw each refusal in the request that followed it.
 	{
 		let requests = scenario.requests.lock().unwrap();
-		for (index, field) in [(3, "task"), (4, "grant"), (5, "request")] {
+		for index in [3, 4, 5] {
 			assert!(
 				requests[index]["messages"]
 					.to_string()
-					.contains(&format!("question.{field} must be a nonzero UUID")),
+					.contains("node_question_invalid"),
 				"request {index}"
 			);
 		}

@@ -6,6 +6,7 @@ use crate::{
 		ProfileConfiguration, ProfileRepository, with_profile_draft,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::Principal,
 	keyless::Destination,
@@ -76,10 +77,10 @@ pub async fn list(
 ) -> Result<Vec<ProfileSummary>> {
 	// Profiles are Tenant content: only a Subject lists them (#484).
 	let Principal::Subject { tenant, .. } = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	if query.tenant.as_deref().is_some_and(|value| value != tenant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let draft_id = query
 		.draft_id
@@ -127,7 +128,10 @@ pub async fn administered(
 ) -> Result<Vec<TestProfile>> {
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		Principal::Subject { .. } => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		_ => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 	if after
 		.as_ref()
@@ -151,7 +155,10 @@ pub async fn put(
 	// `workbench.test_profile.update`, which the repository checks with the write.
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		Principal::Subject { .. } => {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+		}
+		_ => return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 	if tenant.trim().is_empty() || id.trim().is_empty() || id.len() > 100 || input.rules.len() > 32
 	{

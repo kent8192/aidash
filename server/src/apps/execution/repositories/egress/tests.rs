@@ -547,12 +547,9 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	);
 	assert_eq!(lines[0].methods, vec!["GET".to_owned()]);
 	// Preparation has no Run and gets no External service.
-	assert!(matches!(
-		services
+	assert!(matches!(&services
 			.admit(&self::scope(space, None), "images", "GET", "", DIGEST)
-			.await,
-		Err(crate::Error::Forbidden)
-	));
+			.await, Err(error) if error.is_forbidden()));
 
 	// Withdrawing the admitted version's approval stops the request in
 	// progress; the next request falls back to the older approved version.
@@ -599,10 +596,9 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert!(older.meter.check_active().await.is_err());
-	assert!(matches!(
-		services.admit(&scope, "images", "GET", "", DIGEST).await,
-		Err(crate::Error::Forbidden)
-	));
+	assert!(
+		matches!(&services.admit(&scope, "images", "GET", "", DIGEST).await, Err(error) if error.is_forbidden())
+	);
 
 	// A brokered request names the Scratch Space as the secret's user and
 	// reuses its route for the same version.
@@ -840,12 +836,10 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert!(matches!(
-		admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await,
-		Err(aidash_application::Error::Forbidden)
-	));
-	assert!(matches!(
-		external_agent_gateway_active(&f.store, op_id, "acme").await,
-		Err(aidash_application::Error::Forbidden)
-	));
+	assert!(
+		matches!(&admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await, Err(error) if error.is_forbidden())
+	);
+	assert!(
+		matches!(&external_agent_gateway_active(&f.store, op_id, "acme").await, Err(error) if error.is_forbidden())
+	);
 }

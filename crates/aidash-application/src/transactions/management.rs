@@ -2,6 +2,7 @@
 use crate::{
 	Error, OutsideTx, Result, TaskGroup, ports::transactions::management::ManagementRepository,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::ExecutionPrincipal,
 	transactions::{
@@ -63,8 +64,7 @@ pub async fn list(
 			match result {
 				Ok(()) => {}
 				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::NotFound(_)
 					| Error::Upstream(_)
@@ -140,7 +140,7 @@ pub async fn decision(
 		.iter()
 		.any(|participant| Some(participant.node_id.as_str()) == caller)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	// A participant sees the decision bound to the digest, never the manifest.
 	Ok(state.decision())

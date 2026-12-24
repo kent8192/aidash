@@ -368,7 +368,9 @@ impl SubnodeLimitRecord {
 			query,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		Ok(())
 	}
 	pub(crate) async fn get(

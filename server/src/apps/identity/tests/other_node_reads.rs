@@ -118,7 +118,7 @@ fn next_message(script: &Script, request: &Value) -> Value {
 				.unwrap()
 				.iter()
 				.find(|entry| entry["call"]["name"] == "task_create")
-				.and_then(|entry| entry["result"]["id"].as_str())
+				.and_then(|entry| entry["result"]["data"]["id"].as_str())
 				.expect("the task_create result carries the created Task's id");
 			tool_call(
 				"delegate",

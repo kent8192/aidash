@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::generation::dispatch::{GenerationDispatchRepository, GenerationDispatchSettlement},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::{
 		dispatch::{FinalizeInput, Input, Record},
@@ -33,10 +34,11 @@ pub async fn prepare(
 	peer: &str,
 ) -> Result<()> {
 	input.usage.validate()?;
-	if input.usage.dispatcher_node != repository.node_id()
-		|| serde_json::to_vec(&input.boundary)?.len() > 65536
-	{
-		return Err(Error::Forbidden);
+	if input.usage.dispatcher_node != repository.node_id() {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	if serde_json::to_vec(&input.boundary)?.len() > 65536 {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	let digest = input.usage.digest()?;
 	repository.prepare(input, peer, &digest).await
@@ -50,12 +52,12 @@ pub async fn bound(
 	let record = repository
 		.record(outside, input.usage.attempt_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.digest != input.usage.digest()?
 		|| record.boundary != input.boundary
 		|| record.usage != json!(input.usage)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(record)
 }
@@ -108,10 +110,14 @@ pub async fn deliver(
 	let record = visibility
 		.terminal_record(outside, attempt)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let input = FinalizeInput {
 		usage: serde_json::from_value(record.usage)?,
-		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden)?)?,
+		result: serde_json::from_value(
+			record
+				.finalization
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
+		)?,
 	};
 	let local = settlement.local(outside, &input.usage, &input.result).await;
 	drop(visibility);

@@ -8,7 +8,12 @@ use crate::apps::execution::{
 };
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::{Run, nodes::NodeName};
+use aidash_domain::{
+	Run,
+	drive::refusal::{DataRefusal, DriveReason, DriveRefusal, PublicationFailure},
+	nodes::NodeName,
+	tool::ReceiptRefusal,
+};
 use reinhardt::query::{Expr, ExprTrait};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -27,6 +32,82 @@ pub(crate) fn handles(name: &str, input: &Value) -> bool {
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy"
 	) || name == "file_read" && input.get("drive").is_some_and(|value| !value.is_null())
 		|| name == "file_search" && input["scope"] == "drive"
+}
+
+/// The Drive refusal `error` stands for, or `None` for a failure that is not the call's to
+/// answer, such as a database that does not respond.
+pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
+	Some(match error {
+		Error::ToolRefused(refusal) => match refusal.as_ref() {
+			ReceiptRefusal::Data(DataRefusal::Drive(refusal)) => refusal.clone(),
+			_ => return None,
+		},
+		Error::ForbiddenBecause(reason) => DriveRefusal::authority(*reason),
+		// Raised below the tool or shared with the HTTP API: the words are quoted, not read.
+		Error::Invalid(reason) => DriveRefusal::Invalid {
+			detail: reason.clone(),
+		},
+		Error::Conflict(reason) => DriveRefusal::Conflict {
+			detail: reason.clone(),
+		},
+		Error::NotFound(_) => DriveRefusal::NotFound,
+		Error::ScratchAccessDenied(_) => DriveRefusal::ScratchAccess,
+		_ => return None,
+	})
+}
+
+/// The error of a Drive call refused before it had any effect.
+pub(super) fn raise(refusal: DriveRefusal) -> Error {
+	Error::ToolRefused(refusal.into())
+}
+
+/// [`raise`] for a condition with fixed words.
+pub(super) fn because(reason: DriveReason) -> Error {
+	raise(DriveRefusal::Reason(reason))
+}
+
+/// The receipt of a Drive call refused with `error`, when `error` is a refusal.
+pub(crate) fn refused(key: &str, error: &Error) -> Option<Value> {
+	let mut receipt = DataRefusal::Drive(refusal_of(error)?).receipt();
+	receipt["operation_id"] = json!(key);
+	Some(receipt)
+}
+
+/// The receipt of a publication whose job exists although `error` kept this call from
+/// reading how it stands.
+pub(super) fn unread(job: Uuid, error: &Error) -> Value {
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job,
+		detail: error.words(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(job);
+	receipt
+}
+
+/// Name the refusal of a publication that ended without a Drive version. The job's stored
+/// result keeps its own fields, which the HTTP API and Goal evidence read.
+fn publication(mut result: Value) -> Value {
+	let refusal = match result["status"].as_str() {
+		Some("failed") => result["job_id"]
+			.as_str()
+			.and_then(|job| Uuid::parse_str(job).ok())
+			.map(|job| DriveRefusal::PublicationFailed {
+				job,
+				failure: PublicationFailure::read(
+					result["error_code"].as_str().unwrap_or_default(),
+				),
+				detail: result["error"].as_str().unwrap_or_default().into(),
+			}),
+		Some("conflict") => Some(DriveRefusal::PublicationConflict {
+			detail: json!({"paths": result["paths"], "evidence": result["evidence"]}).to_string(),
+		}),
+		_ => None,
+	};
+	if let Some(refusal) = refusal {
+		result["refusal"] = json!(ReceiptRefusal::Data(DataRefusal::Drive(refusal)));
+	}
+	result
 }
 
 pub(crate) use super::index::Search;
@@ -57,6 +138,7 @@ pub(crate) async fn copy(
 }
 
 /// `access` lends its token back once it has ended, so the job goes on without it.
+
 pub(crate) async fn publish(
 	store: &Store,
 	access: crate::database::native::Open<'_, Access>,
@@ -65,10 +147,16 @@ pub(crate) async fn publish(
 	key: &str,
 ) -> Result<Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			)))
+			.await;
 	}
 	let input = serde_json::from_value(input)?;
-	jobs::publish(store, access, run, input, key).await
+	jobs::publish(store, access, run, input, key)
+		.await
+		.map(publication);
 }
 
 pub(crate) async fn invoke(
@@ -79,7 +167,11 @@ pub(crate) async fn invoke(
 	input: Value,
 ) -> Result<Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			)))
+			.await;
 	}
 	let result = match name {
 		"drive_publish" | "drive_copy" => Err(Error::Invalid(
@@ -93,7 +185,9 @@ pub(crate) async fn invoke(
 		)),
 		"drive_publish_status" => {
 			let input: Status = serde_json::from_value(input)?;
-			jobs::status(&mut access, run, input.job_id).await
+			jobs::status(&mut access, run, input.job_id)
+				.await
+				.map(publication)
 		}
 		_ => Err(Error::Invalid("unknown Drive operation".into())),
 	};
@@ -227,9 +321,7 @@ async fn read(
 			&& input.attachment_id.is_none()
 			&& input.scope.is_none()
 	}) else {
-		return Err(Error::Invalid(
-			"provide only the Drive file selector".into(),
-		));
+		return Err(because(DriveReason::Selector));
 	};
 	let prefix = input.snapshot_prefix.unwrap_or(false);
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
@@ -243,7 +335,11 @@ async fn read(
 		drive = db::by_node(lease.tx.as_mut(), &grant.tenant, &node, true).await?;
 		let path = location.path.trim_matches('/');
 		if !grant.authority().reads(drive.closed, path) {
-			return lease.finish(Err(Error::Forbidden)).await;
+			return lease
+				.finish(Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				)))
+				.await;
 		}
 		let result = super::dependencies::version(
 			&mut lease,
@@ -267,20 +363,27 @@ async fn read(
 			.map(Step::Ready);
 	}
 	let path = aidash_domain::drive::path(&location.path)?;
-	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
-		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
-		if drawn.is_some() {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+	let entry = match db::named_file(access, &drive, &grant, path, Some(version)).await? {
+		db::Named::Found(entry) => *entry,
+		named @ (db::Named::Absent | db::Named::Hidden) => {
+			// A dependency on a hidden file would fail the Run's next revalidation, which
+			// would tell it that the file is there.
+			if matches!(named, db::Named::Absent) {
+				super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
+			}
+			if drawn.is_some() {
+				return Err(because(DriveReason::FileChanged));
+			}
+			return Ok(Step::Ready(
+				json!({"status":"absent","path":path,"version":version}),
+			));
 		}
-		return Ok(Step::Ready(
-			json!({"status":"absent","path":path,"version":version}),
-		));
 	};
 	// A replacement can have the same bytes but a new publication and
 	// source grant. Keep the original entry as well as the page digest.
 	let drawn = match drawn {
 		Some((expected, _)) if expected != entry.id => {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+			return Err(because(DriveReason::FileChanged));
 		}
 		Some((_, page)) => Some(page),
 		None => None,
@@ -300,27 +403,27 @@ async fn read(
 		.as_ref()
 		.is_some_and(|expected| expected != &entry.file.digest)
 	{
-		return Err(Error::Conflict("Drive file digest changed".into()));
+		return Err(because(DriveReason::DigestChanged));
 	}
 	db::record_reads(access, run, [entry.id]).await?;
 	if (input.page.is_some() || input.visual.is_some())
 		&& input.representation != Some(Representation::PageImage)
 	{
-		return Err(Error::Invalid(
-			"page applies only to representation=page_image".into(),
-		));
+		return Err(because(DriveReason::PageWithoutImage));
 	}
 	match input.representation.unwrap_or(Representation::Text) {
 		Representation::PageImage => {
 			if input.offset.is_some() || input.max_bytes.is_some() {
-				return Err(Error::Invalid("a page image has no byte range".into()));
+				return Err(because(DriveReason::PageImageByteRange));
 			}
 			let model = run
 				.context
 				.binding_snapshot
 				.as_deref()
 				.and_then(|snapshot| snapshot.model())
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let target = aidash_domain::capabilities::extraction::PageTarget::new(
 				input.page,
 				input.visual.unwrap_or_default(),
@@ -334,7 +437,7 @@ async fn read(
 			let size = entry.file.size as u64;
 			let limit = input.max_bytes.unwrap_or(64 * 1024);
 			if offset > size || !(1..=1024 * 1024).contains(&limit) {
-				return Err(Error::Invalid("invalid Drive read range".into()));
+				return Err(because(DriveReason::ReadRange));
 			}
 			let (start, text) = if offset == size {
 				(offset, String::new())
@@ -375,9 +478,7 @@ async fn read(
 			if input.expected_digest.as_deref() != Some(entry.file.digest.as_str())
 				|| !entry.file.media_type.starts_with("image/")
 			{
-				return Err(Error::Invalid(
-					"model_input requires an image and its exact digest".into(),
-				));
+				return Err(because(DriveReason::ModelInputImage));
 			}
 			Ok(Step::Ready(
 				json!({"status": "completed", "metadata": entry.file, "selection": {
@@ -398,14 +499,22 @@ pub(crate) async fn seat_file(
 	path: &str,
 ) -> Result<(db::Grant, db::Entry)> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let node = store.deployment.parse_tool_node(node)?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	let (version, _) =
 		super::dependencies::version(access, run, &drive, &grant, None, false, None).await?;
 	let path = aidash_domain::drive::path(path)?;
-	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
+	// A hidden file answers as an absent one, as in `file_read`.
+	let db::Named::Found(entry) =
+		db::named_file(access, &drive, &grant, path, Some(version)).await?
+	else {
+		return Err(Error::NotFound("Drive file not found".into()));
+	};
+	let entry = *entry;
 	super::dependencies::record(
 		access,
 		run,
@@ -428,7 +537,7 @@ fn drive_text_range(
 	eof: bool,
 ) -> Result<(usize, &str)> {
 	fn invalid() -> Error {
-		Error::Invalid("Drive file is not readable as UTF-8 at that offset".into())
+		because(DriveReason::NotUtf8)
 	}
 	let mut start = requested;
 	while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -579,7 +688,9 @@ pub(crate) async fn model_file_metadata(
 	selection: &aidash_domain::media::DriveFileSelection,
 ) -> Result<aidash_domain::drive::File> {
 	if !db::source_visible(access, selection.drive_entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let tenant = access.identity.tenant.clone();
 	let query = db::select("drive_entries", &tenant)
@@ -595,3 +706,6 @@ pub(crate) async fn model_file_metadata(
 	}
 	Ok(file)
 }
+
+#[cfg(test)]
+mod tests;

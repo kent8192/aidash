@@ -3,6 +3,7 @@ use crate::ports::transactions::{
 	coordination::{CoordinatorRepository, ParticipantTransport, RecoveryBatch, RecoveryScope},
 	participation::{ParticipantOps, ParticipantScope, PendingParticipants},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{
 	CoordinatorTransition, Isolation, Manifest, Mutation, Participant as Node,
 	authority::{Decision, Status},
@@ -277,7 +278,7 @@ impl ParticipantRepository for Adapter {
 			(state.deny_admission, state.admitted)
 		};
 		if deny {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if !admitted {
 			return Ok(None);
@@ -431,7 +432,7 @@ async fn new_reservation_requires_live_admission_after_rolling_back_its_probe(ma
 			.reserve(outside, &manifest.coordinator, &share(&manifest))
 			.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		adapter.log(),
@@ -566,7 +567,7 @@ async fn failed_reservation_never_publishes_a_barrier_or_row(
 		state.failure = Some("participant.reserve.before".into());
 	}
 	assert!(
-		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().reserve(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
+		matches!(crate::OutsideTx::test_root(async |outside|adapter.participant().reserve(outside,&manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == "participant.reserve.before")
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.row, None);
@@ -718,7 +719,7 @@ async fn durable_commit_cannot_be_aborted(manifest: Manifest, #[case] phase: &st
 	adapter.existing(&manifest, phase);
 	adapter.0.lock().unwrap().proof.decision = Some("ABORT".into());
 	assert!(
-		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().finish(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Conflict(message)) if message == "commit cannot be aborted")
+		matches!(crate::OutsideTx::test_root(async |outside|adapter.participant().finish(outside,&manifest.coordinator, &share(&manifest)).await).await, Err(Error::Conflict(message)) if message == "commit cannot be aborted")
 	);
 	assert_eq!(
 		adapter
@@ -753,7 +754,7 @@ async fn apply_faults_preserve_the_durable_commit_boundary(
 		state.failure = Some(point.into());
 	}
 	assert!(
-		matches!(crate::OutsideTx::test_root(async |outside| adapter.participant().finish(outside, &manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == point)
+		matches!(crate::OutsideTx::test_root(async |outside|adapter.participant().finish(outside,&manifest.coordinator, &share(&manifest)).await).await, Err(Error::Internal(message)) if message == point)
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, applied);
@@ -811,7 +812,7 @@ async fn sender_must_be_the_named_coordinator_before_any_persistence(
 			)
 			.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
 }
@@ -875,21 +876,21 @@ async fn a_share_whose_part_is_for_another_node_is_refused(
 			.reserve(outside, &manifest.coordinator, &other)
 			.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| participant
 			.prepare(outside, &manifest.coordinator, &other)
 			.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| participant
 			.finish(outside, &manifest.coordinator, &other)
 			.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
 }

@@ -13,6 +13,7 @@ use crate::{
 		},
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	agent_plugin::PluginTools,
 	exposure::ExposureState,
@@ -187,7 +188,7 @@ pub async fn simulate(
 					.apply(&mut call.arguments)
 					.map_err(Error::from),
 				None if pinned_plugin_tool(&job.plugin_tools, &call.name) => Ok(()),
-				None => Err(Error::Forbidden),
+				None => Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted)),
 			};
 			let evaluated = match (&discoverable, exposure.as_mut(), &admitted) {
 				(Some(discoverable), Some(session), Ok(())) => {
@@ -350,8 +351,11 @@ fn approval_for(
 		if outbound
 			|| matches!(descriptor.transport.as_ref(), Some(ToolConfig::Native { operation, .. }) if operation == "http_get")
 		{
-			let url = call.arguments["url"].as_str().ok_or(Error::Forbidden)?;
-			let parsed = url::Url::parse(url).map_err(|_| Error::Forbidden)?;
+			let url = call.arguments["url"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("outbound call needs a url argument".into()))?;
+			let parsed = url::Url::parse(url)
+				.map_err(|_| Error::Invalid("outbound call url is not a URL".into()))?;
 			let origin = parsed.origin().ascii_serialization();
 			aidash_domain::capabilities::outbound::permitted_origin(
 				url,
@@ -371,7 +375,8 @@ fn approval_for(
 		)
 		.is_some()
 		{
-			crate::research::page_host(&call.arguments).ok_or(Error::Forbidden)?;
+			crate::research::page_host(&call.arguments)
+				.ok_or_else(|| Error::Invalid("outbound call names no page host".into()))?;
 			let page = aidash_domain::tool::providers::page_reading_target();
 			return Ok(Some(approval(
 				"tool",

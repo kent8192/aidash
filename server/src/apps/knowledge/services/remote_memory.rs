@@ -130,7 +130,9 @@ pub(crate) async fn bind(
 	let generated_id = if let Some(origin) = generation {
 		aidash_domain::nodes::NodeAddress::parse(&origin.node_id)?;
 		if origin.node_id == home || origin.intent_id.is_nil() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let id = super::super::repositories::remote_participants::participant_id(
 			&template_bank,
@@ -227,7 +229,9 @@ pub(crate) async fn bind(
 	// locked in canonical order.
 	for action in ["memory.participant.use"] {
 		if template_bank.home != home {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		super::super::repositories::units::authorize(lease, &template_bank, action).await?;
 	}
@@ -235,11 +239,15 @@ pub(crate) async fn bind(
 	for (bank, provider, tokens) in declared {
 		memory::require_builtin(&provider)?;
 		if !super::super::repositories::sharing::may_read(lease, thread, &bank).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		for action in ["memory.read", "memory.disclose"] {
 			if bank.home != home {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			super::super::repositories::units::authorize(lease, &bank, action).await?;
 		}
@@ -271,15 +279,20 @@ pub(crate) async fn bind(
 			cache_max_attempts: policy.bounds.max_retries,
 		});
 	}
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut rev_query = Query::select();
 	rev_query
 		.column(Alias::new("revision"))
 		.from(Alias::new("memory_participants"))
-		.and_where(Expr::col("id").eq(Expr::value(bank.participant.ok_or(Error::Forbidden)?)));
+		.and_where(Expr::col("id").eq(Expr::value(bank.participant.ok_or(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope),
+		)?)));
 	let revision: i64 = lock_order::scalar_one(
 		lease.tx().as_mut(),
 		LockResource::MemoryParticipants,
-		vec![LockKey::Uuid(bank.participant.ok_or(Error::Forbidden)?)],
+		vec![LockKey::Uuid(bank.participant.ok_or(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope),
+		)?)],
 		LockMode::Share,
 		None,
 		rev_query,

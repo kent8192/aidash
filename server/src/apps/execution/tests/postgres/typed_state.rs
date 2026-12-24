@@ -351,7 +351,7 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 		)
 		.await;
 	}
-	let mut holder = store.pool.fixture_driver().begin().await.unwrap();
+	let _holder = store.pool.fixture_driver().begin().await.unwrap();
 	let mut holder = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let ids = aidash_server::database::lock_order::SortedIds::new(ids);
 	let locked = aidash_server::database::lock_order::scalar_all::<Uuid>(

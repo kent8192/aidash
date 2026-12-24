@@ -27,7 +27,9 @@ impl Caller {
 			|| run.agent_version != VERSION
 			|| !run.is_local(f.config.deployment.as_str())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let grant = aidash_application::authorization::execution::grant(
 			outside,
@@ -35,10 +37,14 @@ impl Caller {
 			&run.into(),
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let executor = aidash_domain::agent_subject(&run.home_node, ID, VERSION);
 		if grant.subject_chain.as_slice() != [grant.root_subject.as_str(), executor.as_str()] {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let identity = SubjectIdentity {
 			http_session: None,
@@ -66,7 +72,9 @@ impl Caller {
 					&identity.subject,
 					f.config.deployment.as_str(),
 				) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				super::identity::require_live_subject(tx, &snapshot, &executor).await?;
 				let origin = DashboardExecutionOrigin::objects()
@@ -76,7 +84,9 @@ impl Caller {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?
 					.pop()
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 				Ok((origin.identity_id(), origin.mapping_id()))
 			})
 			.await?;
@@ -129,12 +139,16 @@ pub(super) fn mapping(
 	if let Some(origin) = origin {
 		return Ok((
 			origin.identity_id,
-			origin.mapping_id.ok_or(Error::Forbidden)?,
+			origin.mapping_id.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?,
 		));
 	}
 	current(identity)
 		.map(|c| (c.identity_id, c.mapping))
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		))
 }
 
 /// Apply the same chain to policy decisions inside browser-oriented services.
@@ -150,7 +164,9 @@ pub(crate) fn constrain(bundle: &mut PolicyBundle) -> Result<()> {
 			&caller.deployment,
 		) || !aidash_domain::identity::authority::enabled(bundle, &caller.executor)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	bundle.evaluation_chain = Some((caller.identity.subject.clone(), caller.executor.clone()));
 	Ok(())

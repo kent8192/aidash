@@ -71,9 +71,13 @@ impl CapabilityCommand for Command {
 			let config = Config::from_settings(&settings)?;
 			let connection =
 				crate::database::runtime::connect_command(&config.database_url, 4).await?;
-			let pool = connection.into_postgres().ok_or(Error::Forbidden)?;
+			let pool = connection.into_postgres().ok_or(Error::Internal(
+				"the command connection is not PostgreSQL".into(),
+			))?;
 			let store = Store::from_pool(pool, config.deployment.clone()).await?;
-			let task = *args.get_one::<Uuid>("task").ok_or(Error::Forbidden)?;
+			let task = *args
+				.get_one::<Uuid>("task")
+				.ok_or(Error::Invalid("the task argument is required".into()))?;
 			let bytes = args.get_one::<u64>("layer-bytes").copied();
 			let result = run(&store, &config.scratch_policy, space, task, bytes).await;
 			store.pool.close().await;
@@ -282,7 +286,9 @@ pub(crate) fn pod_settings(
 		return Err(Error::Conflict("Scratch Space wipe is pending".into()));
 	}
 	if space.state != ScratchState::Active {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let (ceilings, hosts) = scratch::effective_policy(policy, tenant);
 	let settings = space.settings.effective_for(&ceilings, &hosts);
@@ -290,7 +296,9 @@ pub(crate) fn pod_settings(
 		return Err(Error::Conflict(reason.to_string()));
 	}
 	if settings.docker_enabled && !ceilings.docker_allowed {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	if let Some(image) = &settings.execution_image
 		&& !policy
@@ -298,7 +306,9 @@ pub(crate) fn pod_settings(
 			.get(tenant)
 			.is_some_and(|images| images.contains(image))
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let cpu = settings.cpu_millis / 1000;
 	let mut fallback_images = policy

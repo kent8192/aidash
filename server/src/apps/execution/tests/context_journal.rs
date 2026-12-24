@@ -344,7 +344,7 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	})
 	.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
 	);
 	let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
@@ -400,7 +400,7 @@ async fn a_remote_run_reads_only_its_own_journal(
 	})
 	.await;
 	assert!(
-		matches!(cross, Err(aidash_application::Error::Forbidden)),
+		matches!(&cross, Err(error) if error.is_forbidden()),
 		"{cross:?}"
 	);
 	let tracked: i64 = sqlx::query_scalar(
@@ -1613,7 +1613,9 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 			.export(outside, &TEST_FIXTURE, denied.id, a.id, None)
 			.await)
 		.await,
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		))
 	));
 	store.erase_run_journal("acme", a.id).await.unwrap();
 	// Nothing names the archive any more, so blob collection removes it.

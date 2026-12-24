@@ -591,19 +591,23 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			TENANT,
 			build,
 			part(&entry, &owner, 0),
-			async |_, _| Err(aidash_application::Error::Forbidden),
+			async |_, _| {
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
+			},
 		)
 		.await
 	})
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	assert!(f.records("embedding_attempts").await.is_empty());
 
 	// Drop the sender just beyond the durable dispatch boundary, without
 	// running its error path. A second process sees the committed intent.
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
-		result=test_root(async |outside| paid::run(outside, &f.store,TENANT,build,part(&entry,&owner,0),async move |_outside, paid::Attempt(dispatch)| {
+		result=test_root(async |outside|paid::run(outside,&f.store,TENANT,build,part(&entry,&owner,0),async move |_outside, paid::Attempt(dispatch)| {
 			dispatch.begin(None).await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
@@ -839,13 +843,15 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 			async move |_outside, paid::Attempt(dispatch)| {
 				dispatch.begin(None).await?;
 				dispatch.withdraw(None).await?;
-				Err(aidash_application::Error::Forbidden)
+				Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			},
 		)
 		.await
 	})
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	let after = f.records("embedding_attempts").await;
 	assert_eq!(after.len(), before.len());
 	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");

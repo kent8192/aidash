@@ -2,9 +2,11 @@
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
 use aidash_application::ports::{
-	InferenceProgressSink, ModelProvider, execution::ExternalAgentSeatHoldState,
+	InferenceProgressSink, ModelProvider,
+	execution::{CallRecord, ExternalAgentSeatHoldState},
 };
 use aidash_application::recovery::ExecutionFailure;
+use aidash_domain::agent_result::GoalNotice;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
 use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
@@ -763,6 +765,16 @@ impl ExecutionStore for Backend {
 		assert_eq!(token, self.0.token);
 		self.record("invocation.start");
 		let mut invocations = self.0.invocations.lock().unwrap();
+		let unexecuted = invocations.get(key).is_none_or(|(status, _)| {
+			status == "REFUSED"
+				|| (status == "STARTED"
+					&& self
+						.0
+						.invocation_delivery_pending
+						.lock()
+						.unwrap()
+						.contains(key) && !self.0.invocation_reasons.lock().unwrap().contains_key(key))
+		});
 		let (status, result) = invocations
 			.entry(key.to_owned())
 			.or_insert_with(|| ("STARTED".into(), None))
@@ -772,7 +784,7 @@ impl ExecutionStore for Backend {
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
-			unexecuted: false,
+			unexecuted,
 			retrying: self
 				.0
 				.invocation_delivery_pending
@@ -780,6 +792,22 @@ impl ExecutionStore for Backend {
 				.unwrap()
 				.remove(key),
 		})
+	}
+	async fn invocation_dispatched(&self, _run: &Run, token: Uuid, key: &str) -> Result<bool> {
+		assert_eq!(token, self.0.token);
+		let invocations = self.0.invocations.lock().unwrap();
+		let pending = self.0.invocation_delivery_pending.lock().unwrap();
+		let reasons = self.0.invocation_reasons.lock().unwrap();
+		let rounds = format!("{key}:mcp:");
+		Ok(invocations.iter().any(|(saved, (status, result))| {
+			let open = matches!(status.as_str(), "STARTED" | "UNCERTAIN")
+				&& (!pending.contains(saved) || reasons.contains_key(saved));
+			let finished = status == "COMPLETED"
+				&& result
+					.as_ref()
+					.is_none_or(|result| result["error"]["may_have_run"] != false);
+			(saved == key || saved.starts_with(&rounds)) && (open || finished)
+		}))
 	}
 	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
@@ -1206,7 +1234,9 @@ impl ExecutionHome for Backend {
 		maximum: usize,
 	) -> Result<Value> {
 		if self.0.fitting_denial == Some("thread_read") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		if !self.0.messages.is_empty() || kind == "task" {
 			self.record("home.read_record_chunk");
@@ -1279,7 +1309,9 @@ impl ExecutionHome for Backend {
 	) -> Result<Option<(usize, Value)>> {
 		let _ = (offset, limit, fits);
 		if self.0.fitting_denial == Some("thread_observe") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		unexpected("ExecutionHome.observation_fitted")
 	}
@@ -1419,7 +1451,9 @@ impl ExecutionAuthority for Backend {
 		self.record("authority.action");
 		self.0.actions.lock().unwrap().push(action.to_owned());
 		if self.0.denied_action == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(())
 	}
@@ -1430,7 +1464,9 @@ impl ExecutionAuthority for Backend {
 				&& self.calls().contains(&"provider.response"))
 			|| (self.0.revoke_summarizer && self.calls().contains(&"summarizer.infer"))
 		{
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
@@ -1591,7 +1627,9 @@ impl ExecutionAuthority for Backend {
 	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("authority.resume");
 		if self.0.deny_resume {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
@@ -1603,7 +1641,9 @@ impl ExecutionAuthority for Backend {
 			self.record("authority.rechecked");
 		}
 		if self.0.deny_recheck {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		} else {
 			Ok(())
 		}
@@ -1673,7 +1713,9 @@ impl ExecutionEnvironment for Backend {
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
 		self.record("memory.hydrate_l0");
-		self.0.start_memory.clone().ok_or(Error::Forbidden)
+		self.0.start_memory.clone().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		let mut plan = fixture_source_plan(
@@ -1768,7 +1810,9 @@ impl ExecutionEnvironment for Backend {
 		input: Value,
 	) -> Result<Value> {
 		if !matches!(operation, "shell_poll" | "document_poll") {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(json!({"status":"completed", "operation_id": input["operation_id"], "output":"done"}))
 	}
@@ -1811,13 +1855,17 @@ impl ExecutionEnvironment for Backend {
 			&& !self.0.requests.lock().unwrap().is_empty()
 			&& content.get("semantic_memory") == Some(&*self.0.memory_value.lock().unwrap())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if self.0.conversation_memory {
 			self.record("source.recheck");
 		}
 		if self.0.deny_source {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		if let Some(error) = self.0.source_failure.lock().unwrap().take() {
 			return Err(error);
@@ -2497,6 +2545,29 @@ fn fixture() -> Fixture {
 	Fixture { backend, run }
 }
 
+/// The words a stored error quotes, or else its own sentence.
+/// What the journal holds for a completed call that returned `data`.
+fn done(data: Value) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::from_transport(
+		data
+	))
+}
+/// What the Run records for a call the harness refused.
+fn not_run(error: &boundary::CallError) -> Value {
+	json!(aidash_domain::agent_result::AgentResult::rejected(error))
+}
+fn refused_with(words: &str) -> Value {
+	not_run(&boundary::CallError::Refused(words.into()))
+}
+
+fn error_words(result: &Value) -> Option<String> {
+	let error = result.get("error")?;
+	error["quotes"][0]["text"]
+		.as_str()
+		.or_else(|| error["message"].as_str())
+		.map(str::to_owned)
+}
+
 #[rstest]
 fn task_model_effort_reaches_the_provider_configuration(mut fixture: Fixture) {
 	use aidash_domain::model::ReasoningEffort;
@@ -2542,9 +2613,14 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 	})
 	.await
 	.unwrap();
+	let boundary::Outcome::Refused(refused) = result else {
+		panic!("the call is refused, not run");
+	};
+	let refused = serde_json::to_value(refused).unwrap();
+	assert_eq!(refused["status"], "rejected", "{refused}");
 	assert_eq!(
-		result,
-		json!({"error":"member needs a tool outside the allowance"})
+		error_words(&refused).as_deref(),
+		Some("member needs a tool outside the allowance")
 	);
 }
 
@@ -2583,10 +2659,13 @@ async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
 	})
 	.await
 	.unwrap();
+	let boundary::Outcome::Refused(result) = result else {
+		panic!("expected a refusal");
+	};
+	let result = serde_json::to_value(result).unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
 	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|text| text.contains(reason)),
+		error_words(&result).is_some_and(|text| text.contains(reason)),
 		"{result}"
 	);
 }
@@ -3377,7 +3456,12 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 		))
 		.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	assert!(
 		fixture
@@ -3627,7 +3711,7 @@ async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixtur
 /// records no recall (#1450).
 #[rstest]
 #[case::transient(|| Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out"))), true)]
-#[case::permanent(|| Error::Forbidden, false)]
+#[case::permanent(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied), false)]
 #[tokio::test]
 async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	mut fixture: Fixture,
@@ -3775,6 +3859,13 @@ impl Advertised {
 }
 #[async_trait]
 impl ExecutionTool for Advertised {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.specification.clone()
 	}
@@ -3798,6 +3889,13 @@ impl ExecutionTool for Advertised {
 struct SkillList;
 #[async_trait]
 impl ExecutionTool for SkillList {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "skill_list".into(),
@@ -3833,6 +3931,13 @@ impl ExecutionTool for SkillList {
 struct RecordReader;
 #[async_trait]
 impl ExecutionTool for RecordReader {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_reader".into(),
@@ -3859,6 +3964,13 @@ impl ExecutionTool for RecordReader {
 struct Observer;
 #[async_trait]
 impl ExecutionTool for Observer {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_observer".into(),
@@ -4048,7 +4160,9 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 				.await
 		))
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 }
@@ -5689,7 +5803,12 @@ async fn provider_finishing_during_a_recheck_preserves_usage_and_waits_for_autho
 		[(_, Some(UsageOutcome::Completed(_)))]
 	));
 	if revoked {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
 		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 		assert_eq!(
 			fixture.backend.outcomes(),
@@ -5728,7 +5847,12 @@ async fn revoked_authority_mid_stream_interrupts_and_stops_progress(
 	let result = advance_sources(&mut fixture).await;
 	assert_eq!(started.elapsed(), Duration::from_secs(seconds));
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
 	assert_eq!(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Interrupted(InterruptionReason::Revoked)]]
@@ -6434,6 +6558,8 @@ struct Scripted {
 	invocations: Mutex<usize>,
 	/// The invocation key of each call.
 	keys: Mutex<Vec<String>>,
+	/// What `recorded` answers for a call whose outcome was lost.
+	record: Mutex<CallRecord>,
 }
 impl Scripted {
 	fn new(specification: ToolSpec, contract: &str) -> Arc<Self> {
@@ -6447,6 +6573,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A core capability bound through its descriptor, with the given schema.
@@ -6473,6 +6600,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	fn core_descriptor(operation: &str) -> Arc<Self> {
@@ -6500,6 +6628,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool, whose calls wait for a Tool call approval.
@@ -6530,6 +6659,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	/// A Tenant's HTTP tool whose version declares its operation read-only.
@@ -6557,6 +6687,7 @@ impl Scripted {
 			invalid_errors: Mutex::new(Default::default()),
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
+			record: Mutex::new(CallRecord::Unknown),
 		})
 	}
 	fn keys(&self) -> Vec<String> {
@@ -6568,6 +6699,22 @@ impl Scripted {
 }
 #[async_trait]
 impl ExecutionTool for Scripted {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
+	async fn recorded(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<CallRecord> {
+		Ok(*self.record.lock().unwrap())
+	}
 	fn mcp_rounds(&self) -> bool {
 		self.mcp
 	}
@@ -6921,7 +7068,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 		panic!("expected tool result")
 	};
 	if !aidash_application::context::offload::is_marker(result) {
-		return result.clone();
+		return aidash_domain::agent_result::payload(result).clone();
 	}
 	let journal = fixture.backend.0.journal.lock().unwrap();
 	let original = journal
@@ -6931,7 +7078,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 	let ContextEvent::Tool { result, .. } = &original.1.event else {
 		panic!("expected journal tool result")
 	};
-	result.clone()
+	aidash_domain::agent_result::payload(result).clone()
 }
 
 #[rstest]
@@ -7089,7 +7236,7 @@ async fn a_woken_operation_returns_its_completed_result_without_an_intervening_m
 			_ => None,
 		})
 		.collect();
-	assert_eq!(results, [("call-1", &completed)]);
+	assert_eq!(results, [("call-1", &done(completed.clone()))]);
 	assert_eq!(*shell.invocations.lock().unwrap(), 1);
 	assert_eq!(*poll.invocations.lock().unwrap(), 1);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
@@ -7184,7 +7331,7 @@ async fn a_woken_document_operation_completes_through_document_poll(
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7258,7 +7405,7 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
-		|event| matches!(event, ContextEvent::Tool { result, .. } if result["output"] == "done")
+		|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["output"] == "done")
 	));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7303,8 +7450,10 @@ async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 		});
 	let (call, result) = results.next().expect("completed plan wait");
 	assert_eq!(call.id, "plan");
-	assert_eq!(result["changes"], changes);
-	assert_eq!(result["has_more"], true);
+	assert_eq!(
+		*result,
+		done(json!({"reason":"thread_event","changes":changes,"has_more":true}))
+	);
 	assert!(results.next().is_none());
 }
 
@@ -7478,6 +7627,8 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		})
 		.expect("team result in model context");
 	assert_eq!(tool.invocations(), 1);
+	assert_eq!(result["status"], "done", "{result}");
+	let result = &result["data"];
 	assert_eq!(
 		result["reason"],
 		if early { "duty_event" } else { "ceiling" }
@@ -7545,7 +7696,7 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"][0]["task_id"] == json!(task))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" && result["data"]["changes"][0]["task_id"] == json!(task))));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(42));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
@@ -7591,9 +7742,9 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.events().any(
 		|event| matches!(event, ContextEvent::Tool { result, .. }
-		if result["reason"] == "duty_event"
-			&& result["changes"][0]["kind"] == "duty_event"
-			&& result["changes"][0]["payload"]["conclusion"] == "success")
+		if result["data"]["reason"] == "duty_event"
+			&& result["data"]["changes"][0]["kind"] == "duty_event"
+			&& result["data"]["changes"][0]["payload"]["conclusion"] == "success")
 	));
 	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(7));
 }
@@ -7832,8 +7983,8 @@ async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" => {
-				Some(result["task_plan"].clone())
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "thread_event" => {
+				Some(result["data"]["task_plan"].clone())
 			}
 			_ => None,
 		})
@@ -7918,7 +8069,9 @@ async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: 
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } if result["reason"] == "input" => Some(result),
+			ContextEvent::Tool { result, .. } if result["data"]["reason"] == "input" => {
+				Some(&result["data"])
+			}
 			_ => None,
 		})
 		.expect("the wait answers its call");
@@ -7996,7 +8149,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if *result == done(json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0})))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -8112,8 +8265,11 @@ async fn deferred_dispatch_rejects_a_capability_that_is_not_loaded(mut fixture: 
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_03 is not loaded; use capability_load"})
+		Some(ContextEvent::Tool { result, .. }) if *result == {
+			let mut refused = not_run(&boundary::CallError::NotLoaded("tool_03".into()));
+			refused["error"]["available"] = json!(["capability_load"]);
+			refused
+		}
 	));
 	assert_eq!(fixture.backend.0.custom["tool_03"].invocations(), 0);
 	assert!(
@@ -8158,7 +8314,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
-			if result == &json!({"error":"capability tool_05 was loaded in this response; call it after the next model request"})
+			if *result == not_run(&boundary::CallError::LoadedThisResponse("tool_05".into()))
 	));
 	assert_eq!(fixture.backend.0.custom["tool_05"].invocations(), 0);
 	assert!(saved.context.exposure.loaded.is_empty());
@@ -8379,7 +8535,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
 		format!("{}:0:0", fixture.run.id),
-		("COMPLETED".into(), Some(output)),
+		("COMPLETED".into(), Some(done(output))),
 	);
 	// Act: replay the completed invocation.
 	advance_sources(&mut fixture).await.unwrap();
@@ -8533,6 +8689,13 @@ struct RefusedEarlyRead {
 
 #[async_trait]
 impl ExecutionTool for RefusedEarlyRead {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		crate::agent::test_receipts::read(receipt, replay_safe)
+	}
 	fn specification(&self) -> ToolSpec {
 		self.tool.specification()
 	}
@@ -8567,7 +8730,9 @@ impl ExecutionTool for RefusedEarlyRead {
 				Some("registry.read"),
 			));
 		}
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
@@ -8617,10 +8782,10 @@ async fn early_read_refusals_reach_the_next_model_request(
 	let wire = request.input_body().to_string();
 	assert!(wire.contains("refused-read"), "{wire}");
 	assert!(
-		wire.contains("An internal check refused this call."),
+		wire.contains("This Node's policy does not permit this call."),
 		"{wire}"
 	);
-	assert!(wire.contains(DO_NOT_REPEAT), "{wire}");
+	assert!(wire.contains("fails_again"), "{wire}");
 }
 
 #[rstest]
@@ -8657,7 +8822,7 @@ async fn fitted_reads_return_the_argument_error(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(
 		original_tool_result(&fixture, &saved),
-		json!({"error":message})
+		refused_with(message)
 	);
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 }
@@ -8787,8 +8952,7 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	let (_, saved) = last_write(&fixture);
 	let refusal = original_tool_result(&fixture, &saved);
 	assert!(
-		refusal["error"]
-			.as_str()
+		error_words(&refusal)
 			.is_some_and(|msg| msg.contains("is not in the Thread this call reads")),
 		"{refusal}"
 	);
@@ -8822,10 +8986,8 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	}
 	advance_sources(&mut fixture).await.unwrap();
 	let (_, saved) = last_write(&fixture);
-	assert_eq!(
-		original_tool_result(&fixture, &saved),
-		json!({"error": "invalid thread id"})
-	);
+	let refusal = original_tool_result(&fixture, &saved);
+	assert_eq!(refusal["error"]["code"], "thread_id_invalid", "{refusal}");
 	assert!(
 		!fixture.backend.calls().contains(&"home.read_record_chunk")
 			&& !fixture
@@ -8905,7 +9067,7 @@ async fn journal_fitting_reports_a_missing_run_to_the_model(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.state.tool().unwrap().cursor, 1);
 	assert!(
-		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && error_words(result).is_some_and(|message| message.contains("Check run_id")))
 	);
 }
 
@@ -9030,6 +9192,73 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	assert!(saved.state.tool().unwrap().request_tokens <= window);
 }
 
+/// The fit measures the event the Run records, envelope included, not the tool's receipt.
+#[rstest]
+#[tokio::test]
+async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture: Fixture) {
+	// Arrange
+	deferred_agent(&mut fixture);
+	let asset = Scripted::new(
+		aidash_application::tools::builtins()
+			.remove(SKILL_ASSET_READ)
+			.unwrap()
+			.specification(),
+		SKILL_ASSET_READ,
+	);
+	let content = "z".repeat(40_000);
+	*asset.outputs.lock().unwrap() = [json!({
+		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"content": content, "next_offset": null, "truncated": false,
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(SKILL_ASSET_READ.into(), asset);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			SKILL_ASSET_READ,
+			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+		)],
+	);
+	let window = 4_000;
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = window;
+	let used = tool_state.request_tokens;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert: the recorded event fits, and the same event with one more character does not.
+	// Intake then puts so large a result behind a marker: the Journal holds what was recorded.
+	let (_, saved) = last_write(&fixture);
+	let mut before = saved.context.clone();
+	let seq = before.history.pop().expect("tool result").seq;
+	let recorded = fixture
+		.backend
+		.0
+		.journal
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(id, entry)| *id == saved.id && entry.seq == seq)
+		.expect("the recorded result in the Journal")
+		.1
+		.event
+		.clone();
+	let growth = |event: &ContextEvent| context::tool_event_growth(&before, event);
+	assert!(used + growth(&recorded) <= window, "{recorded:?}");
+	let mut longer = recorded;
+	let ContextEvent::Tool { call, result, .. } = &mut longer else {
+		panic!("expected a tool result");
+	};
+	let kept = result["data"]["content"].as_str().unwrap().len();
+	call.arguments["max_chars"] = json!(kept + 1);
+	result["data"]["content"] = json!("z".repeat(kept + 1));
+	result["data"]["next_offset"] = json!(kept + 1);
+	assert!(used + growth(&longer) > window, "{kept}");
+}
+
 mod answer_deadline;
 mod approvals;
 mod batch;
@@ -9040,6 +9269,7 @@ mod mcp;
 mod media;
 mod native;
 mod plugins;
+mod unknown_outcome;
 /// Fixed identities so request bytes can be compared with checked-in fixtures.
 #[fixture]
 fn canonical(mut fixture: Fixture) -> Fixture {
@@ -9143,7 +9373,9 @@ async fn forbidden_recheck_stops_retrieval_reuse_before_inference(mut canonical:
 	canonical.run.step += 1;
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(count(&canonical, "source.memory"), 1);
@@ -10046,7 +10278,9 @@ async fn current_degraded_source_frame_is_rechecked_before_response_adoption(
 	*state.memory_value.lock().unwrap() = envelope.clone();
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(
@@ -10446,7 +10680,7 @@ fn starting_instructions_list_each_usable_external_service() {
 /// Reach never tool answers there, so the Home cannot tell a tool blocked after the tool map was
 /// built from one that never was (ADR 0139, decision 14). A local Run keeps naming the tool.
 #[rstest]
-#[case::local(false, "unavailable tool missing_tool")]
+#[case::local(false, "This Run has no tool named missing_tool.")]
 #[case::remote(true, aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL)]
 #[tokio::test]
 async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
@@ -10463,7 +10697,9 @@ async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. } if *result == json!({"status":"rejected","error":{
+				"code":"tool_unavailable","may_have_run":false,"same_call":"fails_again",
+				"message":expected}})
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -10508,7 +10744,8 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -10561,7 +10798,8 @@ async fn invalid_file_read_selectors_are_a_rejected_call(
 	assert!(
 		fixture.run.context.events().any(|event| matches!(
 			event,
-			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+			ContextEvent::Tool { result, .. }
+				if *result == not_run(&boundary::CallError::InvalidArguments(expected.into()))
 		)),
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
@@ -10615,9 +10853,7 @@ async fn unparsed_arguments_are_a_rejected_call_and_the_next_call_runs(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => {
-				result["error"].as_str().map(str::to_owned)
-			}
+			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives the argument error");
@@ -10678,7 +10914,7 @@ async fn a_nul_argument_is_a_rejected_call_and_the_task_continues(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			ContextEvent::Tool { result, .. } => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives a tool-argument error");
@@ -11023,7 +11259,7 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			ContextEvent::Tool { result, .. } => error_words(result),
 			_ => None,
 		})
 		.expect("model receives invalid-argument error");
@@ -11251,25 +11487,50 @@ async fn a_turn_end_after_the_last_member_ended_forgets_the_wait_and_completes(
 }
 
 #[rstest]
-fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
 	let call = ToolCall {
 		id: "1".into(),
 		name: "file_read".into(),
 		arguments: json!({"offset":-1}),
 	};
-	let error = json!({"error":"offset must be positive"});
-	for trusted in [true, false, true] {
-		let mut output = error.clone();
-		assert!(observe_tool_result(run, &call, &mut output, trusted).is_none());
-		assert!(output.get("warning").is_none());
+	let result = |status: &str, code: &str| json!({"status":status,"error":{"code":code}});
+	let rejected = result("rejected", "invalid_arguments");
+	// The warning is added where the result becomes its event.
+	let recorded = |observed: &boundary::Observed, envelope: Value| {
+		let event = boundary::tool_event(&call, envelope, observed, None);
+		let ContextEvent::Tool { result, .. } = event else {
+			panic!("a Tool event");
+		};
+		result
+	};
+	// A failure and a success each break the row.
+	for other in [
+		result("failed", "invalid_arguments"),
+		json!({"status":"done","data":{"error":"offset must be positive"}}),
+	] {
+		let first = boundary::observe(run, &call, &rejected);
+		assert!(boundary::counted(&rejected) && first.observation.is_none());
+		let observed = boundary::observe(run, &call, &other);
+		let envelope = recorded(&observed, other);
+		assert!(!boundary::counted(&envelope) && envelope.get("notice").is_none());
 	}
-	let mut second = error.clone();
-	assert!(observe_tool_result(run, &call, &mut second, true).is_none());
-	assert!(second.get("warning").is_some());
+	let observed = boundary::observe(run, &call, &rejected);
+	let first = recorded(&observed, rejected.clone());
+	assert!(first.get("notice").is_none());
+	let observed = boundary::observe(run, &call, &rejected);
+	let second = recorded(&observed, rejected.clone());
+	assert!(observed.observation.is_none());
+	assert!(
+		second["notice"]
+			.as_str()
+			.is_some_and(|notice| notice.contains("pause this Run")),
+		"{second}"
+	);
 	assert_eq!(run.control, RunControl::Active);
-	let observation = observe_tool_result(run, &call, &mut error.clone(), true)
-		.expect("third refusal emits RepeatRefusalLimit observation");
+	let observation = boundary::observe(run, &call, &rejected)
+		.observation
+		.expect("third rejection emits a RepeatRefusalLimit observation");
 	assert_eq!(
 		run.control,
 		RunControl::Active,
@@ -11389,7 +11650,7 @@ async fn not_started_plan_tasks_are_told_once_before_the_goal_judge(mut fixture:
 	assert_eq!(event, "execution.plan_not_started_told");
 	assert!(fixture.run.context.events().any(|event| matches!(
 		event,
-		ContextEvent::GoalFeedback { instruction } if instruction.contains("Tasks not started: T1, T2")
+		ContextEvent::GoalFeedback { notice: GoalNotice::TasksNotStarted { tasks, .. } } if tasks == &["T1", "T2"]
 	)));
 
 	// A second tool-less end with the same state is not told again.
@@ -11644,6 +11905,42 @@ async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fix
 	for (i, change) in changes.iter().enumerate().skip(2) {
 		assert_eq!(change["number"], i + 1);
 	}
+}
+
+#[rstest]
+#[case::bound(true, json!(["process_list"]))]
+#[case::not_bound(false, Value::Null)]
+fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
+	fixture: Fixture,
+	#[case] bound: bool,
+	#[case] available: Value,
+) {
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	if bound {
+		tools.insert("process_list".into(), Advertised::builtin("process_list"));
+	}
+	let missing =
+		aidash_domain::capabilities::faults::PodFault::ProcessUnavailable { id: "p1".into() };
+	let outcome =
+		boundary::Outcome::Refused(aidash_domain::agent_result::AgentResult::rejected(&missing));
+	let tool = Advertised::builtin("process_log");
+
+	// Act
+	let envelope = outcome
+		.envelope(
+			tool.as_ref(),
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["error"]["available"], available);
 }
 
 fn provider_wait() -> aidash_application::recovery::DependencyWait {

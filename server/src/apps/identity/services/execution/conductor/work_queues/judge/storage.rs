@@ -18,6 +18,8 @@ use crate::{Error, Result};
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _, FileManifestRequest,
 };
+use aidash_domain::agent_result::{AgentStatus, Recorded, payload};
+use aidash_domain::capabilities::faults::files_may_differ;
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -256,6 +258,7 @@ pub(super) fn observed_paths(run: &Run, output_dir: &str) -> std::collections::B
 			let ContextEvent::Tool { call, result, .. } = event else {
 				return None;
 			};
+			let result = payload(result);
 			if resolve_operation(run.context.binding_snapshot.as_deref(), &call.name) != "file_read"
 				|| result["read"]["source"] != "own_task_layer"
 			{
@@ -427,7 +430,6 @@ pub(super) async fn plan_files(
 		Err(
 			Error::NotFound(_)
 			| Error::Conflict(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_),
 		) => {
@@ -530,12 +532,9 @@ async fn inspect_work_file(
 			Ok(binding) => binding,
 			// The Pod or its Layer has just been replaced or is being saved.
 			Err(Error::NotFound(_)) => return Ok(StorageProbe::Stale),
-			Err(
-				Error::Conflict(_)
-				| Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::Unavailable(_),
-			) => return Ok(StorageProbe::Unavailable),
+			Err(Error::Conflict(_) | Error::ForbiddenBecause(_) | Error::Unavailable(_)) => {
+				return Ok(StorageProbe::Unavailable);
+			}
 			Err(error) => return Err(error),
 		};
 		return Ok(files.pod(&binding, rel));
@@ -591,7 +590,6 @@ async fn inspect_live_pod(
 		Err(
 			Error::NotFound(_)
 			| Error::Conflict(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_)
 			| Error::Invalid(_),
@@ -772,7 +770,22 @@ fn verify_participant_read_back(
 			continue;
 		};
 		let op = resolve_operation(snapshot, &call.name);
-		if invalidates_read(op.as_str(), &call.arguments, result, rel) {
+		// A rejected call changed nothing. A write still says so when the files it was read
+		// from are gone or may differ (#2188). One that failed or whose outcome is unknown is
+		// an error with no `data`, which `invalidates_read` reads as no change, so its status
+		// decides first.
+		let rejected = Recorded::read(result)
+			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
+		let files_differ = match op.as_str() {
+			"apply_patch" | "attachment_copy" | "drive_copy" | "document_create" => {
+				files_may_differ(result)
+			}
+			_ => false,
+		};
+		let result = payload(result);
+		if files_differ
+			|| (!rejected && invalidates_read(op.as_str(), &call.arguments, result, rel))
+		{
 			ranges.clear();
 			zero_byte_read = false;
 			read_count = 0;
@@ -878,6 +891,7 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 	}
 	match op {
 		"apply_patch" => {
+			// `files_may_differ` has already judged a patch that did not succeed.
 			if !result["error"].is_null() {
 				return false;
 			}
@@ -919,6 +933,7 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 				.is_none_or(|p| p == rel)
 		}
 		"shell" | "shell_poll" | "code_interpreter" | "code_interpreter_poll" => {
+			// A command's own result can report that it was refused before it ran.
 			let pre_dispatch_refusal = result
 				.get("error")
 				.and_then(|e| e.get("code"))
@@ -1100,6 +1115,8 @@ fn verified_metadata(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::AgentResult;
+	use aidash_domain::capabilities::faults::{PodEnd, PodFault};
 	use aidash_domain::provider::ToolCall;
 
 	fn sample_file(size: u64) -> VerifiedFile {
@@ -1493,6 +1510,48 @@ mod tests {
 				.is_none(),
 			"patch touching out.txt must invalidate prior read"
 		);
+
+		// A patch the server cannot account for may have changed any file, or
+		// the whole volume was replaced (#2188).
+		for failure in [
+			json!(AgentResult::uncertain(&PodEnd::PatchReceiptMissing)),
+			json!(AgentResult::rejected(&PodFault::VolumeChangedBeforePatch)),
+		] {
+			let mut unknown = entries.clone();
+			unknown.push(tool_record(
+				3,
+				"apply_patch",
+				json!({"patch": "..."}),
+				failure.clone(),
+			));
+			assert!(
+				verify_participant_read_back(task_id, None, "out.txt", &file, &unknown, &[])
+					.is_none(),
+				"{failure} must invalidate prior read"
+			);
+		}
+
+		// A write the Runner stopped midway may have taken the file's name.
+		for (op, arguments) in [
+			("attachment_copy", json!({"path": "out.txt"})),
+			("drive_copy", json!({"path": "out.txt"})),
+			("document_create", json!({"output": "out.txt"})),
+		] {
+			let mut unsettled = entries.clone();
+			unsettled.push(tool_record(
+				3,
+				op,
+				arguments,
+				json!(AgentResult::uncertain(&PodEnd::WriteHelperFailed {
+					words: "exec dropped".into()
+				})),
+			));
+			assert!(
+				verify_participant_read_back(task_id, None, "out.txt", &file, &unsettled, &[])
+					.is_none(),
+				"an unsettled {op} must invalidate prior read"
+			);
+		}
 
 		let mut shell_invalidated = entries;
 		shell_invalidated.push(tool_record(

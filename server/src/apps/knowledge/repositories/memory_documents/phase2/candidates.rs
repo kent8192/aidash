@@ -205,7 +205,7 @@ pub(super) async fn maybe_draft(
 			let candidate_id = Uuid::new_v4();
 			let verification_str = serde_json::to_value(assessment.verification)?
 				.as_str()
-				.ok_or(Error::Forbidden)?
+				.ok_or_else(|| Error::Internal("memory verification did not serialize".into()))?
 				.to_owned();
 			let nodes_vec: Vec<String> = assessment.contributing_nodes.iter().cloned().collect();
 			let row = CandidateRow {

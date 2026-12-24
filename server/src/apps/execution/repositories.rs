@@ -82,7 +82,9 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		)
 		.await?
 		else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		};
 		self.store
 			.human_request(

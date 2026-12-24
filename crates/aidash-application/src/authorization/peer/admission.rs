@@ -6,6 +6,7 @@ use crate::{
 		PeerReceiverScope, PeerWait,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase, TaskStatus,
 	context::recovery::{Failure as ContextFailure, SummaryExhaustion},
@@ -60,10 +61,9 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::Unauthorized
-		| Error::RemoteExecutionRefused(_) => Failure::Authority,
+		Error::ForbiddenBecause(_) | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
+			Failure::Authority
+		}
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -78,7 +78,7 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	};
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	Ok(Some(record.grant_id))
 }
@@ -97,7 +97,7 @@ pub fn validate_receiver(
 	)?;
 	description.inspection.binding_snapshot.validate()?;
 	if !description.inspection.binding_snapshot.remote {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(())
 }
@@ -162,7 +162,7 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 		super::execution::inspect(scope, source, &input).await?
 	};
 	if !fresh.satisfies(&description.inspection) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	};
 	let thread = scope.resource("thread", &home_thread(source, description), json!({}));
 	scope.require(&thread, "thread.read").await?;
@@ -183,7 +183,7 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 	scope.require(&task, "task.read").await?;
 	scope.require(&task, "task.execute").await?;
 	if !started && !scope.receiver_live(description.expires_at).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	};
 	Ok(())
 }
@@ -230,7 +230,7 @@ pub async fn described<R: PeerAdmissionRepository>(
 		|| description.grant_id != grant
 		|| description.task.status != TaskStatus::Open
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	Ok(reply)
 }
@@ -286,7 +286,7 @@ pub async fn admit<R: PeerAdmissionRepository>(
 				.active_installation(&description.inspection.agent)
 				.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		};
 		scope
 			.insert(source, grant, &description, Uuid::new_v4())
@@ -300,7 +300,7 @@ pub async fn admit<R: PeerAdmissionRepository>(
 			));
 		};
 		if !scope.admission_live(description.expires_at).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		};
 		scope.bind_foreign(&description, record.id, false).await?;
 		Ok(record.view(&description))
@@ -318,13 +318,13 @@ pub async fn verify<R: PeerAdmissionRepository>(
 	let record = repository
 		.verify_record(outside, id, source)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let (scope, description) =
 		lease(outside, repository, receiver, source, record.grant_id).await?;
 	let result = if record.matches(&scope.identity(), scope.subjects(), &description)? {
 		Ok(true)
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	};
 	finish(scope, result).await
 }
@@ -346,7 +346,9 @@ pub fn worker_lease_error(description: &Description, error: Error) -> Error {
 				"inspect remote execution authority",
 				"remote execution authority unavailable",
 			),
-			Error::RemoteExecutionRefused(_) => Error::Forbidden,
+			Error::RemoteExecutionRefused(_) => {
+				Error::ForbiddenBecause(ForbiddenReason::CrossNodeGrantRevoked)
+			}
 			other => other,
 		}
 	} else {
@@ -363,7 +365,7 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 ) -> Result<AgentConfig> {
 	let record = scope.required_record(run.id).await?;
 	if !record.matches(&scope.identity(), scope.subjects(), description)? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	scope.require_active(description, run.id).await?;
 	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
@@ -384,7 +386,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 	let stored = repository
 		.record(outside, run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let (mut scope, description, corpus_digest) =
 		match described_lease(outside, repository, &stored.node, &run.home_node, grant).await {
 			Ok(value) => value,
@@ -423,13 +425,13 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	let record = repository
 		.leaf_record(outside, source, grant, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if description.source_node != source
 		|| description.target_node != format!("{}/{receiver}", repository.node_id())
 		|| description.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	// The scope keeps its transaction until it ends, so the Run is read before it.
 	let run = repository.run(outside, id).await;
@@ -438,7 +440,7 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 		receiver_lease(outside, repository, receiver, source, description).await?;
 	let result = async {
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
 		let run = run?;
 		if run.home_node != source
@@ -447,7 +449,7 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
 		scope.require_active(&description, id).await?;
 		scope.worker(false);
@@ -495,16 +497,19 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			.await?,
 	)?;
 	if bound != id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	let (mut scope, description) = lease(outside, repository, receiver, source, grant).await?;
 	let result = async {
 		// Take the admission/activation advisory lock before reading the admission row
 		// so activate() follows admit()'s AdvisoryPeerAdmission -> AuthorizationRemoteAdmissions order.
 		scope.lock_activation(source, &description).await?;
-		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
+		let record = scope
+			.activation_record(id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
 		scope.bind_foreign(&description, id, true).await?;
 		scope.insert_run(source, id, &description).await?;
@@ -518,7 +523,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
 		let run = RunInspection::from(run);
 		let wait = scope.activation_wait(&run).await?;
@@ -587,7 +592,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 	let record = repository
 		.record(outside, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
@@ -659,23 +664,23 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	let record = repository
 		.record(outside, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let run = repository.inspect_run(outside, id).await?;
 	if run.home_node != source
 		|| run_grant(outside, repository, &run.metadata).await? != Some(grant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	let (scope, _) = worker_lease(outside, repository, &run.metadata)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	finish(scope, Ok(())).await?;
 	let (mut run, wait, declined) = repository
 		.decline_call(outside, id, call, rest_of_run, tool_ask_key)
@@ -700,11 +705,11 @@ pub async fn message<R: PeerAdmissionRepository>(
 	if run.home_node != source
 		|| run_grant(outside, repository, &run.metadata()).await? != Some(grant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	let (mut scope, _) = worker_lease(outside, repository, &run.metadata())
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let preflight = async {
 		scope
 			.require(
@@ -730,12 +735,14 @@ pub async fn message<R: PeerAdmissionRepository>(
 	let key = format!("human:{id}:{}", input.id);
 	let limit = repository.message_limit(outside, &run).await?;
 	if !home.reserve(outside, &key, &input.content).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	// Reservation grants no permission to enqueue; reacquire current receiver authority.
 	let (scope, _) = worker_lease(outside, repository, &run.metadata())
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let sender = scope.identity().subject;
 	if let Err(error) = scope
 		.accept_message(id, &sender, &input.content, &key, limit)

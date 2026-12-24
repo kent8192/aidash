@@ -55,8 +55,10 @@ async fn run(
 	let database = crate::database::runtime::connect_maintenance(&config.database_url, 8).await?;
 	// The sign-in policy decides whether a person's existing External
 	// Identity is mapped at once (ADR 0079).
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?)
-		.with_dashboard_policy(config.dashboard_policy());
+	let pool = Pool::from(database.into_postgres().ok_or_else(|| {
+		Error::Internal("the command's database connection is not PostgreSQL".into())
+	})?)
+	.with_dashboard_policy(config.dashboard_policy());
 	let outcome = if loaded(outside, &pool, &inputs.digest).await? {
 		Outcome::Unchanged
 	} else {

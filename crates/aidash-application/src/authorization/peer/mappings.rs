@@ -5,6 +5,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::authorization::peer::mappings::{MappingAccess, MappingRepository},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::peer_mapping::{Mapping, PeerMappingInput},
 	nodes::{NodeAddress, NodeName},
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 // An unusable mapped credential denies authority without challenging the authenticated caller.
 pub fn authority_error(error: Error) -> Error {
 	match error {
-		Error::Unauthorized => Error::Forbidden,
+		Error::Unauthorized => Error::ForbiddenBecause(ForbiddenReason::NotGranted),
 		other => other,
 	}
 }
@@ -43,7 +44,7 @@ pub async fn write<R: MappingRepository>(
 					let subject = scope
 						.credential_subject(&tenant, input.credential_id)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 					scope.authorize(&tenant, &input, &subject).await?;
 					if input.enabled {
 						scope
@@ -138,7 +139,7 @@ pub async fn with_access<'o, R: MappingRepository, T: Send + 'o>(
 			)
 			.await
 		}
-		Acting::Node => Err(Error::Forbidden),
+		Acting::Node => Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed)),
 	}
 }
 
@@ -164,11 +165,11 @@ pub async fn with_mapped<'o, R: MappingRepository, T: Send + 'o>(
 	let mapping = repository
 		.resolved(outside, tenant, node, source, subject)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let local_subject = repository
 		.credential_subject(outside, &mapping)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let deployment = repository.deployment().clone();
 	let tenant = tenant.clone();
 	let node = node.clone();
@@ -227,10 +228,10 @@ pub async fn check_mapping(
 	mapping: &Mapping,
 ) -> Result<()> {
 	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(mapping) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	if !scope.registered(tenant, node, source).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	let source_scope = if source.deployment == *deployment {
 		"deployment"

@@ -35,6 +35,7 @@ use crate::database::{
 	native::Transaction,
 	provider_io,
 };
+use aidash_domain::agent_result::{CompletionNotice, PodNotice, RetryBase};
 pub(super) mod final_children;
 use aidash_application::{
 	ports::blob_store::BlobStore, scratch::space_base::LayerPatch, tenancy::TenancyScope,
@@ -328,7 +329,7 @@ struct Inputs {
 	children: Vec<stint::ChildInput>,
 	agents: BTreeSet<String>,
 	/// Why what the Layer wrote is gone, when no copy of it was saved.
-	forfeited: Option<&'static str>,
+	forfeited: Option<Forfeit>,
 }
 
 /// What the Layer itself wrote.
@@ -395,8 +396,8 @@ impl Inputs {
 /// A computed Fold, valid for the inputs it was computed from.
 struct Folded {
 	inputs: Inputs,
-	/// Appended to the Completion Message.
-	report: String,
+	/// Added to the report of the Completion Message.
+	report: Vec<CompletionNotice>,
 	/// Whether the Task's own changes and its children's results were taken.
 	result: FoldResult,
 	published: Option<Published>,
@@ -437,7 +438,7 @@ async fn publish(
 	upper: &Upper,
 	ancestor: &Files,
 	children: &FinalChildren,
-	report: &mut String,
+	report: &mut Vec<CompletionNotice>,
 ) -> Result<Merged> {
 	let task = &inputs.task;
 	let entries = &upper.entries;
@@ -450,10 +451,12 @@ async fn publish(
 		match ignore_rules(draft, children, ancestor, entries, &scope.thread_directory).await {
 			Ok(rules) => rules,
 			Err(Error::Invalid(reason)) => {
-				let reason =
-					format!("Task Layer retained: .gitignore could not be evaluated ({reason}).");
-				report.push_str(&format!("\n{reason}"));
-				return Ok(Merged::Refused(reason));
+				report.push(CompletionNotice::GitignoreUnreadable {
+					error: reason.clone(),
+				});
+				return Ok(Merged::Refused(format!(
+					"Task Layer retained: .gitignore could not be evaluated ({reason})."
+				)));
 			}
 			Err(error) => return Err(error),
 		};
@@ -489,7 +492,7 @@ async fn publish(
 	});
 	if exceeds_limit(bytes, changes.len()) {
 		let reason = "Task Layer Fold exceeded 2 GiB or 50,000 files. Publish to the Drive or use the Shared Directory instead.";
-		report.push_str(&format!("\n\n{reason}"));
+		report.push(CompletionNotice::FoldLimit);
 		return Ok(Merged::Refused(reason.into()));
 	}
 	let mut current = if task.parent_id.is_some() {
@@ -640,12 +643,14 @@ async fn publish(
 		})
 		.collect();
 	let version = draft.version(current)?;
-	for conflict in &conflicts {
-		report.push_str(&format!("\nFold conflict: {conflict}"));
+	if !conflicts.is_empty() {
+		report.push(CompletionNotice::Conflicts {
+			conflicts: conflicts.clone(),
+		});
 	}
-	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
-		report.push_str(&notice);
-	}
+	report.extend(
+		aidash_domain::scratch::fold::not_folded_notice(&not_folded).map(CompletionNotice::Files),
+	);
 	Ok(Merged::Files {
 		published: Published {
 			version,
@@ -670,7 +675,7 @@ async fn compute(
 		Source::Saved { tree, .. } => read::upper_manifest(draft.blobs(), tenant, tree).await?,
 		Source::Patch(_) | Source::Nothing => BTreeMap::new(),
 	};
-	let mut report = String::new();
+	let mut report = Vec::new();
 	let mut folds = Vec::new();
 	let mut left_out = Vec::new();
 	// What the Layer itself changed over the tree its archive is restored on.
@@ -704,10 +709,12 @@ async fn compute(
 		let mut after = before.clone();
 		let (merged, conflicts) =
 			stint::merge_children(&mut draft, &inputs.children, &mut after, &special).await?;
-		for notice in merged.iter().filter_map(|fold| fold.notice.as_ref()) {
-			report.push_str("\n\n");
-			report.push_str(notice);
-		}
+		report.extend(
+			merged
+				.iter()
+				.filter_map(|fold| fold.notice.clone())
+				.map(CompletionNotice::Files),
+		);
 		folds = merged;
 		left_out.extend(conflicts.iter().map(|conflict| {
 			format!(
@@ -754,8 +761,8 @@ async fn compute(
 	// Its children's files are taken all the same.
 	let result = match inputs.forfeited {
 		Some(why) => {
-			let reason = forfeit(why);
-			report.push_str(&format!("\n\n{reason}"));
+			let reason = why.reason();
+			report.push(why.report());
 			let rest = result.withheld().map(|rest| format!("{reason} {rest}"));
 			FoldResult::Refused(rest.unwrap_or(reason))
 		}
@@ -809,21 +816,43 @@ fn awaits_copy(layer: &TaskLayer) -> bool {
 	mounted(layer) && !layer.discarded
 }
 
-/// Why what `layer` wrote will never be folded, when it has no saved copy.
-/// `None` when nothing was lost: no sandbox used it, or only its completed
-/// children wrote anything.
-fn forfeited(layer: &TaskLayer) -> Option<&'static str> {
-	if layer.discarded {
-		Some("its Task Layer was discarded before it could be saved")
-	} else if layer.lost && !mounted(layer) {
-		Some("its Task Layer's volume vanished before it could be saved")
-	} else {
-		None
+/// Why what a Layer wrote is gone without a saved copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forfeit {
+	Discarded,
+	Vanished,
+}
+
+impl Forfeit {
+	/// The reason the [`FoldResult`] keeps.
+	fn reason(self) -> String {
+		let why = match self {
+			Self::Discarded => "its Task Layer was discarded before it could be saved",
+			Self::Vanished => "its Task Layer's volume vanished before it could be saved",
+		};
+		format!("Task Layer lost: {NOT_FOLDED} because {why}.")
+	}
+
+	/// What the Completion Message reports.
+	fn report(self) -> CompletionNotice {
+		match self {
+			Self::Discarded => CompletionNotice::LayerDiscarded,
+			Self::Vanished => CompletionNotice::LayerVanished,
+		}
 	}
 }
 
-fn forfeit(why: &str) -> String {
-	format!("Task Layer lost: {NOT_FOLDED} because {why}.")
+/// Why what `layer` wrote will never be folded, when it has no saved copy.
+/// `None` when nothing was lost: no sandbox used it, or only its completed
+/// children wrote anything.
+fn forfeited(layer: &TaskLayer) -> Option<Forfeit> {
+	if layer.discarded {
+		Some(Forfeit::Discarded)
+	} else if layer.lost && !mounted(layer) {
+		Some(Forfeit::Vanished)
+	} else {
+		None
+	}
 }
 
 /// The Layers of `parent`'s completed children whose own Fold has not
@@ -869,7 +898,7 @@ pub(super) async fn unfolded_children(
 pub(super) async fn take_failed_children(
 	tx: &mut Transaction,
 	parent: Uuid,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(Uuid, String)>> {
 	let children = crate::database::native::query_as::<(Uuid, String)>(
 		&Query::select()
 			.columns(["id", "completion_key"])
@@ -889,13 +918,12 @@ pub(super) async fn take_failed_children(
 		.iter()
 		.map(|(task, key)| Completion::message_id(*task, key))
 		.collect();
-	Ok(Message::take_withheld_folds(&mut **tx, &messages)
-		.await?
-		.into_iter()
-		.map(|(task, reason)| {
-			format!("Child Task {task} did not hand over all its files: {reason}")
-		})
-		.collect())
+	Message::take_withheld_folds(&mut **tx, &messages).await
+}
+
+/// How a child that could not hand over all its files is named.
+pub(crate) fn withheld_child((child, reason): (Uuid, String)) -> PodNotice {
+	PodNotice::ChildWithheld { child, reason }
 }
 
 /// What a completing Task leaves to its Fold.
@@ -905,7 +933,7 @@ pub(crate) struct Completing {
 	pub(crate) pending: bool,
 	/// The children that could not hand over all their files, when nothing else
 	/// is left to fold.
-	pub(crate) failed_children: Vec<String>,
+	pub(crate) failed_children: Vec<(Uuid, String)>,
 }
 
 impl Completing {
@@ -1106,13 +1134,13 @@ async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<U
 async fn record_on_completion(
 	tx: &mut Transaction,
 	task: Uuid,
-	addition: &str,
+	report: &[CompletionNotice],
 	result: &FoldResult,
 ) -> Result<()> {
 	let message = completion_message(tx, task)
 		.await?
 		.ok_or_else(|| Error::Internal(format!("completed Task {task} names no completion")))?;
-	Message::record_fold(&mut **tx, message, addition, result).await
+	Message::record_fold(&mut **tx, message, report, result).await
 }
 
 /// The completion `task` ended with, as its Completion Message reads now.
@@ -1150,7 +1178,7 @@ pub(crate) async fn lost(tx: &mut Transaction, task: &Task) -> Result<Option<Com
 	record_on_completion(
 		tx,
 		task.id,
-		&format!("\n\n{reason}"),
+		&[CompletionNotice::LayerCleared],
 		&FoldResult::Refused(reason),
 	)
 	.await?;
@@ -1446,12 +1474,12 @@ async fn attempt(
 			}
 			TreeStatus::Pending | TreeStatus::QuotaBlocked => return Ok(Step::Settled),
 			TreeStatus::Failed(error) => {
+				let error = format!("{}: {}", error.kind.as_str(), error.detail);
 				let reason = format!(
-					"Task Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
-					error.kind.as_str(),
-					error.detail
+					"Task Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({error})."
 				);
-				refuse(tx, &task, rows.layer, &waiting, reason).await?;
+				let report = CompletionNotice::CheckpointUnreadable { error };
+				refuse(tx, &task, rows.layer, &waiting, report, reason).await?;
 				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
@@ -1470,10 +1498,10 @@ async fn attempt(
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
 				if let Some(why) = forfeited {
-					refuse(tx, &task, rows.layer, &waiting, forfeit(why)).await?;
+					refuse(tx, &task, rows.layer, &waiting, why.report(), why.reason()).await?;
 				} else {
 					settle_empty(tx, space, &task, rows).await?;
-					record_result(tx, &task, String::new(), FoldResult::Published).await?;
+					record_result(tx, &task, Vec::new(), FoldResult::Published).await?;
 				}
 				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
@@ -1550,14 +1578,16 @@ fn notify_parent(task: &Task) {
 async fn record_result(
 	tx: &mut Transaction,
 	task: &Task,
-	mut report: String,
+	mut report: Vec<CompletionNotice>,
 	own: FoldResult,
 ) -> Result<()> {
 	let failed = take_failed_children(tx, task.id).await?;
-	for child in &failed {
-		report.push_str("\n\n");
-		report.push_str(child);
-	}
+	report.extend(
+		failed
+			.iter()
+			.cloned()
+			.map(|child| CompletionNotice::Files(withheld_child(child))),
+	);
 	let result = own.with_children(&failed);
 	record_on_completion(tx, task.id, &report, &result).await
 }
@@ -1599,12 +1629,13 @@ async fn settle_empty(
 
 /// End a Fold that will never have a copy to read (ADR 0255 §3c). A saved
 /// checkpoint stays saved, the Layer and its children's results stay where
-/// they are, and the Completion Message gives `reason`: nothing was folded.
+/// they are, and the Completion Message reports why nothing was folded.
 async fn refuse(
 	tx: &mut Transaction,
 	task: &Task,
 	mut layer: TaskLayer,
 	waiting: &[TaskLayer],
+	report: CompletionNotice,
 	reason: String,
 ) -> Result<()> {
 	layer.fold_pending = false;
@@ -1615,13 +1646,7 @@ async fn refuse(
 	if !waiting.is_empty() {
 		stint::park_pending(&mut **tx, task).await?;
 	}
-	record_result(
-		tx,
-		task,
-		format!("\n\n{reason}"),
-		FoldResult::Refused(reason),
-	)
-	.await
+	record_result(tx, task, vec![report], FoldResult::Refused(reason)).await
 }
 
 /// Record a computed Fold whose inputs still hold.
@@ -1742,12 +1767,16 @@ pub(super) async fn request_copy_if_needed(
 	}))
 }
 
+fn retried(base: RetryBase) -> Option<PodNotice> {
+	Some(PodNotice::RetryBase { base })
+}
+
 type ChildBase = std::result::Result<
 	(
 		SpaceAncestor,
 		SpaceBaseVersion,
 		Option<SpaceBaseVersion>,
-		Option<String>,
+		Option<PodNotice>,
 	),
 	PlacementWait,
 >;
@@ -1827,7 +1856,7 @@ pub(super) async fn child_base(
 						SpaceAncestor::of(&layer),
 						version,
 						inherited,
-						Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
+						retried(RetryBase::ReleasedTree),
 					)));
 				}
 			}
@@ -1835,9 +1864,7 @@ pub(super) async fn child_base(
 				current,
 				base,
 				None,
-				Some(format!(
-					"The previous attempt's Task {predecessor} has no Task Layer left; this retry starts from an empty base."
-				)),
+				retried(RetryBase::NoLayer { predecessor }),
 			)));
 		}
 		RetrySource::Layer(found) => {
@@ -1853,7 +1880,7 @@ pub(super) async fn child_base(
 						captured_ancestor(&layer, captured),
 						work,
 						Some(inherited),
-						Some("This Task continues from the previous attempt's Task Layer.".into()),
+						retried(RetryBase::PreviousLayer),
 					)));
 				}
 				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
@@ -1868,15 +1895,10 @@ pub(super) async fn child_base(
 					SpaceAncestor::of(&layer),
 					version,
 					None,
-					Some("The previous attempt's Task Layer could not be read, so this retry continues from its last verified checkpoint.".into()),
+					retried(RetryBase::LastCheckpoint),
 				)));
 			}
-			return Ok(Ok((
-				current,
-				base,
-				None,
-				Some("The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base.".into()),
-			)));
+			return Ok(Ok((current, base, None, retried(RetryBase::Unreadable))));
 		}
 	}
 	// A retried/reopened child Participant whose predecessor's Pod was released
@@ -1999,11 +2021,9 @@ async fn snapshot_of(
 						captured_ancestor(source_layer, space_ancestor),
 						work,
 						Some(inherited),
-						announce.then(|| {
-							format!(
-								"This item starts from a snapshot of Task {source}'s Task Layer."
-							)
-						}),
+						announce
+							.then(|| retried(RetryBase::SourceSnapshot { from: source }))
+							.flatten(),
 					)));
 				}
 				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
@@ -2035,9 +2055,7 @@ async fn snapshot_of(
 				SpaceAncestor::of(&layer),
 				version,
 				inherited,
-				Some(format!(
-					"This Task starts from the saved tree of Task {source}, whose Task Layer volume was released."
-				)),
+				retried(RetryBase::SourceReleasedTree { from: source }),
 			)));
 		}
 	}
@@ -2045,11 +2063,9 @@ async fn snapshot_of(
 		SpaceAncestor::current(locked.tx(), &base).await?,
 		base,
 		None,
-		announce.then(|| {
-			format!(
-				"The Task {source} this Task starts from has no Task Layer, so it starts from the Space Base."
-			)
-		}),
+		announce
+			.then(|| retried(RetryBase::SourceWithoutLayer { from: source }))
+			.flatten(),
 	)))
 }
 
@@ -2376,7 +2392,7 @@ fn finish_layout_member(
 ) -> Result<()> {
 	let kind = match member_entry {
 		snapshot::Entry::File { .. } => {
-			let d = file_digest.ok_or(Error::Forbidden)?;
+			let d = file_digest.ok_or(Error::Internal("a folded file has no digest".into()))?;
 			if let Some(expected) = meta.get("digest").and_then(|v| v.as_str()) {
 				let expected: Digest = expected
 					.parse()

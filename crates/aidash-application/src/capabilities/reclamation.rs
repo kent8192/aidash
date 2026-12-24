@@ -103,9 +103,10 @@ pub async fn reclaim(
 		}
 		if !absent && observed["acknowledged"] != true {
 			let receipt = super::extraction::verify(pending.operation, observed)?;
-			let proof = super::extraction::proof(
-				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
-			);
+			let proof =
+				super::extraction::proof(receipt["result_digest"].as_str().ok_or_else(|| {
+					Error::Internal("extraction receipt holds no result digest".into())
+				})?);
 			if runner
 				.request(outside, "POST", &format!("{path}/ack"), Some(&proof))
 				.await?["acknowledged"]
@@ -162,12 +163,14 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			for value in record.data["chunks"]
 				.as_object()
-				.ok_or(Error::Forbidden)?
+				.ok_or_else(|| Error::Internal("transfer record holds no chunks".into()))?
 				.values()
 			{
 				files.push(serde_json::from_value::<FileEntry>(value.clone())?);
 			}
-			let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
+			let reserved = record.data["reserved"]
+				.as_i64()
+				.ok_or_else(|| Error::Internal("transfer record holds no reserved size".into()))?;
 			release_quota = reserved;
 			if record.state != "committed" {
 				record.state = "expired".into();
@@ -183,7 +186,9 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			// Only pre-tus References own staging chunks.
 			if let Some(chunks) = record.data.get_mut("chunks") {
-				for chunk in chunks.as_array().ok_or(Error::Forbidden)? {
+				for chunk in chunks.as_array().ok_or_else(|| {
+					Error::Internal("reference record chunks are not a list".into())
+				})? {
 					files.push(serde_json::from_value::<FileEntry>(chunk["file"].clone())?);
 				}
 				*chunks = json!([]);
@@ -227,7 +232,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			record.state = "expired".into();
 			record.expires_at = None;
 		}
-		_ => return Err(Error::Forbidden),
+		_ => return Err(Error::Internal("record kind cannot be reclaimed".into())),
 	}
 	for file in files {
 		// A transfer/reference record may delete its own provisional objects
@@ -236,7 +241,9 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 		if let Some(kind) = kind {
 			let expected = provisional_kind(&record.kind, &kind);
 			if !expected {
-				return Err(Error::Forbidden);
+				return Err(Error::Internal(
+					"reclaimed object is outside its record's namespace".into(),
+				));
 			}
 			scope.erase(&record.tenant, file.file_id).await?;
 		}

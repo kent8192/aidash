@@ -1,6 +1,7 @@
 use super::*;
 use crate::outside_tx::Within;
 use crate::ports::registry::workbench::profile::ProfileDraftScope;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::{EntityRef, workbench::Draft};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
@@ -186,7 +187,7 @@ impl ProfileRepository for Repository {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("administered");
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(vec![profile("allowed", true, json!([rule()]))])
 	}
@@ -199,7 +200,7 @@ impl ProfileRepository for Repository {
 		assert_eq!((tenant, id), ("tenant", "profile"));
 		self.state.lock().unwrap().calls.push("authorize");
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -236,7 +237,7 @@ impl ProfileRepository for Repository {
 		s.calls.push("save");
 		// The repository decides `workbench.test_profile.update` with the write.
 		if !self.authorized {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if input.expected_revision != self.revision {
 			return Err(Error::Conflict("test profile changed".into()));
@@ -290,7 +291,7 @@ impl ProfileDraftScope for Scope<'_> {
 		if self.0.authorized {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		}
 	}
 }
@@ -332,7 +333,7 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 			}
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| administered(
@@ -343,7 +344,7 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| put(
@@ -356,7 +357,7 @@ async fn a_deployment_administrator_reads_and_writes_no_test_profile() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 }
@@ -402,7 +403,7 @@ async fn a_subject_writes_no_other_tenants_profile_and_reads_nothing_first() {
 		)
 		.await)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(r.state.lock().unwrap().calls.is_empty());
 	assert!(config.reads.lock().unwrap().is_empty());

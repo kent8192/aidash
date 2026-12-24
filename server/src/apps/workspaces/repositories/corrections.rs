@@ -3,6 +3,7 @@
 //! Deliverables without reopening the closed one (ADR 0173, ADR 0253, #1510).
 use super::lineage::{self, outputs};
 use crate::{Error, Result, authorization::access::Access, store::Store};
+use aidash_domain::agent_result::TeamNotice;
 use aidash_domain::{
 	Message, Task, TaskStatus,
 	deliverable::{
@@ -373,19 +374,16 @@ pub(crate) async fn record_taint(
 			.collect();
 		// Another Root's Conductor may not be able to read this Thread, so it hears
 		// only what became unusable.
-		let place = if own_root == Some(root) {
-			format!(" in Task {}", task.id)
-		} else {
-			String::new()
-		};
+		let place = (own_root == Some(root)).then_some(task.id);
 		crate::authorization::execution::conductor::taint::wake_root(
 			access.tx.native_mut(),
 			store,
 			root,
-			&format!(
-				"A person asked for a correction{place}. Tainted Deliverables: {}. Unstarted consumers, their reuse and your own completion are held until you replace them or waive the taint; running Tasks continue.",
-				named.join(", ")
-			),
+			&[TeamNotice::CorrectionTaint {
+				task: place,
+				deliverables: named,
+			}
+			.into()],
 			format!("correction-taint:{root}:{}", task.id),
 		)
 		.await?;

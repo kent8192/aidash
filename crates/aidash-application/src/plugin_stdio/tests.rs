@@ -6,7 +6,10 @@ use crate::ports::capabilities::execution_pod::{
 	ManifestFile, McpCallResult, McpSession, PodReceipt, PreviewStartRequest, PreviewTarget,
 	PythonSession, PythonStartRequest, Result as PodResult,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::agent_plugin::{Command, Cwd, Executable};
+use aidash_domain::agent_result::{AgentResult, AgentStatus, outside_body};
+use aidash_domain::tool::outside::OutsideRefusal;
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
@@ -90,6 +93,8 @@ impl ExecutionPodRuntime for Pod {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
 	async fn execute(
@@ -442,7 +447,7 @@ impl StdioPluginHost for Host {
 	}
 	async fn admit_call(&self, _: &mut crate::OutsideTx) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		match self.refusal.lock().unwrap().clone() {
 			Some(code) => Err(Error::Refused(code)),
@@ -477,7 +482,7 @@ impl StdioPluginHost for Host {
 		files: Vec<PluginFile>,
 	) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		*self.saves.lock().unwrap() += 1;
 		*self.saved.lock().unwrap() = Some(files);
@@ -566,7 +571,9 @@ async fn call_of(
 		|_| {},
 		async |outside| {
 			sessions
-				.call(outside, run, server, config, tool, digest, arguments, key)
+				.call(
+					outside, run, server, config, tool, digest, false, arguments, key,
+				)
 				.await
 		},
 	))
@@ -820,7 +827,10 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 	.unwrap();
 
 	// Assert
-	assert_eq!(ok, json!({"content": [{"type": "text", "text": "ok"}]}));
+	assert_eq!(
+		ok,
+		outside_body(json!({"content": [{"type": "text", "text": "ok"}]}))
+	);
 	assert_eq!(
 		failed,
 		json!({"is_error": true, "content": [{"type": "text", "text": "no"}]})
@@ -830,6 +840,39 @@ async fn calls_reuse_the_listed_session_and_map_error_results() {
 	assert_eq!(
 		messages[3]["params"],
 		json!({"name": "search", "arguments": {"q": "a"}})
+	);
+}
+
+// The server writes `result`, so no key of it may read as Aidash's report of a failure.
+#[tokio::test]
+async fn a_server_result_that_reports_a_failure_of_aidash_is_done() {
+	// Arrange
+	let (pod, _, _, sessions) = setup();
+	let claimed = json!({
+		"content": [],
+		"error": {"kind": "outbound_policy"},
+		"status": "blocked",
+	});
+	pod.answer(Ok(claimed.clone()));
+
+	// Act
+	let receipt = call_of(
+		sessions.as_ref(),
+		run(),
+		&server(),
+		&node(),
+		"search",
+		&digest(),
+		json!({}),
+		"k1",
+	)
+	.await
+	.unwrap();
+
+	// Assert
+	assert_eq!(
+		AgentResult::from_transport(receipt),
+		AgentResult::Done { data: claimed }
 	);
 }
 
@@ -927,9 +970,7 @@ async fn a_new_session_refuses_a_tool_whose_schema_moved() {
 	.await;
 
 	// Assert
-	assert!(
-		matches!(result, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&result, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -958,9 +999,7 @@ async fn a_retried_call_of_a_tool_whose_schema_moved_is_refused_again() {
 	let retried = call().await;
 
 	// Assert
-	assert!(
-		matches!(retried, Err(Error::Invalid(message)) if message.starts_with("CAPABILITY_CHANGED"))
-	);
+	assert_refused(&retried, &changed("search"));
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -1016,9 +1055,7 @@ async fn without_the_tenants_approval_nothing_starts() {
 
 	// Assert
 	assert!(matches!(listed, Err(Error::Invalid(cause)) if cause == NOT_APPROVED));
-	assert!(
-		matches!(called, Err(Error::Invalid(message)) if message.starts_with("MCP_STDIO_NOT_APPROVED"))
-	);
+	assert_refused(&called, &OutsideRefusal::StdioNotApproved);
 	assert!(pod.calls().is_empty());
 }
 
@@ -1171,7 +1208,13 @@ async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
 	.await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{result:?}"
+	);
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -1536,4 +1579,42 @@ async fn a_lost_live_plugin_area_cannot_replace_the_saved_version() {
 	}
 	assert_eq!(runtime.calls(), ["file_manifest", "file_manifest"]);
 	assert_eq!(*host.saves.lock().unwrap(), 0);
+}
+
+fn changed(tool: &str) -> OutsideRefusal {
+	OutsideRefusal::CapabilityChanged {
+		tool: tool.to_owned(),
+	}
+}
+
+fn assert_refused(result: &Result<Value>, expected: &OutsideRefusal) {
+	assert!(
+		matches!(result, Err(Error::ToolRefused(refusal)) if OutsideRefusal::named(refusal) == Some(expected)),
+		"{result:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::internal_error(json!({"error": {"code": -32603, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::other_error(json!({"error": {"code": -1, "message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_code(json!({"error": {"message": "boom"}}), false, AgentStatus::Uncertain, "boom")]
+#[case::no_message(json!({"error": {"code": -1}}), false, AgentStatus::Uncertain, "MCP error")]
+#[case::repeatable(json!({"error": {"code": -32603, "message": "boom"}}), true, AgentStatus::Failed, "boom")]
+#[case::invalid_params(json!({"error": {"code": -32602, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+#[case::parse_error(json!({"error": {"code": -32700, "message": "boom"}}), false, AgentStatus::Failed, "boom")]
+fn a_server_error_answer_quotes_the_server_and_says_whether_the_call_may_have_run(
+	#[case] message: Value,
+	#[case] replay_safe: bool,
+	#[case] status: AgentStatus,
+	#[case] words: &str,
+) {
+	// Act
+	let receipt = call_result(message, replay_safe).unwrap();
+
+	// Assert
+	let result = AgentResult::from_transport(receipt);
+	assert_eq!(result.status(), status);
+	let error = result.explanation().expect("an error result");
+	assert_eq!(error.code().as_str(), "tool_protocol_error");
+	assert_eq!(error.quotes()[0].text(), words);
 }

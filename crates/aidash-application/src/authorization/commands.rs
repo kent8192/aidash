@@ -1,5 +1,6 @@
 //! Durable replay precedes mutation ownership and terminal-state checks.
 use crate::{Error, Result, ports::authorization::commands::RemoteCommandScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	federation::tool_lists::FederationToolRequest,
@@ -37,14 +38,14 @@ pub async fn prepare(scope: &mut dyn RemoteCommandScope, input: Command<'_>) -> 
 	let bound = scope
 		.binding(input.grant_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if bound.admission_id != input.admission_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if let Some(run) = input.data.get("run_id")
 		&& *run != json!(input.admission_id)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let task = scope.task(bound.task_id).await?;
 	let owner = aidash_domain::agent_subject(input.node, input.agent, input.version);
@@ -70,7 +71,7 @@ pub async fn prepare(scope: &mut dyn RemoteCommandScope, input: Command<'_>) -> 
 			return Ok(Admission::Replay(result));
 		}
 		if task.owner.as_deref().is_some_and(|saved| saved != owner) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if matches!(
 			task.status,

@@ -2,6 +2,7 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
+use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
 use super::*;
 use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -31,6 +32,14 @@ fn result_of(scenario: &Scenario, index: usize) -> String {
 fn violations(text: &str) -> Vec<Value> {
 	fn walk(value: &Value, found: &mut Vec<Value>) {
 		match value {
+			// A refused receipt reaches the model quoted, as JSON text.
+			Value::String(text) => {
+				if let Ok(quoted @ (Value::Object(_) | Value::Array(_))) =
+					serde_json::from_str::<Value>(text)
+				{
+					walk(&quoted, found);
+				}
+			}
 			Value::Object(map) => {
 				if ["rule", "code", "path", "message"]
 					.iter()
@@ -222,15 +231,17 @@ async fn graph_edit(
 	.await
 }
 
-fn participant_id(text: &str) -> Option<&str> {
+fn participant_id(text: &str) -> Option<String> {
 	// A request may quote other Participants' ids; its own comes first.
-	["Your Participant id is ", "Participant ID: "]
+	let text = unquoted(text);
+	[r#"{"participant_id":""#, "Participant ID: "]
 		.into_iter()
 		.filter_map(|marker| text.split_once(marker))
 		.min_by_key(|(before, _)| before.len())
 		.and_then(|(_, tail)| {
 			tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
 				.next()
+				.map(str::to_owned)
 		})
 }
 
@@ -271,7 +282,7 @@ fn script_participants_then(
 				"Check each outstanding team result before completing the task.",
 			));
 		}
-		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
+		if let Some(queue) = own.and_then(|id| queues.get_mut(&id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))
@@ -848,10 +859,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.team_call(f, &root, "topology_apply", apply.clone(), "apply-early")
 		.await
 		.unwrap_err();
-	assert!(
-		format!("{early:?}").contains("Agree the Goal with the requester first."),
-		"{early:?}"
-	);
+	assert!(format!("{early:?}").contains("GoalNotAgreed"), "{early:?}");
 	authority
 		.team_call(
 			f,
@@ -874,7 +882,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{none:?}").contains("Create the team before handing work over."),
+		format!("{none:?}").contains("HandoffWithoutTeam"),
 		"{none:?}"
 	);
 	let first = authority
@@ -1281,9 +1289,10 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 			.await
 			.unwrap();
 	tx.commit().await.unwrap();
-	let notice = format!("The Conductor declined your Topology Request {request}:\n{reason}");
 	assert!(
-		messages.contains(&notice),
+		messages
+			.iter()
+			.any(|text| told(text, "conductor_declined", &request, reason)),
 		"the person reads the reason in the Thread: {messages:?}"
 	);
 	let card = scenario.card().await;
@@ -1365,19 +1374,17 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 		})
 		.await;
 	assert!(
-		result_of(&scenario, 2).contains(
-			"Name the Topology Request message behind this change or supply a migration with new evidence."
-		),
+		result_of(&scenario, 2).contains("change_without_request_or_evidence"),
 		"{}",
 		result_of(&scenario, 2)
 	);
 	assert!(
-		result_of(&scenario, 3).contains("Write a new why for"),
+		result_of(&scenario, 3).contains("why_not_rewritten"),
 		"{}",
 		result_of(&scenario, 3)
 	);
 	assert!(
-		result_of(&scenario, 4).contains("The Topology Request is unavailable in this Card."),
+		result_of(&scenario, 4).contains("topology_request_unavailable"),
 		"{}",
 		result_of(&scenario, 4)
 	);
@@ -1389,7 +1396,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 /// Every Run input delivered to the Runs of Participant `id`.
 pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	let mut inputs = Vec::new();
 	for run in
 		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
@@ -1777,13 +1784,14 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			.any(|text| text.contains("Check the totals.")),
 		"the addressee received the work"
 	);
-	let note = "Board note from b: Check the totals.";
+	let note = r#""from":"b""#;
 	for id in hear {
 		assert!(
-			member_inputs(&scenario, id)
-				.await
-				.iter()
-				.any(|text| text.contains(note)),
+			member_inputs(&scenario, id).await.iter().any(|text| {
+				text.contains("Aidash notice [board_note]")
+					&& text.contains(note)
+					&& text.contains("Check the totals.")
+			}),
 			"{id} should hear the post"
 		);
 	}
@@ -1792,7 +1800,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			!member_inputs(&scenario, id)
 				.await
 				.iter()
-				.any(|text| text.contains("Board note from")),
+				.any(|text| text.contains("Aidash notice [board_note]")),
 			"{id} should not hear the post"
 		);
 	}
@@ -1801,7 +1809,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 		!member_inputs(&scenario, "c")
 			.await
 			.iter()
-			.any(|text| text.contains("Board note from b:")),
+			.any(|text| text.contains("Aidash notice [board_note]")),
 	);
 }
 
@@ -1995,9 +2003,8 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 					return false;
 				};
 				result["provenance"]["tool"] == "topology_apply"
-					&& result["content"]["error"]
-						.as_str()
-						.is_some_and(|error| error.contains(refusal))
+					&& aidash_domain::agent_result::is_error(&result["content"])
+					&& result["content"]["error"].to_string().contains(refusal)
 			})
 	});
 	assert!(saw_refusal, "{refusal}");
@@ -2395,7 +2402,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
-				Some(result)
+				Some(aidash_domain::agent_result::payload(result))
 			}
 			_ => None,
 		})
@@ -2665,7 +2672,27 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		}
 		tick(&worker).await;
 	}
-	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	// The Run reads the refusal as a typed result (#2190).
+	let refusals: Vec<Value> = scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.flat_map(|request| request["messages"].as_array().unwrap().clone())
+		.filter(|message| message["role"] == "tool")
+		.filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+		.map(|message| message.get("content").cloned().unwrap_or(message))
+		.filter(|result| result["error"]["code"] == "send_held")
+		.collect();
+	assert!(!refusals.is_empty());
+	for refusal in refusals {
+		assert_eq!(refusal["status"], "rejected", "{refusal}");
+		assert_eq!(refusal["error"]["may_have_run"], false, "{refusal}");
+		assert_eq!(
+			refusal["error"]["message"], "A Send Hold keeps this message until a person lifts it.",
+			"{refusal}"
+		);
+	}
 	assert_eq!(received_count, 3);
 	let conductor = test_root(async |outside| {
 		scenario
@@ -2758,7 +2785,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		if run_message_catch_up(request) {
 			return Some(say("The long report was read."));
 		}
-		let next = (participant_id(&request["messages"].to_string()) == Some("a"))
+		let next = (participant_id(&request["messages"].to_string()).as_deref() == Some("a"))
 			.then(|| from_a.pop_front())
 			.flatten();
 		Some(next.unwrap_or_else(|| ask_user("Standing by.")))
@@ -2776,7 +2803,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	let read_back = || {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let text = request["messages"].to_string();
-			participant_id(&text) == Some("b") && text.contains(HEAD) && {
+			participant_id(&text).as_deref() == Some("b") && text.contains(HEAD) && {
 				let context = common::captured_context(request);
 				assert!(
 					context["history"]
@@ -2965,7 +2992,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 		linker(card).is_some()
 			&& scenario.requests.lock().unwrap().iter().any(|request| {
 				let messages = request["messages"].to_string();
-				messages.contains("Your Participant id is c.")
+				unquoted(&messages).contains(&seat_marker("c"))
 					&& messages.contains("Forward after the limit.")
 			})
 	})
@@ -3206,20 +3233,16 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	let delivery = inputs
 		.iter()
 		.find(|text| text.contains("The draft was checked."))
-		.and_then(|text| {
-			text.lines()
-				.find_map(|line| line.strip_prefix("delivery_ref: "))
-		})
+		.and_then(|text| delivery_refs(text).first().map(ToString::to_string))
 		.expect("collector receives the checked draft and its delivery reference");
-	Uuid::parse_str(delivery).unwrap();
 	let requests = scenario.requests.lock().unwrap();
 	for (seat, text) in [
 		("Participant ID: finish", "Check the final draft."),
-		("Your Participant id is collect.", delivery),
+		(seat_marker("collect").as_str(), delivery.as_str()),
 	] {
 		assert!(
 			requests.iter().any(|request| {
-				let messages = request["messages"].to_string();
+				let messages = unquoted(&request["messages"].to_string());
 				messages.contains(seat) && messages.contains(text)
 			}),
 			"{seat} did not receive {text}"
@@ -3275,13 +3298,15 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 		if !request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		let text = request["messages"].to_string();
-		let id = text.split("Topology Request ").find_map(|tail| {
-			tail.split_once(" from a: Send a copy")?
-				.0
-				.parse::<Uuid>()
-				.ok()
-		})?;
+		let text = unquoted(&request["messages"].to_string());
+		let id = text
+			.split("Aidash notice [topology_requested]")
+			.skip(1)
+			.filter(|notice| notice.contains("Send a copy"))
+			.find_map(|notice| {
+				let (_, message) = notice.split_once(r#""message":""#)?;
+				message.get(..36)?.parse::<Uuid>().ok()
+			})?;
 		Some(call(
 			"topology_apply",
 			json!({"document":change.take()?,"revision":1,"request":id}),
@@ -3371,7 +3396,7 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("b") => Some(say(if messages.contains("Item ID: one") {
 				"First checked."
 			} else {
@@ -3514,7 +3539,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is lead.") && messages.contains(answer)
+			unquoted(&messages).contains(&seat_marker("lead")) && messages.contains(answer)
 		})
 	})
 	.await;
@@ -3536,9 +3561,12 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	let (header, body) = ask.split_once('\n').unwrap();
 	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
 	assert_eq!(body, "Check the amount.");
+	let ask_id = header
+		.trim_start_matches("[request_id: ")
+		.trim_end_matches(']');
 	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
-		let messages = request["messages"].to_string();
-		messages.contains(header) && messages.contains(&format!("Your Participant id is {sender}."))
+		let messages = unquoted(&request["messages"].to_string());
+		messages.contains(ask_id) && messages.contains(&seat_marker(&sender))
 	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
@@ -4183,7 +4211,7 @@ async fn open_reviews(
 		}) {
 			return Some(reply);
 		}
-		let next = match participant_id(&messages) {
+		let next = match participant_id(&messages).as_deref() {
 			Some("collect") => collect.pop_front(),
 			Some(lead) if lead.starts_with("lead-") => {
 				drafts.get_mut(lead).and_then(VecDeque::pop_front)
@@ -4439,7 +4467,7 @@ async fn an_initial_review_failure_settles_once_it_is_final(
 /// The Run of the team seat `id`, once it has one.
 async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	let store = &scenario.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	for run in
 		aidash_server::database::test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
 			.await
@@ -4732,7 +4760,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 		}) {
 			return Some(reply);
 		}
-		let next = match participant_id(&messages) {
+		let next = match participant_id(&messages).as_deref() {
 			Some(lead) if lead.starts_with("lead-") => {
 				drafts.get_mut(lead).and_then(VecDeque::pop_front)
 			}
@@ -4987,7 +5015,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("draft") => drafts.pop_front(),
 			Some("collect") => Some(call("work_return", json!({"content":"Collected."}))),
 			_ => children.pop_front(),
@@ -4996,7 +5024,8 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			participant_id(&messages) == Some("collect") && messages.contains("Final checks done.")
+			participant_id(&messages).as_deref() == Some("collect")
+				&& messages.contains("Final checks done.")
 		})
 	})
 	.await;
@@ -5009,7 +5038,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	);
 	let saw = |seat: &str, body: &str| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
-			let messages = request["messages"].to_string();
+			let messages = unquoted(&request["messages"].to_string());
 			messages.contains(seat) && messages.contains(body)
 		})
 	};
@@ -5017,15 +5046,9 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		"Participant ID: review",
 		"This participant closes a loop."
 	));
-	assert!(saw(
-		"Participant ID: review",
-		"Before completing this queue item"
-	));
+	assert!(saw("Participant ID: review", "no pass has chosen it"));
 	assert!(saw("Participant ID: finish", "Finish the review."));
-	assert_eq!(
-		saw("Your Participant id is draft.", "Revise the draft."),
-		again
-	);
+	assert_eq!(saw(&seat_marker("draft"), "Revise the draft."), again);
 	assert_eq!(saw("Participant ID: review", "rounds are used up"), again);
 	let link = card["thread_ids"]["draft-review"].as_str().unwrap();
 	let (status, history) = common::get(
@@ -5185,7 +5208,7 @@ fn script_ocr_team(scenario: &Scenario) {
 		if called_tool_already(request) {
 			return Some(say("Done."));
 		}
-		match participant_id(&request["messages"].to_string()) {
+		match participant_id(&request["messages"].to_string()).as_deref() {
 			Some("feeder") => Some(call("pass", json!({"content": "Forwarded."}))),
 			Some("scribe") => Some(call("pass", json!({"content": "Transcribed."}))),
 			Some("reader" | "indexer") => Some(call("pass", json!({"content": "Verified."}))),
@@ -5214,7 +5237,7 @@ fn script_manifest_readers(scenario: &Scenario) {
 				.collect::<Vec<_>>()
 				.join(" ")
 		};
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("scribe" | "reader") if called_tool_already(request) => Some(say("Done.")),
 			Some("scribe") => {
 				let item = item_of(&messages).expect("a scribe works on an item");
@@ -5261,7 +5284,7 @@ fn first_requests(scenario: &Scenario, seat: &str, item: &str) -> Vec<String> {
 			!judges(request) && !offers_goal(request) && !called_tool_already(request)
 		})
 		.map(|request| request["messages"].to_string())
-		.filter(|text| participant_id(text) == Some(seat) && item_of(text) == Some(item))
+		.filter(|text| participant_id(text).as_deref() == Some(seat) && item_of(text) == Some(item))
 		.collect()
 }
 
@@ -5426,7 +5449,7 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		if offers_goal(request) {
 			return None;
 		}
-		if participant_id(&request["messages"].to_string()) == Some("worker") {
+		if participant_id(&request["messages"].to_string()).as_deref() == Some("worker") {
 			return Some(if called_tool_already(request) {
 				say("Manifest returned.")
 			} else {
@@ -5543,13 +5566,15 @@ async fn second_apply_result(scenario: &Scenario) -> String {
 /// The refusal names the Entry Point and the input, and nothing of the refused
 /// Task stays in the plan.
 async fn assert_entry_refused(scenario: &Scenario, applied: &str, message: Uuid) {
-	let expected = format!("Entry Point scribe cannot read confirmed result {message}.");
+	let expected = format!("cannot read the confirmed result {message}.");
 	assert!(
-		applied.contains(&expected),
-		"expected explicit refusal {expected:?}, got: {applied}"
+		applied.contains("entry_result_unreadable")
+			&& applied.contains(&expected)
+			&& applied.contains("scribe"),
+		"expected explicit refusal {expected:?} naming scribe, got: {applied}"
 	);
 	assert!(
-		!applied.contains(r#"{"error":"forbidden"}"#),
+		!applied.contains(r#""forbidden""#),
 		"must not return bare forbidden: {applied}"
 	);
 	let card = scenario.card().await;
@@ -5733,7 +5758,7 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		.unwrap()
 		.iter()
 		.map(|request| request["messages"].to_string())
-		.filter(|text| participant_id(text) == Some("collector"))
+		.filter(|text| participant_id(text).as_deref() == Some("collector"))
 		.collect();
 	for n in 1..=DEFERRED {
 		assert!(
@@ -5770,7 +5795,7 @@ async fn an_item_keeps_the_revision_it_started_under_through_recovery(
 			let messages = request["messages"].to_string();
 			if !failed
 				&& !judges(request)
-				&& participant_id(&messages) == Some("scribe")
+				&& participant_id(&messages).as_deref() == Some("scribe")
 				&& item_of(&messages) == Some(target.as_str())
 			{
 				failed = true;
@@ -5966,14 +5991,14 @@ async fn external_agent_queued_entry_point_enforces_confirmed_input_authorizatio
 		// A Work Queue still starts no External Agent (#2076). That refusal comes
 		// from the item's admission and never reads as a lost authority.
 		assert!(
-			!applied.contains("cannot read confirmed result"),
+			!applied.contains("entry_result_unreadable"),
 			"an authorized External Agent passes the input check: {applied}"
 		);
 		assert!(
 			applied.contains("executor must be an agent"),
 			"unexpected outcome for an External Agent item: {applied}"
 		);
-		assert!(!applied.contains(r#"{"error":"forbidden"}"#), "{applied}");
+		assert!(!applied.contains(r#""forbidden""#), "{applied}");
 	} else {
 		assert_entry_refused(&scenario, &applied, msg_id).await;
 	}

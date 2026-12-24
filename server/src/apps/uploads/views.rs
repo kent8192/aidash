@@ -80,7 +80,9 @@ async fn with_upload<T>(
 	operation: impl AsyncFnOnce(Access) -> Result<T>,
 ) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let routes = Routes::load(f, actor, &identity.tenant).await?;
 	// `issuer` keeps the credential's own Cell open until the operation ends. When
@@ -113,7 +115,9 @@ fn progress(upload: &Upload, status: StatusCode) -> Response {
 /// has found the upload under the person's own authority.
 async fn assemble(f: &Federation, actor: &Actor, id: Uuid) -> Result<Upload> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	service::assemble(&f.store, &identity.tenant, id).await
 }

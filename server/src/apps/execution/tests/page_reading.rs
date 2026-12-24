@@ -324,7 +324,7 @@ fn page_results(run: &Run) -> Vec<Value> {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == PAGE_TOOL =>
 			{
-				Some(result.clone())
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -546,7 +546,7 @@ async fn web_request_uses_method_approval_and_stores_the_response(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -597,7 +597,7 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 		))
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
 	);
 	first.calls_to("/redirect").assert_count(1);
@@ -1008,7 +1008,7 @@ async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "web_request" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})

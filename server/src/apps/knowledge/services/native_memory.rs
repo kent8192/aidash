@@ -145,7 +145,9 @@ pub(crate) async fn definition(
 		.and_then(|scope| scope.tenant_name())
 		.is_some_and(|scope| scope.as_ref() != tenant)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let entry = if crate::database::gateway_locks::deployment(lease.tx()) {
 		crate::apps::registry::models::Definition::read_of(
@@ -197,7 +199,9 @@ pub(crate) async fn scope(
 ) -> Result<()> {
 	bank.validate()?;
 	if aidash_domain::nodes::deployment_of(&bank.home) != store.deployment {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node: Option<String> = native::query_scalar(
 		&Query::select()
@@ -217,14 +221,18 @@ pub(crate) async fn scope(
 	.scalar_optional(&mut **lease.tx())
 	.await?;
 	let Some(node) = node else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	};
 	let home = store
 		.deployment
 		.node(aidash_domain::nodes::NodeName::parse(&node)?)
 		.to_string();
 	if bank.home != home {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	units::authorize(lease, bank, action).await
 }
@@ -364,10 +372,7 @@ pub async fn create_participant(
 		if let Some(provider) = &configuration.memory {
 			require_builtin(provider)?;
 		}
-		let principal = lease.saved()?["subject"]
-			.as_str()
-			.ok_or(Error::Forbidden)?
-			.to_owned();
+		let principal = lease.principal();
 		let id = Uuid::now_v7();
 		let bank = Bank {
 			home: format!("{}/{node}", store.deployment),
@@ -448,7 +453,9 @@ impl NativeMemory {
 				)
 				.fetch_optional(&mut **lease.tx())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				let bank = Bank {
 					home: row.try_get("home")?,
 					tenant: row.try_get("tenant")?,
@@ -456,7 +463,9 @@ impl NativeMemory {
 					participant: Some(participant),
 				};
 				if bank.thread != thread {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				Ok(bank)
 			},
@@ -518,7 +527,9 @@ pub async fn task_assignment(
 			task_query,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if let Some(access) = lease.access() {
 			let resource = access.task_resource(&record).await?;
 			access.require(&resource, "task.read").await?;
@@ -623,7 +634,7 @@ pub async fn participants(
 				participant: Some(id),
 			};
 			match scope(store, lease, &bank, "memory.read").await {
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+				Err(Error::ForbiddenBecause(_)) => continue,
 				result => result?,
 			}
 			items.push(Participant {
@@ -649,7 +660,9 @@ fn require_person(lease: &mut Lease<'_>) -> Result<()> {
 			.bundle
 			.subjects
 			.get(&access.identity.subject)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User
 			|| access.read_run.is_some()
 			|| access.read_grant.is_some()
@@ -663,7 +676,9 @@ fn require_person(lease: &mut Lease<'_>) -> Result<()> {
 						subject.kind == aidash_domain::policy::SubjectKind::Agent
 					})
 			}) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 	}
 	Ok(())
@@ -696,7 +711,9 @@ pub async fn assign_participant(
 			task_query,
 		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		if task_row.revision != input.task_revision
 			|| task_row.status != aidash_domain::TaskStatus::Open
 		{
@@ -751,7 +768,9 @@ pub async fn assign_participant(
 				None,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
@@ -759,7 +778,9 @@ pub async fn assign_participant(
 				participant: Some(target.participant_id),
 			};
 			if bank.thread != thread {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			scope(store, lease, &bank, "memory.participant.use").await?;
 			if row.try_get::<i64>("revision")? != target.participant_revision {

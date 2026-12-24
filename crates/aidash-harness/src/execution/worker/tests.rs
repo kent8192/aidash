@@ -105,7 +105,9 @@ impl WorkerStep for Scope {
 	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		} else {
 			Ok(())
 		}
@@ -155,7 +157,12 @@ async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
 	))
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied
+		))
+	));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
 }
 

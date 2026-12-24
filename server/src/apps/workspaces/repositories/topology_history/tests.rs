@@ -366,6 +366,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_OCR_PAGE_1_OUTPUT".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
@@ -740,6 +741,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "PRIVATE_FAILURE_TRACE".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: None,
@@ -1349,6 +1351,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_ITEM_SUMMARY".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
@@ -1371,6 +1374,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_REVIEWER_FAIL".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: Some("SECRET_REVIEWER_FAIL".into()),
@@ -1393,6 +1397,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_PARTIAL_FAIL".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::CouldNot),
 			outcome_reason: None,
@@ -1965,6 +1970,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		&Completion {
 			message_id: Uuid::new_v4(),
 			text: "SECRET_PAGE_OUTPUT".into(),
+			report: vec![],
 			verdict: None,
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,

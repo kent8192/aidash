@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::VectorIndex;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{
 	EmbeddingConfig, Point, Source, VectorConfig, VectorFilter,
 	indexing::{IndexingEntry, IndexingPlan},
@@ -220,7 +221,9 @@ impl SemanticIndexingRepository for Fixture {
 					s.write = false;
 				}
 				match s.restore_denial {
-					Some("forbidden") => return Err(Error::Forbidden),
+					Some("forbidden") => {
+						return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+					}
 					Some("unauthorized") => return Err(Error::Unauthorized),
 					Some("missing") => return Err(Error::NotFound("identity".into())),
 					_ => {}
@@ -304,7 +307,7 @@ impl SemanticIndexingSession for Session {
 	async fn thread_write(&mut self, _: Uuid) -> Result<()> {
 		self.fixture.record("thread")?;
 		if self.fixture.0.lock().unwrap().thread_denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}

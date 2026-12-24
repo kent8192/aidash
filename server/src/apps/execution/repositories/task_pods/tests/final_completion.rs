@@ -5,9 +5,19 @@ use crate::apps::execution::{
 };
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::Notify as _;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
 use std::collections::BTreeMap;
+
+/// What another Agent receives: the words as they are when Aidash reports nothing.
+fn received(completion: &Completion) -> String {
+	if completion.report.is_empty() {
+		completion.text.clone()
+	} else {
+		completion.delivery().render()
+	}
+}
 
 struct Family {
 	store: Store,
@@ -174,9 +184,11 @@ impl Family {
 		self.complete_as(task, &format!("complete-{task}")).await
 	}
 
-	/// Complete `task` in the attempt that `key` names.
+	/// Complete `task` in the attempt that `key` names, and read its completion as
+	/// [`received`] does.
 	async fn complete_as(&self, task: Uuid, key: &str) -> String {
-		self.store
+		let completion = self
+			.store
 			.complete_from_run(
 				&self.scope,
 				task,
@@ -189,8 +201,8 @@ impl Family {
 			)
 			.await
 			.unwrap()
-			.1
-			.text
+			.1;
+		received(&completion)
 	}
 
 	/// A Layer of `task` that no sandbox used.
@@ -235,7 +247,7 @@ impl Family {
 		crate::apps::workspaces::models::Message::record_fold(
 			&mut *tx,
 			Completion::message_id(task, &format!("complete-{task}")),
-			"\n\nnot folded",
+			&[aidash_domain::agent_result::CompletionNotice::LayerDiscarded],
 			&aidash_domain::scratch::fold::FoldResult::Refused("unreadable".into()),
 		)
 		.await
@@ -468,7 +480,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	);
 	assert!(f.current_files().await.is_empty());
 	let message = f.complete(f.parent.id).await;
-	assert!(message.contains(&format!("Child Task {last} Fold conflicts:")));
+	assert!(message.contains(&format!("files of child Task {last} were Folded except")));
 	assert!(message.contains(&format!("{conflict} (add_add)")));
 	assert_eq!(
 		f.current_files().await,
@@ -628,8 +640,8 @@ static LONG_IGNORE: [u8; (1 << 20) + 1] = [b'#'; (1 << 20) + 1];
 /// that Task's Fold: a conflicting or refused Fold, or the loss of the Layer
 /// before it. None of them releases the item as done.
 #[rstest::rstest]
-#[case::conflict(Ending::Conflict, "Fold conflicts:")]
-#[case::refused(Ending::Refused, "Task Layer retained: .gitignore")]
+#[case::conflict(Ending::Conflict, "Aidash notice [fold_conflicts]")]
+#[case::refused(Ending::Refused, "Aidash notice [task_layer_gitignore]")]
 #[case::cleared(Ending::Cleared, fold::NOT_FOLDED)]
 fn an_item_waits_for_the_fold_of_its_own_task(
 	#[case] ending: Ending,
@@ -834,10 +846,12 @@ async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFi
 	f.complete(child).await;
 	f.refuse_fold(child).await;
 
-	let told = |notices: Vec<String>| {
-		notices
-			.iter()
-			.any(|notice| notice.contains(&format!("Child Task {child} did not hand over")))
+	let told = |notices: Vec<aidash_domain::agent_result::PodNotice>| {
+		notices.iter().any(|notice| {
+			aidash_domain::agent_result::Notify::notice(notice)
+				.render()
+				.contains(&format!("Child Task {child} did not hand over"))
+		})
 	};
 	let start = || {
 		test_root(async |outside| {
@@ -905,7 +919,7 @@ async fn a_fold_is_recorded_on_the_completion_it_belongs_to(#[future] database: 
 	let missing = crate::apps::workspaces::models::Message::record_fold(
 		&mut *tx,
 		Uuid::new_v4(),
-		"",
+		&[],
 		&FoldResult::Published,
 	)
 	.await;
@@ -1035,7 +1049,7 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 	assert!(
 		notices
 			.iter()
-			.any(|notice| notice.contains(&slow.to_string())),
+			.any(|notice| notice.notice().render().contains(&slow.to_string())),
 		"{notices:?}"
 	);
 	assert!(f.layer(first).await.is_none(), "taken in");
@@ -1352,12 +1366,9 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	}
 	let (task, message) = complete().await.unwrap();
 	assert_eq!(task.status, TaskStatus::Completed);
-	assert!(
-		message
-			.text
-			.contains(&format!("Child Task {last} Fold conflicts:"))
-	);
+	let reported = received(&message);
+	assert!(reported.contains(&format!("files of child Task {last} were Folded except")));
 	assert_eq!(f.current_files().await["shared/first"], digest);
-	assert_eq!(complete().await.unwrap().1.text, message.text);
+	assert_eq!(received(&complete().await.unwrap().1), reported);
 	assert_eq!(f.complete(last).await.matches(&conflict).count(), 1);
 }

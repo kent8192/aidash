@@ -4,6 +4,7 @@
 //! Most scenarios hand work to one parked member (a `research` Participant
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
+use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
@@ -21,7 +22,7 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result.clone()),
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(receipt(result)),
 			_ => None,
 		})
 		.collect()
@@ -378,7 +379,7 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{refused:?}").contains("own team is still running"),
+		refused.to_string().contains("own team is still running"),
 		"{refused:?}"
 	);
 	let stopped = authority
@@ -587,7 +588,7 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 			.await
 			.unwrap_err();
 		assert!(
-			format!("{refused:?}").contains("Task Plan has active Tasks"),
+			refused.to_string().contains("Task Plan has active Tasks"),
 			"{operation}: {refused:?}"
 		);
 	}
@@ -1657,8 +1658,12 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.context
 		.events()
 		.filter(|event| {
-			matches!(event,
-		ContextEvent::GoalFeedback{instruction} if instruction.contains("You still hold work."))
+			matches!(
+				event,
+				ContextEvent::GoalFeedback {
+					notice: aidash_domain::agent_result::GoalNotice::HoldingWork { .. }
+				}
+			)
 		})
 		.count();
 	assert_eq!(notices, 2);
@@ -1680,7 +1685,16 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.unwrap()
 		.into_iter()
 		.filter(|input| input.idempotency_key.starts_with(&prefix))
-		.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+		.map(|input| {
+			assert!(
+				input
+					.content
+					.contains("Ended without work_return; the host returned its last message."),
+				"{}",
+				input.content
+			);
+			quoted_fields(&input.content, "host_returned").unwrap()
+		})
 		.collect::<Vec<_>>()
 	};
 	if corrected {
@@ -1733,8 +1747,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		host_returns().await,
 		[json!({
 			"returned_by":"host",
-			"completion_message_id":completion,
-			"notice":"Ended without work_return; the host returned its last message."
+			"completion_message_id":completion
 		})]
 	);
 	scenario.responses.lock().unwrap().push_front(call(
@@ -1857,4 +1870,106 @@ async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
 		"ended without work_return and without a final message"
 	);
 	assert_eq!(read["results"], json!([]));
+}
+
+/// A worker stops after `goal_propose` committed its change and before the call's
+/// journal row was written. The next worker answers from Aidash's record: nobody is
+/// asked and the Goal is not proposed twice (ADR 0258).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: the write that finishes the journal row does not return.
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			say("The goal is agreed."),
+		],
+	)
+	.await;
+	let pool = scenario.runtime.store.pool.fixture_driver();
+	sqlx::raw_sql(
+		"CREATE FUNCTION hold_finished_call() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN PERFORM pg_sleep(120); RETURN NEW; END $$;
+		 CREATE TRIGGER hold_finished_call BEFORE UPDATE ON invocations FOR EACH ROW
+		 WHEN (NEW.status = 'COMPLETED' AND NEW.tool = 'goal_propose')
+		 EXECUTE FUNCTION hold_finished_call();",
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	let held = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+		AND wait_event = 'PgSleep'";
+	let stopping = worker(&scenario);
+
+	// Act: drop the worker while its write waits, and end its connection so that
+	// the write never lands.
+	tokio::select! {
+		() = async { loop { tick(&stopping).await } } => unreachable!(),
+		() = async {
+			for _ in 0..300 {
+				if sqlx::query_scalar::<_, i32>(held)
+					.fetch_optional(pool)
+					.await
+					.unwrap()
+					.is_some()
+				{
+					return;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+			panic!("the finished call was never written");
+		} => {}
+	}
+	sqlx::query(&format!(
+		"SELECT pg_terminate_backend(pid) FROM ({held}) AS held"
+	))
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::raw_sql(
+		"DROP TRIGGER hold_finished_call ON invocations; DROP FUNCTION hold_finished_call();",
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	let mut tx = deployment(&scenario).await;
+	sqlx::query("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")
+		.bind(scenario.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let run = scenario
+		.advance_until(|run| !results(run, "goal_propose").is_empty())
+		.await;
+
+	// Assert
+	assert_eq!(
+		results(&run, "goal_propose"),
+		[json!({"goal":"Check the report."})]
+	);
+	let mut tx = deployment(&scenario).await;
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE run_id = $1")
+		.bind(scenario.run)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(
+		asked, 0,
+		"Aidash's record settled the call without a person"
+	);
+	let records: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM subnode_operation_receipts WHERE run_id = $1 AND call_key LIKE '%:call'",
+	)
+	.bind(scenario.run)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(records, 1, "the change was committed once");
 }

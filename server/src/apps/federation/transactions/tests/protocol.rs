@@ -661,14 +661,12 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		assert!(
 			matches!(
 				{
-					let before = share_for(&a.f, &fresh, &b.address).await;
+					let before =share_for(&a.f, &fresh, &b.address).await;
 					test_root(async |outside| {
 						participant::reserve(outside, &b.f, None, a.address.as_str(), &before).await
-					})
-					.await
-				},
-				Err(aidash_server::Error::Forbidden)
-			),
+})
+.await
+}, Err(error) if error.is_forbidden()),
 			"retiring the queue must not restore old Run authority"
 		);
 	}

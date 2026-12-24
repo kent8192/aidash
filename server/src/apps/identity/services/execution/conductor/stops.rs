@@ -28,7 +28,9 @@ pub(crate) async fn stop_team(
 		None,
 	)
 	.await?;
-	let team = saved(access, thread).await?.ok_or(Error::Forbidden)?;
+	let team = saved(access, thread)
+		.await?
+		.ok_or_else(|| Error::Internal("a stopped team has no saved state".into()))?;
 	unended_runs(&mut **access.tx, &team).await
 }
 

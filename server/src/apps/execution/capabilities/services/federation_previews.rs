@@ -34,7 +34,9 @@ async fn require_live_admission(
 		description.expires_at,
 		chrono::Utc::now(),
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
@@ -58,7 +60,9 @@ async fn source_target(
 	.columns(&["grant_id", "task_id"])
 	.fetch_optional(&mut **access.tx)
 	.await?;
-	let (grant_id, task_id) = binding.ok_or(Error::Forbidden)?;
+	let (grant_id, task_id) = binding.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let mut grant_query = Query::select();
 	grant_query
 		.columns(["node_id", "root_subject", "thread_id"].map(Alias::new))
@@ -76,10 +80,14 @@ async fn source_target(
 			.columns(&["node_id", "root_subject", "thread_id"])
 			.fetch_optional(&mut **access.tx)
 			.await?;
-	let (target, requester, thread_id) = grant.ok_or(Error::Forbidden)?;
+	let (target, requester, thread_id) = grant.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let task = access.task_read(task_id).await?;
 	if requester != access.identity.subject || task.thread_id != thread_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let source = f
 		.config
@@ -119,7 +127,9 @@ async fn viewer_target(
 	})
 	.await
 	.map_err(|error| match error {
-		Error::RemoteExecutionRefused(_) | Error::Unauthorized => Error::Forbidden,
+		Error::RemoteExecutionRefused(_) | Error::Unauthorized => {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		}
 		error => error,
 	})?
 	.split();
@@ -162,9 +172,13 @@ pub(crate) async fn inspect(
 								true,
 							)
 							.await?
-							.ok_or(Error::Forbidden)?;
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 						if !registration.enabled {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
 						let origin_registered = admitted_for_work.sender.deployment
 							== f.config.deployment
@@ -181,11 +195,14 @@ pub(crate) async fn inspect(
 							|| record.tenant != admitted_for_work.tenant.as_str()
 							|| record.credential_id != access.identity.credential_id
 							|| description.source_subject
-								!= admitted_for_work.subject().ok_or(Error::Forbidden)?
-							|| description.source_node != admitted_for_work.sender.to_string()
+								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))? || description.source_node != admitted_for_work.sender.to_string()
 							|| description.target_node != admitted_for_work.receiver.to_string()
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let persisted = crate::apps::execution::models::Run::read_in(
 							&mut **access.tx,
@@ -193,14 +210,18 @@ pub(crate) async fn inspect(
 							None,
 						)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 						let run = persisted;
 						if run.node != admitted_for_work.receiver.node
 							|| run.home_node != description.source_node
 							|| run.task_id != record.task_id
 							|| run.thread_id != description.task.thread_id
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						require_live_admission(access, &description, &run).await?;
 						// A remote Run has an admission record rather than a local execution
@@ -273,17 +294,25 @@ pub(crate) async fn issue(
 								true,
 							)
 							.await?
-							.ok_or(Error::Forbidden)?;
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
 						let pinned = if admitted_for_work.sender.deployment == f.config.deployment {
 							f.config.dashboard_origin.clone()
 						} else {
-							registration.dashboard_origin.ok_or(Error::Forbidden)?
+							registration
+								.dashboard_origin
+								.ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::NotGranted,
+								))?
 						};
 						if !registration.enabled
 							|| aidash_domain::preview::origin(&pinned)?
 								!= aidash_domain::preview::origin(&request.frame_ancestor)?
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
 						let record =
 							crate::apps::execution::repositories::previews::peer_run_admission(
@@ -297,11 +326,14 @@ pub(crate) async fn issue(
 							|| record.tenant != admitted_for_work.tenant.as_str()
 							|| record.credential_id != access.identity.credential_id
 							|| description.source_subject
-								!= admitted_for_work.subject().ok_or(Error::Forbidden)?
-							|| description.source_node != admitted_for_work.sender.to_string()
+								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))? || description.source_node != admitted_for_work.sender.to_string()
 							|| description.target_node != admitted_for_work.receiver.to_string()
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let persisted = crate::apps::execution::models::Run::read_in(
 							&mut **access.tx,
@@ -309,14 +341,18 @@ pub(crate) async fn issue(
 							None,
 						)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
 						let run = persisted;
 						if run.node != admitted_for_work.receiver.node
 							|| run.home_node != description.source_node
 							|| run.task_id != record.task_id
 							|| run.thread_id != description.task.thread_id
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						require_live_admission(access, &description, &run).await?;
 						let peer = aidash_application::preview::Peer {
@@ -324,7 +360,9 @@ pub(crate) async fn issue(
 							receiver: admitted_for_work.receiver.to_string(),
 							subject: admitted_for_work
 								.subject()
-								.ok_or(Error::Forbidden)?
+								.ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))?
 								.to_owned(),
 							run_id: run.id,
 						};
@@ -338,7 +376,9 @@ pub(crate) async fn issue(
 						.await?
 						.ok_or_else(|| Error::NotFound("Live preview unavailable".into()))?;
 						if live.id != live_preview_id {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
 						}
 						let mut scope = crate::apps::execution::repositories::previews::Scope {
 							access,
@@ -376,13 +416,17 @@ pub(crate) async fn request(
 	request_origin: Option<&str>,
 ) -> Result<Ticket> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let origin = aidash_domain::preview::origin(&f.config.dashboard_origin)?;
 	if let Some(request_origin) = request_origin
 		&& aidash_domain::preview::origin(request_origin)? != origin
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let (sender, node) = viewer_target(outside, &f, &identity, run_id).await?;
 	let input = TicketRequest {
@@ -408,7 +452,9 @@ pub(crate) async fn inspect_remote(
 	run_id: uuid::Uuid,
 ) -> Result<Inspection> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let (sender, node) = viewer_target(outside, &f, &identity, run_id).await?;
 	f.request(

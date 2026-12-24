@@ -225,7 +225,9 @@ impl JournalRepository for Repository<'_> {
 				.bind(id)
 				.fetch_optional(store.pool.in_scope_with(outside, &self.scope))
 				.await?
-				.ok_or(NativeError::Forbidden)?;
+				.ok_or(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				Ok(record)
 			},)
 			.map_err(SettlementError::into_error);

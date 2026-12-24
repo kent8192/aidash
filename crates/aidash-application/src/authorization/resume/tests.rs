@@ -3,6 +3,7 @@ use crate::{
 	Error,
 	ports::authorization::resume::{WorkerResumeRepository, WorkerResumeScope},
 };
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use std::{
@@ -79,7 +80,9 @@ impl WorkerResumeRepository for Repository {
 		let mut state = self.0.lock().unwrap();
 		state.calls.push("remote_refresh".into());
 		if state.remote_denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			))
 		} else {
 			Ok(())
 		}
@@ -88,7 +91,7 @@ impl WorkerResumeRepository for Repository {
 		let mut state = self.0.lock().unwrap();
 		state.calls.push("remote_scratch".into());
 		if state.remote_scratch_denied {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 		} else {
 			Ok(())
 		}
@@ -265,7 +268,12 @@ async fn remote_resume_uses_current_admission_and_never_falls_back_to_local_scop
 	let result =
 		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await).await;
 	if denied {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked
+			))
+		));
 	} else {
 		result.unwrap();
 	}
@@ -291,7 +299,7 @@ async fn remote_resume_refuses_revoked_scratch_space(repository: Repository) {
 	}
 	assert!(matches!(
 		crate::OutsideTx::test_root(async |outside| resume(outside, &repository).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 }
 

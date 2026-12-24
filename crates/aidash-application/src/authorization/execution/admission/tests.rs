@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::ExecutionGrantSession;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	identity::execution::{ExecutionPrincipal, TaskOrigin},
 	policy::{PolicyBundle, Resource},
@@ -60,7 +61,7 @@ impl Scope {
 			))));
 		}
 		if self.deny == Some(name) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -394,7 +395,7 @@ async fn denied_admission_never_claims_or_binds_a_run(#[case] denial: &'static s
 	s.deny = Some(denial);
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), true).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(s.claim_args.is_none());
 	assert!(s.grants.is_empty());
@@ -428,11 +429,14 @@ async fn adapter_failure_is_preserved_and_stops_following_effects(#[case] bounda
 	assert_eq!(s.calls.last().map(String::as_str), Some(boundary));
 }
 #[rstest]
-#[case("missing_task")]
-#[case("agent_subject")]
-#[case("inactive")]
+#[case("missing_task", ForbiddenReason::ThreadVisibilityDenied)]
+#[case("agent_subject", ForbiddenReason::CapabilityUnapproved)]
+#[case("inactive", ForbiddenReason::CapabilityUnapproved)]
 #[tokio::test]
-async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
+async fn missing_authority_cannot_allocate_work(
+	#[case] kind: &str,
+	#[case] expected: ForbiddenReason,
+) {
 	let mut s = Scope::new();
 	match kind {
 		"missing_task" => s.task = None,
@@ -442,7 +446,7 @@ async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
 	};
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), false).await,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_))
+		Err(Error::ForbiddenBecause(reason)) if reason == expected
 	));
 	assert!(s.grants.is_empty());
 	assert!(s.claim_args.is_none());
