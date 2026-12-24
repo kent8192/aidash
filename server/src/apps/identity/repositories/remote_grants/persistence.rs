@@ -119,7 +119,7 @@ pub(crate) async fn subject_chain(access: &mut Access, id: Uuid) -> NativeResult
 	.await
 }
 #[async_trait]
-impl<A: std::ops::DerefMut<Target = Access> + Send + Sync> SourceAuthorityScope for Scope<A> {
+impl<A: std::ops::DerefMut<Target = Access> + Send> SourceAuthorityScope for Scope<A> {
 	fn source_subjects(&self) -> &[String] {
 		&self.access.subjects
 	}
@@ -169,7 +169,7 @@ async fn handoff(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Option<
 	Ok(value.flatten().map(serde_json::from_value).transpose()?)
 }
 #[async_trait]
-impl<A: EndAccess + Sync> GrantScope for Scope<A> {
+impl<A: EndAccess> GrantScope for Scope<A> {
 	async fn node_handoff(&mut self, task: Uuid) -> Result<Option<NodeHandoff>> {
 		handoff(self.access.tx.as_mut(), task).await
 	}

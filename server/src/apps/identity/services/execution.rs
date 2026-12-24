@@ -5600,20 +5600,25 @@ impl Guard {
 		run: &Run,
 	) -> Result<Self> {
 		let parent = Box::pin(super::peer::parent::prepare(outside, f, run)).await?;
-		let entry = aidash_application::authorization::worker_entry::execution(
+		let aidash_application::authorization::worker_entry::WorkerEntry {
+			scope,
+			agent,
+			remote,
+			scratch_space_id,
+		} = aidash_application::authorization::worker_entry::execution(
 			outside,
 			&crate::bootstrap::worker_entry_repository(f),
 			run,
 		)
 		.await?;
-		let scope = entry.scope.into_unheld();
-		let scope = if !entry.remote {
+		let scope = scope.into_unheld();
+		let scope = if !remote {
 			Self::require_node_inputs(outside, f, scope, &run.metadata(), parent).await?
 		} else {
 			scope
 		};
 		let scope = outside.holding(scope);
-		let Some(scratch_space_id) = entry.scratch_space_id else {
+		let Some(scratch_space_id) = scratch_space_id else {
 			return Err(scope
 				.into_unheld()
 				.abandon(Error::from(
@@ -5638,11 +5643,11 @@ impl Guard {
 			authority: WorkerAuthority::new(
 				f.store.clone(),
 				run.metadata(),
-				entry.remote.then(|| f.clone()),
+				remote.then(|| f.clone()),
 				lease,
 			),
 			run: run.clone(),
-			target: entry.agent,
+			target: agent,
 		})
 	}
 	/// Mount the Run's Task Layer for a Stint. Whether a mount is needed is
