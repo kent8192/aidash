@@ -837,46 +837,80 @@ pub(crate) async fn usable_tool_bindings(
 }
 
 /// A Task in a Subnode can only originate from its creator or a current member,
-/// and may only run as a current member. The row lock serializes admission with
-/// removal and dissolution, including HTTP claims outside the worker path.
+/// and may only run as a current member. Admission starts with this unlocked
+/// check, because the catalog it reads next ranks before the Subnode (ADR 0256).
+/// [`hold_admission`] repeats it under the row lock.
 pub(crate) async fn require_admission(
 	access: &mut Access,
 	task: &aidash_domain::Task,
 	target: &EntityRef,
 ) -> crate::Result<()> {
-	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
-	if target.id == aidash_domain::tool::conductor::ID
-		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
-			.await?
-	{
-		return Err(crate::Error::Forbidden);
-	}
 	let tenant = access.identity.tenant.clone();
-	let mut subnode_query = Query::select();
-	subnode_query
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
-	let Some(subnode) = lock_order::queries::query_optional_model::<SubnodeRecord>(
-		access.tx.native_mut(),
-		LockResource::Subnodes,
-		vec![LockKey::Uuid(task.thread_id)],
-		LockMode::Update,
-		None,
-		subnode_query,
-	)
-	.await?
+	check_admission(access.tx.native_mut(), &tenant, task, target, false).await
+}
+
+/// [`require_admission`] under the Subnode's row lock. The lock serializes
+/// admission with removal and dissolution, including HTTP claims outside the
+/// worker path. A claim calls this right after it locks its Run: the Subnode
+/// ranks after the Run and before every Run Input, inbox and event lock.
+pub(crate) async fn hold_admission(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+) -> crate::Result<()> {
+	check_admission(tx, tenant, task, target, true).await
+}
+
+async fn check_admission(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: &aidash_domain::Task,
+	target: &EntityRef,
+	hold: bool,
+) -> crate::Result<()> {
+	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+	// A Subnode is created with its Thread, so a Thread without one never gets one
+	// later and needs no lock.
+	let Some(mut subnode) = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(SubnodeRecord::field_thread_id().eq(task.thread_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
 	else {
 		return Ok(());
 	};
+	if hold {
+		// orm-query-exception: the same statement also locks the row.
+		let mut subnode_query = Query::select();
+		subnode_query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(subnode.id)));
+		// The permission check of a person and the creation of a Task may hold
+		// this row already, under the same id. `Share` is covered by both, and
+		// still excludes the writers that remove a member or end the Subnode.
+		subnode = lock_order::queries::query_optional_model::<SubnodeRecord>(
+			&mut *tx,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(subnode.id)],
+			LockMode::Share,
+			None,
+			subnode_query,
+		)
+		.await?
+		.ok_or_else(|| crate::Error::Conflict("Subnode removed during admission".into()))?;
+	}
 	if subnode.state != "active" {
 		return Err(crate::Error::Forbidden);
 	}
 	let members = SubnodeMemberRecord::objects()
-		.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
+		.filter(SubnodeMemberRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(SubnodeMemberRecord::field_subnode_id().eq(subnode.id))
-		.all_with_executor(access.tx.native_mut())
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	if !members
@@ -890,12 +924,7 @@ pub(crate) async fn require_admission(
 		.from(Alias::new("authorization_task_origins"))
 		.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
 		.build(PostgresQueryBuilder);
-	let Some(row) = access
-		.tx
-		.native_mut()
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-	else {
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
 		return Err(crate::Error::Forbidden);
 	};
 	let source: Uuid = reinhardt::db::orm::QueryRow::from_backend_row(row)
@@ -909,12 +938,7 @@ pub(crate) async fn require_admission(
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(source)))
 		.build(PostgresQueryBuilder);
-	let Some(row) = access
-		.tx
-		.native_mut()
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-	else {
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
 		return Err(crate::Error::Forbidden);
 	};
 	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
