@@ -153,7 +153,6 @@ impl Step {
 		// and start place the Task Pod, call the Runner and read saved trees:
 		// none of it holds the Run's lease (ADR 0255 §4), which comes back
 		// checked once they are done.
-		let store = &self.federation.store;
 		let held = match &self.guard {
 			Some(guard) => guard.release().await?,
 			None => false,

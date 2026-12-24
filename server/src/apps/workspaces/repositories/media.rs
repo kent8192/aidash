@@ -502,10 +502,10 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						"file unavailable".into(),
 					));
 				}
+				let run = self.run;
 				let access = self.call().await?.access_mut()?;
 				if let PageImageOrigin::ThreadAttachment { attachment, .. } = &page_sel.origin {
-					if !self
-						.run
+					if !run
 						.context
 						.binding_snapshot
 						.as_deref()
@@ -515,8 +515,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					}
 					let record = access
 						.tool_thread_record(
-							self.run.thread_id,
-							self.run.thread_id,
+							run.thread_id,
+							run.thread_id,
 							"attachment",
 							attachment.attachment_id,
 						)
@@ -688,8 +688,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						},
 					));
 				}
-				let access = self.call().await?.access_mut()?;
 				let thread = self.run.thread_id;
+				let lost = self.lost.contains(&att_sel.expected_digest);
+				let access = self.call().await?.access_mut()?;
 				let row: Option<(Uuid, String, String, String, i64, Option<Uuid>)> =
 					crate::database::native::query_as(
 						&Query::select()
@@ -751,7 +752,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				}
 				let size_u64 = u64::try_from(size_bytes)
 					.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				if object_id.is_some() && self.lost.contains(&sha256) {
+				if object_id.is_some() && lost {
 					return Ok(HandleResolution::Unavailable);
 				}
 				let (header, source) = if object_id.is_some() {
@@ -843,12 +844,13 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		}
 	}
 	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
+		let (store, run) = (self.store, self.run);
 		let access = self.call().await?.access_mut()?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
-		let mut scope = crate::bootstrap::file_scope(Some(self.store), access, Some(self.run));
-		let config = files::settings(&mut scope, &self.run.metadata()).await?;
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		let config = files::settings(&mut scope, &run.metadata()).await?;
 		let files: Vec<FileEntry> = scope
 			.bound_references(&config)
 			.await?
