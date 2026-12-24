@@ -195,7 +195,20 @@ pub(crate) async fn file_search(
 /// then drawing a page or reading a saved tree.
 const OUTSIDE_ROUNDS: usize = 3;
 
-async fn dispatch(
+/// One boxed future for every Tool endpoint here, so that each handler does
+/// not carry the whole dispatch in its own type (#2245).
+fn dispatch<'a>(
+	outside: &'a mut OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+	name: &'a str,
+	input: Value,
+) -> futures_util::future::BoxFuture<'a, Result<Envelope>> {
+	Box::pin(dispatch_inner(outside, f, actor, id, name, input))
+}
+
+async fn dispatch_inner(
 	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,

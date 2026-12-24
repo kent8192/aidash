@@ -249,16 +249,18 @@ async fn start_stint(
 						]
 						.map(Alias::new),
 					)
-					.values_panic([
-						Expr::value(Uuid::new_v4()),
-						Expr::value(row.try_get::<String>("tenant")?),
-						Expr::value(row.try_get::<Uuid>("id")?),
-						Expr::value(row.try_get::<String>("agent_id")?),
-						Expr::value(row.try_get::<String>("agent_version")?),
-						Expr::value(row.try_get::<String>("node")?),
-						Expr::current_timestamp(),
-						Expr::value(row.try_get::<Uuid>("lease_owner")?),
-					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(Uuid::new_v4()))
+							.expr(Expr::value(row.try_get::<String>("tenant")?))
+							.expr(Expr::value(row.try_get::<Uuid>("id")?))
+							.expr(Expr::value(row.try_get::<String>("agent_id")?))
+							.expr(Expr::value(row.try_get::<String>("agent_version")?))
+							.expr(Expr::value(row.try_get::<String>("node")?))
+							.expr(Expr::current_timestamp())
+							.expr(Expr::value(row.try_get::<Uuid>("lease_owner")?))
+							.to_owned(),
+					)
 					.on_conflict(OnConflict::new().do_nothing().to_owned())
 					.to_string(PostgresQueryBuilder);
 				crate::database::native::query(&insert)
