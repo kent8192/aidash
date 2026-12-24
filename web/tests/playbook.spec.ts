@@ -1196,9 +1196,9 @@ test("Duty form hands the work to the Conductor once it has a Goal", async ({
   await form.getByLabel("Who carries out the work").selectOption("conductor");
   const save = form.getByRole("button", { name: "Save", exact: true });
   await save.click();
-  await expect(form.getByRole("alert")).toContainText(
-    "The Conductor needs a Goal",
-  );
+  await expect(
+    form.getByRole("alert").filter({ hasText: "The Conductor needs a Goal" }),
+  ).toBeVisible();
   await form.getByLabel("Goal", { exact: true }).fill("Every shelf is full.");
   await save.click();
   await expect

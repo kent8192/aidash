@@ -2148,7 +2148,7 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let (started, router) = observe(json!({"shelf": 7, "count": 0}), "first").await;
 	assert_eq!(started["outcome"], "started", "{started}");
 	assert_eq!(
-		entry_run(&c, router).await.agent_id,
+		run_of(&c, router).await.agent_id,
 		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
 		"a Duty without an Agent runs its scripts in Script Runner"
 	);
@@ -2291,7 +2291,7 @@ async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
 			body,
 		)
 		.await;
-		assert_eq!(status, 422, "without {missing}: {refusal}");
+		assert_eq!(status, 400, "without {missing}: {refusal}");
 	}
 	let mut body = complete;
 	body["trigger"] = json!({"kind": "interval", "every_seconds": 3600});
