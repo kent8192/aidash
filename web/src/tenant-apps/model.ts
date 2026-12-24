@@ -318,7 +318,16 @@ export function normalizeAppSubPath(raw: string): string | null {
   return `${basePath}${query}`;
 }
 
-/** Builds the dashboard route path `/nodes/<node>/apps/<placement>/<path>`. */
+/**
+ * The one dashboard parameter that holds an app's own query. The dashboard reads
+ * other parameters, such as `tenant`, so an app must not be able to set them.
+ */
+const APP_QUERY = "app_query";
+
+/**
+ * Builds the dashboard route `/nodes/<node>/apps/<placement>/<path>`, with the
+ * query of `subPath` in `app_query`.
+ */
 export function buildAppPath(
   node: string,
   placementId: string,
@@ -335,7 +344,20 @@ export function buildAppPath(
     throw new Error("Invalid app sub-path");
   }
   const prefix = `/nodes/${encodeURIComponent(node)}/apps/${encodeURIComponent(placementId)}`;
-  return normalized === "/" ? prefix : `${prefix}${normalized}`;
+  const cut = normalized.indexOf("?");
+  const path = cut < 0 ? normalized : normalized.slice(0, cut);
+  const query =
+    cut < 0
+      ? ""
+      : `?${new URLSearchParams({ [APP_QUERY]: normalized.slice(cut) })}`;
+  return `${path === "/" ? prefix : `${prefix}${path}`}${query}`;
+}
+
+/** Adds the query kept by `buildAppPath` back to the app's own path. */
+export function withAppQuery(subPath: string, dashboardSearch: string): string {
+  const query = new URLSearchParams(dashboardSearch).get(APP_QUERY);
+  if (!query?.startsWith("?")) return subPath;
+  return normalizeAppSubPath(`${subPath}${query}`) ?? subPath;
 }
 
 /** Parses `/nodes/<node>/apps/<placement>[/<path>]`, returning null if invalid. */

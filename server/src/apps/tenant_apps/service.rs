@@ -981,7 +981,9 @@ pub async fn select_serving_version(
 			)));
 		};
 		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
-		let previous_version = existing.as_ref().and_then(|e| e.version.clone());
+		let previous_version = existing
+			.as_ref()
+			.and_then(|row| row.last_run_before(&version));
 		let always_on = existing.as_ref().is_some_and(|e| e.always_on);
 		let next = ServingVersionRecord {
 			tenant: tenant.clone(),
@@ -995,7 +997,7 @@ pub async fn select_serving_version(
 			withdrawn_reason: None,
 			withdrawn_at: None,
 			always_on,
-			pod_status: "starting".to_owned(),
+			pod_status: repository::STARTING.to_owned(),
 			updated_at: now,
 		};
 		repository::upsert_serving_version(&mut **access.tx, &next).await?;
@@ -1006,7 +1008,7 @@ pub async fn select_serving_version(
 			selected_by: Some(actor),
 			selected_at: Some(now),
 			previous_version,
-			pod_status: "starting".to_owned(),
+			pod_status: repository::STARTING.to_owned(),
 			always_on,
 		})
 	})

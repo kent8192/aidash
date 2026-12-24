@@ -485,6 +485,18 @@ function formatInputValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** The type a value already has, for a field whose settings name none. */
+function inferValueType(value: unknown): ValueType | undefined {
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return "number";
+  return undefined;
+}
+
+/** Forms submit line breaks as CRLF. */
+function withoutCarriageReturns(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
 function formatErrorDetails(details: unknown): string {
   if (details === undefined || details === null) return "";
   if (typeof details === "string") return details;
@@ -1203,24 +1215,48 @@ function renderRecordDrawer(
           </div>
         `;
       }
-      if (f.value_type === "boolean") {
-        const checked = value === true ? " checked" : "";
+      const valueType = f.value_type ?? inferValueType(value);
+      const name = escapeHtml(f.field);
+      const shown =
+        valueType === "boolean"
+          ? value === true
+            ? "true"
+            : ""
+          : formatInputValue(value);
+      // The save leaves out what was not edited, so it needs what was shown.
+      const markers = `
+            <input type="hidden" name="f_present:${name}" value="1" />
+            <input type="hidden" name="o:${name}" value="${escapeHtml(shown)}" />
+            ${valueType ? `<input type="hidden" name="t:${name}" value="${valueType}" />` : ""}`;
+      if (valueType === "boolean") {
         return `
-          <div class="cv-field">
-            <input type="hidden" name="f_present:${escapeHtml(f.field)}" value="1" />
+          <div class="cv-field">${markers}
             <label class="cv-checkbox-row">
-              <input type="checkbox" name="f:${escapeHtml(f.field)}" value="true"${checked} />
+              <input type="checkbox" name="f:${name}" value="true"${shown ? " checked" : ""} />
               <span class="cv-label">${escapeHtml(label)}</span>
             </label>
           </div>
         `;
       }
+      if (shown.includes("\n")) {
+        return `
+          <div class="cv-field">
+            <label class="cv-label">${escapeHtml(label)}</label>${markers}
+            <textarea class="cv-textarea" name="f:${name}">\n${escapeHtml(shown)}</textarea>
+          </div>
+        `;
+      }
+      // A date picker shows nothing for a value with a zone, and would clear it.
       const inputType =
-        f.value_type === "integer" || f.value_type === "number"
+        valueType === "integer" || valueType === "number"
           ? "number"
-          : f.value_type === "datetime"
+          : valueType === "datetime" &&
+              /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?)?$/.test(
+                shown,
+              )
             ? "datetime-local"
             : "text";
+      // An inferred whole number may become a fraction.
       const stepAttr =
         inputType === "number"
           ? f.value_type === "integer"
@@ -1229,13 +1265,12 @@ function renderRecordDrawer(
           : "";
       return `
         <div class="cv-field">
-          <label class="cv-label">${escapeHtml(label)}</label>
-          <input type="hidden" name="f_present:${escapeHtml(f.field)}" value="1" />
+          <label class="cv-label">${escapeHtml(label)}</label>${markers}
           <input
             class="cv-input"
             type="${inputType}"
-            name="f:${escapeHtml(f.field)}"
-            value="${escapeHtml(formatInputValue(value))}"${stepAttr}
+            name="f:${name}"
+            value="${escapeHtml(shown)}"${stepAttr}
           />
         </div>
       `;
@@ -1388,13 +1423,28 @@ function extractPatchFromSubmission(
   }
 
   for (const fieldPath of presentFields) {
-    const valueType = typeMap.get(fieldPath);
-    const raw = form.get(`f:${fieldPath}`);
+    const entered = form.get(`f:${fieldPath}`);
+    const shown = form.get(`o:${fieldPath}`);
+    const raw =
+      typeof entered === "string" ? withoutCarriageReturns(entered) : null;
+    if (
+      typeof shown === "string" &&
+      (raw ?? "") === withoutCarriageReturns(shown)
+    ) {
+      continue;
+    }
+    const inferred = form.get(`t:${fieldPath}`);
+    const valueType =
+      typeMap.get(fieldPath) ??
+      (inferred === "boolean" || inferred === "number" ? inferred : undefined);
     if (valueType === "boolean") {
       setMergePatchPath(patch, fieldPath, raw !== null);
-    } else if (typeof raw === "string") {
-      const coerced = coerceFieldValue(raw, valueType, true);
-      setMergePatchPath(patch, fieldPath, coerced);
+    } else if (raw !== null) {
+      setMergePatchPath(
+        patch,
+        fieldPath,
+        coerceFieldValue(raw, valueType, true),
+      );
     }
   }
 
@@ -1470,6 +1520,27 @@ function extractInsertDataFromSubmission(
     }
   }
   return toPlainJsonObject(data);
+}
+
+/** Whether the browser opens a page here, not htmx a part of one. */
+function isDocumentRequest(request: Request, pathname: string): boolean {
+  if (pathname === "/") return true;
+  return (
+    pathname === "/view" &&
+    request.headers.get("hx-request") === null &&
+    (request.headers.get("accept") ?? "").includes("text/html")
+  );
+}
+
+/** `static/index.html`, whose view starts on the page the URL names. */
+async function documentShell(url: URL): Promise<string> {
+  const shell = await Deno.readTextFile(
+    new URL("./static/index.html", import.meta.url),
+  );
+  const offset = parseNonNegativeInt(url.searchParams.get("offset"), 0);
+  return offset > 0
+    ? shell.replace('hx-get="/view"', `hx-get="/view?offset=${offset}"`)
+    : shell;
 }
 
 export function createHandler(
@@ -1697,10 +1768,15 @@ export function createHandler(
     const method = request.method.toUpperCase();
 
     try {
+      // A page opens at `/`; the document loads the view and the rest with htmx.
+      if (method === "GET" && isDocumentRequest(request, pathname)) {
+        return htmlResponse(await documentShell(url));
+      }
+
       // Never read node, collection, filter, sort, view, or settings from query params.
       const placement = await fetchPlacement(viewerToken);
 
-      if (method === "GET" && (pathname === "/" || pathname === "/view")) {
+      if (method === "GET" && pathname === "/view") {
         const offset = parseNonNegativeInt(url.searchParams.get("offset"), 0);
         return await renderActiveView(viewerToken, placement, offset);
       }
@@ -1799,7 +1875,7 @@ export function createHandler(
         if (!UUID_RE.test(recordId)) {
           return htmlResponse(renderAlertBanner("Invalid record ID."), 400);
         }
-        if (method === "GET") {
+        const showRecord = async (bannerHtml = "") => {
           const data = await graphql<{ record: RecordItem | null }>(
             viewerToken,
             RECORD_QUERY,
@@ -1812,8 +1888,11 @@ export function createHandler(
           if (!data.record) {
             return htmlResponse(renderAlertBanner("Record not found."), 404);
           }
-          return htmlResponse(renderRecordDrawer(placement, data.record));
-        }
+          return htmlResponse(
+            renderRecordDrawer(placement, data.record, bannerHtml),
+          );
+        };
+        if (method === "GET") return await showRecord();
         if (method === "POST") {
           const submission = await parseSubmission(request);
           const { expectedVersion, patch } = extractPatchFromSubmission(
@@ -1821,7 +1900,7 @@ export function createHandler(
             submission,
           );
           if (Object.keys(patch).length === 0) {
-            return htmlResponse(renderAlertBanner("No changes provided."), 400);
+            return await showRecord(renderAlertBanner("Nothing was changed."));
           }
           const updated = await graphql<{
             updateRecord: { record: RecordItem; version: number };

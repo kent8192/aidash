@@ -9,6 +9,7 @@ import {
   allUnifiedEffects,
   appTicketErrorKey,
   buildAppPath,
+  withAppQuery,
   buildBridgeContext,
   buildOpenTargetRoute,
   groupDeclaredEffects,
@@ -91,7 +92,26 @@ test("buildAppPath and parseAppPath round-trip root, nested paths, and encoded i
   });
 
   const withQuery = buildAppPath("main", "plc-1", "/items/42?tab=edit#top");
-  assert.equal(withQuery, "/nodes/main/apps/plc-1/items/42?tab=edit");
+  assert.equal(
+    withQuery,
+    "/nodes/main/apps/plc-1/items/42?app_query=%3Ftab%3Dedit",
+  );
+  assert.equal(
+    withAppQuery("/items/42", "?app_query=%3Ftab%3Dedit"),
+    "/items/42?tab=edit",
+  );
+  assert.equal(withAppQuery("/items/42", "?tab=edit"), "/items/42");
+
+  // An app cannot set the dashboard's own parameters.
+  const hostile = new URL(
+    buildAppPath("main", "plc-1", "/?setting_flow=x&tenant=other&app_query=y"),
+    "https://dashboard.test",
+  );
+  assert.deepEqual([...hostile.searchParams.keys()], ["app_query"]);
+  assert.equal(
+    withAppQuery("/", hostile.search),
+    "/?setting_flow=x&tenant=other&app_query=y",
+  );
 
   assert.throws(() => buildAppPath("", "plc-1", "/"));
   assert.throws(() => buildAppPath("main", "", "/"));
