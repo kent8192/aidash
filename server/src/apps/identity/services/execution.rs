@@ -357,8 +357,41 @@ async fn attachment_source(
 	Ok((delivered, record))
 }
 
-/// What a repeat of a completed `attachment_copy` answers when the Run can no longer read the
-/// attachment. A missing one and a hidden one read alike.
+/// What checking an `attachment_copy` under the Run's lease came to.
+enum AttachmentCopy {
+	/// The call is answered without writing.
+	Answer(Value),
+	/// The file to write once the lease is released.
+	Write(Box<AttachmentWrite>),
+}
+
+/// An admitted `attachment_copy`, whose bytes go to the Runner with no transaction open.
+struct AttachmentWrite {
+	pod: aidash_application::ports::capabilities::pod_operations::PodContext,
+	path: String,
+	content: Vec<u8>,
+	digest: String,
+	call: crate::apps::execution::capabilities::sessions::CopyCall,
+	/// The result to keep, without the size the Runner reports.
+	receipt: Value,
+}
+
+/// Fresh authority of `run` for a call that released its lease, which must still act as
+/// `identity`.
+async fn same_run_access(store: &Store, run: &Run, identity: &SubjectIdentity) -> Result<Access> {
+	let fresh = required_access_for_run(store, &run.metadata(), false).await?;
+	if fresh.identity.subject != identity.subject || fresh.identity.tenant != identity.tenant {
+		return Err(fresh
+			.abandon(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
+			.await);
+	}
+	Ok(fresh)
+}
+
+/// What a completed `attachment_copy` answers when the Run can no longer read the attachment.
+/// A missing one and a hidden one read alike.
 fn withheld_attachment_copy(operation: &str) -> Value {
 	aidash_domain::capabilities::faults::PodEnd::ResultWithheld {
 		words: "The attachment this call names cannot be read by this Run.".into(),
@@ -1702,219 +1735,292 @@ impl WorkerAuthority {
 			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			// Placing the Task Pod runs with the lease released; the copy is
 			// then checked again under a new fork. So does reading the attachment.
+			// The file is written with the lease released too, and recorded under
+			// a last fork.
 			let mut placed = None;
 			let mut fetched: Option<(String, bytes::Bytes)> = None;
 			let mut rounds = 0;
-			// Set once the file is whole under its name.
-			let mut written = false;
-			loop {
-			let access = Access::under_lease(call.access()?).await?;
-			let mut lease = crate::collaboration::access::Lease::from_access(access);
-			let result = async {
-				let metadata = run.metadata();
-				let access = lease.access_mut();
-				let shared = remote_attachment.as_ref().map(|(record, _)| record);
-				// A repeat of a completed copy returns its first result before any check can
-				// refuse. The result describes the attachment, so a Run that can no longer
-				// read it learns only that a copy ran (ADR 0258).
-				let call = sessions::CopyCall { run: run.id, arguments: crate::registry::digest(&input) };
-				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
-					return match attachment_source(access, run, shared, attachment_id).await {
-						Ok(_) => Ok(first),
-						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
-							Ok(withheld_attachment_copy(&key.to_string()))
-						}
-						Err(error) => Err(error),
+			let copy = loop {
+				let access = Access::under_lease(call.access()?).await?;
+				let mut lease = crate::collaboration::access::Lease::from_access(access);
+				let result = async {
+					let metadata = run.metadata();
+					let access = lease.access_mut();
+					let shared = remote_attachment.as_ref().map(|(record, _)| record);
+					// A repeat of a completed copy returns its first result before any check can
+					// refuse. The result describes the attachment, so a Run that can no longer
+					// read it learns only that a copy ran (ADR 0258).
+					let call = sessions::CopyCall {
+						run: run.id,
+						arguments: crate::registry::digest(&input),
 					};
-				}
-				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-				if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active
-				{
-					return Err(PodFault::RunNotActive.into());
-				}
-				let (local_input, record) =
-					attachment_source(access, run, shared, attachment_id).await?;
-				let source_thread = local_input.unwrap_or(run.thread_id);
-				// The recipient may require the exact bytes the sender named (#1341).
-				aidash_application::tools::attachment_copy_digest(
-					&input,
-					record["sha256"].as_str().unwrap_or_default(),
-				)?;
-				// A copy can be the Task's first Pod use, so it places the Task Pod.
-				let pod = pods::context_under_lease(store, access, &metadata,
-					placed.as_ref(),
-					pods::space_refused,)
+					if let Some(first) = sessions::completed_copy(access, key, &call).await? {
+						return match attachment_source(access, run, shared, attachment_id).await {
+							Ok(_) => Ok(AttachmentCopy::Answer(first)),
+							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => Ok(
+								AttachmentCopy::Answer(withheld_attachment_copy(&key.to_string())),
+							),
+							Err(error) => Err(error),
+						};
+					}
+					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					if metadata.phase.is_terminal()
+						|| run.control != aidash_domain::RunControl::Active
+					{
+						return Err(PodFault::RunNotActive.into());
+					}
+					let (local_input, record) =
+						attachment_source(access, run, shared, attachment_id).await?;
+					let source_thread = local_input.unwrap_or(run.thread_id);
+					// The recipient may require the exact bytes the sender named (#1341).
+					aidash_application::tools::attachment_copy_digest(
+						&input,
+						record["sha256"].as_str().unwrap_or_default(),
+					)?;
+					// A copy can be the Task's first Pod use, so it places the Task Pod.
+					let pod = pods::context_under_lease(
+						store,
+						access,
+						&metadata,
+						placed.as_ref(),
+						pods::space_refused,
+					)
 					.await?
 					.ok_or_else(|| {
 						Error::from(PodFault::RuntimeUnavailable {
 							gap: RuntimeGap::NoExecutionPod,
 						})
 					})?;
-				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
-				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
-				let exchange = remote_attachment.is_some() || local_input.is_some() || crate::database::native::query(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("messages"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-						.and_where(Expr::col("id").eq(Expr::value(message)))
-						.and_where(Expr::col("run_id").is_not_null())
-						.and_where(Expr::col("idempotency_key").like(format!("{}%:exchange-files",
-							aidash_domain::run_input::TEAM_NOTICE_PREFIX)))
-						.to_string(PostgresQueryBuilder),
-				).fetch_optional(&mut **access.tx).await?.is_some();
-				if exchange {
-					if pod.runtime.execution_fence().is_none_or(|fence| fence.task_id != run.task_id) {
-						return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged));
-					}
-				} else {
-					let space_id =
-						Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Internal("a Pod names a Scratch Space that is not an identifier".into()))?;
-					let tenant = access.identity.tenant.clone();
-					let space = scratch::read(&mut **access.tx, &tenant, space_id)
-						.await?
-						.ok_or(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
-					let Some(readers) = scratch::copy_audience(access, &space).await? else {
-						return Ok(copy_would_disclose());
+					use reinhardt::query::{
+						Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 					};
-					for subject in readers {
-						if !access
-							.snapshot
-							.bundle
-							.subjects
-							.get(&subject)
-							.is_some_and(|value| value.enabled)
+					let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
+					let exchange = remote_attachment.is_some()
+						|| local_input.is_some()
+						|| crate::database::native::query(
+							&Query::select()
+								.column(Alias::new("id"))
+								.from(Alias::new("messages"))
+								.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+								.and_where(Expr::col("id").eq(Expr::value(message)))
+								.and_where(Expr::col("run_id").is_not_null())
+								.and_where(Expr::col("idempotency_key").like(format!(
+									"{}%:exchange-files",
+									aidash_domain::run_input::TEAM_NOTICE_PREFIX
+								)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_optional(&mut **access.tx)
+						.await?
+						.is_some();
+					if exchange {
+						if pod
+							.runtime
+							.execution_fence()
+							.is_none_or(|fence| fence.task_id != run.task_id)
 						{
-							continue;
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
 						}
-						let audit = access.audit;
-						let mut reader = access.scratch_reader_view(subject).await?;
-						reader.audit = false;
-						let readable = reader
-							.tool_thread_record(
-								run.thread_id,
-								run.thread_id,
-								"attachment",
-								attachment_id,
+					} else {
+						let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| {
+							Error::Internal(
+								"a Pod names a Scratch Space that is not an identifier".into(),
 							)
-							.await;
-						drop(reader);
-						access.audit = audit;
-						match readable {
-							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
-								return Ok(copy_would_disclose());
+						})?;
+						let tenant = access.identity.tenant.clone();
+						let space = scratch::read(&mut **access.tx, &tenant, space_id)
+							.await?
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
+						let Some(readers) = scratch::copy_audience(access, &space).await? else {
+							return Ok(AttachmentCopy::Answer(copy_would_disclose()));
+						};
+						for subject in readers {
+							if !access
+								.snapshot
+								.bundle
+								.subjects
+								.get(&subject)
+								.is_some_and(|value| value.enabled)
+							{
+								continue;
 							}
-							Err(error) => return Err(error),
+							let audit = access.audit;
+							let mut reader = access.scratch_reader_view(subject).await?;
+							reader.audit = false;
+							let readable = reader
+								.tool_thread_record(
+									run.thread_id,
+									run.thread_id,
+									"attachment",
+									attachment_id,
+								)
+								.await;
+							drop(reader);
+							access.audit = audit;
+							match readable {
+								Ok(_) => {}
+								Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+									return Ok(AttachmentCopy::Answer(copy_would_disclose()));
+								}
+								Err(error) => return Err(error),
+							}
 						}
 					}
-				}
-				let path = match input["path"].as_str() {
-					Some(path) => path.to_owned(),
-					None => {
-						let filename =
-							record["attachment"]["filename"].as_str().ok_or_else(|| {
-								Error::from(PodFault::AttachmentFilenameMissing)
-							})?;
-						validate_path(filename)?;
-						format!("threads/{}/{filename}", run.thread_id)
+					let path = match input["path"].as_str() {
+						Some(path) => path.to_owned(),
+						None => {
+							let filename = record["attachment"]["filename"]
+								.as_str()
+								.ok_or_else(|| Error::from(PodFault::AttachmentFilenameMissing))?;
+							validate_path(filename)?;
+							format!("threads/{}/{filename}", run.thread_id)
+						}
+					};
+					if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
+						return Err(PodFault::CopyOutsideTaskLayer {
+							directory: format!("threads/{}/", run.thread_id),
+						}
+						.into());
 					}
-				};
-				if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
-					return Err(PodFault::CopyOutsideTaskLayer {
-						directory: format!("threads/{}/", run.thread_id),
+					validate_path(&path)?;
+					let digest = crate::registry::digest(&json!([
+						"attachment_copy",
+						run.id,
+						attachment_id,
+						path,
+						record["sha256"]
+					]));
+					if let Some(cached) = sessions::cached_copy(access, key, &digest).await? {
+						return Ok(AttachmentCopy::Answer(cached));
 					}
-					.into());
+					let tenant = access.identity.tenant.clone();
+					let (media_type, content) = match &remote_attachment {
+						Some((_, content)) => (
+							serde_json::from_value::<String>(
+								record["attachment"]["media_type"].clone(),
+							)?,
+							content.clone(),
+						),
+						None => {
+							let (attachment, _) =
+								aidash_application::threads::channels::authorize_download(
+									&mut crate::bootstrap::channel_scope(store, &mut lease),
+									source_thread,
+									attachment_id,
+								)
+								.await?;
+							match &fetched {
+								Some((digest, content)) if *digest == attachment.sha256 => {
+									(attachment.media_type, content.to_vec())
+								}
+								_ => {
+									return Err(Error::OutsideTransaction(
+										crate::error::HandedBack::new(
+											pods::OutsideWork::Attachment(Box::new(
+												AttachmentBytes::of(&tenant, &attachment)?,
+											)),
+										),
+									));
+								}
+							}
+						}
+					};
+					let receipt = json!({
+						"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path,
+						"digest":record["sha256"], "media_type":media_type,
+						"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
+					});
+					Ok(AttachmentCopy::Write(Box::new(AttachmentWrite {
+						pod,
+						path,
+						content,
+						digest,
+						call,
+						receipt,
+					})))
 				}
-				validate_path(&path)?;
-				let digest = crate::registry::digest(&json!([
-					"attachment_copy",
-					run.id,
-					attachment_id,
-					path,
-					record["sha256"]
-				]));
-				if let Some(cached) = sessions::cached_copy(access, key, &digest).await? {
-					return Ok(cached);
-				}
-				let tenant = access.identity.tenant.clone();
-				crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-					store,
-					&tenant,
-					run.task_id,
-				)
-				.await?;
-				let (media_type, content) = match & remote_attachment {
-					Some((_, content)) => (
-						serde_json::from_value::<String>(record["attachment"]["media_type"].clone())?,
-						content.clone(),
-					),
-					None => {
-						let (attachment, _) =
-							aidash_application::threads::channels::authorize_download(
-								&mut crate::bootstrap::channel_scope(store, &mut lease),
-								source_thread,
-								attachment_id,
-							)
+				.await;
+				match lease.finish(result).await {
+					Err(Error::OutsideTransaction(work)) if rounds < OUTSIDE_ROUNDS => {
+						rounds += 1;
+						drop(visibility);
+						let (done, epoch) = self
+							.outside_lease(outside, &mut call, store, run, None, work)
 							.await?;
-						match &fetched {
-							Some((digest, content)) if *digest == attachment.sha256 => {
-								(attachment.media_type, content.to_vec())
+						visibility = epoch;
+						match done {
+							OutsideDone::Attachment { digest, bytes } => {
+								fetched = Some((digest, bytes))
 							}
-							_ => {
-								return Err(Error::OutsideTransaction(crate::error::HandedBack::new(
-									pods::OutsideWork::Attachment(Box::new(
-										AttachmentBytes::of(&tenant, &attachment)?,
-									)),
-								)));
-							}
+							done => placed = Some(done),
 						}
 					}
-				};
-				let size = match files::write(
-					outside,
-					&pod,
-					&run.id.to_string(),
-					&path,
-					&content,
-					None,
-				)
-				.await?
-				{
-					files::Written::Whole(size) => size,
-					// Not cached under the key, so a repeat of the call writes again.
-					files::Written::Unfinished(end) => return Ok(end.receipt(&key.to_string())),
-				};
-				written = true;
-				let value = json!({
-					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
-					"digest":record["sha256"], "media_type":media_type,
-					"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
-				});
-				sessions::cache_copy(lease.access_mut(), key, &digest, &call, &value).await?;
-				Ok(value)
+					Err(error) => return Err(error),
+					Ok(AttachmentCopy::Answer(value)) => return Ok(value),
+					Ok(AttachmentCopy::Write(copy)) => break copy,
+				}
+			};
+			let AttachmentWrite {
+				pod,
+				path,
+				content,
+				digest,
+				call: copied,
+				mut receipt,
+			} = *copy;
+			drop(visibility);
+			let tenant = call.identity().tenant.clone();
+			// The settlement below decides what a changed policy means for the answer.
+			let (wrote, _visibility, _) = self
+				.run_without_pod_file_authority(&mut call, store, async {
+					// While storage is held nothing is written, and the call is deferred.
+					pods::require_app_writable_storage(store, &tenant, run.task_id).await?;
+					files::write(outside, &pod, &run.id.to_string(), &path, &content, None).await
+				})
+				.await?;
+			let size = match wrote? {
+				files::Written::Whole(size) => size,
+				// Not cached under the key, so a repeat of the call writes again.
+				files::Written::Unfinished(end) => return Ok(end.receipt(&key.to_string())),
+			};
+			receipt["size"] = json!(size);
+			// The file is whole under its name from here on, so no answer may say that
+			// nothing ran.
+			let shared = remote_attachment.as_ref().map(|(record, _)| record);
+			let settled = async {
+				Self::remember_file_catalog(call.access_mut()?, run, None).await?;
+				let mut access = Access::under_lease(call.access()?).await?;
+				let result = async {
+					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+					let receipt = match sessions::cached_copy(&mut access, key, &digest).await? {
+						Some(first) => first,
+						None => {
+							sessions::cache_copy(&mut access, key, &digest, &copied, &receipt)
+								.await?;
+							receipt
+						}
+					};
+					// The copy is on record either way; a Run that lost the attachment
+					// while the file was written learns only that a copy ran.
+					match attachment_source(&mut access, run, shared, attachment_id).await {
+						Ok(_) => Ok(receipt),
+						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+							Ok(withheld_attachment_copy(&key.to_string()))
+						}
+						Err(error) => Err(error),
+					}
+				}
+				.await;
+				access.finish(result).await
 			}
 			.await;
-			match
-			lease.finish(result).await {
-				Err(Error::OutsideTransaction(work)) if rounds < OUTSIDE_ROUNDS => {
-					rounds += 1;
-					drop(visibility);
-					let (done, epoch) = self
-						.outside_lease(outside, &mut call, store, run, None, work)
-						.await?;
-					visibility = epoch;
-					match done {
-						OutsideDone::Attachment { digest, bytes } => fetched = Some((digest, bytes)),
-						done => placed = Some(done),
-					}
-				}
-				Err(error) if written => {
-					break files::after_write(error.into(), &key.to_string()).map_err(Into::into);
-				}
-				result => break result,
-			}
-			}
+			settled.or_else(|error: Error| {
+				files::after_write(error.into(), &key.to_string()).map_err(Into::into)
+			})
 		}
 		.await;
 		call.end(result).await
@@ -3357,53 +3463,41 @@ impl WorkerAuthority {
 				let identity = call.identity().clone();
 				call.release().await?;
 				async {
-					let fresh = required_access_for_run(store, &run.metadata(), false).await?;
-					if fresh.identity.subject != identity.subject
-						|| fresh.identity.tenant != identity.tenant
-					{
-						return Err(fresh
-							.abandon(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::AuthorityChanged,
-							))
-							.await);
-					}
+					let fresh = same_run_access(store, run, &identity).await?;
 					crate::apps::drives::tools::invoke(outside, store, fresh, run, name, input, key)
 						.await
 				}
 				.await
 			} else if name == "drive_copy" {
-				// The copy places the Task Pod with this lease released and
-				// copies into what that placed (ADR 0255 §4).
+				// The copy admits itself in short transactions of its own and streams
+				// between them, so the lease is released first. It places the Task
+				// Pod with none open and copies into what that placed (ADR 0255 §4).
+				let identity = call.identity().clone();
+				call.release().await?;
 				let mut placed = None;
 				let mut rounds = 0;
-				loop {
-					let access = match Access::under_lease(call.access()?).await {
-						Ok(access) => access,
-						Err(error) => break Err(error),
-					};
-					match crate::apps::drives::tools::copy(
-						outside,
-						store,
-						access,
-						run,
-						input.clone(),
-						placed.take(),
-					)
-					.await
-					{
-						Err(Error::OutsideTransaction(work)) if rounds < OUTSIDE_ROUNDS => {
-							rounds += 1;
-							match self
-								.outside_lease(outside, &mut call, store, run, Some(name), work)
-								.await
-							{
-								Ok((done, _visibility)) => placed = Some(done),
-								Err(error) => break Err(error),
+				async {
+					loop {
+						let access = same_run_access(store, run, &identity).await?;
+						match crate::apps::drives::tools::copy(
+							outside,
+							store,
+							access,
+							run,
+							input.clone(),
+							placed.take(),
+						)
+						.await
+						{
+							Err(Error::OutsideTransaction(work)) if rounds < OUTSIDE_ROUNDS => {
+								rounds += 1;
+								placed = Some(work.into_work().run(outside, store).await?);
 							}
+							result => break result,
 						}
-						result => break result,
 					}
 				}
+				.await
 			} else {
 				match Access::under_lease(call.access()?).await {
 					Ok(access) => {
