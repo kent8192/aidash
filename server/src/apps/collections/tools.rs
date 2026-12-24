@@ -235,7 +235,7 @@ pub(crate) async fn execute(
 	name: &str,
 	input: Value,
 ) -> aidash_application::Result<Value> {
-	match dispatch(f, run, name, input).await {
+	match dispatch(outside, f, run, name, input).await {
 		Ok(value) => Ok(value),
 		Err(Stop::Refused(refusal)) => Ok(DataRefusal::Collections(refusal).receipt()),
 		Err(Stop::Error(error)) => Err(error),
@@ -243,6 +243,7 @@ pub(crate) async fn execute(
 }
 
 async fn dispatch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 	name: &str,

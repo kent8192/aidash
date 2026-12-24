@@ -138,7 +138,6 @@ pub(crate) async fn copy(
 }
 
 /// `access` lends its token back once it has ended, so the job goes on without it.
-
 pub(crate) async fn publish(
 	store: &Store,
 	access: crate::database::native::Open<'_, Access>,
@@ -156,7 +155,7 @@ pub(crate) async fn publish(
 	let input = serde_json::from_value(input)?;
 	jobs::publish(store, access, run, input, key)
 		.await
-		.map(publication);
+		.map(publication)
 }
 
 pub(crate) async fn invoke(
