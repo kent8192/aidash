@@ -34,7 +34,6 @@ use aidash_application::capabilities::files::{scratch_access_denied, scratch_pol
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 /// The Run's own authority was gone when its tool call had already had its effect. The harness
