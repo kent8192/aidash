@@ -291,7 +291,10 @@ pub(super) async fn reconcile(
 	Ok(held)
 }
 
-/// Creates the Duty of a seat beside the Card, as the person it works for.
+/// Creates the Duty of a seat beside the Card, as the person it works for. The
+/// Run's own lease reaches no Thread but its Card's, and a Duty opens one of its
+/// own, so the person's authority is borrowed on the same transaction, as
+/// `duty_create` acts with it.
 async fn create(
 	access: &mut Access,
 	f: &Federation,
@@ -305,23 +308,35 @@ async fn create(
 		duty.agent.as_ref().map(|agent| agent.reference()),
 		selection,
 	);
-	let mut scope = Adapter {
-		access,
-		store: &f.store,
-		scratch_policy: &f.config.scratch_policy,
-		now: Utc::now(),
-	};
-	Ok(app::register(
-		&mut scope,
-		run.thread_id,
-		definition,
-		app::Origin::Agent {
-			run_id: run.id,
-			key: key.to_owned(),
-		},
-	)
-	.await?
-	.id)
+	let identity = access.identity.clone();
+	let snapshot = access.snapshot.clone();
+	let mut person = access.borrow_recipient(&identity, snapshot)?;
+	let made: Result<Uuid> = async {
+		let access = &mut *person;
+		identity
+			.recheck_same_credential(&mut access.tx, &access.snapshot)
+			.await?;
+		let mut scope = Adapter {
+			access,
+			store: &f.store,
+			scratch_policy: &f.config.scratch_policy,
+			now: Utc::now(),
+		};
+		let duty = app::register(
+			&mut scope,
+			run.thread_id,
+			definition,
+			app::Origin::Agent {
+				run_id: run.id,
+				key: key.to_owned(),
+			},
+		)
+		.await?;
+		Ok(duty.id)
+	}
+	.await;
+	person.finish_borrow().await?;
+	made
 }
 
 /// Waits for the Duty's event as `task_plan_observe` does. The same wait keeps
