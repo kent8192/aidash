@@ -3516,7 +3516,7 @@ impl WorkerAuthority {
 	/// The part of a core tool's call that works in the transaction of `access`,
 	/// which the caller ends with the result.
 	async fn prepare_core_tool(
-		access: &mutAccess,
+		access: &mut Access,
 		store: &Store,
 		run: &Run,
 		name: &str,
@@ -3700,7 +3700,7 @@ impl WorkerAuthority {
 		wait: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> aidash_application::Result<T>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let (result, visibility, policy_moved) = self
-			.run_without_pod_file_authority(outer, store, run, wait)
+			.run_without_pod_file_authority(outer, store, wait)
 			.await?;
 		if policy_moved {
 			return Err(policy_changed());
@@ -3714,9 +3714,8 @@ impl WorkerAuthority {
 	/// would say that nothing ran (#2199).
 	async fn run_without_pod_file_authority<T>(
 		&self,
-		outer: &mut AuthoritySlot,
+		outer: &mut ToolBatchLease,
 		store: &Store,
-		run: &Run,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
 	) -> Result<(aidash_application::Result<T>, VisibilityEpoch, bool)> {
 		let (identity, subjects, policy_revision) = {
@@ -3816,8 +3815,8 @@ impl WorkerAuthority {
 			drop(visibility);
 			// The principal whose request rows hold this call's patch claim.
 			let (tenant, principal) = (
-				outer.identity().tenant.clone(),
-				outer.identity().subject.clone(),
+				call.identity().tenant.clone(),
+				call.identity().subject.clone(),
 			);
 			let claims = RequestPatchClaims {
 				store,
@@ -3943,7 +3942,7 @@ impl WorkerAuthority {
 			return Err(PodFault::PreviewUnavailable.into());
 		}
 		admit_start(&input.command, input.port)?;
-		let preview_tenant = self.access.read().await.identity().tenant.clone();
+		let preview_tenant = self.meta().await.identity.tenant;
 		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
 			store,
 			&preview_tenant,
