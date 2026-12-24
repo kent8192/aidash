@@ -131,7 +131,8 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	crate::database::lock_order::query_all(
+	// The caller may hold another record already, such as the Agent's own.
+	crate::database::lock_order::late::query_all(
 		access.tx.as_mut(),
 		crate::database::lock_order::LockResource::CoreRecords,
 		sorted
@@ -140,9 +141,7 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 			.map(crate::database::lock_order::LockKey::Uuid)
 			.collect(),
 		crate::database::lock_order::LockMode::Share,
-		None,
 		query,
-		None,
 		None,
 	)
 	.await?
