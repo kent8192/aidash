@@ -1008,6 +1008,24 @@ impl ExecutionCatalog for Registry {
 	}
 }
 
+/// Run work of the step itself on a task root of its own. A step that calls
+/// tools holds the Run's authority lease (ADR 0010), so it cannot open a
+/// transaction on its own token, and `work` opens beside that lease instead, as
+/// saving the Run does. The step waits for it, so the lease outlives it.
+async fn beside_step<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> futures_util::future::BoxFuture<'a, crate::Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let output = crate::database::provider_io::try_isolated_root_scoped(work)
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
+}
+
 struct NativeHome(Home);
 
 #[async_trait]
@@ -1270,9 +1288,15 @@ impl ExecutionHome for NativeHome {
 		key: &str,
 		text: &str,
 	) -> Result<()> {
-		Home::response_message(&self.0, outside, token, input_sequence, key, text)
-			.await
-			.map_err(Into::into)
+		let _ = outside;
+		let (home, key, text) = (self.0.clone(), key.to_owned(), text.to_owned());
+		beside_step(move |outside| {
+			Box::pin(async move {
+				home.response_message(outside, token, input_sequence, &key, &text)
+					.await
+			})
+		})
+		.await
 	}
 	fn local(&self) -> bool {
 		self.0.local()
