@@ -1336,59 +1336,57 @@ pub async fn pass(
 			}
 		}
 	}
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			for ended in repository::ended(&f.store.pool, 256).await? {
-				match settle(outside, f, &ended, now).await {
-					Ok(true) => report.settled += 1,
-					Ok(false) => {}
-					Err(error) => {
-						tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
-						outside.continue_after(error)?;
+	async {
+		for ended in repository::ended(&f.store.pool, 256).await? {
+			match settle(outside, f, &ended, now).await {
+				Ok(true) => report.settled += 1,
+				Ok(false) => {}
+				Err(error) => {
+					tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
+					outside.continue_after(error)?;
+				}
+			}
+		}
+		// What Routers decided and Watchers found (#1011).
+		report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
+		if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
+			f.notify.notify_waiters();
+		}
+		if super::duty_events::deliver_pending(outside, f, now).await? {
+			f.notify.notify_waiters();
+		}
+		forget(outside, f, now).await?;
+		// A tick that failed transiently stays due, oldest first. Paging past it
+		// tries each due Duty at most once per pass, so a few that keep
+		// failing cannot hold back the rest of the Deployment; only ticks that
+		// did something count toward the batch.
+		let mut handled = 0;
+		let mut after = None;
+		'pages: loop {
+			let page = repository::due(&f.store.pool, now, after, BATCH as u64).await?;
+			let last_page = page.len() < BATCH;
+			for (tenant, id, fire_at) in page {
+				after = Some((fire_at, id));
+				let before = report.handled();
+				if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
+					tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
+					outside.continue_after(error)?;
+				}
+				if report.handled() > before {
+					handled += 1;
+					if handled >= BATCH {
+						break 'pages;
 					}
 				}
 			}
-			// What Routers decided and Watchers found (#1011).
-			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
-			if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
-				f.notify.notify_waiters();
+			if last_page {
+				break;
 			}
-			if super::duty_events::deliver_pending(outside, f, now).await? {
-				f.notify.notify_waiters();
-			}
-			forget(outside, f, now).await?;
-			// A tick that failed transiently stays due, oldest first. Paging past it
-			// tries each due Duty at most once per pass, so a few that keep
-			// failing cannot hold back the rest of the Deployment; only ticks that
-			// did something count toward the batch.
-			let mut handled = 0;
-			let mut after = None;
-			'pages: loop {
-				let page = repository::due(&f.store.pool, now, after, BATCH as u64).await?;
-				let last_page = page.len() < BATCH;
-				for (tenant, id, fire_at) in page {
-					after = Some((fire_at, id));
-					let before = report.handled();
-					if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
-						tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
-						outside.continue_after(error)?;
-					}
-					if report.handled() > before {
-						handled += 1;
-						if handled >= BATCH {
-							break 'pages;
-						}
-					}
-				}
-				if last_page {
-					break;
-				}
-			}
-			// Watchers run on their own interval, apart from the time trigger.
-			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
-			Ok::<(), Error>(())
-		},
-	))
+		}
+		// Watchers run on their own interval, apart from the time trigger.
+		report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
+		Ok::<(), Error>(())
+	}
 	.await?;
 	if let Err(error) = dispatch_node_handoffs(outside, f).await {
 		tracing::warn!(%error, "Duty Node handoffs could not be loaded");

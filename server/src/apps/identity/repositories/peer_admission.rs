@@ -1480,93 +1480,89 @@ impl PeerAdmissionRepository for Repository<'_> {
 	) -> Result<(RunInspection, PeerWait)> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(outside, id).await?;
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-					outside,
-					&store.pool,
-					&scope,
-					async |tx| {
-						crate::transactions::gate::read_in(tx).await?;
-						if let Some(ask) = tool_ask {
-							require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
-						} else if matches!(
-							action,
-							RemoteExecutionControl::Pause
-								| RemoteExecutionControl::Resume
-								| RemoteExecutionControl::Recompact { .. }
-						) {
-							// A repeated ResumeSettlement is answered under a Safety Stop too, so
-							// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
-							require_no_safety_stop(
-								&mut **tx,
-								id,
-								crate::database::lock_order::LockMode::NoKeyUpdate,
+		async {
+			crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+				outside,
+				&store.pool,
+				&scope,
+				async |tx| {
+					crate::transactions::gate::read_in(tx).await?;
+					if let Some(ask) = tool_ask {
+						require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
+					} else if matches!(
+						action,
+						RemoteExecutionControl::Pause
+							| RemoteExecutionControl::Resume
+							| RemoteExecutionControl::Recompact { .. }
+					) {
+						// A repeated ResumeSettlement is answered under a Safety Stop too, so
+						// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
+						require_no_safety_stop(
+							&mut **tx,
+							id,
+							crate::database::lock_order::LockMode::NoKeyUpdate,
+						)
+						.await?;
+					}
+					let run = match action {
+						RemoteExecutionControl::ResumeSettlement {
+							settlement_id,
+							operation_id,
+							acknowledged,
+							goal_rewritten,
+						} => {
+							use crate::apps::execution::repositories::settlement as settlement_repo;
+							use crate::apps::workspaces::repositories::goals;
+							let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
+								crate::Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+								),
+							)?;
+							let tenant: String = crate::database::native::query_scalar(
+								&Query::select()
+									.column(Alias::new("tenant"))
+									.from(Alias::new("task_executions"))
+									.and_where(Expr::col("id").eq(Expr::value(id)))
+									.to_string(PostgresQueryBuilder),
 							)
+							.scalar_one(&mut **tx)
 							.await?;
+							let record = settlement_repo::by_id_in(
+								&mut **tx,
+								&tenant,
+								aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
+							)
+							.await?
+							.ok_or_else(|| {
+								crate::Error::Conflict("Settlement record unavailable".into())
+							})?;
+							goals::resume::resume_received_in(
+								&mut **tx,
+								raw.decode()?,
+								&record,
+								&goals::RemoteResume {
+									settlement_id: *settlement_id,
+									operation_id: *operation_id,
+									acknowledged: acknowledged.clone(),
+									goal_rewritten: *goal_rewritten,
+								},
+							)
+							.await?
 						}
-						let run = match action {
-							RemoteExecutionControl::ResumeSettlement {
-								settlement_id,
-								operation_id,
-								acknowledged,
-								goal_rewritten,
-							} => {
-								use crate::apps::execution::repositories::settlement as settlement_repo;
-								use crate::apps::workspaces::repositories::goals;
-								let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
-									crate::Error::ForbiddenBecause(
-										aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-									),
-								)?;
-								let tenant: String = crate::database::native::query_scalar(
-									&Query::select()
-										.column(Alias::new("tenant"))
-										.from(Alias::new("task_executions"))
-										.and_where(Expr::col("id").eq(Expr::value(id)))
-										.to_string(PostgresQueryBuilder),
-								)
-								.scalar_one(&mut **tx)
-								.await?;
-								let record = settlement_repo::by_id_in(
-									&mut **tx,
-									&tenant,
-									aidash_domain::settlement::SettlementId::from_uuid(
-										*settlement_id,
-									),
-								)
-								.await?
-								.ok_or_else(|| {
-									crate::Error::Conflict("Settlement record unavailable".into())
-								})?;
-								goals::resume::resume_received_in(
-									&mut **tx,
-									raw.decode()?,
-									&record,
-									&goals::RemoteResume {
-										settlement_id: *settlement_id,
-										operation_id: *operation_id,
-										acknowledged: acknowledged.clone(),
-										goal_rewritten: *goal_rewritten,
-									},
-								)
-								.await?
-							}
-							RemoteExecutionControl::Recompact { pause_id } => {
-								store.recompact_in(tx, id, *pause_id).await?
-							}
-							_ => store.control_in(tx, id, action.action()).await?,
-						};
+						RemoteExecutionControl::Recompact { pause_id } => {
+							store.recompact_in(tx, id, *pause_id).await?
+						}
+						_ => store.control_in(tx, id, action.action()).await?,
+					};
 
-						let wait =
-							project_wait(&mut **tx, &run, store.pool.dashboard_policy().is_some())
-								.await?;
-						Ok((run, wait))
-					},
-				)
-				.await
-			},
-		))
+					let wait =
+						project_wait(&mut **tx, &run, store.pool.dashboard_policy().is_some())
+							.await?;
+					Ok((run, wait))
+				},
+			)
+			.await
+		}
 		.await
 		.map_err(Into::into)
 	}

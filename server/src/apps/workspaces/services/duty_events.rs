@@ -1516,23 +1516,19 @@ async fn deliver(
 			Recorded::Repeat(first) => return Ok(first),
 			Recorded::Gone => return Err(Error::NotFound("duty not found".into())),
 		};
-	let (recorded, event) = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |outside| {
-			if let Err(error) = process_duty(outside, f, tenant, trigger.duty_id, Utc::now()).await
-			{
-				tracing::warn!(
-					%error,
-					duty = %trigger.duty_id,
-					event = %recorded.id,
-					"recorded Duty event processing failed transiently; staying pending",
-				);
-				return Ok::<_, Error>((recorded.clone(), None));
-			}
-			let event =
-				repository::event_by_id(outside, &f.store.pool, tenant, recorded.id).await?;
-			Ok((recorded.clone(), event))
-		}),
-	)
+	let (recorded, event) = async {
+		if let Err(error) = process_duty(outside, f, tenant, trigger.duty_id, Utc::now()).await {
+			tracing::warn!(
+				%error,
+				duty = %trigger.duty_id,
+				event = %recorded.id,
+				"recorded Duty event processing failed transiently; staying pending",
+			);
+			return Ok::<_, Error>((recorded.clone(), None));
+		}
+		let event = repository::event_by_id(outside, &f.store.pool, tenant, recorded.id).await?;
+		Ok((recorded.clone(), event))
+	}
 	.await?;
 	Ok(event.unwrap_or(recorded))
 }

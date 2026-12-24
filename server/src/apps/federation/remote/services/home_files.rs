@@ -64,12 +64,7 @@ impl Home {
 		for (index, (file, _)) in files.files.iter().enumerate() {
 			let mut offset = 0_u64;
 			while offset < file.size {
-				let bytes = crate::database::provider_io::run_owner(
-					crate::database::provider_io::run_root(async |outside| {
-						files.part(outside, index, offset).await
-					}),
-				)
-				.await?;
+				let bytes = files.part(outside, index, offset).await?;
 				if bytes.len() as u64 > CHUNK_BYTES {
 					return Err(Error::Conflict("DELIVERY_PART_TOO_LARGE".into()));
 				}

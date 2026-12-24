@@ -16,16 +16,11 @@ pub async fn reconcile(
 				.await;
 		let jobs = match remote {
 			Ok(()) => {
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| {
-						aidash_application::generation::provisioning::reconcile_local(
-							outside,
-							&repository,
-							&validation,
-						)
-						.await
-					},
-				))
+				aidash_application::generation::provisioning::reconcile_local(
+					outside,
+					&repository,
+					&validation,
+				)
 				.await
 			}
 			Err(error) => Err(error),

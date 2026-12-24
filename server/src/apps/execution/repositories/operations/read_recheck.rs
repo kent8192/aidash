@@ -438,12 +438,10 @@ impl ReadRecheckRepository for Repository<'_> {
 				.map(Target::StdioSession),
 		);
 		targets.extend(
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| live_previews::serving(outside, self.store).await,
-			))
-			.await?
-			.into_iter()
-			.map(Target::LivePreview),
+			live_previews::serving(outside, self.store)
+				.await?
+				.into_iter()
+				.map(Target::LivePreview),
 		);
 		let pending: Vec<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

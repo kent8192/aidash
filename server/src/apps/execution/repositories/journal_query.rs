@@ -813,12 +813,7 @@ pub(crate) async fn reap(
 				|| snapshot.state == DISCARD_PENDING
 				|| snapshot.data["receipt_pending"] == true
 			{
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| {
-						recover(store, outside, &transport, snapshot.id, run, terminal).await
-					},
-				))
-				.await?;
+				recover(store, outside, &transport, snapshot.id, run, terminal).await?;
 			}
 			Ok(())
 		}

@@ -391,7 +391,6 @@ pub(crate) async fn request(
 		frame_ancestor: origin,
 	};
 	f.request(
-		outside,
 		&sender,
 		&node,
 		Method::POST,
@@ -413,7 +412,6 @@ pub(crate) async fn inspect_remote(
 	};
 	let (sender, node) = viewer_target(outside, &f, &identity, run_id).await?;
 	f.request(
-		outside,
 		&sender,
 		&node,
 		Method::POST,
