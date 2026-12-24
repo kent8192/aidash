@@ -244,6 +244,23 @@ pub async fn ensure(
 	Ok(state)
 }
 
+/// Lets the running `package` answer in place of the version it replaced.
+pub async fn settle(outside: &mut OutsideTx, store: &Store, package: &AppPackage) -> Result<()> {
+	let scope = TenancyScope::tenant(&package.tenant)?;
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			repository::settle_serving_version(
+				&mut *tx,
+				&package.tenant,
+				&package.app,
+				&package.version,
+			)
+			.await
+		})
+		.await
+}
+
 /// Waits until the Pod of `package` can run a tool.
 pub async fn ready(
 	outside: &mut OutsideTx,
@@ -366,7 +383,13 @@ async fn warm_step(outside: &mut OutsideTx, store: &Store) {
 	for (tenant, app, until) in targets {
 		let state = async {
 			match load(outside, store, &tenant, &app.app, &app.version).await? {
-				Some((package, always_on)) => ensure(outside, store, &package, always_on).await,
+				Some((package, always_on)) => {
+					let state = ensure(outside, store, &package, always_on).await?;
+					if matches!(state, AppPodState::Ready { .. }) {
+						settle(outside, store, &package).await?;
+					}
+					Ok(state)
+				}
 				None => Err(Error::NotFound("the app version is gone".into())),
 			}
 		}
@@ -430,7 +453,10 @@ async fn standing(
 				return Ok((None, true));
 			};
 			let serving = repository::get_serving_version(&mut *tx, &pod.tenant, &pod.app).await?;
-			let serves = serving.is_some_and(|row| row.version_id == Some(own.version_id));
+			let serves = serving.is_some_and(|row| {
+				row.version_id == Some(own.version_id)
+					|| row.answering_meanwhile() == Some(own.manifest.version.as_str())
+			});
 			let key = AppPackage::stored(&pod.tenant, own)?.key();
 			Ok((serves.then_some(key), false))
 		})
