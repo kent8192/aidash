@@ -220,6 +220,7 @@ pub(crate) async fn readable(
 }
 
 pub(crate) async fn authorized(access: &mut Access, id: Uuid, node: &str) -> Result<RunInspection> {
+	crate::apps::workspaces::repositories::conducted::hold_of_run(&mut access.tx, id).await?;
 	let (run, resource) = readable(access, id, node).await?;
 	access.require(&resource, "run.control").await?;
 	Ok(run)
@@ -238,7 +239,7 @@ pub(crate) async fn get(
 	};
 	Access::scoped(outside, &f.store, &identity, async |access| {
 		let (mut run, resource) = readable(access, id, f.config.deployment.as_str()).await?;
-		let may_control = access.decide(&resource, "run.control").await?;
+		let may_control = access.decide_shown(&resource, "run.control").await?;
 		let may_decline = if run.is_local(f.config.deployment.as_str()) {
 			crate::apps::identity::repositories::execution::details::may_decline_run(access, &run)
 				.await?

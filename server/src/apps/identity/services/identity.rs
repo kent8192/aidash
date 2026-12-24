@@ -393,18 +393,6 @@ impl SubjectIdentity {
 		self.lock_holder(tx, snapshot, policy).await
 	}
 
-	/// [`Self::lock_native`] for restoring a deleted Tenant: the same checks
-	/// of this subject, against the policy the Tenant was deleted with.
-	pub(crate) async fn lock_deleted(
-		&self,
-		tx: &mut dyn TransactionExecutor,
-		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	) -> Result<Snapshot> {
-		super::policy::identifier(&self.tenant)?;
-		let snapshot = AuthorizationBundle::lock_frozen(tx, &self.tenant, true).await?;
-		self.lock_holder(tx, snapshot, policy).await
-	}
-
 	/// A moved Node owns its non-user credentials. Keep Tenant-wide
 	/// credentials and browser sessions on the separate authority connection
 	/// through the Node commit. Never trust an unrelated local user record.

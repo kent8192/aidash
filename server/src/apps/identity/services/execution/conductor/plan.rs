@@ -2464,7 +2464,6 @@ async fn inherit_approval_mode(access: &mut Access, parent: Uuid, subnode: &Task
 	else {
 		return Ok(());
 	};
-	approval_preferences::lock_owner(&mut *access.tx, &tenant, &subject).await?;
 	approval_preferences::set_thread_mode(
 		&mut *access.tx,
 		&tenant,

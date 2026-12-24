@@ -477,6 +477,7 @@ impl CollaborationManagement {
 						batch::begin(&mut **access.tx).await?;
 						let result = async {
 							topology::require_hold_person(access).await?;
+							conducted::hold(&mut access.tx, thread).await?;
 							let resource = access.thread(thread).await?;
 							access.context = resource.attributes.clone();
 							access.require(&resource, "thread.read").await?;

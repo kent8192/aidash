@@ -52,7 +52,9 @@ pub(crate) async fn lock(
 		)
 		.await?;
 	} else {
-		crate::database::lock_order::advisory_xact_shared(
+		// A Catalog read after a higher-ranked lock is refused instead of
+		// waiting. Work that is known to read the Catalog calls this first.
+		crate::database::lock_order::queries::advisory_xact_shared_late(
 			&mut **tx,
 			crate::database::lock_order::LockResource::AdvisoryDistribution,
 			key,

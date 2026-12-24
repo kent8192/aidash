@@ -134,13 +134,15 @@ async fn require_subnode_writable(
 ) -> Result<()> {
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::QueryRow;
-	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
-	let mut query = Query::select();
-	query
-		.column(Alias::new("state"))
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let mut subnode = Query::select();
+	subnode
+		.column(Alias::new("id"))
 		.from(Alias::new("subnodes"));
 	if kind == "thread" {
-		query.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)));
+		subnode.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(id)));
 	} else {
 		let table = match kind {
 			"task" => "tasks",
@@ -152,12 +154,26 @@ async fn require_subnode_writable(
 			.from(Alias::new(table))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 			.to_owned();
-		query.and_where(Expr::col(Alias::new("thread_id")).in_subquery(target));
+		subnode.and_where(Expr::col(Alias::new("thread_id")).in_subquery(target));
 	}
+	// A Subnode keeps its Thread, so finding it needs no lock.
+	let Some(subnode): Option<Uuid> =
+		crate::database::native::query_scalar(&subnode.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut *tx)
+			.await?
+	else {
+		return Ok(());
+	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
+	let mut query = Query::select();
+	query
+		.column(Alias::new("state"))
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(subnode)));
 	if let Some(row) = lock_order::query_optional(
 		tx,
 		LockResource::Subnodes,
-		vec![LockKey::Uuid(id)],
+		vec![LockKey::Uuid(subnode)],
 		LockMode::Share,
 		None,
 		query,

@@ -564,13 +564,21 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 		root_subject: String,
 	}
 	let tenant = access.identity.tenant.clone();
+	let Some(subnode) = crate::apps::execution::repositories::subnodes::of_thread(
+		access.tx.as_mut(),
+		run.thread_id,
+	)
+	.await?
+	else {
+		return Ok(run.node.clone());
+	};
 	let query = db::select("subnodes", &tenant)
-		.and_where(db::col("thread_id").eq(Expr::value(run.thread_id)))
+		.and_where(db::col("id").eq(Expr::value(subnode)))
 		.to_owned();
 	let Some(row) = crate::database::lock_order::queries::query_optional_model::<Subnode>(
 		access.tx.as_mut(),
 		crate::database::lock_order::LockResource::Subnodes,
-		vec![crate::database::lock_order::LockKey::Uuid(run.thread_id)],
+		vec![crate::database::lock_order::LockKey::Uuid(subnode)],
 		crate::database::lock_order::LockMode::Share,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		query,
@@ -831,6 +839,7 @@ async fn report_exchange_issue(
 	Ok(())
 }
 
+/// The caller holds the publishing Run already.
 async fn publish_exchange(
 	access: &mut Access,
 	run: &Run,
@@ -842,7 +851,6 @@ async fn publish_exchange(
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::Forbidden);
 	}
-	check_run_fence(access.tx.as_mut(), job).await?;
 	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
 		let record = access
 			.tool_thread_record(run.thread_id, exchange.thread, "attachment", attachment)
@@ -1055,7 +1063,7 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 }
 
 /// A control change while a transactional publication was staging invalidates
-/// its original Run authority. Keep the row lock until the manifest commits.
+/// its original Run authority.
 async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
 	check_run_fence_fields(
 		tx,
@@ -1067,8 +1075,43 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 	.await
 }
 
+/// [`check_run_fence`] for the transaction that publishes. Recording the outputs
+/// reads the attempt of this Run under a `NoKeyUpdate` lock after the Drive is
+/// held, and a lock cannot be strengthened then (ADR 0256), so the fence takes
+/// that mode at once and keeps it until the manifest commits.
+async fn hold_publishing_run(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
+	lock_run_fence(
+		tx,
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		&job.tenant,
+		job.run_id,
+		job.task_id,
+		job.plan.control_revision,
+	)
+	.await
+}
+
 async fn check_run_fence_fields(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run_id: Uuid,
+	task_id: Uuid,
+	control_revision: i64,
+) -> Result<()> {
+	lock_run_fence(
+		tx,
+		crate::database::lock_order::LockMode::Share,
+		tenant,
+		run_id,
+		task_id,
+		control_revision,
+	)
+	.await
+}
+
+async fn lock_run_fence(
+	tx: &mut dyn TransactionExecutor,
+	mode: crate::database::lock_order::LockMode,
 	tenant: &str,
 	run_id: Uuid,
 	task_id: Uuid,
@@ -1088,7 +1131,7 @@ async fn check_run_fence_fields(
 		tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
-		crate::database::lock_order::LockMode::Share,
+		mode,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		query,
 		None,
@@ -1185,6 +1228,11 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 			&metadata,
 			false,
 			async |access| {
+				// This transaction publishes an exchange, so it holds the Run
+				// before the Subnode that authorization locks.
+				if job.plan.exchange.is_some() {
+					hold_publishing_run(access.tx.as_mut(), job).await?;
+				}
 				let node = authorize(access, &run, job).await?;
 				if let Some(exchange) = &job.plan.exchange {
 					let publication =
@@ -1276,12 +1324,13 @@ async fn publish_prepared(
 	prepared: &mut reconcile::Prepared,
 ) -> Result<Value> {
 	let job = owner.job;
+	// The Task, the Run and the Subnode of the publishing Node, in lock order.
+	prepared.recheck_goal(access, run).await?;
+	hold_publishing_run(access.tx.as_mut(), job).await?;
 	let current_node = publishing_node(access, &run.metadata()).await?;
 	if current_node.as_str() != job.plan.node {
 		return Err(Error::Forbidden);
 	}
-	prepared.recheck_goal(access, run).await?;
-	check_run_fence(access.tx.as_mut(), job).await?;
 	lock_source(access.tx.as_mut(), job).await?;
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;

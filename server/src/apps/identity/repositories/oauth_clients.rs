@@ -38,12 +38,9 @@ pub(crate) type ScopeWork<'o> = Box<
 	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
 >;
 
-/// Runs `work` in the caller's transaction, one scope per Tenant at a time.
-pub(crate) async fn run_scope(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	work: ScopeWork<'_>,
-) -> Result<()> {
+/// Admits one scope per Tenant at a time. An authorized scope asks for it before its check,
+/// which may read the Run and Thread of a Setting Request (ADR 0256).
+pub(crate) async fn hold_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	crate::database::lock_order::advisory_xact(
 		&mut *tx,
 		crate::database::lock_order::LockResource::AdvisoryOauthClient,
@@ -53,7 +50,17 @@ pub(crate) async fn run_scope(
 			vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
 		)],
 	)
-	.await?;
+	.await
+	.map_err(Into::into)
+}
+
+/// Runs `work` in the caller's transaction, which holds [`hold_tenant`] from here on.
+pub(crate) async fn run_scope(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	work: ScopeWork<'_>,
+) -> Result<()> {
+	hold_tenant(&mut *tx, tenant).await?;
 	let mut scope = NativeScope {
 		tx,
 		tenant: tenant.to_owned(),
