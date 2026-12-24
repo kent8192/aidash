@@ -2068,7 +2068,17 @@ async fn explicit_remote_thread_actions_refresh_and_keep_current_context(
 	);
 	assert_eq!(decision.0.attributes, repository.context);
 	assert_eq!(decision.1, "thread.read");
-	assert_eq!(repository.calls()[..3], vec!["replace"]);
+	assert_eq!(
+		repository.calls()[..3],
+		vec![
+			"replace".to_owned(),
+			"lease".into(),
+			format!(
+				"require:aidash://home/threads/{}:thread.read",
+				run.thread_id
+			),
+		]
+	);
 }
 #[rstest]
 #[case::thread("thread")]
