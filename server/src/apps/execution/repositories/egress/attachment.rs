@@ -18,15 +18,6 @@ async fn approved_service(
 		pin,
 	)
 	.await?;
-	usable_service(tx, scope, pin).await
-}
-
-/// The approved definition, without a lock on its approval.
-async fn usable_service(
-	tx: &mut Transaction,
-	scope: &ScopeId,
-	pin: &EntityRef,
-) -> Result<Box<Entry>> {
 	match usable_version(tx, &scope.tenant, &scope.node, &pin.id, Some(&pin.version)).await? {
 		Usability::Usable(entry) => Ok(entry),
 		Usability::Refused(_) => Err(Error::ForbiddenBecause(
@@ -260,15 +251,27 @@ async fn authorize_prepare(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?,
 	};
-	// Whether the service needs a person's connection decides whether the policy
-	// is locked, which comes before the approval (ADR 0256).
-	let entry = usable_service(tx, scope_id, &pin).await?;
-	let definition = aidash_domain::egress::definition(&entry)?;
-	let oauth_owner = match &definition.oauth_connection {
+	// A service with a connection also locks the policy, which comes before the
+	// approval (ADR 0256), so this first look takes no lock.
+	let listed = crate::apps::registry::models::Definition::read_in_unlocked(
+		&mut **tx,
+		&pin.id,
+		&pin.version,
+	)
+	.await
+	.or_else(|error| match error {
+		Error::NotFound(_) => Ok(None),
+		other => Err(other),
+	})?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
+	let oauth_owner = match aidash_domain::egress::definition(&listed)?.oauth_connection {
 		Some(_) => Some(connection_owner(store, home, scope_id, run, tx).await?),
 		None => None,
 	};
-	if approved_service(tx, scope_id, &pin).await? != entry {
+	let entry = approved_service(tx, scope_id, &pin).await?;
+	if *entry != listed {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
 		));
@@ -282,6 +285,7 @@ async fn authorize_prepare(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
 		));
 	}
+	let definition = aidash_domain::egress::definition(&entry)?;
 	check_service_limits(store, &definition)?;
 	if !definition.methods.iter().any(|allowed| allowed == method) {
 		return Err(Error::ForbiddenBecause(
