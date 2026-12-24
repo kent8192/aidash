@@ -126,6 +126,7 @@ async fn definition_where(
 	version: &str,
 	direct_lock: bool,
 ) -> Result<Definition> {
+	// orm-query-exception: the Tenant may be the scope's SQL expression, and the caller may take a row lock.
 	let mut selection = Query::select();
 	selection
 		.column(ColumnRef::Asterisk)
