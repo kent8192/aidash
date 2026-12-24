@@ -11,6 +11,7 @@ use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffects, Pla
 use aidash_domain::nodes::{NodeAddress, NodeName};
 use aidash_domain::qualified_agent;
 use aidash_domain::registry::EntityRef;
+use aidash_domain::tenancy::TenantName;
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -209,6 +210,12 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
+	// Starting an Agent reads the built-in definitions a real Tenant is born with.
+	env.federation
+		.registry
+		.seed(&TenantName::new(TENANT).unwrap())
+		.await
+		.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	// An Agent works as a subject of its own, which the Tenant's policy names.
 	let mut policy = full_policy(TENANT, &["alice"]);
