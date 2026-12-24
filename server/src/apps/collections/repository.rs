@@ -1474,7 +1474,10 @@ async fn lock_watching_duties(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WatchingDuties> {
 	let collection = get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
-	Ok(duty_events::lock_watching_duties(tx, tenant, node, &collection.name, cause).await?)
+	Ok(
+		duty_events::lock_watching_duties(tx, tenant, node, collection.name.as_str(), cause)
+			.await?,
+	)
 }
 
 async fn load_collection_and_rules_locked(
