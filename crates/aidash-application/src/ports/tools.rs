@@ -206,6 +206,7 @@ pub trait StdioPluginSessions: Send + Sync {
 		config: &StdioServer,
 		tool: &str,
 		schema_digest: &str,
+		replay_safe: bool,
 		arguments: Value,
 		key: &str,
 	) -> Result<Value>;

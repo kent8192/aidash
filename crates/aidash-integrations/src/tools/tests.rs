@@ -87,6 +87,80 @@ mod destinations {
 	};
 	use std::time::Duration;
 
+	#[rstest::rstest]
+	#[case::internal_error("unsafe", -32603, Ended::Uncertain)]
+	#[case::server_error("unsafe", -32000, Ended::Uncertain)]
+	#[case::read_only("read_only", -32603, Ended::Failed)]
+	#[case::idempotent("idempotent", -32603, Ended::Failed)]
+	#[case::invalid_params("unsafe", -32602, Ended::Failed)]
+	#[case::method_not_found("unsafe", -32601, Ended::Failed)]
+	#[case::invalid_request("unsafe", -32600, Ended::Failed)]
+	#[case::parse_error("unsafe", -32700, Ended::Failed)]
+	#[tokio::test]
+	async fn a_protocol_error_after_the_tool_ran_is_uncertain_unless_its_code_or_replay_says_otherwise(
+		#[case] replay: &str,
+		#[case] code: i32,
+		#[case] ended: Ended,
+	) {
+		use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+		// The server raises a counter, then answers the call with a JSON-RPC error.
+		let ran = Arc::new(AtomicUsize::new(0));
+		let counter = ran.clone();
+		let respond = move |Json(body): Json<Value>| {
+			let counter = counter.clone();
+			async move {
+				if body["method"] == "tools/call" {
+					counter.fetch_add(1, SeqCst);
+					return Json(
+						json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":code,"message":"boom"}}),
+					)
+					.into_response();
+				}
+				echo_mcp(Json(body)).await
+			}
+		};
+		let (listener, port) = serve().await;
+		let server = tokio::spawn(async move {
+			axum::serve(listener, Router::new().route("/", post(respond)))
+				.await
+				.unwrap()
+		});
+		let base = format!("http://127.0.0.1:{port}");
+		let transport = tools(&[&base]);
+		let config = ToolConfig::Mcp {
+			endpoint: format!("{base}/"),
+			tool_name: "echo".into(),
+			replay: replay.into(),
+			idempotency_argument: (replay == "idempotent").then(|| "request_id".into()),
+			secret: None,
+			secret_owner: Default::default(),
+			scopes: None,
+		};
+		let output =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &config, json!({}), "key", None)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		assert_eq!(
+			output,
+			OutsideRefusal::ProtocolError {
+				words: "boom".into()
+			}
+			.mark(
+				ended,
+				json!({"error":{"kind":"mcp_error","message":"boom"}})
+			)
+		);
+		assert_eq!(ran.load(SeqCst), 1, "the call is sent once");
+		server.abort();
+	}
+
 	#[tokio::test]
 	async fn mcp_call_http_status_obeys_replay_safety_and_retry_after() {
 		use axum::extract::Path;

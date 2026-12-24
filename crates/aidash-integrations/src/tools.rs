@@ -549,7 +549,9 @@ async fn mcp_call(call: McpCall<'_>) -> Result<Value> {
 	let _ = service.cancel().await;
 	match result {
 		Ok(value) => mcp::result_value(value),
-		Err(rmcp::service::ServiceError::McpError(error)) => mcp_protocol_result(&error.message),
+		Err(rmcp::service::ServiceError::McpError(error)) => {
+			mcp_protocol_result(error.code.0, &error.message, replay_safe)
+		}
 		Err(error) => Err(mcp::call_error(&error)),
 	}
 }
@@ -590,12 +592,14 @@ pub(crate) fn tool_policy_refusal() -> Value {
 	)
 }
 
-pub(crate) fn mcp_protocol_failure(message: &str) -> Value {
+/// The receipt of a JSON-RPC error answer to `tools/call`; see [`Ended::protocol_error`].
+pub(crate) fn mcp_protocol_failure(code: i32, message: &str, replay_safe: bool) -> Value {
 	let words = bounded_tool_body(message.as_bytes());
 	let receipt = json!({"error":{"kind":"mcp_error","message":words}});
-	OutsideRefusal::ProtocolError { words }.mark(Ended::Failed, receipt)
+	let ended = Ended::protocol_error(Some(code.into()), replay_safe);
+	OutsideRefusal::ProtocolError { words }.mark(ended, receipt)
 }
-pub(crate) fn mcp_protocol_result(message: &str) -> Result<Value> {
+pub(crate) fn mcp_protocol_result(code: i32, message: &str, replay_safe: bool) -> Result<Value> {
 	match mcp_sse_outcome(message) {
 		Some(true) => Ok(json!({"message":"The call succeeded but its result could not be read."})),
 		Some(false) => Err(Error::upstream(
@@ -608,7 +612,7 @@ pub(crate) fn mcp_protocol_result(message: &str) -> Result<Value> {
 			"call tool",
 			"MCP answer was lost after send",
 		)),
-		None => Ok(mcp_protocol_failure(message)),
+		None => Ok(mcp_protocol_failure(code, message, replay_safe)),
 	}
 }
 

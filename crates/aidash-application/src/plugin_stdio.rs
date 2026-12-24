@@ -610,6 +610,7 @@ impl StdioPluginSessions for RunStdio {
 		config: &StdioServer,
 		tool: &str,
 		schema_digest: &str,
+		replay_safe: bool,
 		arguments: Value,
 		_key: &str,
 	) -> Result<Value> {
@@ -655,7 +656,7 @@ impl StdioPluginSessions for RunStdio {
 			)
 			.await;
 		match reply {
-			Ok(reply) => call_result(reply.message),
+			Ok(reply) => call_result(reply.message, replay_safe),
 			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
@@ -737,7 +738,7 @@ fn unsent(code: &ExecutionPodErrorCode) -> bool {
 
 /// A JSON-RPC answer to `tools/call` as [`PluginSessions`](crate::ports::tools::PluginSessions)
 /// returns it.
-fn call_result(message: Value) -> Result<Value> {
+fn call_result(message: Value, replay_safe: bool) -> Result<Value> {
 	if let Some(result) = message.get("result") {
 		if result.get("isError") == Some(&Value::Bool(true)) {
 			return Ok(
@@ -761,8 +762,9 @@ fn call_result(message: Value) -> Result<Value> {
 			.unwrap_or(0);
 		let words = text[..end].to_owned();
 		let receipt = json!({"error": {"kind": "mcp_error", "message": words}});
-		// The server answered, so the failure is known.
-		return Ok(OutsideRefusal::ProtocolError { words }.mark(Ended::Failed, receipt));
+		let code = error.get("code").and_then(Value::as_i64);
+		let ended = Ended::protocol_error(code, replay_safe);
+		return Ok(OutsideRefusal::ProtocolError { words }.mark(ended, receipt));
 	}
 	// The server answered something that is not a response; whether the call ran is unknown.
 	Err(Error::upstream(

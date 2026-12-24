@@ -399,6 +399,7 @@ impl ExecutionTool for StdioPluginTool {
 				&self.config,
 				&self.tool.name,
 				&self.tool.schema_digest,
+				self.contract.replay_safe(),
 				admitted,
 				key,
 			)
