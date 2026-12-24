@@ -3715,7 +3715,7 @@ impl WorkerAuthority {
 		wait: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> aidash_application::Result<T>,
 	) -> Result<(T, VisibilityEpoch)> {
 		let (result, visibility, policy_moved) = self
-			.run_without_pod_file_authority(outer, store, wait)
+			.run_without_pod_file_authority(outside, outer, store, wait)
 			.await?;
 		if policy_moved {
 			return Err(policy_changed());
@@ -3729,9 +3729,10 @@ impl WorkerAuthority {
 	/// would say that nothing ran (#2199).
 	async fn run_without_pod_file_authority<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		outer: &mut ToolBatchLease,
 		store: &Store,
-		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
+		wait: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> aidash_application::Result<T>,
 	) -> Result<(aidash_application::Result<T>, VisibilityEpoch, bool)> {
 		let (identity, subjects, policy_revision) = {
 			let access = outer.access()?;
@@ -3959,6 +3960,7 @@ impl WorkerAuthority {
 		admit_start(&input.command, input.port)?;
 		let preview_tenant = self.meta().await.identity.tenant;
 		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			outside,
 			store,
 			&preview_tenant,
 			run.task_id,

@@ -1002,7 +1002,6 @@ pub(crate) async fn settle_file_context(
 		&admitted.tenant,
 		admitted.run,
 		admitted.task,
-		Waiter::Step,
 	)
 	.await
 	.map(Some)
@@ -1027,7 +1026,18 @@ async fn context_beside(
 	let (space, tenant) = (space.clone(), tenant.to_owned());
 	let found = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(crate::database::native::beside(site, async move {
-			context(outside, &store, &policy, &space, &tenant, run, task, None).await
+			context(
+				outside,
+				&store,
+				&policy,
+				&space,
+				&tenant,
+				run,
+				task,
+				None,
+				Waiter::Step,
+			)
+			.await
 		}))
 	})
 	.await
@@ -1141,7 +1151,6 @@ pub(crate) async fn inspection_context(
 		&tenant,
 		run.id,
 		target,
-		Waiter::Step,
 	)
 	.await
 	.map_err(Into::into)
