@@ -45,6 +45,7 @@ async fn handed_grant(
 	else {
 		return Ok(None);
 	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut subnode_query = Query::select();
 	subnode_query
 		.columns(["id", "creator_run_id", "state"].map(Alias::new))

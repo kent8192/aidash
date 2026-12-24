@@ -606,20 +606,8 @@ pub(crate) async fn set_task_model(
 /// Takes what [`delegate_in`] waits for that ranks before the Task, for a caller
 /// that locks the Task before it knows the Agent (ADR 0256).
 pub(crate) async fn hold_for_delegation(access: &mut Access, task: Uuid) -> Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
 	crate::marketplace::lock_catalog(&mut access.tx, false).await?;
-	let thread: Option<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("thread_id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?;
-	if let Some(thread) = thread {
+	if let Some(thread) = access.task_thread(task).await? {
 		crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **access.tx, thread)
 			.await?;
 	}

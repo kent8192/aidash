@@ -162,6 +162,7 @@ async fn require_subnode_writable(
 	else {
 		return Ok(());
 	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut query = Query::select();
 	query
 		.column(Alias::new("state"))

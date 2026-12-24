@@ -2219,6 +2219,7 @@ impl Access {
 			"task" => id,
 			"run" => {
 				let task: Option<Uuid> = crate::database::native::query_scalar(
+					// orm-query-exception: a model would load the Run's context
 					&Query::select()
 						.column(Alias::new("task_id"))
 						.from(Alias::new("task_executions"))
@@ -2242,6 +2243,7 @@ impl Access {
 				LockResource::Tasks,
 				vec![key],
 				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("tasks"))
@@ -2252,6 +2254,7 @@ impl Access {
 			.await?;
 		}
 		let runs: Vec<Uuid> = crate::database::native::query_scalar(
+			// orm-query-exception: a model would load the context of every Run
 			&Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("task_executions"))
@@ -2272,6 +2275,7 @@ impl Access {
 				LockResource::TaskExecutions,
 				vec![key],
 				LockMode::Update,
+				// orm-query-exception: `lock_order` adds the row lock to this query
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))

@@ -1,12 +1,15 @@
 //! Transactional Subnode lifecycle effects.
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
-use crate::{Result as NativeResult, store::Store};
+use crate::{
+	Result as NativeResult, apps::execution::models::subnodes::SubnodeRecord, store::Store,
+};
 use aidash_application::{Result, ports::subnodes::EndScope};
 use aidash_domain::{
 	ControlSource, RunControl, RunControlAction,
 	subnodes::{EndReason, SubnodeId},
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model as _;
 use reinhardt::query::{Alias, Expr, ExprTrait, Order, Query};
 use serde_json::json;
 use uuid::Uuid;
@@ -18,15 +21,12 @@ pub(crate) async fn of_thread(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	thread: Uuid,
 ) -> NativeResult<Option<Uuid>> {
-	crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
+	let records = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_thread_id().eq(thread))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(records.into_iter().next().map(|record| record.id))
 }
 
 /// Fence a Thread effect against concurrent dissolution in the same
@@ -38,6 +38,7 @@ pub(crate) async fn require_writable(
 	let Some(subnode) = of_thread(&mut *tx, thread).await? else {
 		return Ok(());
 	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut query = Query::select();
 	query
 		.column(Alias::new("state"))

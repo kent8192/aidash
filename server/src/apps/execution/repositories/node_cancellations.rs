@@ -208,17 +208,14 @@ async fn cancelled_work(
 	deletion: Uuid,
 	kind: &str,
 ) -> Result<Vec<Uuid>> {
-	crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("work_id"))
-			.from(Alias::new("node_cancellation_jobs"))
-			.and_where(Expr::col("deletion_id").eq(Expr::value(deletion)))
-			.and_where(Expr::col("kind").eq(Expr::value(kind)))
-			.order_by(Alias::new("work_id"), Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(tx)
-	.await
+	let jobs = NodeCancellationJob::objects()
+		.filter(NodeCancellationJob::field_deletion_id().eq(deletion))
+		.filter(NodeCancellationJob::field_kind().eq(kind.to_owned()))
+		.order_by(&["work_id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(jobs.into_iter().map(|job| job.work_id).collect())
 }
 
 /// Assignment admission retains this fence even after Node restoration. Reads

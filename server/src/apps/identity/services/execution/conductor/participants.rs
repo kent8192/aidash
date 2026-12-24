@@ -310,6 +310,7 @@ async fn ask(
 						vec![crate::database::lock_order::LockKey::Uuid(subnode)],
 						crate::database::lock_order::LockMode::Share,
 						None,
+						// orm-query-exception: `lock_order` adds the row lock to this query
 						Query::select()
 							.column(Alias::new("id"))
 							.from(Alias::new("subnodes"))
