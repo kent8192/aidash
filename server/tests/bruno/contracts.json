@@ -16456,6 +16456,12 @@
               "outcome_reason": {
                 "type": ["string", "null"]
               },
+              "report": {
+                "items": {
+                  "$ref": "#/components/schemas/CompletionNotice"
+                },
+                "type": "array"
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -16473,6 +16479,149 @@
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
             "type": "object"
+          },
+          "CompletionNotice": {
+            "description": "One entry of a Completion Message's report. Only the Home writes a report.",
+            "oneOf": [
+              {
+                "description": "The reason is the Agent's own.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["could_not"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Why Aidash itself ended the Task as failed.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["ended_failed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Subtasks nobody was given, abandoned during the Run.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "report": {
+                    "enum": ["abandoned"],
+                    "type": "string"
+                  },
+                  "titles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["report", "titles", "more"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["gitignore_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["fold_limit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_discarded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_vanished"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "description": "The Layer was cleared or wiped before its Fold ran.",
+                "properties": {
+                  "report": {
+                    "enum": ["layer_cleared"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of the Task's own files that the Fold did not publish, each with its reason.",
+                "properties": {
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "report": {
+                    "enum": ["conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "conflicts"],
+                "type": "object"
+              },
+              {
+                "$ref": "#/components/schemas/PodNotice",
+                "description": "What the Fold says in the words it also gives a Stint."
+              }
+            ]
           },
           "Deliverable": {
             "additionalProperties": false,
@@ -16667,6 +16816,364 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "PodNotice": {
+            "oneOf": [
+              {
+                "description": "Why an earlier Layer cannot be continued as it is.",
+                "properties": {
+                  "pod": {
+                    "enum": ["restart"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "saved": {
+                    "$ref": "#/components/schemas/SavedTree"
+                  }
+                },
+                "required": ["pod", "reason", "saved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["discarded"],
+                    "type": "string"
+                  },
+                  "task": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "task", "by", "at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["fresh_start"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase could not confirm the Layer is idle.",
+                "properties": {
+                  "pod": {
+                    "enum": ["runner_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads is being prepared.",
+                "properties": {
+                  "pod": {
+                    "enum": ["tree_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "What the Layer's storage reading says.",
+                "properties": {
+                  "pod": {
+                    "enum": ["storage"],
+                    "type": "string"
+                  },
+                  "words": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "words"],
+                "type": "object"
+              },
+              {
+                "description": "A command in the background ended. Its report follows.",
+                "properties": {
+                  "operation": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["background_exit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "operation"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["session_reset"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "Paths a completion did not Fold.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["not_folded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths", "more"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of a child's files that the Fold refused, each with its reason.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["fold_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "conflicts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_preparing"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child"],
+                "type": "object"
+              },
+              {
+                "description": "A completed child did not hand over all its files.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_withheld"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase met conflicting paths, each with its reason.",
+                "properties": {
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["rebase_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads cannot be read.",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "error"],
+                "type": "object"
+              },
+              {
+                "description": "The Task continues in the Layer of the Task a restart replaced.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["taken_over"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "from"],
+                "type": "object"
+              },
+              {
+                "description": "Where the tree of a retried Task came from.",
+                "properties": {
+                  "base": {
+                    "$ref": "#/components/schemas/RetryBase"
+                  },
+                  "pod": {
+                    "enum": ["retry_base"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "base"],
+                "type": "object"
+              }
+            ]
+          },
+          "RetryBase": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous attempt's Task has no Layer left.",
+                "properties": {
+                  "kind": {
+                    "enum": ["no_layer"],
+                    "type": "string"
+                  },
+                  "predecessor": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "predecessor"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["previous_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["last_checkpoint"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous Layer could not be read and has no verified checkpoint.",
+                "properties": {
+                  "kind": {
+                    "enum": ["unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from has no Layer.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_without_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "A Work Queue item copies the Layer of the Task it came from.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_snapshot"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from released its volume and kept the tree.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              }
+            ]
+          },
+          "SavedTree": {
+            "description": "Whether a saved tree of the Layer can be read.",
+            "enum": ["readable", "absent", "unconfirmed"],
+            "type": "string"
           },
           "Task": {
             "properties": {
@@ -17465,6 +17972,12 @@
               "outcome_reason": {
                 "type": ["string", "null"]
               },
+              "report": {
+                "items": {
+                  "$ref": "#/components/schemas/CompletionNotice"
+                },
+                "type": "array"
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -17482,6 +17995,149 @@
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
             "type": "object"
+          },
+          "CompletionNotice": {
+            "description": "One entry of a Completion Message's report. Only the Home writes a report.",
+            "oneOf": [
+              {
+                "description": "The reason is the Agent's own.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["could_not"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Why Aidash itself ended the Task as failed.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["ended_failed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Subtasks nobody was given, abandoned during the Run.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "report": {
+                    "enum": ["abandoned"],
+                    "type": "string"
+                  },
+                  "titles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["report", "titles", "more"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["gitignore_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["fold_limit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_discarded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_vanished"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "description": "The Layer was cleared or wiped before its Fold ran.",
+                "properties": {
+                  "report": {
+                    "enum": ["layer_cleared"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of the Task's own files that the Fold did not publish, each with its reason.",
+                "properties": {
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "report": {
+                    "enum": ["conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "conflicts"],
+                "type": "object"
+              },
+              {
+                "$ref": "#/components/schemas/PodNotice",
+                "description": "What the Fold says in the words it also gives a Stint."
+              }
+            ]
           },
           "Deliverable": {
             "additionalProperties": false,
@@ -17613,6 +18269,364 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "PodNotice": {
+            "oneOf": [
+              {
+                "description": "Why an earlier Layer cannot be continued as it is.",
+                "properties": {
+                  "pod": {
+                    "enum": ["restart"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "saved": {
+                    "$ref": "#/components/schemas/SavedTree"
+                  }
+                },
+                "required": ["pod", "reason", "saved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["discarded"],
+                    "type": "string"
+                  },
+                  "task": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "task", "by", "at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["fresh_start"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase could not confirm the Layer is idle.",
+                "properties": {
+                  "pod": {
+                    "enum": ["runner_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads is being prepared.",
+                "properties": {
+                  "pod": {
+                    "enum": ["tree_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "What the Layer's storage reading says.",
+                "properties": {
+                  "pod": {
+                    "enum": ["storage"],
+                    "type": "string"
+                  },
+                  "words": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "words"],
+                "type": "object"
+              },
+              {
+                "description": "A command in the background ended. Its report follows.",
+                "properties": {
+                  "operation": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["background_exit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "operation"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["session_reset"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "Paths a completion did not Fold.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["not_folded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths", "more"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of a child's files that the Fold refused, each with its reason.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["fold_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "conflicts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_preparing"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child"],
+                "type": "object"
+              },
+              {
+                "description": "A completed child did not hand over all its files.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_withheld"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase met conflicting paths, each with its reason.",
+                "properties": {
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["rebase_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads cannot be read.",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "error"],
+                "type": "object"
+              },
+              {
+                "description": "The Task continues in the Layer of the Task a restart replaced.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["taken_over"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "from"],
+                "type": "object"
+              },
+              {
+                "description": "Where the tree of a retried Task came from.",
+                "properties": {
+                  "base": {
+                    "$ref": "#/components/schemas/RetryBase"
+                  },
+                  "pod": {
+                    "enum": ["retry_base"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "base"],
+                "type": "object"
+              }
+            ]
+          },
+          "RetryBase": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous attempt's Task has no Layer left.",
+                "properties": {
+                  "kind": {
+                    "enum": ["no_layer"],
+                    "type": "string"
+                  },
+                  "predecessor": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "predecessor"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["previous_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["last_checkpoint"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous Layer could not be read and has no verified checkpoint.",
+                "properties": {
+                  "kind": {
+                    "enum": ["unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from has no Layer.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_without_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "A Work Queue item copies the Layer of the Task it came from.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_snapshot"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from released its volume and kept the tree.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              }
+            ]
+          },
+          "SavedTree": {
+            "description": "Whether a saved tree of the Layer can be read.",
+            "enum": ["readable", "absent", "unconfirmed"],
+            "type": "string"
           },
           "TaskOutcome": {
             "enum": ["done", "could_not"],
@@ -17793,6 +18807,12 @@
               "outcome_reason": {
                 "type": ["string", "null"]
               },
+              "report": {
+                "items": {
+                  "$ref": "#/components/schemas/CompletionNotice"
+                },
+                "type": "array"
+              },
               "task_id": {
                 "format": "uuid",
                 "type": "string"
@@ -17810,6 +18830,149 @@
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
             "type": "object"
+          },
+          "CompletionNotice": {
+            "description": "One entry of a Completion Message's report. Only the Home writes a report.",
+            "oneOf": [
+              {
+                "description": "The reason is the Agent's own.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["could_not"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Why Aidash itself ended the Task as failed.",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["ended_failed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Subtasks nobody was given, abandoned during the Run.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "report": {
+                    "enum": ["abandoned"],
+                    "type": "string"
+                  },
+                  "titles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["report", "titles", "more"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["gitignore_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["fold_limit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_discarded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "report": {
+                    "enum": ["layer_vanished"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "description": "The Layer was cleared or wiped before its Fold ran.",
+                "properties": {
+                  "report": {
+                    "enum": ["layer_cleared"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "report": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "error"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of the Task's own files that the Fold did not publish, each with its reason.",
+                "properties": {
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "report": {
+                    "enum": ["conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["report", "conflicts"],
+                "type": "object"
+              },
+              {
+                "$ref": "#/components/schemas/PodNotice",
+                "description": "What the Fold says in the words it also gives a Stint."
+              }
+            ]
           },
           "Deliverable": {
             "additionalProperties": false,
@@ -17941,6 +19104,364 @@
             },
             "required": ["system", "item", "version", "url"],
             "type": "object"
+          },
+          "PodNotice": {
+            "oneOf": [
+              {
+                "description": "Why an earlier Layer cannot be continued as it is.",
+                "properties": {
+                  "pod": {
+                    "enum": ["restart"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "saved": {
+                    "$ref": "#/components/schemas/SavedTree"
+                  }
+                },
+                "required": ["pod", "reason", "saved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["discarded"],
+                    "type": "string"
+                  },
+                  "task": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "task", "by", "at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["fresh_start"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase could not confirm the Layer is idle.",
+                "properties": {
+                  "pod": {
+                    "enum": ["runner_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads is being prepared.",
+                "properties": {
+                  "pod": {
+                    "enum": ["tree_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "What the Layer's storage reading says.",
+                "properties": {
+                  "pod": {
+                    "enum": ["storage"],
+                    "type": "string"
+                  },
+                  "words": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "words"],
+                "type": "object"
+              },
+              {
+                "description": "A command in the background ended. Its report follows.",
+                "properties": {
+                  "operation": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["background_exit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "operation"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["session_reset"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "Paths a completion did not Fold.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["not_folded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths", "more"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of a child's files that the Fold refused, each with its reason.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["fold_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "conflicts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_preparing"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child"],
+                "type": "object"
+              },
+              {
+                "description": "A completed child did not hand over all its files.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_withheld"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase met conflicting paths, each with its reason.",
+                "properties": {
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["rebase_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads cannot be read.",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "error"],
+                "type": "object"
+              },
+              {
+                "description": "The Task continues in the Layer of the Task a restart replaced.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["taken_over"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "from"],
+                "type": "object"
+              },
+              {
+                "description": "Where the tree of a retried Task came from.",
+                "properties": {
+                  "base": {
+                    "$ref": "#/components/schemas/RetryBase"
+                  },
+                  "pod": {
+                    "enum": ["retry_base"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "base"],
+                "type": "object"
+              }
+            ]
+          },
+          "RetryBase": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous attempt's Task has no Layer left.",
+                "properties": {
+                  "kind": {
+                    "enum": ["no_layer"],
+                    "type": "string"
+                  },
+                  "predecessor": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "predecessor"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["previous_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["last_checkpoint"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous Layer could not be read and has no verified checkpoint.",
+                "properties": {
+                  "kind": {
+                    "enum": ["unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from has no Layer.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_without_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "A Work Queue item copies the Layer of the Task it came from.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_snapshot"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from released its volume and kept the tree.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              }
+            ]
+          },
+          "SavedTree": {
+            "description": "Whether a saved tree of the Layer can be read.",
+            "enum": ["readable", "absent", "unconfirmed"],
+            "type": "string"
           },
           "TaskOutcome": {
             "enum": ["done", "could_not"],
@@ -38191,6 +39712,11 @@
               "wait_result": {
                 "description": "A woken wait's result, awaiting delivery at this cursor."
               },
+              "waiting_since": {
+                "description": "When the call at the cursor first waited, so its result can say how long it did.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "workspace_observation_plan": {
                 "anyOf": [
                   {
@@ -40256,9 +41782,6 @@
                 "additionalProperties": false,
                 "description": "A final answer cited evidence this Run never received. Recorded once\nper user input (`through_seq` is the Run's observed input sequence); a\nsecond invalid answer to the same input is withheld.",
                 "properties": {
-                  "instruction": {
-                    "type": "string"
-                  },
                   "invalid": {
                     "items": {
                       "type": "string"
@@ -40274,16 +41797,13 @@
                     "type": "integer"
                   }
                 },
-                "required": ["kind", "invalid", "instruction", "through_seq"],
+                "required": ["kind", "invalid", "through_seq"],
                 "type": "object"
               },
               {
                 "additionalProperties": false,
                 "description": "A final answer was held because the only open subtasks are ones nobody\nwill run. Each Task is named here once; a later final answer abandons\nthose this Run created (#772).",
                 "properties": {
-                  "instruction": {
-                    "type": "string"
-                  },
                   "kind": {
                     "enum": ["unassigned_tasks_told"],
                     "type": "string"
@@ -40295,39 +41815,39 @@
                     "type": "array"
                   }
                 },
-                "required": ["kind", "tasks", "instruction"],
+                "required": ["kind", "tasks"],
                 "type": "object"
               },
               {
                 "additionalProperties": false,
                 "properties": {
-                  "instruction": {
-                    "type": "string"
-                  },
                   "kind": {
                     "enum": ["task_layer_notice"],
                     "type": "string"
+                  },
+                  "notice": {
+                    "$ref": "#/components/schemas/PodNotice"
                   },
                   "stint": {
                     "format": "uuid",
                     "type": "string"
                   }
                 },
-                "required": ["kind", "stint", "instruction"],
+                "required": ["kind", "stint", "notice"],
                 "type": "object"
               },
               {
                 "additionalProperties": false,
                 "properties": {
-                  "instruction": {
-                    "type": "string"
-                  },
                   "kind": {
                     "enum": ["goal_feedback"],
                     "type": "string"
+                  },
+                  "notice": {
+                    "$ref": "#/components/schemas/GoalNotice"
                   }
                 },
-                "required": ["kind", "instruction"],
+                "required": ["kind", "notice"],
                 "type": "object"
               },
               {
@@ -41473,6 +42993,186 @@
               "task_layer_checkpointing"
             ],
             "type": "string"
+          },
+          "GoalNotice": {
+            "description": "`tools` are the names of the Run's tools that lead on from here.",
+            "oneOf": [
+              {
+                "description": "The final answer's attachment list was not valid.",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "goal": {
+                    "enum": ["answer_invalid"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "error"],
+                "type": "object"
+              },
+              {
+                "description": "The Task asks for a form the final answer does not have (#1657 d21).",
+                "properties": {
+                  "goal": {
+                    "enum": ["answer_form_refused"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "reason"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "goal": {
+                    "enum": ["holding_work"],
+                    "type": "string"
+                  },
+                  "tools": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["goal", "tools"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "goal": {
+                    "enum": ["tasks_not_started"],
+                    "type": "string"
+                  },
+                  "tasks": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["goal", "tasks", "tools"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "goal": {
+                    "enum": ["playbook_reasons_owed"],
+                    "type": "string"
+                  },
+                  "keys": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "tools": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["goal", "keys", "tools"],
+                "type": "object"
+              },
+              {
+                "description": "A wait was refused because nothing awaited is still out.",
+                "properties": {
+                  "goal": {
+                    "enum": ["nothing_awaited"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal"],
+                "type": "object"
+              },
+              {
+                "description": "The Card Writer's gate refused the Conductor's wait or turn end.",
+                "properties": {
+                  "findings": {
+                    "type": "string"
+                  },
+                  "goal": {
+                    "enum": ["conductor_refused"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "findings"],
+                "type": "object"
+              },
+              {
+                "description": "The Goal judgment found the Goal not yet met.",
+                "properties": {
+                  "goal": {
+                    "enum": ["not_yet_met"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "source", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "Required readers have not committed every page.",
+                "properties": {
+                  "goal": {
+                    "enum": ["independent_reading_held"],
+                    "type": "string"
+                  }
+                },
+                "required": ["goal"],
+                "type": "object"
+              },
+              {
+                "description": "The final answer cited evidence this Run never received.",
+                "properties": {
+                  "goal": {
+                    "enum": ["citations_not_received"],
+                    "type": "string"
+                  },
+                  "invalid": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["goal", "invalid"],
+                "type": "object"
+              },
+              {
+                "description": "The only open subtasks are ones nobody will run.",
+                "properties": {
+                  "goal": {
+                    "enum": ["tasks_unassigned"],
+                    "type": "string"
+                  },
+                  "tasks": {
+                    "items": {
+                      "$ref": "#/components/schemas/ToldTask"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["goal", "tasks"],
+                "type": "object"
+              }
+            ]
           },
           "GoalRevision": {
             "description": "Monotonically incremented edit revision distinguishing `A -> B -> A` Goal edits.",
@@ -42827,6 +44527,254 @@
             "required": ["servers", "findings"],
             "type": "object"
           },
+          "PodNotice": {
+            "oneOf": [
+              {
+                "description": "Why an earlier Layer cannot be continued as it is.",
+                "properties": {
+                  "pod": {
+                    "enum": ["restart"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "saved": {
+                    "$ref": "#/components/schemas/SavedTree"
+                  }
+                },
+                "required": ["pod", "reason", "saved"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "by": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["discarded"],
+                    "type": "string"
+                  },
+                  "task": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "task", "by", "at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["fresh_start"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase could not confirm the Layer is idle.",
+                "properties": {
+                  "pod": {
+                    "enum": ["runner_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads is being prepared.",
+                "properties": {
+                  "pod": {
+                    "enum": ["tree_pin"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "What the Layer's storage reading says.",
+                "properties": {
+                  "pod": {
+                    "enum": ["storage"],
+                    "type": "string"
+                  },
+                  "words": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "words"],
+                "type": "object"
+              },
+              {
+                "description": "A command in the background ended. Its report follows.",
+                "properties": {
+                  "operation": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["background_exit"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "operation"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "pod": {
+                    "enum": ["session_reset"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod"],
+                "type": "object"
+              },
+              {
+                "description": "Paths a completion did not Fold.",
+                "properties": {
+                  "more": {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["not_folded"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths", "more"],
+                "type": "object"
+              },
+              {
+                "description": "Paths of a child's files that the Fold refused, each with its reason.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["fold_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "conflicts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_preparing"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child"],
+                "type": "object"
+              },
+              {
+                "description": "A completed child did not hand over all its files.",
+                "properties": {
+                  "child": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["child_withheld"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "child", "reason"],
+                "type": "object"
+              },
+              {
+                "description": "A Stint Rebase met conflicting paths, each with its reason.",
+                "properties": {
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "pod": {
+                    "enum": ["rebase_conflicts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "paths"],
+                "type": "object"
+              },
+              {
+                "description": "The saved checkpoint a Stint Rebase reads cannot be read.",
+                "properties": {
+                  "error": {
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["checkpoint_unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "error"],
+                "type": "object"
+              },
+              {
+                "description": "The Task continues in the Layer of the Task a restart replaced.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "pod": {
+                    "enum": ["taken_over"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "from"],
+                "type": "object"
+              },
+              {
+                "description": "Where the tree of a retried Task came from.",
+                "properties": {
+                  "base": {
+                    "$ref": "#/components/schemas/RetryBase"
+                  },
+                  "pod": {
+                    "enum": ["retry_base"],
+                    "type": "string"
+                  }
+                },
+                "required": ["pod", "base"],
+                "type": "object"
+              }
+            ]
+          },
           "ProfileHoldKind": {
             "description": "Distinct hold kinds scoped per `(AcpProfileKey, ProfileHoldKind)` (ADR 0252).",
             "enum": ["sign_in", "api_key", "allowance_outage"],
@@ -43806,6 +45754,111 @@
               }
             ]
           },
+          "RetryBase": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous attempt's Task has no Layer left.",
+                "properties": {
+                  "kind": {
+                    "enum": ["no_layer"],
+                    "type": "string"
+                  },
+                  "predecessor": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "predecessor"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["previous_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["last_checkpoint"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The previous Layer could not be read and has no verified checkpoint.",
+                "properties": {
+                  "kind": {
+                    "enum": ["unreadable"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from has no Layer.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_without_layer"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "A Work Queue item copies the Layer of the Task it came from.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_snapshot"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              },
+              {
+                "description": "The Task this one starts from released its volume and kept the tree.",
+                "properties": {
+                  "from": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["source_released_tree"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "from"],
+                "type": "object"
+              }
+            ]
+          },
           "RetryState": {
             "additionalProperties": false,
             "properties": {
@@ -44270,6 +46323,11 @@
               "sandbox_unavailable",
               "transport_error"
             ],
+            "type": "string"
+          },
+          "SavedTree": {
+            "description": "Whether a saved tree of the Layer can be read.",
+            "enum": ["readable", "absent", "unconfirmed"],
             "type": "string"
           },
           "ScratchImageSelection": {
@@ -45082,6 +47140,11 @@
               },
               "wait_result": {
                 "description": "A woken wait's result, awaiting delivery at this cursor."
+              },
+              "waiting_since": {
+                "description": "When the call at the cursor first waited, so its result can say how long it did.",
+                "format": "date-time",
+                "type": ["string", "null"]
               },
               "workspace_observation_plan": {
                 "anyOf": [
@@ -51757,6 +53820,87 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppReview": {
+            "description": "Everything an app version may do once approved (#1658 d43). It names no\nsource code, difference or test result.",
+            "properties": {
+              "agents": {
+                "items": {
+                  "$ref": "#/components/schemas/AppReviewAgent"
+                },
+                "type": "array"
+              },
+              "builtin_agents": {
+                "description": "The built-in Agents a place may be given without an approval, when the\napprover has a place to fill.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "effects": {
+                "description": "What the app's own server and page may do.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nodes": {
+                "description": "The Nodes it may reach. Absent, every Node its Placement and viewer allow.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "tools": {
+                "items": {
+                  "$ref": "#/components/schemas/AppReviewTool"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["effects", "agents", "tools"],
+            "type": "object"
+          },
+          "AppReviewAgent": {
+            "description": "An Agent an app version asks.",
+            "properties": {
+              "agent": {
+                "description": "The Agent the app names. Absent, the approver chooses.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "description": "Names the place that asks it.",
+                "type": "string"
+              },
+              "kept": {
+                "description": "The choice made for this or an earlier version. It stays.",
+                "type": ["string", "null"]
+              },
+              "purpose": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "purpose"],
+            "type": "object"
+          },
+          "AppReviewTool": {
+            "description": "What one Script tool an app brings may do.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "description", "effects"],
+            "type": "object"
+          },
           "ApprovalReview": {
             "description": "The whole review of one root on one Node.",
             "properties": {
@@ -51879,6 +54023,17 @@
           "ReviewItem": {
             "description": "One exact definition in the reviewed closure.",
             "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppReview"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Everything an app version may do, for an item that is one."
+              },
               "approved": {
                 "type": "boolean"
               },
@@ -58407,6 +60562,11 @@
               },
               "wait_result": {
                 "description": "A woken wait's result, awaiting delivery at this cursor."
+              },
+              "waiting_since": {
+                "description": "When the call at the cursor first waited, so its result can say how long it did.",
+                "format": "date-time",
+                "type": ["string", "null"]
               },
               "workspace_observation_plan": {
                 "anyOf": [
@@ -66492,6 +68652,11 @@
               "wait_result": {
                 "description": "A woken wait's result, awaiting delivery at this cursor."
               },
+              "waiting_since": {
+                "description": "When the call at the cursor first waited, so its result can say how long it did.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
               "workspace_observation_plan": {
                 "anyOf": [
                   {
@@ -73218,8 +75383,12 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once on creation or replacement.",
+                "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                 "type": ["string", "null"]
+              },
+              "secret_issued": {
+                "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                "type": ["boolean", "null"]
               },
               "url": {
                 "description": "Where a webhook trigger receives events.",
@@ -73238,6 +75407,7 @@
               "created_by",
               "url",
               "secret",
+              "secret_issued",
               "node_id"
             ],
             "type": "object"
@@ -73309,8 +75479,12 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once on creation or replacement.",
+                "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                 "type": ["string", "null"]
+              },
+              "secret_issued": {
+                "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                "type": ["boolean", "null"]
               },
               "url": {
                 "description": "Where a webhook trigger receives events.",
@@ -73329,6 +75503,7 @@
               "created_by",
               "url",
               "secret",
+              "secret_issued",
               "node_id"
             ],
             "type": "object"
@@ -73425,8 +75600,12 @@
                 "type": ["string", "null"]
               },
               "secret": {
-                "description": "The webhook's signing secret, shown once on creation or replacement.",
+                "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                 "type": ["string", "null"]
+              },
+              "secret_issued": {
+                "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                "type": ["boolean", "null"]
               },
               "url": {
                 "description": "Where a webhook trigger receives events.",
@@ -73445,6 +75624,7 @@
               "created_by",
               "url",
               "secret",
+              "secret_issued",
               "node_id"
             ],
             "type": "object"
@@ -94838,6 +97018,40 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -94964,6 +97178,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -94979,6 +97197,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -95015,7 +97244,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -95123,6 +97354,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -95137,8 +97379,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -95183,6 +97451,40 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -95309,6 +97611,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -95324,6 +97630,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -95360,7 +97677,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -95468,6 +97787,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -95482,8 +97812,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -96854,6 +99210,40 @@
     "responses": {
       "201": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -96980,6 +99370,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -96995,6 +99389,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -97031,7 +99436,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -97139,6 +99546,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -97153,8 +99571,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -97564,5 +100008,610 @@
     },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["thread"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "marketplace-take-in-app",
+    "path": "/api/marketplace/packages/{key}/app",
+    "query_parameters": [],
+    "responses": {
+      "201": {
+        "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "AppVersionDto": {
+            "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "approved_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "bundled_tools": {
+                "items": {
+                  "$ref": "#/components/schemas/BundledScriptToolDto"
+                },
+                "type": "array"
+              },
+              "cdn_urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "settings_schema": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "version": {
+                "type": "string"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              },
+              "withdrawn_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "source",
+              "name",
+              "description",
+              "declared_effects",
+              "bundled_tools",
+              "settings_schema",
+              "approved",
+              "approved_at",
+              "withdrawn",
+              "withdrawn_at",
+              "created_at",
+              "cdn_urls",
+              "listing",
+              "customized_from"
+            ],
+            "type": "object"
+          },
+          "BundledScriptToolDto": {
+            "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runtime": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "runtime", "description", "declared_effects"],
+            "type": "object"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          },
+          "TenantAppSummaryDto": {
+            "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "placements": {
+                "items": {
+                  "$ref": "#/components/schemas/AppPlacementDto"
+                },
+                "type": "array"
+              },
+              "serving": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ServingVersionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
+              "versions": {
+                "items": {
+                  "$ref": "#/components/schemas/AppVersionDto"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "name",
+              "description",
+              "versions",
+              "serving",
+              "placements",
+              "upstream_update"
+            ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
+            "type": "object"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantAppSummaryDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-version-publish",
+    "path": "/api/tenant-apps/{app_id}/versions/{version}/publish",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PublishedAppDto": {
+            "description": "The published version and the digest others review.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              }
+            },
+            "required": ["key", "digest"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PublishedAppDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-version-trial",
+    "path": "/api/tenant-apps/{app_id}/versions/{version}/trial",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
   }
 ]
