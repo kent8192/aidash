@@ -87,6 +87,12 @@ pub(crate) async fn opening_in_other_cell<T>(work: impl AsyncFnOnce(Opening) -> 
 	in_other_cell(work(Opening::lent())).await
 }
 
+/// Open short transactions under a lease the caller holds, and end them before
+/// it goes on (ADR 0234).
+pub(crate) async fn opening_under_lease<T>(work: impl AsyncFnOnce(Opening) -> T) -> T {
+	USE.scope(Use::Lease, work(Opening::lent())).await
+}
+
 impl Pool {
 	#[track_caller]
 	pub(crate) fn begin_audit<'a>(

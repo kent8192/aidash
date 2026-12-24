@@ -4,7 +4,7 @@
 use super::native::{InScope, Opening, Pool, ReadOnlyTx, Transaction};
 use crate::{
 	Result,
-	apps::identity::services::{access::Access, core::SubjectIdentity, policy::PolicyBundle},
+	authorization::{access::Access, identity::SubjectIdentity, policy::PolicyBundle},
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
