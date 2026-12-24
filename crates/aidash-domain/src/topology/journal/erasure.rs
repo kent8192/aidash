@@ -433,6 +433,9 @@ impl Change {
 						erased.quoted(text)
 					}
 				}
+				Route::RequestHandedOff { request, text } => {
+					erased.quoted(&mut request.text) | erased.quoted(text)
+				}
 				Route::PersonNote { text, .. }
 				| Route::PlanProposed { reason: text, .. }
 				| Route::Progress { text, .. }

@@ -4062,7 +4062,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			.await
 			.unwrap()
 			.iter()
-			.any(|input| input.content == "Collected summary 2.")
+			.any(|input| input.content.contains("Collected summary 2."))
 		{
 			break;
 		}
@@ -4076,7 +4076,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		.unwrap();
 	for summary in ["Collected summary 1.", "Collected summary 2."] {
 		assert!(
-			inputs.iter().any(|input| input.content == summary),
+			inputs.iter().any(|input| input.content.contains(summary)),
 			"{summary}"
 		);
 	}

@@ -657,10 +657,20 @@ async fn conduct_inner(
 		let queue_tasks =
 			work_queues::handoff_sources(access, f, &mut state, run, task, text, key).await?;
 		let dispatch = if routed {
+			// An instruction that opens with a top-level Card's request passes
+			// the requester's words on as theirs. A planned Subnode's Task
+			// records its owner, but its description is the Conductor's.
+			let request = if text.starts_with(&task.description)
+				&& link_root(access, task.thread_id).await?.is_none()
+			{
+				Some(task.requester_words())
+			} else {
+				None
+			};
 			let mut notices: Vec<Notice> = state
 				.change(
 					&mut **access.tx,
-					JournalChange::Routed(Route::HandedOff { text: text.into() }),
+					JournalChange::Routed(Route::handed_off(request, text)),
 					format!("{}:{key}:handoff", run.id),
 				)
 				.await?
@@ -1567,7 +1577,8 @@ pub(crate) async fn start_script(
 		.task;
 	let notice = Notice {
 		recipient: Some(entry),
-		messages: vec![NoticeText::agent(task.description.clone())],
+		// A Duty script Task's description is a sentence of this Node, not an Agent's words.
+		messages: vec![NoticeText::records(task.description.clone())],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;

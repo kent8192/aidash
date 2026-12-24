@@ -1526,7 +1526,7 @@ pub(crate) async fn decide_as_person(
 							exit: taken.to_owned(),
 						}
 						.into(),
-						NoticeText::unrecorded(decision.reason.as_str().to_owned()),
+						NoticeText::person(decision.reason.as_str().to_owned()),
 					],
 					format!(
 						"{}wq-pilot-exit:{root_thread_id}:{queue_name}:e{expected_epoch}",

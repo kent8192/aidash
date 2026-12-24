@@ -152,13 +152,11 @@ impl Piece {
 				}
 			}
 		}
-		// Words that no notice labels are one writer's, or the writer is left unsaid.
-		let text = if aidash.is_empty() {
-			let by = words
-				.first()
-				.map(|first| first.by)
-				.filter(|by| words.iter().all(|said| said.by == *by))
-				.unwrap_or(Writer::Unrecorded);
+		// Words that no notice labels stay one text while one writer wrote them
+		// all; otherwise each keeps its own writer.
+		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
+		let text = if aidash.is_empty() && !mixed {
+			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
 			let text = words
 				.into_iter()
 				.map(|said| said.text)
@@ -699,6 +697,23 @@ impl Work {
 		Ok(self.wake(doc))
 	}
 
+	/// [`Self::handoff`] of the Card's request and what was added to it.
+	pub(crate) fn handoff_request(
+		&mut self,
+		doc: &Topology,
+		request: &Said,
+		added: &str,
+	) -> Result<Vec<Notice>, &'static str> {
+		for id in &doc.entry_points {
+			let words = [
+				NoticeText::Words(request.clone()),
+				NoticeText::unrecorded(added),
+			];
+			self.receive_message(id, None, None, None, BTreeMap::new(), to_deliver(words));
+		}
+		Ok(self.wake(doc))
+	}
+
 	pub fn start_item(
 		&mut self,
 		doc: &Topology,
@@ -995,6 +1010,19 @@ impl Work {
 		rounds: BTreeMap<String, u64>,
 		text: &str,
 	) {
+		let message = to_deliver([NoticeText::unrecorded(text)]);
+		self.receive_message(holder, asker, ask_thread, request_id, rounds, message);
+	}
+
+	fn receive_message(
+		&mut self,
+		holder: &str,
+		asker: Option<String>,
+		ask_thread: Option<String>,
+		request_id: Option<String>,
+		rounds: BTreeMap<String, u64>,
+		message: Vec<NoticeText>,
+	) {
 		self.pieces.push(Piece {
 			id: None,
 			answered: Some(BTreeSet::new()),
@@ -1007,7 +1035,7 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message: to_deliver([NoticeText::unrecorded(text)]),
+			message,
 			given: None,
 			posted_by: None,
 			release: None,

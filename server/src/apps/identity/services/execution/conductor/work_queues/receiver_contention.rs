@@ -4,7 +4,7 @@ use super::{
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::agent_result::NoticeText;
+use aidash_domain::agent_result::{NoticeText, render_texts};
 use aidash_domain::{
 	NewTask, Thread,
 	nodes::DeploymentId,
@@ -161,7 +161,7 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 		let inputs = RunInput::for_run(&mut *check, id).await.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].idempotency_key, key(id));
-		assert_eq!(inputs[0].content, "ready");
+		assert_eq!(inputs[0].content, render_texts(&ready()));
 		assert!(inputs[0].message_id.is_some() && inputs[0].wakes_team());
 	}
 	check.commit().await.unwrap();

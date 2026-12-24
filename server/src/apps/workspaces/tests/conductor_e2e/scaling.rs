@@ -523,7 +523,8 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
 		let result = inputs.iter().any(|i| {
 			if pass_to_participant {
-				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
+				i.content.contains("Collected result 1.")
+					&& i.idempotency_key.starts_with("team-notice:")
 			} else {
 				i.content
 					.starts_with("Aidash notice [work_queue_item_not_settled]")

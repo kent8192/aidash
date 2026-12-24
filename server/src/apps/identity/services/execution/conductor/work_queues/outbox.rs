@@ -5300,7 +5300,7 @@ mod tests {
 		assert_eq!(
 			inputs
 				.iter()
-				.filter(|input| input.content == "page two")
+				.filter(|input| input.content.contains("page two"))
 				.count(),
 			1
 		);
