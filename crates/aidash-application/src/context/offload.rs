@@ -62,20 +62,23 @@ pub fn note_journal_read(
 	)
 }
 
-/// Track a delivered Journal tool result. Only a pinned Journal builtin or
-/// descriptor may register a read; model aliases and other tools cannot spoof it.
+/// Track a delivered Journal tool result, given as the Run records it. Only a pinned
+/// Journal builtin or descriptor may register a read; model aliases and other tools
+/// cannot spoof it.
 #[allow(clippy::too_many_arguments)] // The read is recorded with the call, its result position and the policy it ran under.
 pub fn note_journal_result(
 	context: &mut Context,
 	reader_run: uuid::Uuid,
 	contract: &aidash_domain::tool::ToolContract,
 	input: &Value,
-	result: &Value,
+	recorded: &Value,
 	result_seq: u64,
 	step: u32,
 	policy: &aidash_domain::context::policy::Effective,
 ) {
 	use aidash_domain::tool::{ToolIdentity, providers::ToolDescriptor};
+	// A success keeps the tool's fields in `data`; an error is read as it is.
+	let result = aidash_domain::agent_result::payload(recorded);
 	let operation = match &contract.identity {
 		ToolIdentity::Builtin(id) => id.strip_prefix("builtin:").map(str::to_owned),
 		ToolIdentity::Descriptor(id) => context.binding_snapshot.as_ref().and_then(|snapshot| {
@@ -810,6 +813,14 @@ mod tests {
 		));
 	}
 
+	/// What the harness records for a call of `tool` that returned `receipt`.
+	fn recorded(tool: &str, receipt: Value) -> Value {
+		let result = aidash_domain::tool::builtin_result(tool, receipt, true);
+		aidash_domain::agent_result::AgentReply::new(result, std::time::Duration::ZERO)
+			.stored()
+			.unwrap()
+	}
+
 	#[test]
 	fn completed_journal_results_share_immunity_and_escalation() {
 		let mut context = Context::default();
@@ -832,6 +843,7 @@ mod tests {
 				json!({"contract":"aidash.journal.query/1","stdout":"found"}),
 			),
 		] {
+			let result = recorded(name, result);
 			context.push(ContextEvent::tool(call(name), result.clone()));
 			let seq = context.journal.head;
 			let contract = aidash_domain::tool::builtin_contract(name).unwrap();
@@ -873,7 +885,7 @@ mod tests {
 				reader,
 				&contract,
 				&input,
-				&json!({"text":"result"}),
+				&recorded("journal_read", json!({"text":"result"})),
 				seq,
 				10,
 				&policy,
@@ -898,7 +910,10 @@ mod tests {
 			reader,
 			&query,
 			&json!({"run_id":creator,"journal_range":{"from_seq":3,"through_seq":5}}),
-			&json!({"contract":"aidash.journal.query/1","stdout":"result"}),
+			&recorded(
+				"journal_query",
+				json!({"contract":"aidash.journal.query/1","stdout":"result"}),
+			),
 			5,
 			10,
 			&policy,
@@ -925,7 +940,8 @@ mod tests {
 				uuid::Uuid::nil(),
 				contract,
 				&input,
-				&result,
+				// A success is recorded alike whichever Journal tool returned it.
+				&recorded("journal_read", result),
 				seq,
 				10,
 				&policy,
@@ -970,11 +986,18 @@ mod tests {
 
 	#[test]
 	fn failed_or_spoofed_journal_results_do_not_record_reads() {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 		let mut context = Context::default();
 		let policy = aidash_domain::context::policy::Effective::of(None);
 		let input = json!({"from_seq":1,"through_seq":2});
 		for (name, result) in [
-			("journal_read", json!({"error":"refused"})),
+			(
+				"journal_read",
+				KnowledgeRefusal::InvalidInput {
+					detail: "refused".into(),
+				}
+				.receipt(Settlement::Rejected),
+			),
 			("journal_query", json!({"session_reset":true})),
 			("file_read", json!({"text":"spoofed"})),
 		] {
@@ -984,7 +1007,7 @@ mod tests {
 				uuid::Uuid::nil(),
 				&contract,
 				&input,
-				&result,
+				&recorded(name, result),
 				1,
 				0,
 				&policy,
@@ -997,7 +1020,10 @@ mod tests {
 			uuid::Uuid::nil(),
 			&contract,
 			&json!({"code":"journal()"}),
-			&json!({"contract":"aidash.journal.query/1","stdout":"ok"}),
+			&recorded(
+				"journal_query",
+				json!({"contract":"aidash.journal.query/1","stdout":"ok"}),
+			),
 			1,
 			0,
 			&policy,
@@ -1018,7 +1044,7 @@ mod tests {
 		#[case] stdout: &str,
 		#[case] reads: usize,
 	) {
-		use aidash_domain::tool::{KnowledgeRefusal, Settlement, builtin_result};
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement};
 		let mut context = Context::default();
 		let policy = aidash_domain::context::policy::Effective::of(None);
 		let contract = aidash_domain::tool::builtin_contract("journal_query").unwrap();
@@ -1027,12 +1053,7 @@ mod tests {
 			stdout: stdout.into(),
 		}
 		.receipt(Settlement::Failed);
-		let result = serde_json::to_value(builtin_result(
-			"journal_query",
-			receipt,
-			contract.replay_safe(),
-		))
-		.unwrap();
+		let result = recorded("journal_query", receipt);
 
 		note_journal_result(
 			&mut context,
