@@ -191,7 +191,6 @@ impl Management {
 		if name == aidash_domain::external_agent::CLAUDE_API_KEY_SECRET
 			&& let Err(error) =
 				crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
-					outside,
 					&self.runtime.store,
 					&tenant,
 				)

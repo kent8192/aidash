@@ -91,7 +91,7 @@ async fn stop_producers(
 		let (flow, open, grants) = f
 			.store
 			.pool
-			.atomic_with(outside, scope, async |tx| {
+			.atomic(scope, async |tx| {
 				let mut graph = NativeFlowGraph {
 					tx,
 					tenant: tenant.to_owned(),
@@ -133,7 +133,7 @@ async fn stop_producers(
 			let paused = f
 				.store
 				.pool
-				.atomic_with(outside, scope, async |tx| {
+				.atomic(scope, async |tx| {
 					duties::stop(tx, tenant, Stop::Flow(&new_duties), Utc::now()).await
 				})
 				.await
@@ -208,7 +208,7 @@ impl TenantAdministrations {
 	) -> Result<FlowStopped> {
 		let f = &self.runtime;
 		// A browser session only: no Agent stops a flow, even its own.
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let deployment = f.config.deployment.to_string();
 		Access::scoped(outside, &f.store, &administrator.identity, async |access| {
 			let mut graph = NativeFlowGraph {
@@ -309,7 +309,7 @@ impl TenantAdministrations {
 		let active = f
 			.store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				NativeFlowGraph {
 					tx,
 					tenant: tenant.clone(),
@@ -359,7 +359,7 @@ impl TenantAdministrations {
 		let nodes = f
 			.store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				crate::apps::identity::repositories::nodes::created_by_tasks(tx, &tenant, &tasks)
 					.await
 			})

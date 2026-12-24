@@ -34,13 +34,12 @@ struct Pages {
 impl GenerationPages for Pages {
 	async fn page(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		offset: usize,
 	) -> aidash_application::Result<Vec<Request>> {
 		self.store
 			.pool
-			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				crate::authorization::remote::deployment_administrator::tenant(tx, tenant).await?;
 				crate::apps::execution::generation::models::GenerationRequest::page(
 					tx, tenant, offset,

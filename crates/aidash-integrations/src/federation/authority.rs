@@ -10,13 +10,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 #[async_trait]
 impl Transport for HttpTransport {
-	async fn request(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		route: &Route,
-		path: &str,
-		body: &Value,
-	) -> Result<Reply> {
+	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply> {
 		let response = self.send(route, "POST", path, Some(body)).await?;
 		let status = response.status();
 		let execution_refusal = response

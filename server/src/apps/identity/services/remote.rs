@@ -79,18 +79,14 @@ async fn description_lease_mode(
 /// The digest covers every live entry of the Thread, as it does for a local
 /// Run, so it also moves when an entry the executor may not retrieve changes.
 /// The receiver learns only that the Thread corpus changed, never content.
-async fn corpus_digest(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	description: &Description,
-) -> Result<Option<String>> {
+async fn corpus_digest(store: &Store, description: &Description) -> Result<Option<String>> {
 	if description.semantic.disabled() {
 		return Ok(None);
 	}
 	// Home reads its own Thread, in the Tenant that issued the grant.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&description.source_tenant)?;
 	crate::semantic::services::memory_context::remote_corpus_digest(
-		store.pool.in_scope_with(outside, &scope),
+		store.pool.in_scope(&scope),
 		description,
 	)
 	.await
@@ -177,7 +173,6 @@ impl RemoteGrants {
 	/// The pinned Description, plus the Thread's current corpus digest.
 	pub(crate) async fn describe(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		admitted: Admitted,
 		input: VerifyInput,
 	) -> Result<Described> {
@@ -194,7 +189,7 @@ impl RemoteGrants {
 			description.grant_id,
 		)
 		.await;
-		let corpus_digest = corpus_digest(outside, &f.store, &description).await?;
+		let corpus_digest = corpus_digest(&f.store, &description).await?;
 		Ok(Described {
 			description,
 			corpus_digest,

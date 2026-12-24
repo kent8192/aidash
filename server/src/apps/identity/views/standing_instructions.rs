@@ -16,14 +16,11 @@ pub async fn tenant(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.tenant_instructions(outside, actor, origin, tenant, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.tenant_instructions(actor, origin, tenant, None)
+			.await,
+	)
 }
 
 #[put(
@@ -38,14 +35,11 @@ pub async fn tenant_update(
 	Path(tenant): Path<String>,
 	Json(update): Json<Update>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.tenant_instructions(outside, actor, origin, tenant, Some(update))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.tenant_instructions(actor, origin, tenant, Some(update))
+			.await,
+	)
 }
 
 #[get(
@@ -59,14 +53,11 @@ pub async fn node(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, node)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.node_instructions(outside, actor, origin, tenant, node, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.node_instructions(actor, origin, tenant, node, None)
+			.await,
+	)
 }
 
 #[put(
@@ -81,12 +72,9 @@ pub async fn node_update(
 	Path((tenant, node)): Path<(String, String)>,
 	Json(update): Json<Update>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.node_instructions(outside, actor, origin, tenant, node, Some(update))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.node_instructions(actor, origin, tenant, node, Some(update))
+			.await,
+	)
 }

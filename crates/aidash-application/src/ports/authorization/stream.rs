@@ -31,11 +31,7 @@ pub trait StreamAuthorityStore: Send + Sync {
 	fn reports_status(&self, issuer: &str) -> bool;
 	fn now(&self) -> DateTime<Utc>;
 	/// One unlocked MVCC snapshot; credential expiry remains evaluated by PostgreSQL.
-	async fn current(
-		&self,
-		outside: &mut crate::OutsideTx,
-		thread: Option<Uuid>,
-	) -> Result<Option<AuthorityRecord>>;
+	async fn current(&self, thread: Option<Uuid>) -> Result<Option<AuthorityRecord>>;
 }
 #[async_trait]
 pub trait StreamSession: Send + super::visibility::RowOutcome {

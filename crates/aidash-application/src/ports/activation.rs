@@ -387,7 +387,7 @@ pub trait ActivationRepository: Send + Sync {
 	fn publication_pool_size(&self) -> usize;
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
-	async fn visibility(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn VisibilityScope>>;
+	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_envelope(
 		&self,
 		outside: &mut OutsideTx,

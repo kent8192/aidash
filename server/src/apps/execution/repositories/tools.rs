@@ -112,7 +112,6 @@ impl ToolOperations for Operations {
 	}
 	async fn journal(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		target_run: Option<Uuid>,
 		range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -120,7 +119,6 @@ impl ToolOperations for Operations {
 		self.0
 			.store
 			.export(
-				outside,
 				&self.0.scope,
 				self.0.run.id,
 				target_run.unwrap_or(self.0.run.id),
@@ -154,7 +152,6 @@ impl ToolOperations for Operations {
 	}
 	async fn connection_call(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		if self.0.home.local() {
@@ -164,7 +161,6 @@ impl ToolOperations for Operations {
 			.0
 			.home
 			.command(
-				outside,
 				aidash_domain::identity::commands::connections::CALL,
 				serde_json::to_value(call)?,
 			)
@@ -201,7 +197,6 @@ impl ToolOperations for Operations {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
 			return crate::apps::workspaces::services::duty_events::notify(
-				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				input,
@@ -254,16 +249,15 @@ impl ToolOperations for Operations {
 			match op {
 				"queue_delivery_read" => {
 					return home
-						.forward_queue_delivery_read(
-							outside,
-							serde_json::from_value(input["delivery_ref"].clone())?,
-						)
+						.forward_queue_delivery_read(serde_json::from_value(
+							input["delivery_ref"].clone(),
+						)?)
 						.await
 						.map_err(operation_error);
 				}
 				"queue_delivery_decide" => {
 					return home
-						.forward_queue_delivery_decide(outside, key, &input)
+						.forward_queue_delivery_decide(key, &input)
 						.await
 						.map_err(operation_error);
 				}
@@ -278,31 +272,13 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn configure(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		operation: &str,
-		input: Value,
-	) -> Result<Value> {
-		configurator::execute(
-			outside,
-			&self.0.home.federation,
-			&self.0.run,
-			operation,
-			input,
-		)
-		.await
-		.map_err(operation_error)
+	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
+		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
+			.await
+			.map_err(operation_error)
 	}
-	async fn node(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		operation: &str,
-		input: Value,
-	) -> Result<Value> {
+	async fn node(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
 		crate::apps::identity::services::nodes::agent_tool(
-			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,
@@ -312,15 +288,8 @@ impl ToolOperations for Operations {
 		.await
 		.map_err(operation_error)
 	}
-	async fn collection(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		name: &str,
-		input: Value,
-	) -> Result<Value> {
+	async fn collection(&self, key: &str, name: &str, input: Value) -> Result<Value> {
 		crate::apps::collections::tools::execute(
-			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,
@@ -330,7 +299,7 @@ impl ToolOperations for Operations {
 		.await
 	}
 
-	async fn connection_person(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+	async fn connection_person(&self) -> Result<bool> {
 		// A Run executing for another Home has no authority here to look the chain root up;
 		// the Home holds it and refuses a root that is not a person (ADR 0139).
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
@@ -338,7 +307,6 @@ impl ToolOperations for Operations {
 		}
 		Ok(
 			crate::apps::identity::repositories::oauth_connections::owner_of_run(
-				outside,
 				&self.0.store,
 				&self.0.run,
 			)
@@ -348,13 +316,11 @@ impl ToolOperations for Operations {
 	}
 	async fn connection(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		resource: &str,
 		call: aidash_application::tenant_secrets::SecretCall,
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		super::mcp_connections::connection(
-			outside,
 			&self.0.store,
 			&self.0.run,
 			&self.0.scope,
@@ -439,7 +405,7 @@ impl ToolOperations for Operations {
 			return self
 				.0
 				.home
-				.forward_assign(outside, id, policy, reason)
+				.forward_assign(id, policy, reason)
 				.await
 				.map_err(Into::into);
 		}
@@ -708,7 +674,7 @@ impl ToolOperations for Operations {
 		} else {
 			return ctx
 				.home
-				.forward_thread_search(outside, input)
+				.forward_thread_search(input)
 				.await
 				.map_err(Into::into);
 		};
@@ -735,7 +701,6 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_amend(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -743,7 +708,7 @@ impl ToolOperations for Operations {
 		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
 			return ctx
 				.home
-				.forward_memory_amend(outside, key, edit)
+				.forward_memory_amend(key, edit)
 				.await
 				.map_err(operation_error);
 		}
@@ -751,13 +716,12 @@ impl ToolOperations for Operations {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?
-			.memory_amend(outside, &ctx.store, &ctx.run, edit)
+			.memory_amend(&ctx.store, &ctx.run, edit)
 			.await
 			.map_err(operation_error)
 	}
 	async fn memory_lookup(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		request: aidash_domain::memory::lookup::Lookup,
 		ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -771,15 +735,13 @@ impl ToolOperations for Operations {
 			};
 			return ctx
 				.home
-				.command(outside, op, json!({"run_id":ctx.run.id,"input":input}))
+				.command(op, json!({"run_id":ctx.run.id,"input":input}))
 				.await
 				.map_err(Into::into);
 		}
-		crate::apps::knowledge::services::memory_lookup::local(
-			outside, &ctx.store, &ctx.run, request, ere,
-		)
-		.await
-		.map_err(Into::into)
+		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
+			.await
+			.map_err(Into::into)
 	}
 	async fn ask_participant(
 		&self,
@@ -822,13 +784,7 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn human_request(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		kind: &str,
-		prompt: &str,
-		key: &str,
-	) -> Result<HumanRequest> {
+	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person
 		// under the `connection_request` tool, not under `human_request`.
 		if kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
@@ -837,7 +793,7 @@ impl ToolOperations for Operations {
 			return self
 				.0
 				.home
-				.forward_connection_request(outside, prompt, key)
+				.forward_connection_request(prompt, key)
 				.await
 				.map_err(Into::into);
 		}
@@ -884,13 +840,9 @@ impl ToolOperations for Operations {
 			return Ok(specifications);
 		}
 		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
-		let handed = super::context_journal::handed_to_run(
-			outside,
-			&self.0.store,
-			&self.0.scope,
-			&self.0.run,
-		)
-		.await?;
+		let handed =
+			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
+				.await?;
 		if handed.is_some()
 			|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
 		{
@@ -954,14 +906,12 @@ impl ToolOperations for Operations {
 	}
 	async fn tenant_secret(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		call: aidash_application::tenant_secrets::SecretCall,
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		self.tenant_secret_for(
-			outside,
 			name,
 			endpoint,
 			aidash_domain::tool::SecretOwner::Any,
@@ -972,7 +922,6 @@ impl ToolOperations for Operations {
 	}
 	async fn tenant_secret_for(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -980,7 +929,6 @@ impl ToolOperations for Operations {
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		let secret = run_secret(
-			outside,
 			&self.0.store,
 			&self.0.run,
 			&self.0.scope,
@@ -1004,7 +952,6 @@ impl ToolOperations for Operations {
 	}
 	async fn preinstalled_secret(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -1018,7 +965,6 @@ impl ToolOperations for Operations {
 			return Ok(None);
 		};
 		let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-			outside,
 			&self.0.store,
 			&self.0.run,
 		)
@@ -1057,7 +1003,6 @@ impl ToolOperations for Operations {
 /// over the shared Tenant Secret, and `SecretOwner::Personal` refuses the shared one. Registry tools
 /// and the remote servers of Agent Plugins resolve through this one path.
 pub(crate) async fn run_secret(
-	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -1080,8 +1025,7 @@ pub(crate) async fn run_secret(
 		return Err(unavailable());
 	};
 	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
-			.await?;
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run).await?;
 	if person
 		.as_ref()
 		.is_some_and(|person| person.tenant != tenant.as_str())

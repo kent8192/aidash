@@ -2499,7 +2499,6 @@ async fn reconcile_inner(
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
 pub(super) async fn legacy_recovery_cards(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	already_seen: &HashSet<Uuid>,
@@ -2549,7 +2548,7 @@ pub(super) async fn legacy_recovery_cards(
 		)
 		.to_string(PostgresQueryBuilder);
 	let rows = native::query(&sql)
-		.fetch_all(store.pool.in_scope_with(outside, scope))
+		.fetch_all(store.pool.in_scope(scope))
 		.await?;
 	let cache = legacy_recovery_cache()
 		.lock()

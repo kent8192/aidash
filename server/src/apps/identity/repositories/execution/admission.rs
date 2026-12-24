@@ -26,7 +26,6 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 	}
 	async fn admit_remote(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		attempt: Uuid,
 		digest: String,
 		summary: bool,
@@ -34,7 +33,6 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		let federation = self.authority.remote().ok_or(Error::Forbidden)?;
 		self.authority.release().await?;
 		protocol::admit(
-			outside,
 			federation,
 			self.run,
 			attempt,

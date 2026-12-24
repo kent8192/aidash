@@ -92,11 +92,7 @@ async fn subject(
 
 /// Only the HTTP server searches the Directory. A worker's pool-only
 /// Authorization stays local. A dead home cannot stall a Node-owned read.
-pub(crate) async fn authenticate(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	token: &str,
-) -> Result<(Actor, Pool)> {
+pub(crate) async fn authenticate(store: &Store, token: &str) -> Result<(Actor, Pool)> {
 	let name =
 		aidash_domain::identity::credentials::subject_tenant(token).ok_or(Error::Unauthorized)?;
 	let tenant = name.as_str();
@@ -112,7 +108,7 @@ pub(crate) async fn authenticate(
 	if layout.nodes.is_empty() {
 		let pool = store.cells.pool(&store.pool, &layout.home).await?;
 		let actor = super::Authorization { pool: pool.clone() }
-			.authenticate(outside, token)
+			.authenticate(token)
 			.await?;
 		return Ok((actor, pool));
 	}
@@ -129,7 +125,7 @@ pub(crate) async fn authenticate(
 			async move {
 				let pool = cells.pool(&directory, &cell).await?;
 				let found = pool
-					.atomic_with(outside, &scope, async |tx| {
+					.atomic(&scope, async |tx| {
 						let Some(id) = subject(
 							tx,
 							&tenant,
@@ -340,7 +336,6 @@ impl<'a> Routes<'a> {
 	/// The one plan of an operation at home that also works in `cells`.
 	async fn open<'c>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		home: &Pool,
 		tenant: &str,
 		cells: impl IntoIterator<Item = &'c str>,
@@ -370,11 +365,7 @@ impl<'a> Routes<'a> {
 
 	/// Open the Directory and every owner a new maximum reaches. A Directory
 	/// that owns Nodes itself uses one transaction for both.
-	pub async fn open_maximum(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<CrossCellPrepared> {
+	pub async fn open_maximum(&self, tenant: &str) -> Result<CrossCellPrepared> {
 		let owners = if self.layout.nodes.is_empty() {
 			BTreeSet::new()
 		} else {
@@ -516,12 +507,7 @@ impl<'a> Routes<'a> {
 	/// Policy, Mapping and maximum checks run at home. Every Cell is open before
 	/// the home policy is locked, so read the policy once to name them and
 	/// refuse when the locked policy names another.
-	pub async fn issuer(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		identity: &SubjectIdentity,
-		beside: Beside<'_>,
-	) -> Result<Issuer> {
+	pub async fn issuer(&self, identity: &SubjectIdentity, beside: Beside<'_>) -> Result<Issuer> {
 		let store = &self.home.store;
 		let tenant = identity.tenant.as_str();
 		let mut wanted = BTreeSet::new();
@@ -530,7 +516,7 @@ impl<'a> Routes<'a> {
 		}
 		if self.layout.nodes.is_empty() {
 			// This can ask the identity provider, so nothing is open yet.
-			identity.check_binding(outside, &store.pool).await?;
+			identity.check_binding(&store.pool).await?;
 			let (mut tx, cells) = self
 				.plan(&store.pool, wanted, |store| &store.pool)
 				.await?
@@ -556,7 +542,7 @@ impl<'a> Routes<'a> {
 		let policy = super::Authorization {
 			pool: store.pool.clone(),
 		}
-		.snapshot(outside, tenant)
+		.snapshot(tenant)
 		.await?;
 		wanted.extend(owner_away(&self.layout, &policy, &identity.subject));
 		if let Beside::Subject(subject) = beside {
@@ -606,22 +592,16 @@ impl<'a> Routes<'a> {
 	}
 
 	/// Open the owner of `subject` before the caller locks the home policy.
-	pub async fn open_issue(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		subject: &str,
-	) -> Result<CrossCellPrepared> {
+	pub async fn open_issue(&self, tenant: &str, subject: &str) -> Result<CrossCellPrepared> {
 		if self.layout.nodes.is_empty() {
 			return Ok(CrossCellPrepared::empty());
 		}
 		let home = &self.home.store.pool;
 		let policy = super::Authorization { pool: home.clone() }
-			.snapshot(outside, tenant)
+			.snapshot(tenant)
 			.await?;
 		let owner = owner_away(&self.layout, &policy, subject);
-		self.open(outside, home, tenant, owner, |store| &store.pool)
-			.await
+		self.open(home, tenant, owner, |store| &store.pool).await
 	}
 
 	pub async fn issue(
@@ -639,7 +619,6 @@ impl<'a> Routes<'a> {
 	/// no row at home; only a revoker of any credential makes the search for it.
 	pub async fn open_revocation(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 		search: bool,
@@ -649,7 +628,7 @@ impl<'a> Routes<'a> {
 		}
 		let home = &self.home.store.control_pool;
 		let policy = super::Authorization { pool: home.clone() }
-			.snapshot(outside, tenant)
+			.snapshot(tenant)
 			.await?;
 		let at_home = home
 			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
@@ -667,7 +646,6 @@ impl<'a> Routes<'a> {
 		});
 		let cells = self
 			.open(
-				outside,
 				home,
 				tenant,
 				located.as_ref().map(|located| located.cell.as_str()),
@@ -776,19 +754,13 @@ impl<'a> Routes<'a> {
 	}
 
 	/// Open every owner a page reads.
-	pub async fn open_page(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<CrossCellPrepared> {
+	pub async fn open_page(&self, tenant: &str) -> Result<CrossCellPrepared> {
 		if self.layout.nodes.is_empty() {
 			return Ok(CrossCellPrepared::empty());
 		}
 		let owners = candidates(&self.layout);
-		self.open(outside, &self.home.store.pool, tenant, owners, |store| {
-			&store.pool
-		})
-		.await
+		self.open(&self.home.store.pool, tenant, owners, |store| &store.pool)
+			.await
 	}
 
 	/// A single page must be ordered across all active owners. Filter retired

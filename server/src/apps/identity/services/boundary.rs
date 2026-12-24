@@ -122,12 +122,7 @@ impl AccessBoundary {
 		self
 	}
 
-	async fn authorize(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		runtime: &Federation,
-		request: &Request,
-	) -> Result<()> {
+	async fn authorize(&self, runtime: &Federation, request: &Request) -> Result<()> {
 		match self.requirement {
 			Requirement::Public => return Ok(()),
 			Requirement::Peer => {
@@ -164,7 +159,7 @@ impl AccessBoundary {
 		} else if let Some(token) =
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
-			let origin = deployment_administrator_token::origin(outside, runtime, token).await?;
+			let origin = deployment_administrator_token::origin(runtime, token).await?;
 			// Preserve the former bearer route policy. The browser has its own
 			// write allowlist because it acts in an interactive context.
 			if !matches!(
@@ -180,7 +175,6 @@ impl AccessBoundary {
 				.is_none()
 		{
 			let (actor, owner) = super::credential_cells::authenticate(
-				outside,
 				&runtime.store,
 				token.ok_or(Error::Unauthorized)?,
 			)
@@ -206,7 +200,7 @@ impl AccessBoundary {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
-			identity.check_binding(outside, &binding).await?;
+			identity.check_binding(&binding).await?;
 		}
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)
@@ -226,108 +220,103 @@ impl AccessBoundary {
 #[async_trait]
 impl Middleware for AccessBoundary {
 	async fn process(&self, request: Request, next: Arc<dyn Handler>) -> ViewResult<Response> {
-		crate::database::run_owner(crate::database::run_root(async |outside| {
-			let auth_response = request.uri.path().starts_with("/auth/");
-			let result: Result<Response> = async {
-				let context = request
-					.get_di_context::<Arc<InjectionContext>>()
-					.ok_or_else(|| {
-						Error::Unavailable("HTTP dependency context is unavailable".into())
-					})?;
-				let runtime = Federation::inject(&context)
-					.await
-					.map_err(|error| Error::Unavailable(error.to_string()))?;
-				self.authorize(outside, &runtime, &request).await?;
-				let protection =
-					reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
-						&context, true,
-					)
-					.await
-					.map_err(|e| Error::Unavailable(e.to_string()))?;
-				let actor = request.extensions.get::<Actor>();
-				if !protection.authenticated(&request, actor.as_ref()) {
-					return Ok(Response::new(reinhardt::StatusCode::TOO_MANY_REQUESTS)
-						.with_header("Retry-After", "1"));
-				}
-				// New work waits behind an Authority Change before starting its
-				// Visibility Epoch. A peer request may be a callback from work this
-				// Node is running, so it skips the wait (ADR 0121).
-				if self.entrance.waits(&request)
-					&& let Some(Actor::Subject(identity)) = actor.as_ref()
-				{
-					crate::database::authority_change::enter(&runtime.store.pool, &identity.tenant)
-						.await;
-				}
-				let browser = request.extensions.get::<dashboard_auth::BrowserOrigin>();
-				let self_identity_write = browser.as_ref().is_some_and(|origin| {
-					request
-						.uri
-						.path()
-						.strip_prefix("/api/dashboard/identities/")
-						.and_then(|path| {
-							path.strip_suffix("/deployment-administrator-grant")
-								.or_else(|| path.strip_suffix("/restore"))
-								.or_else(|| path.strip_suffix("/display-erasure"))
-						})
-						.and_then(|id| uuid::Uuid::parse_str(id).ok())
-						== Some(origin.identity_id)
-				});
-				if self_identity_write && request.method != Method::GET {
-					return Err(Error::Forbidden);
-				}
-				let registration_decision = request
+		let auth_response = request.uri.path().starts_with("/auth/");
+		let result: Result<Response> = async {
+			let context = request
+				.get_di_context::<Arc<InjectionContext>>()
+				.ok_or_else(|| {
+					Error::Unavailable("HTTP dependency context is unavailable".into())
+				})?;
+			let runtime = Federation::inject(&context)
+				.await
+				.map_err(|error| Error::Unavailable(error.to_string()))?;
+			self.authorize(&runtime, &request).await?;
+			let protection = reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
+				&context, true,
+			)
+			.await
+			.map_err(|e| Error::Unavailable(e.to_string()))?;
+			let actor = request.extensions.get::<Actor>();
+			if !protection.authenticated(&request, actor.as_ref()) {
+				return Ok(Response::new(reinhardt::StatusCode::TOO_MANY_REQUESTS)
+					.with_header("Retry-After", "1"));
+			}
+			// New work waits behind an Authority Change before starting its
+			// Visibility Epoch. A peer request may be a callback from work this
+			// Node is running, so it skips the wait (ADR 0121).
+			if self.entrance.waits(&request)
+				&& let Some(Actor::Subject(identity)) = actor.as_ref()
+			{
+				crate::database::authority_change::enter(&runtime.store.pool, &identity.tenant)
+					.await;
+			}
+			let browser = request.extensions.get::<dashboard_auth::BrowserOrigin>();
+			let self_identity_write = browser.as_ref().is_some_and(|origin| {
+				request
 					.uri
 					.path()
-					.strip_prefix("/api/dashboard/registrations/")
+					.strip_prefix("/api/dashboard/identities/")
 					.and_then(|path| {
-						path.strip_suffix("/approve")
-							.or_else(|| path.strip_suffix("/reject"))
+						path.strip_suffix("/deployment-administrator-grant")
+							.or_else(|| path.strip_suffix("/restore"))
+							.or_else(|| path.strip_suffix("/display-erasure"))
 					})
-					.and_then(|id| uuid::Uuid::parse_str(id).ok());
-				if let (Some(origin), Some(registration)) =
-					(browser.as_ref(), registration_decision)
-					&& request.method != Method::GET
-				{
-					// Nobody decides their own registration. Every other write checks the
-					// Deployment Administrator's grant in the transaction that writes
-					// (ADR 0234), so no transaction of this boundary is open beside it.
-					let identity = runtime
-						.store
-						.pool
-						.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
-							DashboardRegistrationRequest::identity_of(tx, registration).await
-						})
-						.await?;
-					if identity == Some(origin.identity_id) {
-						return Err(Error::Forbidden);
-					}
-				}
-				let _visibility = if self.visibility {
-					Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
-				} else {
-					None
-				};
-				let mut response = next.handle(request).await?;
-				if matches!(
-					self.requirement,
-					Requirement::Authenticated
-						| Requirement::Administered
-						| Requirement::DeploymentAdministrator
-				) {
-					response
-						.headers
-						.insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
-				}
-				Ok(response)
+					.and_then(|id| uuid::Uuid::parse_str(id).ok())
+					== Some(origin.identity_id)
+			});
+			if self_identity_write && request.method != Method::GET {
+				return Err(Error::Forbidden);
 			}
-			.await;
-			let mut response = result.unwrap_or_else(Error::http_response);
-			if auth_response {
-				super::oidc::no_store(&mut response);
+			let registration_decision = request
+				.uri
+				.path()
+				.strip_prefix("/api/dashboard/registrations/")
+				.and_then(|path| {
+					path.strip_suffix("/approve")
+						.or_else(|| path.strip_suffix("/reject"))
+				})
+				.and_then(|id| uuid::Uuid::parse_str(id).ok());
+			if let (Some(origin), Some(registration)) = (browser.as_ref(), registration_decision)
+				&& request.method != Method::GET
+			{
+				// Nobody decides their own registration. Every other write checks the
+				// Deployment Administrator's grant in the transaction that writes
+				// (ADR 0234), so no transaction of this boundary is open beside it.
+				let identity = runtime
+					.store
+					.pool
+					.atomic(&TenancyScope::NoTenant, async |tx| {
+						DashboardRegistrationRequest::identity_of(tx, registration).await
+					})
+					.await?;
+				if identity == Some(origin.identity_id) {
+					return Err(Error::Forbidden);
+				}
+			}
+			let _visibility = if self.visibility {
+				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
+			} else {
+				None
+			};
+			let mut response = next.handle(request).await?;
+			if matches!(
+				self.requirement,
+				Requirement::Authenticated
+					| Requirement::Administered
+					| Requirement::DeploymentAdministrator
+			) {
+				response
+					.headers
+					.insert(CACHE_CONTROL, "no-store".parse().expect("static header"));
 			}
 			Ok(response)
-		}))
-		.await
+		}
+		.await;
+		let mut response = result.unwrap_or_else(Error::http_response);
+		if auth_response {
+			super::oidc::no_store(&mut response);
+		}
+		Ok(response)
 	}
 }
 

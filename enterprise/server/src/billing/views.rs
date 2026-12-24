@@ -89,16 +89,13 @@ fn period(query: PeriodQuery) -> Result<(NaiveDate, NaiveDate)> {
 
 #[get("/api/billing/tiers", name = "billing-tiers", auth = "protected")]
 pub async fn tiers(#[inject] runtime: Federation, request: Request) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				session_identity(&runtime, &request.headers, &request.method).await?;
-				Ok(super::billing(&runtime)?.tiers())
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			session_identity(&runtime, &request.headers, &request.method).await?;
+			Ok(super::billing(&runtime)?.tiers())
+		}
+		.await,
+	)
 }
 
 #[post(
@@ -111,37 +108,31 @@ pub async fn create_account(
 	request: Request,
 	Json(input): Json<AccountInput>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json_status(
-			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-				let account = super::billing(&runtime)?
-					.create_account(outside, owner, &input.label)
-					.await?;
-				Ok(CreatedAccount {
-					id: account.id,
-					label: account.label,
-				})
-			}
-			.await,
-			StatusCode::CREATED,
-		)
-	}))
-	.await
+	aidash_server::http::json_status(
+		async {
+			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			let account = super::billing(&runtime)?
+				.create_account(owner, &input.label)
+				.await?;
+			Ok(CreatedAccount {
+				id: account.id,
+				label: account.label,
+			})
+		}
+		.await,
+		StatusCode::CREATED,
+	)
 }
 
 #[get("/api/billing/accounts", name = "billing-accounts", auth = "protected")]
 pub async fn accounts(#[inject] runtime: Federation, request: Request) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-				super::billing(&runtime)?.accounts(outside, owner).await
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			super::billing(&runtime)?.accounts(owner).await
+		}
+		.await,
+	)
 }
 
 #[get(
@@ -155,18 +146,15 @@ pub async fn account_usage(
 	Path(account): Path<Uuid>,
 	Query(period): Query<AccountPeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-				super::billing(&runtime)?
-					.account_usage(outside, owner, account, period.starts_at, period.ends_at)
-					.await
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			super::billing(&runtime)?
+				.account_usage(owner, account, period.starts_at, period.ends_at)
+				.await
+		}
+		.await,
+	)
 }
 
 #[post(
@@ -180,19 +168,16 @@ pub async fn change_tier(
 	Path(account): Path<Uuid>,
 	Json(input): Json<TierInput>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-				super::billing(&runtime)?
-					.change_tier(owner, account, &input.tier)
-					.await?;
-				Ok(serde_json::json!({"tier": input.tier}))
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			super::billing(&runtime)?
+				.change_tier(owner, account, &input.tier)
+				.await?;
+			Ok(serde_json::json!({"tier": input.tier}))
+		}
+		.await,
+	)
 }
 
 /// The receiving account's owner consents to covering a Tenant.
@@ -207,20 +192,17 @@ pub async fn owner_consent(
 	Path(account): Path<Uuid>,
 	Json(input): Json<OwnerConsent>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				aidash_domain::policy::identifier(&input.tenant)?;
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-				let state = super::billing(&runtime)?
-					.consent(Party::AccountOwner, owner, &input.tenant, account)
-					.await?;
-				Ok(ConsentResult { state })
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			aidash_domain::policy::identifier(&input.tenant)?;
+			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			let state = super::billing(&runtime)?
+				.consent(Party::AccountOwner, owner, &input.tenant, account)
+				.await?;
+			Ok(ConsentResult { state })
+		}
+		.await,
+	)
 }
 
 /// A Tenant Administrator, whom the Tenant's policy allows `billing.attach`,
@@ -271,17 +253,14 @@ pub async fn usage(
 	#[inject] runtime: Federation,
 	Query(query): Query<PeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::json(
-			async {
-				let (from, to) = period(query)?;
-				let rows = super::billing(&runtime)?.usage(outside, from, to).await?;
-				Ok(UsageReport { from, to, rows })
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::json(
+		async {
+			let (from, to) = period(query)?;
+			let rows = super::billing(&runtime)?.usage(from, to).await?;
+			Ok(UsageReport { from, to, rows })
+		}
+		.await,
+	)
 }
 
 #[get("/api/usage.csv", name = "billing-usage-csv", auth = "protected")]
@@ -289,23 +268,20 @@ pub async fn usage_csv(
 	#[inject] runtime: Federation,
 	Query(query): Query<PeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		aidash_server::http::response(
-			async {
-				let (from, to) = period(query)?;
-				let rows = super::billing(&runtime)?.usage(outside, from, to).await?;
-				Ok(Response::ok()
-					.with_body(csv(&rows).into_bytes())
-					.with_header("Content-Type", "text/csv; charset=utf-8")
-					.with_header(
-						"Content-Disposition",
-						&format!("attachment; filename=\"usage-{from}-{to}.csv\""),
-					))
-			}
-			.await,
-		)
-	}))
-	.await
+	aidash_server::http::response(
+		async {
+			let (from, to) = period(query)?;
+			let rows = super::billing(&runtime)?.usage(from, to).await?;
+			Ok(Response::ok()
+				.with_body(csv(&rows).into_bytes())
+				.with_header("Content-Type", "text/csv; charset=utf-8")
+				.with_header(
+					"Content-Disposition",
+					&format!("attachment; filename=\"usage-{from}-{to}.csv\""),
+				))
+		}
+		.await,
+	)
 }
 
 /// The usage report, for Cloud and Dedicated.

@@ -185,31 +185,26 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		crate::database::run_owner(crate::database::run_root(async |outside| {
-			let result: Result<()> = async {
-				let cell = match matches.subcommand() {
-					Some((_, sub)) => sub
-						.get_one::<String>("cell")
-						.map_or("default", String::as_str),
-					None => "default",
-				};
-				let settings = crate::config::startup::load_settings()?;
-				crate::bootstrap::require_migrated(&settings).await?;
-				let config = crate::config::Config::from_settings(&settings)?;
-				let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
-				let database = crate::database::runtime::connect_command(&url, 8).await?;
-				let pg_pool = database.into_postgres().ok_or(Error::Forbidden)?;
-				let store = Store::from_pool(pg_pool, config.deployment).await?;
-				let output = run_matches(outside, &store, matches, Utc::now()).await?;
-				println!("{}", serde_json::to_string(&output)?);
-				Ok(())
-			}
-			.await;
-			result.map_err(|error| {
-				reinhardt::commands::CommandError::ExecutionError(error.to_string())
-			})
-		}))
-		.await
+		let result: Result<()> = async {
+			let cell = match matches.subcommand() {
+				Some((_, sub)) => sub
+					.get_one::<String>("cell")
+					.map_or("default", String::as_str),
+				None => "default",
+			};
+			let settings = crate::config::startup::load_settings()?;
+			crate::bootstrap::require_migrated(&settings).await?;
+			let config = crate::config::Config::from_settings(&settings)?;
+			let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
+			let database = crate::database::runtime::connect_command(&url, 8).await?;
+			let pg_pool = database.into_postgres().ok_or(Error::Forbidden)?;
+			let store = Store::from_pool(pg_pool, config.deployment).await?;
+			let output = run_matches(&store, matches, Utc::now()).await?;
+			println!("{}", serde_json::to_string(&output)?);
+			Ok(())
+		}
+		.await;
+		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
 	}
 }
 
@@ -217,14 +212,13 @@ impl reinhardt::commands::CapabilityCommand for Command {
 /// `Store`. Used by [`Command::execute`] and exercised directly by recovery
 /// tests through the registered `management_commands()` CLI definition.
 pub(crate) async fn run_matches(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	matches: &clap::ArgMatches,
 	now: DateTime<Utc>,
 ) -> Result<Value> {
 	match matches.subcommand() {
-		Some(("list", sub)) => run_list(outside, store, sub, now).await,
-		Some(("resolve", sub)) => run_resolve(outside, store, sub).await,
+		Some(("list", sub)) => run_list(store, sub, now).await,
+		Some(("resolve", sub)) => run_resolve(store, sub).await,
 		_ => Err(Error::Invalid(
 			"judge-dispatch-recovery requires subcommand 'list' or 'resolve'".into(),
 		)),
@@ -232,25 +226,19 @@ pub(crate) async fn run_matches(
 }
 
 async fn authenticate_operator(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	token: &str,
 ) -> Result<crate::authorization::identity::SubjectIdentity> {
 	let auth = Authorization {
 		pool: store.pool.clone(),
 	};
-	match auth.authenticate(outside, token).await? {
+	match auth.authenticate(token).await? {
 		Actor::Subject(identity) => Ok(identity),
 		_ => Err(Error::Forbidden),
 	}
 }
 
-async fn run_list(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	sub: &clap::ArgMatches,
-	now: DateTime<Utc>,
-) -> Result<Value> {
+async fn run_list(store: &Store, sub: &clap::ArgMatches, now: DateTime<Utc>) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery list requires --token".into()))?;
@@ -259,7 +247,7 @@ async fn run_list(
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery list requires --card".into()))?
 		.copied()
 		.collect();
-	let identity = authenticate_operator(outside, store, token).await?;
+	let identity = authenticate_operator(store, token).await?;
 	let mut access = Access::begin(store, &identity).await?;
 	let result: Result<Vec<UnknownJudgeDispatch>> = async {
 		let mut seen = BTreeSet::new();
@@ -285,11 +273,7 @@ async fn run_list(
 	Ok(json!({ "unknown_dispatches": dispatches }))
 }
 
-async fn run_resolve(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	sub: &clap::ArgMatches,
-) -> Result<Value> {
+async fn run_resolve(store: &Store, sub: &clap::ArgMatches) -> Result<Value> {
 	let token = sub
 		.get_one::<String>("token")
 		.ok_or_else(|| Error::Invalid("judge-dispatch-recovery resolve requires --token".into()))?;
@@ -380,7 +364,7 @@ async fn run_resolve(
 			));
 		}
 	};
-	let identity = authenticate_operator(outside, store, token).await?;
+	let identity = authenticate_operator(store, token).await?;
 	batch::retry!(async {
 		let mut access = Access::begin(store, &identity).await?;
 		batch::begin(&mut **access.tx).await?;

@@ -15,17 +15,13 @@ pub async fn marketplace_connections(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Connections, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::GET,
-				"/api/marketplace/connections",
-				None,
-				None,
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::GET,
+			"/api/marketplace/connections",
+			None,
+			None,
+		)
+		.await
 }

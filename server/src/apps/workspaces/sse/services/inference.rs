@@ -140,10 +140,7 @@ impl Watch<Delivery> for RunContext {
 	async fn idle_authority(&self) -> Result<()> {
 		self.base.authority(false).await
 	}
-	async fn periodic_authority(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> std::result::Result<(), Closed> {
+	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
 		if !self
 			.base
 			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
@@ -174,7 +171,6 @@ impl Watch<Delivery> for RunContext {
 	}
 	async fn frame(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		delivery: &Delivery,
 		control: &Control<Delivery>,
 	) -> std::result::Result<Option<Frame>, Closed> {
@@ -243,7 +239,6 @@ fn deliveries(mut cursor: i64, rows: Vec<ProgressRow>) -> (Vec<Delivery>, i64) {
 impl Service {
 	pub(crate) async fn open_run(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: Federation,
 		request: RunStreamRequest,
 	) -> Result<EventStream<Delivery>> {
@@ -263,7 +258,7 @@ impl Service {
 			return Err(Error::Forbidden);
 		};
 		let tenancy = identity.tenancy()?;
-		let target = match f.store.inference_run(outside, &tenancy, run).await {
+		let target = match f.store.inference_run(&tenancy, run).await {
 			Err(Error::NotFound(_)) => return Err(Error::Forbidden),
 			target => target?,
 		};
@@ -297,7 +292,7 @@ impl Service {
 					.base
 					.f
 					.store
-					.inference_bounds(outside, &context.tenancy, run)
+					.inference_bounds(&context.tenancy, run)
 					.await?
 					.0
 					.map_or(0, |first| first - 1),
@@ -307,7 +302,6 @@ impl Service {
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
 		let reader = read_run(
-			outside,
 			context.clone(),
 			control.clone(),
 			observation,
@@ -321,7 +315,6 @@ impl Service {
 /// Poll at the flush interval while an attempt is pending; otherwise wait for
 /// a marker wakeup or the reconciliation fallback.
 async fn read_run(
-	outside: &mut aidash_application::OutsideTx,
 	context: RunContext,
 	control: Arc<Control<Delivery>>,
 	mut observation: Observation,
@@ -346,10 +339,10 @@ async fn read_run(
 		control.waiting_for_gate(&service, false);
 		let page = async {
 			let rows = store
-				.inference_page(outside, &context.tenancy, context.run.id, cursor, PAGE)
+				.inference_page(&context.tenancy, context.run.id, cursor, PAGE)
 				.await?;
 			let (_, pending) = store
-				.inference_bounds(outside, &context.tenancy, context.run.id)
+				.inference_bounds(&context.tenancy, context.run.id)
 				.await?;
 			Ok::<_, Error>((rows, pending))
 		}

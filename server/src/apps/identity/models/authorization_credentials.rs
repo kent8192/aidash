@@ -112,13 +112,8 @@ impl AuthorizationCredential {
 			.collect())
 	}
 
-	pub(crate) async fn revoke(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		tenant: &str,
-		id: Uuid,
-	) -> Result<Credential> {
-		db.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+	pub(crate) async fn revoke(db: &Pool, tenant: &str, id: Uuid) -> Result<Credential> {
+		db.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 			let waiting = crate::database::authority_change::raise(tx, tenant).await?;
 			let held = match super::AuthorizationBundle::lock_snapshot(tx, tenant, false).await {
 				Ok(_) => Self::exportable(tx, tenant, id).await,

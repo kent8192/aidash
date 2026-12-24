@@ -116,10 +116,9 @@ pub struct MarketplaceHandler(Arc<Marketplace>);
 #[async_trait::async_trait]
 impl Handler for MarketplaceHandler {
 	async fn handle(&self, request: Request) -> reinhardt::core::exception::Result<Response> {
-		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		let pages = request.uri.path() == "/" || request.uri.path().starts_with("/assets/");
 		let result = match self.0.require_https(&request) {
-			Ok(()) => self.0.dispatch(outside, request).await,
+			Ok(()) => self.0.dispatch(request).await,
 			Err(error) => Err(error),
 		};
 		let response = match result {
@@ -135,7 +134,6 @@ impl Handler for MarketplaceHandler {
 				"content-security-policy",
 				if pages { "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" } else { "default-src 'none'; frame-ancestors 'none'" },
 			))
-	 })).await
 	}
 }
 pub(crate) fn json(value: impl serde::Serialize) -> Result<Response> {

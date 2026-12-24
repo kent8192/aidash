@@ -49,39 +49,21 @@ struct Recovery {
 
 #[async_trait]
 impl RecoveryScope for Recovery {
-	async fn touch(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> ApplicationResult<()> {
-		coordinator_records::touch(outside, &self.runtime.store.control_pool, self.id)
+	async fn touch(&mut self) -> ApplicationResult<()> {
+		coordinator_records::touch(&self.runtime.store.control_pool, self.id)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn acknowledge(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		phase: &str,
-	) -> ApplicationResult<()> {
+	async fn acknowledge(&mut self, node: &str, phase: &str) -> ApplicationResult<()> {
 		let phase: AtomicVotePhase = serde_json::from_value(json!(phase))?;
-		coordinator_records::acknowledge(
-			outside,
-			&self.runtime.store.control_pool,
-			self.id,
-			node,
-			phase,
-		)
-		.await
-		.map_err(Into::into)
+		coordinator_records::acknowledge(&self.runtime.store.control_pool, self.id, node, phase)
+			.await
+			.map_err(Into::into)
 	}
 
-	async fn record_error(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		error: &str,
-	) -> ApplicationResult<()> {
-		coordinator_records::record_error(outside, &self.runtime.store.control_pool, self.id, error)
+	async fn record_error(&mut self, error: &str) -> ApplicationResult<()> {
+		coordinator_records::record_error(&self.runtime.store.control_pool, self.id, error)
 			.await
 			.map_err(Into::into)
 	}
@@ -136,7 +118,6 @@ impl CoordinatorRepository for Repository {
 
 	async fn transition(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		change: CoordinatorTransition,
 		detail: &str,
@@ -144,7 +125,6 @@ impl CoordinatorRepository for Repository {
 		let point = format!("coordinator.{}", change.phase().to_ascii_lowercase());
 		fault::cut(id, &format!("{point}.before")).await?;
 		coordinator_records::transition(
-			outside,
 			&self.runtime.store.control_pool,
 			id,
 			change.into(),
@@ -155,14 +135,9 @@ impl CoordinatorRepository for Repository {
 		Ok(())
 	}
 
-	async fn acquire_recovery(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> ApplicationResult<Box<dyn RecoveryScope>> {
+	async fn acquire_recovery(&self, id: Uuid) -> ApplicationResult<Box<dyn RecoveryScope>> {
 		let lease =
-			coordinator_records::recovery_lease(outside, &self.runtime.store.control_pool, id)
-				.await?;
+			coordinator_records::recovery_lease(&self.runtime.store.control_pool, id).await?;
 		Ok(Box::new(Recovery {
 			id,
 			runtime: self.runtime.clone(),
@@ -207,15 +182,10 @@ pub(crate) struct Transport {
 
 #[async_trait]
 impl ParticipantTransport for Transport {
-	async fn decision(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		share: &Share,
-	) -> ApplicationResult<Decision> {
+	async fn decision(&self, share: &Share) -> ApplicationResult<Decision> {
 		transport::remote::<native::Decision>(
-			outside,
 			&self.runtime,
-			transport::as_node(outside, &self.runtime, &share.part.node_id).await?,
+			transport::as_node(&self.runtime, &share.part.node_id).await?,
 			&share.coordinator,
 			"GET",
 			&format!("/transactions/{}/decision", share.id),
@@ -227,7 +197,6 @@ impl ParticipantTransport for Transport {
 
 	async fn send(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		share: &Share,
 		node: &str,
 		operation: ParticipantOperation,
@@ -237,14 +206,7 @@ impl ParticipantTransport for Transport {
 			{
 				match operation {
 					ParticipantOperation::Reserve => {
-						participant::reserve(
-							outside,
-							&self.runtime,
-							None,
-							&share.coordinator,
-							share,
-						)
-						.await
+						participant::reserve(&self.runtime, None, &share.coordinator, share).await
 					}
 					ParticipantOperation::Prepare => {
 						participant::prepare(&self.runtime, None, &share.coordinator, share).await
@@ -256,9 +218,8 @@ impl ParticipantTransport for Transport {
 				.map_err(Into::into)
 			} else {
 				transport::remote(
-					outside,
 					&self.runtime,
-					transport::as_node(outside, &self.runtime, &share.coordinator).await?,
+					transport::as_node(&self.runtime, &share.coordinator).await?,
 					node,
 					"POST",
 					&format!("/transactions/{}", operation.as_str()),

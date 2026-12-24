@@ -52,7 +52,6 @@ fn map_tool_error(err: CollectionsError) -> aidash_application::Error {
 }
 
 async fn resolve_caller_identity(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 ) -> aidash_application::Result<SubjectIdentity> {
@@ -65,16 +64,15 @@ async fn resolve_caller_identity(
 		.grant(run.id)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-		outside, &f.store, run,
-	)
-	.await?
-	.map(|owner| owner.subject)
-	.ok_or_else(|| {
-		aidash_application::Error::Invalid(
-			"this Run's delegation chain does not start at a person".into(),
-		)
-	})?;
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
+			.await?
+			.map(|owner| owner.subject)
+			.ok_or_else(|| {
+				aidash_application::Error::Invalid(
+					"this Run's delegation chain does not start at a person".into(),
+				)
+			})?;
 	Ok(SubjectIdentity {
 		http_session: None,
 		credential_id: grant.credential_id,
@@ -84,33 +82,24 @@ async fn resolve_caller_identity(
 }
 
 async fn resolve_collection_id<'a>(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<service::RecordsCaller<'a>>,
 	node: &str,
 	collection: &str,
 ) -> aidash_application::Result<Uuid> {
-	service::get_collection(
-		outside,
-		f,
-		caller,
-		node,
-		&CollectionRef::Name(collection.to_owned()),
-	)
-	.await
-	.map(|col| col.id)
-	.map_err(map_tool_error)
+	service::get_collection(f, caller, node, &CollectionRef::Name(collection.to_owned()))
+		.await
+		.map(|col| col.id)
+		.map_err(map_tool_error)
 }
 
 async fn resolve_collection_id_for_write(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: &str,
 	collection: &str,
 ) -> aidash_application::Result<Uuid> {
 	service::get_collection_for_write(
-		outside,
 		f,
 		identity,
 		node,
@@ -122,14 +111,12 @@ async fn resolve_collection_id_for_write(
 }
 
 async fn resolve_collection_id_for_admin(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: &str,
 	collection: &str,
 ) -> aidash_application::Result<Uuid> {
 	service::get_collection_for_admin(
-		outside,
 		f,
 		identity,
 		node,
@@ -171,14 +158,13 @@ fn convert_batch_ops(operations: Vec<RecordWriteOp>) -> Vec<BatchOp> {
 }
 
 pub(crate) async fn execute(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 	_call_key: &str,
 	name: &str,
 	input: Value,
 ) -> aidash_application::Result<Value> {
-	let identity = resolve_caller_identity(outside, f, run).await?;
+	let identity = resolve_caller_identity(f, run).await?;
 	let call_ctx = CallContext {
 		run_id: Some(run.id),
 		run_task_id: Some(run.task_id),
@@ -190,7 +176,6 @@ pub(crate) async fn execute(
 		"collection_create" => {
 			let parsed: CollectionCreateInput = serde_json::from_value(input)?;
 			let created = service::create_collection(
-				outside,
 				f,
 				&identity,
 				&parsed.node,
@@ -206,18 +191,11 @@ pub(crate) async fn execute(
 			let col_id = match parsed.action {
 				RuleSetAction::ListViolations => {
 					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
-					resolve_collection_id(outside, f, read_caller, &parsed.node, &parsed.collection)
-						.await?
+					resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?
 				}
 				RuleSetAction::Add | RuleSetAction::Remove => {
-					resolve_collection_id_for_admin(
-						outside,
-						f,
-						&identity,
-						&parsed.node,
-						&parsed.collection,
-					)
-					.await?
+					resolve_collection_id_for_admin(f, &identity, &parsed.node, &parsed.collection)
+						.await?
 				}
 			};
 			match parsed.action {
@@ -280,17 +258,10 @@ pub(crate) async fn execute(
 							}
 						}
 					};
-					let rule = service::set_rule(
-						outside,
-						f,
-						&identity,
-						&parsed.node,
-						col_id,
-						&field_path,
-						&spec,
-					)
-					.await
-					.map_err(map_tool_error)?;
+					let rule =
+						service::set_rule(f, &identity, &parsed.node, col_id, &field_path, &spec)
+							.await
+							.map_err(map_tool_error)?;
 					Ok(serde_json::to_value(rule)?)
 				}
 				RuleSetAction::Remove => {
@@ -299,7 +270,7 @@ pub(crate) async fn execute(
 							"collection_rule_set action 'remove' requires rule_id".into(),
 						)
 					})?;
-					service::remove_rule(outside, f, &identity, &parsed.node, col_id, rule_id)
+					service::remove_rule(f, &identity, &parsed.node, col_id, rule_id)
 						.await
 						.map_err(map_tool_error)?;
 					Ok(json!({ "removed": true, "rule_id": rule_id }))
@@ -307,7 +278,6 @@ pub(crate) async fn execute(
 				RuleSetAction::ListViolations => {
 					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
 					let violations = service::list_rule_violations(
-						outside,
 						f,
 						read_caller,
 						&parsed.node,
@@ -324,8 +294,7 @@ pub(crate) async fn execute(
 			let parsed: RecordQueryInput = serde_json::from_value(input)?;
 			let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
 			let col_id =
-				resolve_collection_id(outside, f, read_caller, &parsed.node, &parsed.collection)
-					.await?;
+				resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?;
 			if let Some(target_record_id) = parsed.versions_of {
 				if parsed.record_id.is_some()
 					|| parsed.group_by.is_some()
@@ -339,7 +308,6 @@ pub(crate) async fn execute(
 					));
 				}
 				let versions = service::list_record_versions(
-					outside,
 					f,
 					read_caller,
 					&parsed.node,
@@ -364,7 +332,6 @@ pub(crate) async fn execute(
 					));
 				}
 				let record = service::get_record(
-					outside,
 					f,
 					read_caller,
 					&parsed.node,
@@ -389,16 +356,10 @@ pub(crate) async fn execute(
 					aggregates: parsed.aggregates.unwrap_or_default(),
 					include_deleted: parsed.include_deleted.unwrap_or(false),
 				};
-				let rows = service::aggregate_records(
-					outside,
-					f,
-					read_caller,
-					&parsed.node,
-					col_id,
-					&params,
-				)
-				.await
-				.map_err(map_tool_error)?;
+				let rows =
+					service::aggregate_records(f, read_caller, &parsed.node, col_id, &params)
+						.await
+						.map_err(map_tool_error)?;
 				return Ok(json!({ "rows": rows }));
 			}
 			let params = RecordQueryParams {
@@ -409,10 +370,9 @@ pub(crate) async fn execute(
 				include_deleted: parsed.include_deleted.unwrap_or(false),
 				include_references: parsed.include_references.unwrap_or_default(),
 			};
-			let page =
-				service::query_records(outside, f, read_caller, &parsed.node, col_id, &params)
-					.await
-					.map_err(map_tool_error)?;
+			let page = service::query_records(f, read_caller, &parsed.node, col_id, &params)
+				.await
+				.map_err(map_tool_error)?;
 			Ok(serde_json::to_value(page)?)
 		}
 		"record_write" => {
@@ -426,10 +386,9 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::insert_record(
-						outside, f, &identity, &node, col_id, id, &data, evidence, &call_ctx,
+						f, &identity, &node, col_id, id, &data, evidence, &call_ctx,
 					)
 					.await
 					.map_err(map_tool_error)?;
@@ -444,10 +403,8 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::update_record(
-						outside,
 						f,
 						&identity,
 						&node,
@@ -470,10 +427,8 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::delete_record(
-						outside,
 						f,
 						&identity,
 						&node,
@@ -494,10 +449,9 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_admin(outside, f, &identity, &node, &collection)
-							.await?;
+						resolve_collection_id_for_admin(f, &identity, &node, &collection).await?;
 					let record = service::restore_record(
-						outside, f, &identity, &node, col_id, id, evidence, &call_ctx,
+						f, &identity, &node, col_id, id, evidence, &call_ctx,
 					)
 					.await
 					.map_err(map_tool_error)?;
@@ -510,11 +464,10 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let ops = convert_batch_ops(operations);
 					let outcomes = service::batch_write(
-						outside, f, &identity, &node, col_id, &ops, evidence, &call_ctx,
+						f, &identity, &node, col_id, &ops, evidence, &call_ctx,
 					)
 					.await
 					.map_err(map_tool_error)?;

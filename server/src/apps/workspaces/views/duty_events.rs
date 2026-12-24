@@ -20,10 +20,7 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::List(id)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::List(id)).await)
 }
 
 #[post(
@@ -37,10 +34,7 @@ pub async fn create(
 	Path(id): Path<Uuid>,
 	Json(input): Json<CreateTrigger>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::Create(id, input)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::Create(id, input)).await)
 }
 
 /// Replace only this webhook trigger's signing secret.
@@ -54,10 +48,7 @@ pub async fn replace_secret(
 	#[inject] actor: Actor,
 	Path((id, trigger)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::ReplaceSecret(id, trigger)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::ReplaceSecret(id, trigger)).await)
 }
 
 #[delete(
@@ -70,10 +61,7 @@ pub async fn remove(
 	#[inject] actor: Actor,
 	Path((id, trigger)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::Delete(id, trigger)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::Delete(id, trigger)).await)
 }
 
 #[get("/api/duties/{id}/events", name = "duty-events", auth = "protected")]
@@ -83,10 +71,7 @@ pub async fn events(
 	Path(id): Path<Uuid>,
 	Query(query): Query<DutyEventsQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::Events(id, query.before_seq)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::Events(id, query.before_seq)).await)
 }
 
 #[post(
@@ -99,10 +84,7 @@ pub async fn redeliver(
 	#[inject] actor: Actor,
 	Path((id, event)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(execute(&runtime, actor, Operation::Redeliver(id, event)).await)
-	}))
-	.await
+	crate::http::json(execute(&runtime, actor, Operation::Redeliver(id, event)).await)
 }
 
 /// The first of `names` the request carries, as text.

@@ -10,13 +10,10 @@ pub async fn live() -> ViewResult<Response> {
 
 #[get("/ready", name = "process-ready")]
 pub async fn ready(#[inject] health: Depends<ProcessHealth>) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		let status = if health.ready(outside).await {
-			StatusCode::OK
-		} else {
-			StatusCode::SERVICE_UNAVAILABLE
-		};
-		Ok(Response::new(status))
-	}))
-	.await
+	let status = if health.ready().await {
+		StatusCode::OK
+	} else {
+		StatusCode::SERVICE_UNAVAILABLE
+	};
+	Ok(Response::new(status))
 }

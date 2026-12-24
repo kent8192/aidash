@@ -70,7 +70,7 @@ impl SandboxRepository for Repository {
 		let tenant_secrets = self.store.tenant_secrets.clone();
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
-			tenant_actions.check_binding(outside, pool).await?;
+			tenant_actions.check_binding(pool).await?;
 			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
@@ -92,8 +92,8 @@ impl SandboxRepository for Repository {
 			.map_err(Into::into)
 		})
 	}
-	async fn purge(&self, outside: &mut aidash_application::OutsideTx) -> Result<u64> {
-		crate::apps::registry::workbench::services::test::purge_expired(outside, &self.store.pool)
+	async fn purge(&self) -> Result<u64> {
+		crate::apps::registry::workbench::services::test::purge_expired(&self.store.pool)
 			.await
 			.map_err(Into::into)
 	}

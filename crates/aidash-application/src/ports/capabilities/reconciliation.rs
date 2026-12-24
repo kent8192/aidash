@@ -64,7 +64,7 @@ pub type OperationReconciliationScopeWork<'o> = Box<
 
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
-	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot>;
+	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -178,8 +178,7 @@ pub enum SignInEnd {
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
 	fn timeout_ceiling(&self, kind: &str) -> Option<u64>;
-	async fn load(&mut self, outside: &mut crate::OutsideTx, id: Uuid, run: Uuid)
-	-> Result<Loaded>;
+	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
 	/// Authorization basis of the Run currently loaded in this reconciliation scope (ADR 0252).

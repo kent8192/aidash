@@ -314,7 +314,6 @@ fn escape(value: &str) -> String {
 /// request to their browser session. A person who is not signed in is sent
 /// to sign in and back.
 pub(crate) async fn consent_page(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: ConsentQuery,
@@ -326,7 +325,7 @@ pub(crate) async fn consent_page(
 		.and_where(Expr::col(table("id")).eq(Expr::value(input.request)))
 		.to_string(PostgresQueryBuilder);
 	let pending: Pending = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if pending.expires_at <= Utc::now()
@@ -335,7 +334,7 @@ pub(crate) async fn consent_page(
 	{
 		return Err(Error::Unauthorized);
 	}
-	let session = match oidc::browser_session_from_headers(outside, f, &headers).await {
+	let session = match oidc::browser_session_from_headers(f, &headers).await {
 		Ok(session) => session,
 		Err(Error::Unauthorized) => {
 			return Ok(Response::new(StatusCode::SEE_OTHER).with_location(&format!(
@@ -360,7 +359,7 @@ pub(crate) async fn consent_page(
 		)
 		.to_string(PostgresQueryBuilder);
 	if execute_query(&bind)
-		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.rows_affected()
 		!= 1
@@ -405,7 +404,7 @@ pub(crate) async fn consent(
 	input: Consent,
 ) -> Result<Response> {
 	let config = own_server(f)?;
-	let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
+	let session = oidc::browser_session_from_headers(f, &headers).await?;
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
@@ -568,7 +567,7 @@ async fn exchange(
 		.cond_where(proof.clone())
 		.to_string(PostgresQueryBuilder);
 	let browser_id = query_scalar::<Option<Uuid>>(&lookup)
-		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.flatten()
 		.ok_or(TokenError::InvalidGrant)?;
@@ -579,7 +578,7 @@ async fn exchange(
 	let identity_id = browser.identity_id();
 	// Provider validation may use pooled connections; finish it before taking
 	// a transaction connection.
-	oidc::validate_session_identity(outside, f, browser).await?;
+	oidc::validate_session_identity(f, browser).await?;
 	let tokens = f
 		.store
 		.pool
@@ -776,12 +775,12 @@ async fn refresh(
 		)
 		.to_string(PostgresQueryBuilder);
 	let id: Uuid = query_scalar(&lookup)
-		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(TokenError::InvalidGrant)?;
 	let candidate = browser_session(f, None, id).await?;
 	let identity_id = candidate.identity_id();
-	oidc::validate_session_identity(outside, f, candidate).await?;
+	oidc::validate_session_identity(f, candidate).await?;
 	let tokens = f
 		.store
 		.pool
@@ -983,7 +982,6 @@ fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 /// The session behind an MCP access token, with the client that holds it.
 /// Only MCP sessions qualify, so a Desktop or browser token never passes.
 pub(crate) async fn session_record(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	token: &str,
 ) -> Result<(BrowserSession, McpClient)> {
@@ -996,7 +994,7 @@ pub(crate) async fn session_record(
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(token))))
 		.to_string(PostgresQueryBuilder);
 	let session: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	valid_session(&session, true)?;
@@ -1006,7 +1004,7 @@ pub(crate) async fn session_record(
 		.and_where(Expr::col(table("session_id")).eq(Expr::value(session.id)))
 		.to_string(PostgresQueryBuilder);
 	let client: McpClient = query_as(&client)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	Ok((session, client))
@@ -1014,11 +1012,10 @@ pub(crate) async fn session_record(
 
 /// The MCP clients the signed-in person has authorized and not revoked.
 pub(crate) async fn list_clients(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 ) -> Result<Vec<AuthorizedClient>> {
-	let session = oidc::browser_session_from_headers(outside, f, headers).await?;
+	let session = oidc::browser_session_from_headers(f, headers).await?;
 	let query = Query::select()
 		.expr_as(
 			Expr::col((table("dashboard_sessions"), table("id"))),
@@ -1059,19 +1056,14 @@ pub(crate) async fn list_clients(
 		)
 		.to_string(PostgresQueryBuilder);
 	query_as(&query)
-		.fetch_all(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_all(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await
 }
 
 /// Revokes one of the signed-in person's MCP clients.
-pub(crate) async fn revoke_client(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	headers: &HeaderMap,
-	id: Uuid,
-) -> Result<()> {
+pub(crate) async fn revoke_client(f: &Federation, headers: &HeaderMap, id: Uuid) -> Result<()> {
 	let config = required_config(f)?;
-	let session = oidc::browser_session_from_headers(outside, f, headers).await?;
+	let session = oidc::browser_session_from_headers(f, headers).await?;
 	if !oidc::csrf_allowed(config, headers, &session, &http::Method::DELETE) {
 		return Err(Error::Forbidden);
 	}
@@ -1091,7 +1083,7 @@ pub(crate) async fn revoke_client(
 		)
 		.to_string(PostgresQueryBuilder);
 	let done = execute_query(&query)
-		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.rows_affected();
 	if done != 1 {

@@ -29,11 +29,7 @@ use crate::{
 };
 
 /// Resolve an operator-named Space before opening its Tenant transaction.
-pub(crate) async fn tenant_by_id(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &crate::database::native::Pool,
-	id: Uuid,
-) -> Result<String> {
+pub(crate) async fn tenant_by_id(pool: &crate::database::native::Pool, id: Uuid) -> Result<String> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant);
 	let tenant: Option<String> = crate::database::native::query_scalar(
@@ -43,7 +39,7 @@ pub(crate) async fn tenant_by_id(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(pool.in_scope_with(outside, &scope))
+	.scalar_optional(pool.in_scope(&scope))
 	.await?;
 	tenant.ok_or_else(|| Error::NotFound("Scratch Space".into()))
 }

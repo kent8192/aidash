@@ -123,12 +123,7 @@ impl Billing {
 			.collect()
 	}
 
-	pub async fn create_account(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		owner: Uuid,
-		label: &str,
-	) -> Result<BillingAccount> {
+	pub async fn create_account(&self, owner: Uuid, label: &str) -> Result<BillingAccount> {
 		let label = label.trim();
 		if label.is_empty()
 			|| label.chars().count() > LABEL_MAX
@@ -139,21 +134,17 @@ impl Billing {
 					.into(),
 			));
 		}
-		store::create_account(outside, &self.pool, owner, label).await
+		store::create_account(&self.pool, owner, label).await
 	}
 
 	/// The accounts `owner` owns, with their Subscriptions and Tenants.
-	pub async fn accounts(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		owner: Uuid,
-	) -> Result<Vec<AccountView>> {
+	pub async fn accounts(&self, owner: Uuid) -> Result<Vec<AccountView>> {
 		let mut views = Vec::new();
-		for account in store::accounts_of(outside, &self.pool, owner).await? {
+		for account in store::accounts_of(&self.pool, owner).await? {
 			let subscription = self.payments.subscription(account.id).await?;
 			let tenants = self
 				.pool
-				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+				.atomic(&TenancyScope::NoTenant, async |tx| {
 					store::covered_tenants(tx, account.id).await
 				})
 				.await?;
@@ -170,13 +161,8 @@ impl Billing {
 		Ok(views)
 	}
 
-	async fn owned(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		owner: Uuid,
-		account: Uuid,
-	) -> Result<store::AccountRow> {
-		store::account(outside, &self.pool, account)
+	async fn owned(&self, owner: Uuid, account: Uuid) -> Result<store::AccountRow> {
+		store::account(&self.pool, account)
 			.await?
 			.filter(|row| row.owner_identity == owner)
 			.ok_or_else(|| Error::NotFound("billing account".into()))
@@ -198,7 +184,7 @@ impl Billing {
 			.ok_or_else(|| Error::Invalid("unknown Tier".into()))?;
 		let change = Uuid::new_v4();
 		run_owner(aidash_server::database::run_root(async |outside| {
-			let row = self.owned(outside, owner, account).await?;
+			let row = self.owned(owner, account).await?;
 			self.settle_tier_change(outside, &row).await?;
 			let tenants = self
 				.pool
@@ -540,31 +526,25 @@ impl Billing {
 
 	/// The usage of every Tenant over `from..=to`, for a Deployment
 	/// Administrator.
-	pub async fn usage(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		from: NaiveDate,
-		to: NaiveDate,
-	) -> Result<Vec<UsageRow>> {
+	pub async fn usage(&self, from: NaiveDate, to: NaiveDate) -> Result<Vec<UsageRow>> {
 		if to < from || (to - from).num_days() >= MAX_USAGE_DAYS {
 			return Err(Error::Invalid(
 				"a usage report covers one to 366 days, oldest first".into(),
 			));
 		}
-		store::usage(outside, &self.pool, from, to).await
+		store::usage(&self.pool, from, to).await
 	}
 
 	/// Historical facts of an owned account over an explicit half-open period.
 	pub async fn account_usage(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		owner: Uuid,
 		account: Uuid,
 		starts_at: DateTime<Utc>,
 		ends_at: DateTime<Utc>,
 	) -> Result<super::AccountUsage> {
-		self.owned(outside, owner, account).await?;
-		store::account_usage(outside, &self.pool, account, starts_at, ends_at).await
+		self.owned(owner, account).await?;
+		store::account_usage(&self.pool, account, starts_at, ends_at).await
 	}
 }
 

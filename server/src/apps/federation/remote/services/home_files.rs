@@ -30,7 +30,7 @@ impl Home {
 				.await?
 				.ok_or(Error::Forbidden)?;
 		let sender = self
-			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
+			.admitted_sender("home_delivery", &json!({"key":key}))
 			.await?;
 		let manifest: Vec<File> = files
 			.files
@@ -122,36 +122,25 @@ impl Home {
 	/// `outbound_get`: the Home's person at the root of the chain is asked to allow the fetch.
 	pub(crate) async fn forward_outbound_request(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
 		self.command(
-			outside,
 			"outbound_request",
 			json!({"run_id":self.run.id,"key":key,"prompt":prompt}),
 		)
 		.await
 	}
 	/// The state of the request put to the Home's person, whether answered, and how.
-	pub(crate) async fn forward_outbound_read(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<HumanRequest> {
-		self.command(
-			outside,
-			"outbound_read",
-			json!({"run_id":self.run.id,"id":id}),
-		)
-		.await
+	pub(crate) async fn forward_outbound_read(&self, id: Uuid) -> Result<HumanRequest> {
+		self.command("outbound_read", json!({"run_id":self.run.id,"id":id}))
+			.await
 	}
 }
 
 impl Home {
 	pub(crate) async fn deliver_completion_attachments(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		message: Uuid,
 		attachments: &[crate::apps::execution::repositories::deliverables::Attachment],
@@ -163,7 +152,7 @@ impl Home {
 				.await?
 				.ok_or(Error::Forbidden)?;
 		let sender = self
-			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
+			.admitted_sender("home_delivery", &json!({"key":key}))
 			.await?;
 		let manifest: Vec<File> = attachments
 			.iter()

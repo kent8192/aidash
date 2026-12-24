@@ -522,12 +522,7 @@ row)
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}
-	pub async fn inspect_run(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		scope: &TenancyScope,
-		id: Uuid,
-	) -> Result<RunInspection> {
+	pub async fn inspect_run(&self, scope: &TenancyScope, id: Uuid) -> Result<RunInspection> {
 		let raw: RawRun = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -535,16 +530,12 @@ row)
 				.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.pool.in_scope_with(outside, scope))
+		.fetch_optional(self.pool.in_scope(scope))
 		.await?
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 		Ok(raw.inspect())
 	}
-	pub async fn inspect_runs(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		scope: &TenancyScope,
-	) -> Result<Vec<RunInspection>> {
+	pub async fn inspect_runs(&self, scope: &TenancyScope) -> Result<Vec<RunInspection>> {
 		let rows: Vec<RawRun> = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -553,7 +544,7 @@ row)
 				.limit(500)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope_with(outside, scope))
+		.fetch_all(self.pool.in_scope(scope))
 		.await?;
 		Ok(rows.into_iter().map(RawRun::inspect).collect())
 	}

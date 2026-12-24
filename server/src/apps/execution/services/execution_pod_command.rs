@@ -121,7 +121,7 @@ async fn try_place(
 	task: Uuid,
 	bytes: Option<u64>,
 ) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
-	let tenant = scratch::tenant_by_id(outside, &store.pool, id).await?;
+	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
 	let scope = TenancyScope::tenant(&tenant)?;
 	let space = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {

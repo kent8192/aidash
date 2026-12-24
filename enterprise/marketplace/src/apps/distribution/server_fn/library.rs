@@ -15,19 +15,15 @@ pub async fn marketplace_library(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Library, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::GET,
-				"/api/marketplace/library",
-				None,
-				None,
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::GET,
+			"/api/marketplace/library",
+			None,
+			None,
+		)
+		.await
 }
 
 #[server_fn]
@@ -37,23 +33,19 @@ pub async fn marketplace_acquire(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Acquisition, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::POST,
-				&(format!(
-					"/api/marketplace/plugins/{}/acquire",
-					uuid::Uuid::parse_str(&plugin_id)
-						.map_err(|_| ServerFnError::server(400, "invalid plugin"))?
-				)),
-				Some(serde_json::json!({})),
-				Some(&csrf),
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::POST,
+			&(format!(
+				"/api/marketplace/plugins/{}/acquire",
+				uuid::Uuid::parse_str(&plugin_id)
+					.map_err(|_| ServerFnError::server(400, "invalid plugin"))?
+			)),
+			Some(serde_json::json!({})),
+			Some(&csrf),
+		)
+		.await
 }
 
 #[server_fn]
@@ -62,17 +54,13 @@ pub async fn marketplace_logout(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Session, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::POST,
-				"/auth/logout",
-				Some(serde_json::json!({})),
-				Some(&csrf),
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::POST,
+			"/auth/logout",
+			Some(serde_json::json!({})),
+			Some(&csrf),
+		)
+		.await
 }

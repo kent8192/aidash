@@ -10,12 +10,7 @@ use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
 pub trait GenerationPages: Send {
-	async fn page(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		offset: usize,
-	) -> Result<Vec<Request>>;
+	async fn page(&mut self, tenant: &str, offset: usize) -> Result<Vec<Request>>;
 }
 #[async_trait]
 pub trait GenerationReadScope: GenerationVisibility {

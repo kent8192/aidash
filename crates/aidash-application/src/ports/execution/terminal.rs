@@ -37,11 +37,10 @@ pub trait TerminalRepository: Send + Sync {
 	/// Claim failure responsibility and retain the Visibility Epoch for delivery.
 	async fn claim_failure(
 		&self,
-		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>>;
-	async fn pending_inputs(&self, outside: &mut crate::OutsideTx) -> Result<Option<RunMetadata>>;
+	async fn pending_inputs(&self) -> Result<Option<RunMetadata>>;
 	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()>;
-	async fn defer_inputs(&self, outside: &mut crate::OutsideTx, run: Uuid) -> Result<()>;
+	async fn defer_inputs(&self, run: Uuid) -> Result<()>;
 }

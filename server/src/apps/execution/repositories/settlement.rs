@@ -686,7 +686,6 @@ pub struct SettlementRepository {
 impl SettlementRepositoryPort for SettlementRepository {
 	async fn settle(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		transition: &TerminalTransition,
 		fence: &TerminalFence,
@@ -704,7 +703,6 @@ impl SettlementRepositoryPort for SettlementRepository {
 
 	async fn by_id(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		id: SettlementId,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
@@ -721,7 +719,6 @@ impl SettlementRepositoryPort for SettlementRepository {
 
 	async fn latest_for_task(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
@@ -733,7 +730,6 @@ impl SettlementRepositoryPort for SettlementRepository {
 
 	async fn latest_for_run(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> aidash_application::Result<Option<SettlementRecord>> {
@@ -745,7 +741,6 @@ impl SettlementRepositoryPort for SettlementRepository {
 
 	async fn acknowledgements_for(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		settlement_id: SettlementId,
 	) -> aidash_application::Result<Vec<ExternalEffectAcknowledgement>> {
@@ -757,7 +752,6 @@ impl SettlementRepositoryPort for SettlementRepository {
 
 	async fn acknowledge_external_effect(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		settlement_id: SettlementId,
 		acknowledgement: &ExternalEffectAcknowledgement,

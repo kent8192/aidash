@@ -22,8 +22,8 @@ pub trait OutboundTransport: Send + Sync {
 #[async_trait]
 pub trait OutboundRepository: Send + Sync {
 	fn fetch_policy(&self) -> FetchPolicy;
-	async fn active_operations(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>>;
-	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record>;
+	async fn active_operations(&self) -> Result<Vec<Uuid>>;
+	async fn snapshot(&self, id: Uuid) -> Result<Record>;
 	async fn check_withdrawn(&self, outside: &mut OutsideTx, record: &Record) -> Result<()>;
 	async fn admit_attempt(
 		&self,
@@ -40,5 +40,5 @@ pub trait OutboundRepository: Send + Sync {
 		bytes: &[u8],
 		final_url: &str,
 	) -> Result<()>;
-	async fn fail(&self, outside: &mut crate::OutsideTx, id: Uuid, message: &str) -> Result<()>;
+	async fn fail(&self, id: Uuid, message: &str) -> Result<()>;
 }

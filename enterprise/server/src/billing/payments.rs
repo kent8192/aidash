@@ -76,11 +76,7 @@ pub trait PaymentState: Send + Sync {
 	fn name(&self) -> &'static str;
 
 	/// The Subscription of `account`, from state Aidash already holds.
-	async fn subscription(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		account: Uuid,
-	) -> Result<Option<Subscription>>;
+	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>>;
 
 	/// Moves the Subscription to `tier`. The caller has recorded the change as
 	/// pending under the covered Tenants' capacity locks and checked the limits
@@ -114,12 +110,8 @@ impl PaymentState for Mirror {
 		"mirror"
 	}
 
-	async fn subscription(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		account: Uuid,
-	) -> Result<Option<Subscription>> {
-		super::store::subscription(outside, &self.pool, account).await
+	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
+		super::store::subscription(&self.pool, account).await
 	}
 
 	async fn change_tier(&self, _: Uuid, _: &str) -> Result<()> {
@@ -154,11 +146,7 @@ impl PaymentState for FakePayments {
 		"fake"
 	}
 
-	async fn subscription(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		account: Uuid,
-	) -> Result<Option<Subscription>> {
+	async fn subscription(&self, account: Uuid) -> Result<Option<Subscription>> {
 		Ok(self.subscriptions.lock().unwrap().get(&account).cloned())
 	}
 

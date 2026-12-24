@@ -460,7 +460,6 @@ pub(crate) async fn steer(
 	let run = f
 		.store
 		.run(
-			outside,
 			&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 			result.accepted_run_id,
 		)
@@ -981,8 +980,7 @@ pub(crate) async fn reference_create(
 	actor: Actor,
 	input: super::references::FromUpload,
 ) -> Result<super::references::Added> {
-	crate::apps::uploads::views::ensure_assembled(outside, &f, actor.clone(), input.upload_id)
-		.await?;
+	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
 	let planned = with_access(outside, &f, actor.clone(), async |access| {
 		let file = super::references::to_examine(&f.store, access, input.upload_id).await?;
 		Ok(file.map(|file| (access.identity.tenant.clone(), file)))

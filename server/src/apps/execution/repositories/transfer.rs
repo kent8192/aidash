@@ -64,7 +64,6 @@ fn logical_record(mut row: NativeRecord, id: Uuid) -> Record {
 }
 
 pub(crate) async fn incoming(
-	outside: &mut aidash_application::OutsideTx,
 	federation: &Federation,
 	node: &NodeName,
 	id: Uuid,
@@ -79,7 +78,7 @@ pub(crate) async fn incoming(
 			.and_where(Expr::col("area_id").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(federation.store.pool.in_scope_with(outside, &scope))
+	.scalar_optional(federation.store.pool.in_scope(&scope))
 	.await?;
 	row.map(|data| serde_json::from_value(data["description"].clone()).map_err(Into::into))
 		.transpose()

@@ -563,7 +563,6 @@ impl HarnessManagement {
 
 	pub(crate) async fn stream(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		browser: Option<crate::dashboard_auth::BrowserOrigin>,
 		headers: HeaderMap,
@@ -578,7 +577,6 @@ impl HarnessManagement {
 		let stream = self
 			.event_streams
 			.open(
-				outside,
 				self.runtime.clone(),
 				crate::sse::StreamRequest {
 					actor,
@@ -596,7 +594,6 @@ impl HarnessManagement {
 	/// Display-only Inference Progress of one Run, resumable by `progress_seq`.
 	pub(crate) async fn run_inference_stream(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		browser: Option<crate::dashboard_auth::BrowserOrigin>,
 		headers: HeaderMap,
@@ -612,7 +609,6 @@ impl HarnessManagement {
 		let stream = self
 			.event_streams
 			.open_run(
-				outside,
 				self.runtime.clone(),
 				crate::sse::RunStreamRequest {
 					actor,
@@ -626,17 +622,14 @@ impl HarnessManagement {
 			.await?;
 		Ok(keepalive(stream))
 	}
-	pub(crate) async fn health(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Value> {
+	pub(crate) async fn health(&self) -> Result<Value> {
 		let f = self.runtime.clone();
 		crate::database::native::query(
 			&Query::select()
 				.expr(Expr::cust("1"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?;
 		Ok(json!({"status":"ok","deployment":f.config.deployment}))
 	}
@@ -730,7 +723,7 @@ impl HarnessManagement {
 								.await?;
 									return Ok(());
 								}
-								let tenant = f_ref.store.run_tenant(outside, run_ref.id).await?;
+								let tenant = f_ref.store.run_tenant(run_ref.id).await?;
 								let snapshot = run_ref
 									.context
 									.binding_snapshot
@@ -741,7 +734,6 @@ impl HarnessManagement {
 								let model = f_ref
 									.registry
 									.get_for_run(
-										outside,
 										&tenant,
 										run_ref,
 										&reference.id,

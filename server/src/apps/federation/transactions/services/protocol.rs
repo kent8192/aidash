@@ -106,22 +106,10 @@ impl Transactions {
 	) -> Result<authority::Preflight> {
 		authority::ticket(&self.runtime, &admitted, id).await
 	}
-	pub async fn reserve(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		admitted: Admitted,
-		manifest: Share,
-	) -> Result<LocalStatus> {
+	pub async fn reserve(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		require_atomic(outside, &f, &admitted).await?;
-		participant::reserve(
-			outside,
-			&f,
-			Some(&admitted),
-			&admitted.sender.to_string(),
-			&manifest,
-		)
-		.await
+		require_atomic(&f, &admitted).await?;
+		participant::reserve(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
 	}
 	pub async fn prepare(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
@@ -163,17 +151,13 @@ fn principal(actor: &Actor) -> Result<ExecutionPrincipal> {
 /// another Node of the same Tenant. Only a reservation asks: a participant that
 /// admitted the transaction prepares, commits and aborts it even after the
 /// registration changed, so recovery completes.
-async fn require_atomic(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	admitted: &Admitted,
-) -> Result<()> {
+async fn require_atomic(f: &Federation, admitted: &Admitted) -> Result<()> {
 	use crate::apps::identity::repositories::node_registrations as registrations;
 	let tenancy = aidash_application::tenancy::TenancyScope::Tenant(admitted.tenant.clone());
 	let allowed = f
 		.store
 		.pool
-		.atomic_with(outside, &tenancy, async |tx| {
+		.atomic(&tenancy, async |tx| {
 			let registered = registrations::get(
 				tx,
 				admitted.tenant.as_str(),

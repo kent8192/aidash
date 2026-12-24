@@ -49,7 +49,6 @@ impl NodeRegistrations {
 
 	pub(crate) async fn list(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -61,10 +60,10 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let rows = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						let snapshot = administrator.lock(tx, false).await?;
 						administrator
 							.require(
@@ -93,7 +92,6 @@ impl NodeRegistrations {
 
 	pub(crate) async fn history(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -105,10 +103,10 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let rows = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						let snapshot = administrator.lock(tx, false).await?;
 						administrator
 							.require(
@@ -140,7 +138,6 @@ impl NodeRegistrations {
 	/// is known and before it is checked again with the write.
 	pub(crate) async fn set(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -152,7 +149,7 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let stored = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
 					let snapshot = administrator.lock(tx, false).await?;
 					administrator
@@ -167,14 +164,13 @@ impl NodeRegistrations {
 				};
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						decide(tx).await?;
 						require_node(tx, &tenant, &node).await
 					})
 					.await?;
-				let (counterpart, preserve_keys) = self
-					.counterpart(outside, &tenant, &node, &input, &requested)
-					.await?;
+				let (counterpart, preserve_keys) =
+					self.counterpart(&tenant, &node, &input, &requested).await?;
 				// The decision below is audited as an authority write, which exempts
 				// this transaction from the table's atomic write guard. A Visibility
 				// Epoch checks the write against the gate and returns 503 if an Atomic
@@ -182,7 +178,7 @@ impl NodeRegistrations {
 				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						decide(tx).await?;
 						write(
 							tx,
@@ -213,7 +209,6 @@ impl NodeRegistrations {
 	/// a stale revision, or a missing registration, answers 409 as `set` does.
 	pub(crate) async fn set_tool_lists(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -233,7 +228,7 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let stored = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				let decide = async |tx: &mut reinhardt::db::orm::AtomicTransaction| {
 					let snapshot = administrator.lock(tx, false).await?;
 					administrator
@@ -250,7 +245,7 @@ impl NodeRegistrations {
 				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						decide(tx).await?;
 						require_node(tx, &tenant, &node).await?;
 						let stored = records::update_tool_lists(
@@ -294,7 +289,6 @@ impl NodeRegistrations {
 	/// `node.federation_tools.manage` sees the answer, since it is what a Request is chosen from.
 	pub(crate) async fn remote_tools(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -311,10 +305,10 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let subject = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						let snapshot = administrator.lock(tx, false).await?;
 						administrator
 							.require(
@@ -339,7 +333,6 @@ impl NodeRegistrations {
 		};
 		self.runtime
 			.request(
-				outside,
 				&sender,
 				&source_node.to_string(),
 				reqwest::Method::POST,
@@ -354,7 +347,6 @@ impl NodeRegistrations {
 	/// already pins when the request only disables it.
 	async fn counterpart(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		node: &NodeName,
 		input: &RegistrationInput,
@@ -365,7 +357,7 @@ impl NodeRegistrations {
 			Requested::Keep => f
 				.store
 				.pool
-				.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+				.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 					require_node(tx, tenant, node).await?;
 					records::get(tx, tenant, node.as_str(), &input.source_node).await
 				})
@@ -376,7 +368,7 @@ impl NodeRegistrations {
 				let holder = f
 					.store
 					.pool
-					.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+					.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 						require_node(tx, tenant, node).await?;
 						records::name_tenant(tx, input.source_node.node.as_str()).await
 					})
@@ -398,7 +390,7 @@ impl NodeRegistrations {
 				let current = f
 					.store
 					.pool
-					.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+					.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 						require_node(tx, tenant, node).await?;
 						records::get(tx, tenant, node.as_str(), &input.source_node).await
 					})

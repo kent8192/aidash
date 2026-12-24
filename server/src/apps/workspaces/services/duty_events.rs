@@ -739,7 +739,7 @@ pub(crate) async fn receive_from_node(
 	};
 	if matches!(admitted.acting, Acting::Node)
 		&& admitted.sender.deployment == f.config.deployment
-		&& f.node_tenant_of(outside, &admitted.sender.node).await? == admitted.tenant
+		&& f.node_tenant_of(&admitted.sender.node).await? == admitted.tenant
 	{
 		// A Node of this Tenant names the subject it sends for, so the
 		// Tenant's policy decides.
@@ -763,7 +763,7 @@ pub(crate) async fn receive_from_node(
 	let node = f
 		.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			let Some(duty) =
 				duty_repository::load(&mut **tx, &tenant, trigger.duty_id, false).await?
 			else {
@@ -839,12 +839,7 @@ pub(crate) async fn receive_from_node(
 /// itself, which that Tenant registered. A Run that arrived through
 /// Federation, or whose chain starts at no person, sends none. Its approval
 /// was already decided by that person's Approval Mode and Approval Rules.
-pub async fn notify(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	run: &aidash_domain::Run,
-	input: Value,
-) -> Result<Value> {
+pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> Result<Value> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let input: aidash_application::duties::tool::Notify =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
@@ -860,17 +855,16 @@ pub async fn notify(
 		.grant(run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-		outside, &f.store, run,
-	)
-	.await?
-	.map(|owner| owner.subject)
-	.ok_or_else(|| {
-		Error::Invalid("this Run's delegation chain does not start at a person".into())
-	})?;
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
+			.await?
+			.map(|owner| owner.subject)
+			.ok_or_else(|| {
+				Error::Invalid("this Run's delegation chain does not start at a person".into())
+			})?;
 	let tenant = aidash_domain::tenancy::TenantName::new(&grant.tenant)?;
 	let same_tenant = target.deployment == f.config.deployment
-		&& f.node_tenant_of(outside, &target.node).await.ok().as_ref() == Some(&tenant);
+		&& f.node_tenant_of(&target.node).await.ok().as_ref() == Some(&tenant);
 	let mut body = json!({"trigger_id": input.trigger_id, "payload": input.payload});
 	if same_tenant {
 		// Decision 9 of #1656: the receiver of this Tenant applies the loop
@@ -881,7 +875,7 @@ pub async fn notify(
 		match f
 			.store
 			.pool
-			.scoped_with(outside, &scope, async |tx| {
+			.scoped(&scope, async |tx| {
 				repository::resolve_cause(&mut **tx, &grant.tenant, run.task_id).await
 			})
 			.await
@@ -905,7 +899,6 @@ pub async fn notify(
 		subject: same_tenant.then_some(person),
 	};
 	f.request::<Value>(
-		outside,
 		&sender,
 		&target.to_string(),
 		reqwest::Method::POST,
@@ -972,14 +965,13 @@ async fn with_caller_access<T>(
 		.grant(run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-		outside, &f.store, run,
-	)
-	.await?
-	.map(|owner| owner.subject)
-	.ok_or_else(|| {
-		Error::Invalid("this Run's delegation chain does not start at a person".into())
-	})?;
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
+			.await?
+			.map(|owner| owner.subject)
+			.ok_or_else(|| {
+				Error::Invalid("this Run's delegation chain does not start at a person".into())
+			})?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: grant.credential_id,
@@ -1438,7 +1430,6 @@ fn new_pending_event(
 /// Records an incoming event as `pending` in `duty_events` under the Duty's
 /// row lock, checking webhook replay deduplication before inserting.
 async fn record_pending(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	trigger: &DutyTrigger,
@@ -1467,7 +1458,7 @@ async fn record_pending(
 	}
 	f.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			let Some(duty) =
 				duty_repository::load(&mut **tx, tenant, trigger.duty_id, true).await?
 			else {
@@ -1508,12 +1499,11 @@ async fn deliver(
 	delivery: Option<&repository::Delivery>,
 	cause: Option<&repository::EventCause>,
 ) -> Result<DutyEvent> {
-	let recorded =
-		match record_pending(outside, f, tenant, trigger, payload, delivery, cause).await? {
-			Recorded::Pending(event) => event,
-			Recorded::Repeat(first) => return Ok(first),
-			Recorded::Gone => return Err(Error::NotFound("duty not found".into())),
-		};
+	let recorded = match record_pending(f, tenant, trigger, payload, delivery, cause).await? {
+		Recorded::Pending(event) => event,
+		Recorded::Repeat(first) => return Ok(first),
+		Recorded::Gone => return Err(Error::NotFound("duty not found".into())),
+	};
 	let (recorded, event) = crate::database::provider_io::run_owner(
 		crate::database::provider_io::run_root(async |outside| {
 			if let Err(error) = process_duty(outside, f, tenant, trigger.duty_id, Utc::now()).await
@@ -1549,7 +1539,7 @@ pub(crate) async fn process_duty(
 	let booked_triggers = f
 		.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			repository::booked_triggers_for_duty(&mut **tx, tenant, duty_id).await
 		})
 		.await?;
@@ -1557,7 +1547,7 @@ pub(crate) async fn process_duty(
 		let Some(event_id) = f
 			.store
 			.pool
-			.scoped_with(outside, &scope, async |tx| {
+			.scoped(&scope, async |tx| {
 				repository::oldest_due_pending_for_trigger(
 					&mut **tx, tenant, duty_id, trigger_id, now,
 				)
@@ -1571,7 +1561,7 @@ pub(crate) async fn process_duty(
 			Ok(true) => processed += 1,
 			Ok(false) => {}
 			Err(error) => {
-				let _ = reschedule_retry(outside, f, tenant, event_id, now).await;
+				let _ = reschedule_retry(f, tenant, event_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1581,7 +1571,7 @@ pub(crate) async fn process_duty(
 		let head = f
 			.store
 			.pool
-			.scoped_with(outside, &scope, async |tx| {
+			.scoped(&scope, async |tx| {
 				repository::head_pending_event(&mut **tx, tenant, duty_id).await
 			})
 			.await?;
@@ -1606,7 +1596,7 @@ pub(crate) async fn process_duty(
 			}
 			Ok(HeadStep::Done) => break,
 			Err(error) => {
-				let _ = reschedule_retry(outside, f, tenant, head_id, now).await;
+				let _ = reschedule_retry(f, tenant, head_id, now).await;
 				return Err(error);
 			}
 		}
@@ -1708,7 +1698,6 @@ async fn skip_behind_held_head(
 }
 
 async fn reschedule_retry(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	event_id: Uuid,
@@ -1717,7 +1706,7 @@ async fn reschedule_retry(
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			repository::reschedule_retry(&mut **tx, tenant, event_id, now).await
 		})
 		.await
@@ -1899,7 +1888,7 @@ async fn deliver_if_booked(
 	let has_booking = f
 		.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			let Some(event) = repository::lock_pending_event(&mut **tx, tenant, event_id).await?
 			else {
 				return Ok(false);
@@ -1965,7 +1954,6 @@ async fn deliver_if_booked(
 		Ok(RequesterOutcome::Gone) => Ok(false),
 		Ok(RequesterOutcome::Refused(reason)) => {
 			mark_pending_outcome(
-				outside,
 				f,
 				tenant,
 				duty_id,
@@ -1978,7 +1966,6 @@ async fn deliver_if_booked(
 		}
 		Err(error) if super::duties::refused(&error) => {
 			mark_pending_outcome(
-				outside,
 				f,
 				tenant,
 				duty_id,
@@ -2187,7 +2174,6 @@ async fn advance_head_event(
 		Ok(RequesterOutcome::Gone) => Ok(HeadStep::Done),
 		Ok(RequesterOutcome::Refused(reason)) => {
 			mark_pending_outcome(
-				outside,
 				f,
 				tenant,
 				duty_id,
@@ -2200,7 +2186,6 @@ async fn advance_head_event(
 		// A definite refusal is a failed event with its reason, never retried.
 		Err(error) if super::duties::refused(&error) => {
 			mark_pending_outcome(
-				outside,
 				f,
 				tenant,
 				duty_id,
@@ -2215,7 +2200,6 @@ async fn advance_head_event(
 }
 
 async fn mark_pending_outcome(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	duty_id: Uuid,
@@ -2226,7 +2210,7 @@ async fn mark_pending_outcome(
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			if duty_repository::load(&mut **tx, tenant, duty_id, true)
 				.await?
 				.is_none()
@@ -2268,13 +2252,12 @@ pub async fn book(
 		.grant(run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
-			.await?
-			.map(|owner| owner.subject)
-			.ok_or_else(|| {
-				Error::Invalid("this Run's delegation chain does not start at a person".into())
-			})?;
+	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
+		.await?
+		.map(|owner| owner.subject)
+		.ok_or_else(|| {
+			Error::Invalid("this Run's delegation chain does not start at a person".into())
+		})?;
 	let Some((tenant, found, _)) = repository::locate(outside, &store.pool, trigger).await? else {
 		return Err(Error::NotFound("trigger not found".into()));
 	};
@@ -2284,7 +2267,7 @@ pub async fn book(
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
 	store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			// Takeover locks the Duty before it clears the old Requester's bookings.
 			let duty = duty_repository::load(&mut **tx, &tenant, found.duty_id, true)
 				.await?

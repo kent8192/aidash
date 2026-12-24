@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 /// name is drawn inside the transaction (ADR 0050), so the scope is the one
 /// Tenant creation uses.
 pub(super) async fn ensure(
-	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	node: &str,
 	structure: &Structure,
@@ -23,7 +22,7 @@ pub(super) async fn ensure(
 	let mut names = BTreeMap::new();
 	for tenant in &structure.tenants {
 		let name = pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				if let Some(existing) = DemoTenant::objects()
 					.filter(DemoTenant::field_key().eq(tenant.key.clone()))
 					.all_with_db(tx)

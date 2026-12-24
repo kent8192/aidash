@@ -1224,7 +1224,7 @@ impl Runtime {
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(pool.in_scope_with(outside, &MAINTENANCE))
+		.scalar_optional(pool.in_scope(&MAINTENANCE))
 		.await?;
 		if transferring.is_some() {
 			return Err(transfer::busy());

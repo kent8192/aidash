@@ -81,13 +81,12 @@ pub(crate) fn node_sender(tenant: &str) -> Result<aidash_domain::federation::rou
 /// found from the grant and admission it names: this Deployment's Tenant of
 /// that work.
 pub(crate) async fn usage_sender(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admission: uuid::Uuid,
 	grant: uuid::Uuid,
 	peer: &str,
 ) -> Result<aidash_domain::federation::route::Sender> {
-	let scope = f.store.remote_tenancy(outside, admission, grant).await?;
+	let scope = f.store.remote_tenancy(admission, grant).await?;
 	// A Node of this Deployment that is the peer is the other end of the
 	// exchange, never the sender.
 	let peer = aidash_domain::nodes::NodeAddress::parse(peer)
@@ -96,7 +95,7 @@ pub(crate) async fn usage_sender(
 		.map(|peer| peer.node);
 	let node = f
 		.store
-		.remote_node(outside, &scope, admission, grant, peer.as_ref())
+		.remote_node(&scope, admission, grant, peer.as_ref())
 		.await?;
 	Ok(aidash_domain::federation::route::Sender {
 		node: Some(node),
@@ -238,10 +237,10 @@ pub(crate) async fn with_mapped_access<'o, T: Send + 'o>(
 	+ 'o,
 ) -> Result<T> {
 	use aidash_application::authorization::peer::mappings::{authority_error, check_mapping};
-	let tenant = f.node_tenant_of(outside, receiver).await?;
+	let tenant = f.node_tenant_of(receiver).await?;
 	let source_addr = aidash_domain::nodes::NodeAddress::parse(source)?;
 	if source_addr.deployment == f.config.deployment
-		&& f.node_tenant_of(outside, &source_addr.node).await? == tenant
+		&& f.node_tenant_of(&source_addr.node).await? == tenant
 	{
 		let admitted = Admitted {
 			tenant,
@@ -262,10 +261,11 @@ pub(crate) async fn with_mapped_access<'o, T: Send + 'o>(
 	}
 	identifier(subject)?;
 	let mapping = crate::apps::identity::repositories::peer_mappings::resolved_in(
-		f.store.pool.in_scope_with(
-			outside,
-			&aidash_application::tenancy::TenancyScope::Tenant(tenant.clone()),
-		),
+		f.store
+			.pool
+			.in_scope(&aidash_application::tenancy::TenancyScope::Tenant(
+				tenant.clone(),
+			)),
 		&tenant,
 		receiver,
 		&source_addr,
@@ -276,10 +276,11 @@ pub(crate) async fn with_mapped_access<'o, T: Send + 'o>(
 		aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
 	))?;
 	let local_subject = crate::apps::identity::repositories::peer_mappings::credential_subject_in(
-		f.store.pool.in_scope_with(
-			outside,
-			&aidash_application::tenancy::TenancyScope::tenant(&mapping.tenant)?,
-		),
+		f.store
+			.pool
+			.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
+				&mapping.tenant,
+			)?),
 		&mapping,
 	)
 	.await?
@@ -342,10 +343,10 @@ pub(crate) async fn with_mapped_access_scoped<T>(
 	use aidash_application::authorization::peer::mappings::{
 		authority_error, check_mapping, same_tenant,
 	};
-	let tenant = f.node_tenant_of(outside, receiver).await?;
+	let tenant = f.node_tenant_of(receiver).await?;
 	let source_addr = aidash_domain::nodes::NodeAddress::parse(source)?;
 	if source_addr.deployment == f.config.deployment
-		&& f.node_tenant_of(outside, &source_addr.node).await? == tenant
+		&& f.node_tenant_of(&source_addr.node).await? == tenant
 	{
 		identifier(subject)?;
 		let receiver_node = receiver.clone();
@@ -374,10 +375,11 @@ pub(crate) async fn with_mapped_access_scoped<T>(
 	}
 	identifier(subject)?;
 	let mapping = crate::apps::identity::repositories::peer_mappings::resolved_in(
-		f.store.pool.in_scope_with(
-			outside,
-			&aidash_application::tenancy::TenancyScope::Tenant(tenant.clone()),
-		),
+		f.store
+			.pool
+			.in_scope(&aidash_application::tenancy::TenancyScope::Tenant(
+				tenant.clone(),
+			)),
 		&tenant,
 		receiver,
 		&source_addr,
@@ -388,10 +390,11 @@ pub(crate) async fn with_mapped_access_scoped<T>(
 		aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
 	))?;
 	let local_subject = crate::apps::identity::repositories::peer_mappings::credential_subject_in(
-		f.store.pool.in_scope_with(
-			outside,
-			&aidash_application::tenancy::TenancyScope::tenant(&mapping.tenant)?,
-		),
+		f.store
+			.pool
+			.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
+				&mapping.tenant,
+			)?),
 		&mapping,
 	)
 	.await?
@@ -745,7 +748,6 @@ impl PeerMappings {
 	}
 	pub(crate) async fn history(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -755,16 +757,15 @@ impl PeerMappings {
 		crate::http::validate(&page)?;
 		let pool = self.runtime.store.pool.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.peer_mapping_history(outside, &pool, page.after, page.limit as usize)
+					.peer_mapping_history(&pool, page.after, page.limit as usize)
 					.await
 			})
 			.await
 	}
 	pub(crate) async fn list(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -774,16 +775,15 @@ impl PeerMappings {
 		crate::http::validate(&page)?;
 		let pool = self.runtime.store.pool.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.peer_mappings(outside, &pool, page.offset as usize, page.limit as usize)
+					.peer_mappings(&pool, page.offset as usize, page.limit as usize)
 					.await
 			})
 			.await
 	}
 	pub(crate) async fn set(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -791,7 +791,7 @@ impl PeerMappings {
 	) -> Result<PeerMapping> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				write_as(&f, &tenant, input, Some(administrator.clone())).await
 			})
 			.await
@@ -866,10 +866,11 @@ pub(crate) async fn with_access_mode<'o, T: Send + 'o>(
 			identifier(subject)?;
 			let tenant = admitted.tenant.clone();
 			let mapping = crate::apps::identity::repositories::peer_mappings::resolved_in(
-				f.store.pool.in_scope_with(
-					outside,
-					&aidash_application::tenancy::TenancyScope::Tenant(tenant.clone()),
-				),
+				f.store
+					.pool
+					.in_scope(&aidash_application::tenancy::TenancyScope::Tenant(
+						tenant.clone(),
+					)),
 				&tenant,
 				&receiver_node,
 				&sender,
@@ -881,10 +882,11 @@ pub(crate) async fn with_access_mode<'o, T: Send + 'o>(
 			))?;
 			let local_subject =
 				crate::apps::identity::repositories::peer_mappings::credential_subject_in(
-					f.store.pool.in_scope_with(
-						outside,
-						&aidash_application::tenancy::TenancyScope::tenant(&mapping.tenant)?,
-					),
+					f.store
+						.pool
+						.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
+							&mapping.tenant,
+						)?),
 					&mapping,
 				)
 				.await?

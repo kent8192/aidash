@@ -60,14 +60,11 @@ pub async fn complete(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Complete>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(
-			service
-				.complete(outside, actor, origin, tenant, provider, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::response(
+		service
+			.complete(actor, origin, tenant, provider, input)
+			.await,
+	)
 }
 
 /// Polled by the dashboard while the server's loopback listener waits.
@@ -83,14 +80,11 @@ pub async fn received(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Poll>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(
-			service
-				.received(outside, actor, origin, tenant, provider, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::response(
+		service
+			.received(actor, origin, tenant, provider, input)
+			.await,
+	)
 }
 
 #[delete(

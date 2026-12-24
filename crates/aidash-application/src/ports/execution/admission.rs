@@ -10,11 +10,5 @@ pub trait InferenceAdmissionRepository<R: Send>: Send + Sync {
 		attempt: Uuid,
 	) -> Result<Option<R>>;
 	fn remote(&self) -> bool;
-	async fn admit_remote(
-		&self,
-		outside: &mut crate::OutsideTx,
-		attempt: Uuid,
-		digest: String,
-		summary: bool,
-	) -> Result<R>;
+	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<R>;
 }

@@ -63,12 +63,8 @@ impl TenantAdministrator {
 		Ok((snapshot, decision))
 	}
 
-	pub(crate) async fn policy_snapshot(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-	) -> Result<Snapshot> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+	pub(crate) async fn policy_snapshot(&self, db: &Pool) -> Result<Snapshot> {
+		db.atomic(&self.scope()?, async |tx| {
 			self.locked_for(tx, rules::POLICY_READ, false).await
 		})
 		.await
@@ -76,12 +72,11 @@ impl TenantAdministrator {
 
 	pub(crate) async fn policy_revisions(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		after: i64,
 		limit: i64,
 	) -> Result<Vec<Value>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			self.locked_for(tx, rules::POLICY_READ, false).await?;
 			AuthorizationRevision::page(tx, self.tenant(), after, limit).await
 		})
@@ -90,14 +85,9 @@ impl TenantAdministrator {
 
 	/// Evaluates a scenario on the current policy without writing it to the
 	/// decision log, where it could not be told apart from a real decision.
-	pub(crate) async fn simulate(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		input: &Evaluation,
-	) -> Result<Decision> {
+	pub(crate) async fn simulate(&self, db: &Pool, input: &Evaluation) -> Result<Decision> {
 		input.validate()?;
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.locked_for(tx, rules::POLICY_READ, false).await?;
 			let mut decision = snapshot.bundle.evaluate(input);
 			decision.revision = snapshot.revision;
@@ -108,13 +98,12 @@ impl TenantAdministrator {
 
 	pub(crate) async fn decisions(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		after: i64,
 		limit: i64,
 		include_counts: bool,
 	) -> Result<Vec<Value>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			self.locked_for(tx, rules::DECISION_READ, false).await?;
 			if include_counts {
 				AuthorizationDecisionCount::page(tx, self.tenant(), after, limit).await
@@ -129,12 +118,11 @@ impl TenantAdministrator {
 	/// decisions. The Tenant's lock refuses a deleted or purged Tenant first.
 	pub(crate) async fn safety_stops(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		offset: u64,
 		limit: u32,
 	) -> Result<Vec<aidash_domain::safety_stop::Record>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			self.locked_for(tx, rules::DECISION_READ, false).await?;
 			crate::apps::execution::models::safety_stops::RunSafetyStop::list(
 				tx,
@@ -152,7 +140,6 @@ impl TenantAdministrator {
 	/// own subject; it still has to leave someone who can repair the policy.
 	pub(crate) async fn replace_policy(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		actor: &AdministrationActor,
 		expected_revision: i64,
@@ -164,8 +151,8 @@ impl TenantAdministrator {
 			bundle,
 			&self.revision_actor(),
 		)?;
-		let exclusive = self.may_change(outside, db, rules::POLICY_UPDATE).await?;
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		let exclusive = self.may_change(db, rules::POLICY_UPDATE).await?;
+		db.atomic(&self.scope()?, async |tx| {
 			let (mut snapshot, (evaluation, decision)) = self
 				.locked_change_authorized(tx, rules::POLICY_UPDATE, exclusive)
 				.await?;

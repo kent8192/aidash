@@ -47,23 +47,17 @@ pub trait ExecutionRepository: RealDispatchRepository {
 		work: ExecutionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Read and commit one observation before inference or outcome classification.
-	async fn read_session(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<TestSession>;
+	async fn read_session(&self, id: Uuid) -> Result<TestSession>;
 	/// Preserve the running-only predicate and atomic conversation/calls/usage update.
 	async fn progress(
 		&self,
-		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		conversation: Value,
 		calls: Value,
 		usage: Value,
 	) -> Result<()>;
 	/// Preserve the running-only predicate and release the active slot atomically.
-	async fn finish(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		outcome: &TestOutcome,
-	) -> Result<()>;
+	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()>;
 }
 
 pub async fn with_execution<'o, T: Send + 'static>(

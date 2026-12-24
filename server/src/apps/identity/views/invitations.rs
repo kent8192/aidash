@@ -24,13 +24,10 @@ pub async fn issue(
 	Path(tenant): Path<String>,
 	Json(input): Json<InvitationRequest>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		no_store(crate::http::json_status(
-			service.issue(outside, actor, origin, tenant, input).await,
-			StatusCode::CREATED,
-		))
-	}))
-	.await
+	no_store(crate::http::json_status(
+		service.issue(actor, origin, tenant, input).await,
+		StatusCode::CREATED,
+	))
 }
 
 #[get(
@@ -44,12 +41,7 @@ pub async fn list(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		no_store(crate::http::json(
-			service.list(outside, actor, origin, tenant).await,
-		))
-	}))
-	.await
+	no_store(crate::http::json(service.list(actor, origin, tenant).await))
 }
 
 #[post(
@@ -63,12 +55,9 @@ pub async fn revoke(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		no_store(crate::http::json(
-			service.revoke(outside, actor, origin, tenant, id).await,
-		))
-	}))
-	.await
+	no_store(crate::http::json(
+		service.revoke(actor, origin, tenant, id).await,
+	))
 }
 
 /// Opening a link shows the inviting Tenant and spends nothing.
@@ -82,12 +71,9 @@ pub async fn inspect(
 	request: Request,
 	Json(input): Json<InvitationLink>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		no_store(crate::http::json(
-			service.inspect(outside, request.headers, input).await,
-		))
-	}))
-	.await
+	no_store(crate::http::json(
+		service.inspect(request.headers, input).await,
+	))
 }
 
 /// Requesting to join spends the link on a Registration Request addressed to
@@ -102,10 +88,7 @@ pub async fn redeem(
 	request: Request,
 	Json(input): Json<InvitationLink>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		no_store(crate::http::json(
-			service.redeem(outside, request.headers, input).await,
-		))
-	}))
-	.await
+	no_store(crate::http::json(
+		service.redeem(request.headers, input).await,
+	))
 }

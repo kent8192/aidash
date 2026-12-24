@@ -371,13 +371,12 @@ impl Federation {
 	/// The Tenant that holds `node`, from the Deployment-wide record of Node names.
 	pub(crate) async fn node_tenant_of(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		node: &aidash_domain::nodes::NodeName,
 	) -> Result<aidash_domain::tenancy::TenantName> {
 		let holder = self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+			.atomic(&TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::node_registrations::name_tenant(
 					tx,
 					node.as_str(),
@@ -412,12 +411,7 @@ impl Federation {
 	///
 	/// Callers send to several Nodes at once from one task, so each lookup runs
 	/// its transaction on a task of its own (ADR 0220, ADR 0234).
-	pub async fn route(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sender: &Sender,
-		node: &str,
-	) -> Result<Route> {
+	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
 		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
 		crate::database::provider_io::try_isolated_task(async move {
 			let own = &runtime.config.deployment;
@@ -436,7 +430,6 @@ impl Federation {
 	/// Delivery of an immutable durable obligation may outlive its sending Node.
 	pub(crate) async fn route_delivery(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		sender: &Sender,
 		node: &str,
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,
@@ -469,23 +462,16 @@ impl Federation {
 		.ok_or_else(routes::unregistered)
 	}
 	/// Every Node the sender addresses.
-	pub async fn routes(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sender: &Sender,
-	) -> Result<Vec<Route>> {
+	pub async fn routes(&self, sender: &Sender) -> Result<Vec<Route>> {
 		self.store
 			.pool
-			.atomic_with(
-				outside,
-				&TenancyScope::Tenant(sender.tenant.clone()),
-				async |tx| routes::all(tx, &self.config.deployment, sender, false).await,
-			)
+			.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+				routes::all(tx, &self.config.deployment, sender, false).await
+			})
 			.await
 	}
 	pub async fn request<T: DeserializeOwned>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		sender: &Sender,
 		node: &str,
 		method: Method,
@@ -493,7 +479,7 @@ impl Federation {
 		body: Option<&Value>,
 	) -> Result<T> {
 		crate::bootstrap::federation(self, sender)
-			.request(outside, node, method.as_str(), path, body)
+			.request(node, method.as_str(), path, body)
 			.await
 			.map_err(Into::into)
 	}
@@ -517,28 +503,14 @@ pub struct Home {
 impl Home {
 	/// The scope of every local transaction for this Run: its authority's
 	/// Tenant, or otherwise the Run's Tenant found by id.
-	pub(crate) async fn tenancy(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<TenancyScope> {
+	pub(crate) async fn tenancy(&self) -> Result<TenancyScope> {
 		match &self.authority {
 			Some(authority) => authority.tenancy().await,
-			None => {
-				self.federation
-					.store
-					.run_tenancy(outside, self.run.id)
-					.await
-			}
+			None => self.federation.store.run_tenancy(self.run.id).await,
 		}
 	}
-	pub async fn human_request(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		kind: &str,
-		prompt: &str,
-		key: &str,
-	) -> Result<HumanRequest> {
-		let scope = self.tenancy(outside).await?;
+	pub async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+		let scope = self.tenancy().await?;
 		if self.local() {
 			// A member of a remote Run's Subnode cannot ask the Home's person, and asking a
 			// person of this Tenant instead would put the question to the wrong one.
@@ -546,7 +518,7 @@ impl Home {
 				.federation
 				.store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.atomic(&scope, async |tx| {
 					crate::apps::execution::repositories::operations::remote_tools::is_remote_member(
 						tx,
 						self.run.id,
@@ -568,7 +540,6 @@ impl Home {
 		} else {
 			let request: HumanRequest = self
 				.command(
-					outside,
 					"human_request",
 					json!({"run_id":self.run.id,"kind":kind,"prompt":prompt,"key":key}),
 				)
@@ -590,45 +561,34 @@ impl Home {
 			Ok(request)
 		}
 	}
-	pub async fn human_request_by_id(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<HumanRequest> {
-		let scope = self.tenancy(outside).await?;
+	pub async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
+		let scope = self.tenancy().await?;
 		if self.local() {
 			self.federation.store.human_request_by_id(&scope, id).await
 		} else {
-			self.command(outside, "human_read", json!({"run_id":self.run.id,"id":id}))
+			self.command("human_read", json!({"run_id":self.run.id,"id":id}))
 				.await
 		}
 	}
 	/// Answer a Home request on the Run's own behalf: `system` locally, this
 	/// node through the delegated route.
-	pub async fn close_human_request(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		response: Value,
-	) -> Result<HumanRequest> {
+	pub async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
 		if self.local() {
-			let scope = self.tenancy(outside).await?;
+			let scope = self.tenancy().await?;
 			self.federation
 				.store
 				.close_human_request(&scope, id, response)
 				.await
 		} else {
-			self.answer_home_human(outside, id, response).await
+			self.answer_home_human(id, response).await
 		}
 	}
 	pub(crate) async fn answer_home_human(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		response: Value,
 	) -> Result<HumanRequest> {
 		self.command(
-			outside,
 			"human_answer",
 			json!({"run_id":self.run.id,"id":id,"response":response}),
 		)
@@ -714,9 +674,7 @@ impl Home {
 			.await?
 			.is_some()
 		{
-			return self
-				.command(outside, "discover", json!({"search": search}))
-				.await;
+			return self.command("discover", json!({"search": search})).await;
 		}
 		Ok(aidash_domain::federation::DiscoveryCards::from(
 			&self.discover(outside, search).await?,
@@ -732,31 +690,25 @@ impl Home {
 	}
 	/// The Node at which this remote Run executes, as the Home's callbacks are
 	/// sent from it. A callback acts as the Node and names no subject.
-	pub(crate) async fn admitted_sender(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		operation: &str,
-		data: &Value,
-	) -> Result<Sender> {
-		Ok(self.admitted_origin(outside, operation, data).await?.0)
+	pub(crate) async fn admitted_sender(&self, operation: &str, data: &Value) -> Result<Sender> {
+		Ok(self.admitted_origin(operation, data).await?.0)
 	}
 
 	async fn admitted_origin(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		operation: &str,
 		data: &Value,
 	) -> Result<(
 		Sender,
 		Option<aidash_domain::federation::execution::node_handoff::NodeHandoff>,
 	)> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
 		let (node, handoff): (String, Option<Value>) = self
 			.federation
 			.store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
@@ -891,18 +843,13 @@ impl Home {
 		}
 		join_attachment_parts(parts, expected_digest).map(Some)
 	}
-	pub(crate) async fn command<T: DeserializeOwned>(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		op: &str,
-		data: Value,
-	) -> Result<T> {
+	pub(crate) async fn command<T: DeserializeOwned>(&self, op: &str, data: Value) -> Result<T> {
 		let preflight = async {
 			let grant =
 				crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 					.await?
 					.ok_or(Error::Forbidden)?;
-			let (sender, handoff) = self.admitted_origin(outside, op, &data).await?;
+			let (sender, handoff) = self.admitted_origin(op, &data).await?;
 			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;
@@ -946,11 +893,10 @@ impl Home {
 	}
 	pub(crate) async fn optional_command<T: DeserializeOwned>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		op: &str,
 		data: Value,
 	) -> Result<Option<T>> {
-		self.command(outside, op, data).await.map(Some)
+		self.command(op, data).await.map(Some)
 	}
 	async fn receiving_card(
 		&self,
@@ -997,12 +943,8 @@ impl Home {
 		if handoff.input_record(kind, id).is_none() {
 			return Ok(None);
 		}
-		let tenancy = self.tenancy(outside).await?;
-		let run = self
-			.federation
-			.store
-			.run(outside, &tenancy, admission)
-			.await?;
+		let tenancy = self.tenancy().await?;
+		let run = self.federation.store.run(&tenancy, admission).await?;
 		Ok(Some(Self::new(self.federation.clone(), run)))
 	}
 
@@ -1022,7 +964,7 @@ impl Home {
 			.record(home.run.id)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let mut sender = home.admitted_sender(outside, operation, &data).await?;
+		let mut sender = home.admitted_sender(operation, &data).await?;
 		if record.source_node != home.run.home_node {
 			return Err(Error::Forbidden);
 		}
@@ -1088,28 +1030,28 @@ impl Home {
 		if let Some((authority, root)) = self.receiving_card(outside).await? {
 			return authority.snapshot(outside, root.thread_id).await;
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
 			.is_some()
 		{
-			return self.command(outside, "snapshot", json!({})).await;
+			return self.command("snapshot", json!({})).await;
 		}
 		if let Some(authority) = &self.authority {
 			authority.snapshot(outside, self.run.thread_id).await
 		} else if self.local() {
 			self.federation
 				.store
-				.snapshot(outside, &scope, self.run.thread_id)
+				.snapshot(&scope, self.run.thread_id)
 				.await
 		} else {
 			let mut snapshot = ThreadSnapshot {
 				next_event_cursor: None,
 				partial: false,
-				thread: self.command(outside, "snapshot_thread", json!({})).await?,
-				tasks: self.snapshot_collection(outside, "tasks").await?,
-				events: self.snapshot_collection(outside, "events").await?,
-				messages: self.snapshot_collection(outside, "messages").await?,
+				thread: self.command("snapshot_thread", json!({})).await?,
+				tasks: self.snapshot_collection("tasks").await?,
+				events: self.snapshot_collection("events").await?,
+				messages: self.snapshot_collection("messages").await?,
 				unconfirmed: vec![],
 			};
 			snapshot
@@ -1168,7 +1110,7 @@ impl Home {
 			if let Some(run) = exclude_run {
 				data["exclude_run"] = json!(run);
 			}
-			return self.command(outside, "workspace_observation", data).await;
+			return self.command("workspace_observation", data).await;
 		}
 		let mut snapshot = self.snapshot(outside).await?;
 		if let Some(run) = exclude_run {
@@ -1262,19 +1204,15 @@ impl Home {
 				.await;
 		}
 		if self.local() {
-			let scope = self.tenancy(outside).await?;
+			let scope = self.tenancy().await?;
 			return self
 				.federation
 				.store
-				.thread_record(outside, &scope, self.run.thread_id, kind, record_id)
+				.thread_record(&scope, self.run.thread_id, kind, record_id)
 				.await;
 		}
-		self.command(
-			outside,
-			"thread_record",
-			json!({"kind":kind,"id":record_id}),
-		)
-		.await
+		self.command("thread_record", json!({"kind":kind,"id":record_id}))
+			.await
 	}
 	/// Model calls get a corrective message for missing records. Run-wide reads
 	/// use `read_record`, where the same miss is a visibility failure.
@@ -1341,7 +1279,7 @@ impl Home {
 				.read_subnode_record_chunk(outside, id, kind, &id.to_string(), offset, max_chars)
 				.await;
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			let record = authority
 				.tool_thread_record(outside, self.run.thread_id, kind, id)
@@ -1358,7 +1296,7 @@ impl Home {
 			let record = self
 				.federation
 				.store
-				.thread_record(outside, &scope, self.run.thread_id, kind, id)
+				.thread_record(&scope, self.run.thread_id, kind, id)
 				.await?;
 			return crate::context::observation::chunk_record(
 				record,
@@ -1368,7 +1306,7 @@ impl Home {
 				max_chars,
 			);
 		}
-		self.command(outside, "thread_record_chunk", data).await
+		self.command("thread_record_chunk", data).await
 	}
 	pub(crate) async fn read_subnode_record_chunk(
 		&self,
@@ -1404,7 +1342,7 @@ impl Home {
 				.thread_child_summary(outside, root.thread_id, parent)
 				.await;
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
 				.thread_child_summary(outside, self.run.thread_id, parent)
@@ -1414,23 +1352,18 @@ impl Home {
 			return self
 				.federation
 				.store
-				.child_task_summary(outside, &scope, self.run.thread_id, parent)
+				.child_task_summary(&scope, self.run.thread_id, parent)
 				.await;
 		}
-		self.command(outside, "thread_children", json!({"parent_id":parent}))
+		self.command("thread_children", json!({"parent_id":parent}))
 			.await
 	}
-	async fn snapshot_collection<T: DeserializeOwned>(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		collection: &str,
-	) -> Result<Vec<T>> {
+	async fn snapshot_collection<T: DeserializeOwned>(&self, collection: &str) -> Result<Vec<T>> {
 		let mut items = vec![];
 		let mut after: Option<Uuid> = None;
 		loop {
 			let page: SnapshotPage = self
 				.command(
-					outside,
 					"snapshot_page",
 					json!({"collection":collection,"after":after}),
 				)
@@ -1455,7 +1388,7 @@ impl Home {
 		}
 	}
 	pub async fn task(&self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if self.authority.is_some() {
 			return serde_json::from_value(
 				self.read_record(outside, "task", &self.run.task_id.to_string())
@@ -1464,21 +1397,13 @@ impl Home {
 			.map_err(Into::into);
 		}
 		if self.local() {
-			self.federation
-				.store
-				.task(outside, &scope, self.run.task_id)
-				.await
+			self.federation.store.task(&scope, self.run.task_id).await
 		} else {
-			self.command(outside, "task", json!({})).await
+			self.command("task", json!({})).await
 		}
 	}
-	pub async fn claim(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		task: &Task,
-		agent: &Entry,
-	) -> Result<Task> {
-		let _scope = self.tenancy(outside).await?;
+	pub async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
+		let _scope = self.tenancy().await?;
 		if task.owner.as_deref() == Some(&self.owner())
 			&& task.status != crate::domain::TaskStatus::Open
 		{
@@ -1487,19 +1412,15 @@ impl Home {
 		if self.local() {
 			return Err(Error::Forbidden);
 		}
-		self.command(
-			outside,
-			"claim",
-			json!({"revision":task.revision,"entry":agent}),
-		)
-		.await
+		self.command("claim", json!({"revision":task.revision,"entry":agent}))
+			.await
 	}
 	pub async fn transition(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		next: TaskStatus,
 	) -> Result<Task> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		let t = self.task(outside).await?;
 		if t.status == next {
 			return Ok(t);
@@ -1510,12 +1431,8 @@ impl Home {
 				.transition(&scope, t.id, t.revision, &self.owner(), next)
 				.await
 		} else {
-			self.command(
-				outside,
-				"transition",
-				json!({"revision":t.revision,"status":next}),
-			)
-			.await
+			self.command("transition", json!({"revision":t.revision,"status":next}))
+				.await
 		}
 	}
 	pub async fn transition_terminal(
@@ -1534,7 +1451,7 @@ impl Home {
 		through_seq: i64,
 		reason: Option<&str>,
 	) -> Result<Task> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		let task = self.task(outside).await?;
 		// A could_not the Agent declared before the Run failed is how its Task
 		// ends, with the Agent's reason (#1848).
@@ -1629,11 +1546,11 @@ impl Home {
 			TaskStatus::Failed => RunPhase::Failed,
 			_ => RunPhase::Cancelled,
 		};
-		let frozen = self.freeze(outside, phase, None).await?;
+		let frozen = self.freeze(phase, None).await?;
 		data["key"] = json!(frozen.request_key());
 		frozen.attach(&mut data)?;
 		if let Some(task) = self
-			.optional_command(outside, "run_message_terminal_transition", data)
+			.optional_command("run_message_terminal_transition", data)
 			.await?
 		{
 			return Ok(task);
@@ -1647,11 +1564,10 @@ impl Home {
 	/// first one fixed.
 	async fn freeze(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		phase: RunPhase,
 		completion: Option<&aidash_domain::deliverable::Completion>,
 	) -> Result<FrozenSettlement> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		let store = &self.federation.store;
 		let mut tx = store.pool.begin(&scope).await?;
 		let earlier = terminal::frozen_in(&mut *tx, self.run.id, phase).await?;
@@ -1660,7 +1576,7 @@ impl Home {
 			return Ok(earlier);
 		}
 		let capability: Value = self
-			.command(outside, "run_message_delivery_capability", json!({}))
+			.command("run_message_delivery_capability", json!({}))
 			.await?;
 		// The words an Agent or Aidash left on the Run stay on this Node; the
 		// Home learns the kind and the typed failure (#1848). A completion
@@ -1705,7 +1621,7 @@ impl Home {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		if let Some((_, root)) = self.receiving_card(outside).await? {
 			let pool = self.federation.store.pool.clone();
-			let scope = self.tenancy(outside).await?;
+			let scope = self.tenancy().await?;
 			let root_id = root.id;
 			let verdict = verdict.clone();
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
@@ -1726,7 +1642,7 @@ impl Home {
 		}
 		if self.local() {
 			let pool = self.federation.store.pool.clone();
-			let scope = self.tenancy(outside).await?;
+			let scope = self.tenancy().await?;
 			let task_id = self.run.task_id;
 			let verdict = verdict.clone();
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
@@ -1745,7 +1661,7 @@ impl Home {
 			output.apply_refusal_note();
 			output.value
 		} else {
-			self.command(outside, "goal_verdict", json!({
+			self.command("goal_verdict", json!({
 				"run_id": self.run.id,
 				"key": format!("{}:goal-verdict:{}:{}", self.run.id, verdict.response_epoch, crate::registry::digest(&json!(verdict.goal))),
 				"verdict": verdict
@@ -1760,7 +1676,7 @@ impl Home {
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
-			let scope = self.tenancy(outside).await?;
+			let scope = self.tenancy().await?;
 			let ended = self
 				.federation
 				.store
@@ -1792,7 +1708,7 @@ impl Home {
 			let thread_id = task.thread_id;
 			if let Some(authority) = &self.authority {
 				authority
-					.outside_transaction(outside, async {
+					.outside_transaction(async {
 						let settled =
 							crate::database::provider_io::try_isolated_root(move |outside| {
 								Box::pin(async move {
@@ -1846,14 +1762,7 @@ impl Home {
 				self.receiver
 					.as_ref()
 					.ok_or(Error::Forbidden)?
-					.complete_receiving_card(
-						outside,
-						&self.federation,
-						&self.run,
-						key,
-						completion,
-						abandon,
-					)
+					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
 					.await?;
 				&[][..]
 			} else {
@@ -1870,24 +1779,19 @@ impl Home {
 			} else {
 				RunPhase::Completed
 			};
-			let frozen = self.freeze(outside, phase, Some(completion)).await?;
+			let frozen = self.freeze(phase, Some(completion)).await?;
 			// A completion names its version even when the Home settles alone.
 			data["settlement_version"] = json!(frozen.version);
 			frozen.attach(&mut data)?;
-			self.command(outside, "run_message_complete", data).await
+			self.command("run_message_complete", data).await
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
-	pub async fn abandon_unassigned(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		parent: Uuid,
-		ids: &[Uuid],
-	) -> Result<Vec<Uuid>> {
+	pub async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		if parent != self.run.task_id {
 			return Err(Error::Forbidden);
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if self.local() {
 			self.federation
 				.store
@@ -1901,11 +1805,7 @@ impl Home {
 				aidash_domain::registry::rules::digest(&json!(ids))
 			);
 			let result = self
-				.command::<Value>(
-					outside,
-					"run_abandon_unassigned",
-					json!({"key":key,"abandon":ids}),
-				)
+				.command::<Value>("run_abandon_unassigned", json!({"key":key,"abandon":ids}))
 				.await?;
 			Ok(serde_json::from_value(result["abandoned"].clone())?)
 		}
@@ -1967,7 +1867,7 @@ impl Home {
 		key: &str,
 		input: &NewTask,
 	) -> Result<Task> {
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
 				.create_task(outside, &self.federation, self.execution_run()?, key, input)
@@ -1979,23 +1879,19 @@ impl Home {
 				.create_task(&scope, self.run.thread_id, input, &self.owner(), Some(key))
 				.await
 		} else {
-			self.command(outside, "create_task", json!({"key":key,"task":input}))
+			self.command("create_task", json!({"key":key,"task":input}))
 				.await
 		}
 	}
 	pub(crate) async fn set_child_goal(&self, key: &str, child: Uuid, goal: &str) -> Result<()> {
 		if !self.local() {
-			self.command::<Value>(
-				outside,
-				"child_goal",
-				json!({"key":key,"child":child,"goal":goal}),
-			)
-			.await?;
+			self.command::<Value>("child_goal", json!({"key":key,"child":child,"goal":goal}))
+				.await?;
 			return Ok(());
 		}
 		use crate::apps::workspaces::repositories::goals;
 		let pool = self.federation.store.pool.clone();
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		let owner = self.owner();
 		let parent_task_id = self.run.task_id;
 		let thread_id = self.run.thread_id;
@@ -2065,7 +1961,7 @@ impl Home {
 	) -> Result<Delegation> {
 		// A Run started by a Remote Grant has no local authority: its Home owns
 		// the Task and hands it on, to its own Node or to any other (#654).
-		let _scope = self.tenancy(outside).await?;
+		let _scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
 				.delegate_selected(
@@ -2125,7 +2021,7 @@ impl Home {
 		{
 			command["inherited_task_model"] = json!(model);
 		}
-		self.command(outside, "delegate", command).await
+		self.command("delegate", command).await
 	}
 	pub async fn message(
 		&self,
@@ -2141,7 +2037,7 @@ impl Home {
 				.federation
 				.store
 				.message_from_run(
-					&self.tenancy(outside).await?,
+					&self.tenancy().await?,
 					&local,
 					&self.owner(),
 					content,
@@ -2150,7 +2046,7 @@ impl Home {
 				)
 				.await;
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			let run = match self.authority {
 				Some(_) => self.execution_run()?.metadata(),
@@ -2168,7 +2064,7 @@ impl Home {
 				)
 				.await
 		} else {
-			self.command::<Value>(outside, "message", json!({"key":key,"content":content}))
+			self.command::<Value>("message", json!({"key":key,"content":content}))
 				.await?;
 			Ok(())
 		}
@@ -2190,7 +2086,7 @@ impl Home {
 				.store
 				.response_message_in_run(
 					outside,
-					&self.tenancy(outside).await?,
+					&self.tenancy().await?,
 					RunResponseMessage {
 						run: &local,
 						worker,
@@ -2202,7 +2098,7 @@ impl Home {
 				)
 				.await;
 		}
-		let scope = self.tenancy(outside).await?;
+		let scope = self.tenancy().await?;
 		if self.authority.is_some() || self.local() {
 			self.federation
 				.store
@@ -2234,7 +2130,7 @@ impl Home {
 					included_input_seq,
 				)
 				.await?;
-			self.command::<Value>(outside,
+			self.command::<Value>(
 				"run_message_output",
 				json!({"run_id":self.run.id,"included_input_seq":included_input_seq,"key":key,"content":content}),
 			)
@@ -2242,25 +2138,16 @@ impl Home {
 			Ok(())
 		}
 	}
-	pub async fn human_message(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		content: &str,
-	) -> Result<()> {
-		let scope = self.tenancy(outside).await?;
+	pub async fn human_message(&self, key: &str, content: &str) -> Result<()> {
+		let scope = self.tenancy().await?;
 		if self.local() {
 			self.federation
 				.store
 				.message(&scope, self.run.thread_id, "human", content, Some(key))
 				.await
 		} else {
-			self.command::<Value>(
-				outside,
-				"human_message",
-				json!({"key":key,"content":content}),
-			)
-			.await?;
+			self.command::<Value>("human_message", json!({"key":key,"content":content}))
+				.await?;
 			Ok(())
 		}
 	}
@@ -2315,17 +2202,11 @@ impl Home {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn report(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		key: &str,
-		kind: &str,
-		data: Value,
-	) -> Result<()> {
+	pub async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
 		if self.run.agent_id == aidash_domain::tool::conductor::ID || self.local() {
 			return Ok(());
 		}
-		self.command::<Value>(outside, "event", json!({"key":key,"kind":kind,"data":data}))
+		self.command::<Value>("event", json!({"key":key,"kind":kind,"data":data}))
 			.await?;
 		Ok(())
 	}
@@ -2361,11 +2242,8 @@ impl Federation {
 		authority: Option<crate::authorization::execution::WorkerAuthority>,
 		reason: Option<&str>,
 	) -> Result<Task> {
-		let scope = self.store.run_tenancy(outside, run.id).await?;
-		let through_seq = self
-			.store
-			.run_input_high_watermark(outside, &scope, run.id)
-			.await?;
+		let scope = self.store.run_tenancy(run.id).await?;
+		let through_seq = self.store.run_input_high_watermark(&scope, run.id).await?;
 		let home = Home::for_delivery(self.clone(), run.clone()).with_authority(authority);
 		home.transition_terminal_with_reason(outside, target, through_seq, reason)
 			.await

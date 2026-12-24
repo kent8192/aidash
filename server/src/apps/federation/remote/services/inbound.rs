@@ -57,52 +57,38 @@ impl InboundRepository for Federation {
 		chrono::Utc::now().timestamp().max(0) as u64
 	}
 
-	async fn node_tenant(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &NodeName,
-	) -> Result<Option<TenantName>> {
+	async fn node_tenant(&self, node: &NodeName) -> Result<Option<TenantName>> {
 		let holder = self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+			.atomic(&TenancyScope::NoTenant, async |tx| {
 				registrations::name_tenant(tx, node.as_str()).await
 			})
 			.await?;
 		holder.map(TenantName::new).transpose().map_err(Into::into)
 	}
 
-	async fn tenant_live(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &TenantName,
-	) -> Result<bool> {
+	async fn tenant_live(&self, tenant: &TenantName) -> Result<bool> {
 		Ok(!self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+			.atomic(&TenancyScope::NoTenant, async |tx| {
 				tenant_deletions::is_deleted(tx, tenant.as_str()).await
 			})
 			.await?)
 	}
 
-	async fn node_live(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &TenantName,
-		node: &NodeName,
-	) -> Result<bool> {
+	async fn node_live(&self, tenant: &TenantName, node: &NodeName) -> Result<bool> {
 		Ok(self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+			.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 				nodes::is_live(tx, tenant.as_str(), node.as_str()).await
 			})
 			.await?)
 	}
 	async fn closed_node_request(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeAddress,
 		sender: &NodeAddress,
@@ -112,7 +98,7 @@ impl InboundRepository for Federation {
 		Ok(self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+			.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 				super::super::repositories::routes::closed_node_request_in(
 					tx,
 					tenant.as_str(),
@@ -127,7 +113,6 @@ impl InboundRepository for Federation {
 	}
 	async fn registration(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -135,7 +120,7 @@ impl InboundRepository for Federation {
 		Ok(self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+			.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 				registrations::get(tx, tenant.as_str(), receiver.as_str(), sender).await
 			})
 			.await?)
@@ -156,28 +141,19 @@ impl InboundRepository for Federation {
 
 	async fn subject_may_use(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		subject: &str,
 	) -> Result<bool> {
-		Ok(
-			receiving_keys::subject_may_use(outside, &self.store.pool, tenant, receiver, subject)
-				.await?,
-		)
+		Ok(receiving_keys::subject_may_use(&self.store.pool, tenant, receiver, subject).await?)
 	}
 
-	async fn receiving_keys(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		owner: &ReceivingKeyOwner,
-	) -> Result<Option<ReceivingKeys>> {
-		Ok(receiving_keys::get(outside, &self.store.pool, owner).await?)
+	async fn receiving_keys(&self, owner: &ReceivingKeyOwner) -> Result<Option<ReceivingKeys>> {
+		Ok(receiving_keys::get(&self.store.pool, owner).await?)
 	}
 
 	async fn record_token(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &DeploymentId,
@@ -191,7 +167,7 @@ impl InboundRepository for Federation {
 		Ok(self
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+			.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 				FederationTokenId::record(
 					tx,
 					tenant.as_str(),
@@ -207,14 +183,12 @@ impl InboundRepository for Federation {
 
 	async fn advance_keys(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,
 		keys: &aidash_domain::nodes::keys::TrustedDeploymentKeys,
 	) -> Result<bool> {
 		Ok(receiving_keys::advance(
-			outside,
 			&self.store.pool,
 			owner,
 			expected_keys_revision,
@@ -225,7 +199,6 @@ impl InboundRepository for Federation {
 	}
 	async fn advance_recovery_keys(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,
@@ -239,7 +212,6 @@ impl InboundRepository for Federation {
 			request,
 		};
 		Ok(receiving_keys::advance_recovery(
-			outside,
 			&self.store.pool,
 			owner,
 			expected_keys_revision,

@@ -31,13 +31,8 @@ fn state_lock_key(state: &[u8]) -> String {
 }
 
 impl DashboardLoginTransaction {
-	pub(crate) async fn consume_bound(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		state: Vec<u8>,
-		browser: Vec<u8>,
-	) -> Result<Self> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn consume_bound(db: &Pool, state: Vec<u8>, browser: Vec<u8>) -> Result<Self> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::DashboardLoginTransactions,
@@ -69,12 +64,8 @@ impl DashboardLoginTransaction {
 		.await
 	}
 
-	pub(crate) async fn reserve(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			// Keep capacity admission short; discovery happens after commit.
 			crate::database::lock_order::advisory_xact(
 				tx,
@@ -110,12 +101,8 @@ impl DashboardLoginTransaction {
 		Ok(())
 	}
 
-	pub(crate) async fn consume(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		state: Vec<u8>,
-	) -> Result<Self> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn consume(db: &Pool, state: Vec<u8>) -> Result<Self> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::DashboardLoginTransactions,
@@ -176,23 +163,21 @@ impl DashboardIdentity {
 	}
 
 	pub(crate) async fn register(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
 	) -> Result<Self> {
-		Self::register_source(outside, db, sign_in, Uuid::new_v4()).await
+		Self::register_source(db, sign_in, Uuid::new_v4()).await
 	}
 
 	/// Preserve the authentication server's original source UUID. Existing
 	/// issuer/subject rows are never re-keyed during the common-auth cutover.
 	#[tracing::instrument(skip_all)]
 	pub(crate) async fn register_source(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
 		source_id: Uuid,
 	) -> Result<Self> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			let issuer = &sign_in.issuer;
 			let subject = &sign_in.subject;
@@ -280,13 +265,12 @@ impl DashboardIdentity {
 	}
 
 	pub(crate) async fn record_valid(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		checked_at: DateTime<Utc>,
 		valid_since: Option<DateTime<Utc>>,
 	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let mut row = Self::lock_sign_in_row(tx, Expr::col("id").eq(Expr::value(id)))
 				.await?
 				.ok_or(Error::Forbidden)?;
@@ -327,12 +311,11 @@ impl DashboardIdentity {
 	}
 
 	pub(crate) async fn disable_if_current(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		checked_at: Option<DateTime<Utc>>,
 	) -> Result<bool> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::DashboardIdentities,
@@ -371,13 +354,9 @@ impl DashboardIdentity {
 	}
 
 	/// Identities with a live session or a Run still in progress in any Tenant.
-	pub(crate) async fn active(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		idle_seconds: i64,
-	) -> Result<Vec<Self>> {
+	pub(crate) async fn active(db: &Pool, idle_seconds: i64) -> Result<Vec<Self>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
-		db.atomic_with(outside, &scope, async |tx| {
+		db.atomic(&scope, async |tx| {
 			let now = database_time(tx).await?;
 			DashboardSession::objects()
 				.filter(DashboardSession::field_expires_at().lte(now))
@@ -472,7 +451,6 @@ impl DashboardSession {
 
 	#[tracing::instrument(skip_all)]
 	pub(crate) async fn start(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		identity: Uuid,
 		hashes: (Vec<u8>, Vec<u8>),
@@ -481,7 +459,7 @@ impl DashboardSession {
 		lifetime: i64,
 		previous: Option<Vec<u8>>,
 	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			// Session creation does not change identity state. Share the row with
 			// existing requests, while still serializing with disable and logout-all.
 			let lock_started = Instant::now();
@@ -543,13 +521,8 @@ impl DashboardSession {
 		.await
 	}
 
-	pub(crate) async fn revoke(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		id: Uuid,
-		all_for_identity: bool,
-	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn revoke(db: &Pool, id: Uuid, all_for_identity: bool) -> Result<()> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			if all_for_identity {
 				crate::database::lock_order::query_one(
 					tx,
@@ -627,12 +600,8 @@ impl DashboardSession {
 		Ok(())
 	}
 
-	pub(crate) async fn record_activity(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		id: Uuid,
-	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn record_activity(db: &Pool, id: Uuid) -> Result<()> {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			Self::objects()
 				.filter(Self::field_id().eq(id))
@@ -646,7 +615,6 @@ impl DashboardSession {
 
 impl DashboardLogoutToken {
 	pub(crate) async fn revoke_sessions(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		issuer: &str,
 		subject: Option<&str>,
@@ -654,7 +622,7 @@ impl DashboardLogoutToken {
 		jti: Vec<u8>,
 		expires_at: DateTime<Utc>,
 	) -> Result<()> {
-		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			Self::objects()
 				.filter(Self::field_expires_at().lt(now - Duration::seconds(30)))

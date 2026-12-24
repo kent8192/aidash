@@ -10,9 +10,5 @@ use async_trait::async_trait;
 /// materialized `report_snapshots` table across viewers.
 #[async_trait]
 pub trait ReportProjectionReader: Send + Sync {
-	async fn node_report(
-		&self,
-		outside: &mut crate::OutsideTx,
-		node: &NodeName,
-	) -> Result<ReportSnapshot>;
+	async fn node_report(&self, node: &NodeName) -> Result<ReportSnapshot>;
 }

@@ -150,11 +150,7 @@ Query::select()
 		.value
 		.map_err(Into::into)
 	}
-	async fn record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		attempt: Uuid,
-	) -> Result<Option<Record>> {
+	async fn record(&self, attempt: Uuid) -> Result<Option<Record>> {
 		let record: Option<StoredDispatch> = {
 			let query_bind_1 = attempt;
 			crate::database::native::query_as(
@@ -167,17 +163,12 @@ Query::select()
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(self.store.pool.in_scope_with(outside, &self.scope))
+			.fetch_optional(self.store.pool.in_scope(&self.scope))
 			.await?
 		};
 		Ok(record.map(Into::into))
 	}
-	async fn admit(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		input: &Input,
-		reservations: &[Reserved],
-	) -> Result<u64> {
+	async fn admit(&self, input: &Input, reservations: &[Reserved]) -> Result<u64> {
 		let changed = {
 			let query_bind_1 = input.usage.attempt_id;
 			let query_bind_2 = input.usage.digest()?;
@@ -202,19 +193,12 @@ Query::select()
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(self.store.pool.in_scope_with(outside, &self.scope))
+			.execute(self.store.pool.in_scope(&self.scope))
 			.await?
 		};
 		Ok(changed.rows_affected())
 	}
-	async fn finalize(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		attempt: Uuid,
-		from: &str,
-		state: &str,
-		value: &Value,
-	) -> Result<u64> {
+	async fn finalize(&self, attempt: Uuid, from: &str, state: &str, value: &Value) -> Result<u64> {
 		let changed = {
 			let query_bind_1 = attempt;
 			let query_bind_2 = from;
@@ -246,25 +230,18 @@ Query::select()
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(self.store.pool.in_scope_with(outside, &self.scope))
+			.execute(self.store.pool.in_scope(&self.scope))
 			.await?
 		};
 		Ok(changed.rows_affected())
 	}
-	async fn begin_visibility(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
 		Ok(Box::new(Visibility {
 			store: self.store.clone(),
 			_visibility: VisibilityEpoch::begin_for(&self.store, "dispatch").await?,
 		}))
 	}
-	async fn mark_peer_finalized(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		attempt: Uuid,
-	) -> Result<()> {
+	async fn mark_peer_finalized(&self, attempt: Uuid) -> Result<()> {
 		{
 			let query_bind_1 = attempt;
 			crate::database::native::query(
@@ -277,7 +254,7 @@ Query::select()
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(self.store.pool.in_scope_with(outside, &self.scope))
+			.execute(self.store.pool.in_scope(&self.scope))
 			.await?
 		};
 		Ok(())
@@ -294,11 +271,7 @@ fn reconcile() -> TenancyScope {
 
 #[async_trait]
 impl DispatchVisibility for Visibility {
-	async fn terminal_record(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		attempt: Uuid,
-	) -> Result<Option<Record>> {
+	async fn terminal_record(&mut self, attempt: Uuid) -> Result<Option<Record>> {
 		let record: Option<StoredDispatch> = {
 			let query_bind_1 = attempt;
 			crate::database::native::query_as(
@@ -311,15 +284,12 @@ impl DispatchVisibility for Visibility {
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(self.store.pool.in_scope_with(outside, &reconcile()))
+			.fetch_optional(self.store.pool.in_scope(&reconcile()))
 			.await?
 		};
 		Ok(record.map(Into::into))
 	}
-	async fn abort_stale_preparations(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<()> {
+	async fn abort_stale_preparations(&mut self) -> Result<()> {
 		crate::database::native::query(
 			&Query::update()
 				.table(Alias::new("generation_remote_dispatches"))
@@ -333,11 +303,11 @@ impl DispatchVisibility for Visibility {
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(self.store.pool.in_scope_with(outside, &reconcile()))
+		.execute(self.store.pool.in_scope(&reconcile()))
 		.await?;
 		Ok(())
 	}
-	async fn pending(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Uuid>> {
+	async fn pending(&mut self) -> Result<Vec<Uuid>> {
 		let ids: Vec<Uuid> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("attempt_id"))
@@ -349,7 +319,7 @@ impl DispatchVisibility for Visibility {
 				.limit(16)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(self.store.pool.in_scope_with(outside, &reconcile()))
+		.scalar_all(self.store.pool.in_scope(&reconcile()))
 		.await?;
 		Ok(ids)
 	}
@@ -357,24 +327,13 @@ impl DispatchVisibility for Visibility {
 
 #[async_trait]
 impl GenerationDispatchSettlement for NativeSettlement {
-	async fn local(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		usage: &Usage,
-		result: &Finalization,
-	) -> Result<()> {
-		crate::generation::remote::finalize(outside, &self.runtime.store, usage, result)
+	async fn local(&self, usage: &Usage, result: &Finalization) -> Result<()> {
+		crate::generation::remote::finalize(&self.runtime.store, usage, result)
 			.await
 			.map_err(Into::into)
 	}
-	async fn peer(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		input: &FinalizeInput,
-	) -> Result<bool> {
+	async fn peer(&self, node: &str, input: &FinalizeInput) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
-			outside,
 			&self.runtime,
 			input.usage.admission_id,
 			input.usage.grant_id,

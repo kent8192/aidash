@@ -11,7 +11,6 @@ pub struct NativeConnectionPolicy {
 impl ConnectionPolicy for NativeConnectionPolicy {
 	async fn registered_clients(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		subject: &str,
 		issuer: &str,
@@ -20,7 +19,7 @@ impl ConnectionPolicy for NativeConnectionPolicy {
 		let rows = NativeRepository {
 			pool: self.pool.clone(),
 		}
-		.read_clients(outside, tenant)
+		.read_clients(tenant)
 		.await?;
 		let mut personal = None;
 		let mut shared = None;
@@ -37,18 +36,13 @@ impl ConnectionPolicy for NativeConnectionPolicy {
 		}
 		Ok((personal, shared))
 	}
-	async fn scope_ceiling(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		resource: &str,
-	) -> Result<Option<Vec<String>>> {
+	async fn scope_ceiling(&self, tenant: &str, resource: &str) -> Result<Option<Vec<String>>> {
 		let resource = canonical_resource(resource)
 			.map_err(|error| aidash_application::Error::Invalid(error.to_string()))?;
 		let row = NativeRepository {
 			pool: self.pool.clone(),
 		}
-		.read_ceiling(outside, tenant, &resource)
+		.read_ceiling(tenant, &resource)
 		.await?;
 		Ok(row.map(|row| row.scopes))
 	}

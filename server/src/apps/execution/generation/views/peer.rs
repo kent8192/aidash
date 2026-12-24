@@ -66,10 +66,7 @@ pub async fn reserve_usage(
 	#[inject] peer: InboundCall,
 	Json(input): Json<dispatch::Input>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(protocol::reserve(outside, runtime, peer.0, input).await)
-	}))
-	.await
+	crate::http::json(protocol::reserve(runtime, peer.0, input).await)
 }
 
 #[post(
@@ -82,10 +79,7 @@ pub async fn verify_usage(
 	#[inject] peer: InboundCall,
 	Json(input): Json<dispatch::Input>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(protocol::verify(outside, runtime, peer.0, input).await)
-	}))
-	.await
+	crate::http::json(protocol::verify(runtime, peer.0, input).await)
 }
 
 #[post(
@@ -98,8 +92,5 @@ pub async fn finalize_usage(
 	#[inject] peer: InboundCall,
 	Json(input): Json<dispatch::FinalizeInput>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(protocol::finalize(outside, runtime, peer.0, input).await)
-	}))
-	.await
+	crate::http::json(protocol::finalize(runtime, peer.0, input).await)
 }

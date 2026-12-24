@@ -288,7 +288,6 @@ impl Channels {
 	) -> Result<ChannelAttachment> {
 		crate::http::validate(&input)?;
 		crate::apps::uploads::views::ensure_assembled(
-			outside,
 			&self.runtime,
 			self.actor.clone(),
 			input.upload_id,

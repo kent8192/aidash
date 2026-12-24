@@ -89,12 +89,7 @@ pub(crate) enum Standing {
 /// Reads one sample as the Run the host resolved from the journaled delivery.
 #[async_trait::async_trait]
 pub(crate) trait ConsumerReader: Send + Sync {
-	async fn read(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sample: &Sample,
-		consumer: Uuid,
-	) -> PilotReadOutcome;
+	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
 	/// a read at `places`. It stays so until that transaction ends. Asks the
 	/// database only: a Space Base that moved on counts as busy, and a file that is
@@ -292,7 +287,6 @@ impl<'a> ConsumerRunReader<'a> {
 	/// the places as a proof names them. All of them were looked up in one Space Base.
 	async fn locate<'f>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		consumer: Uuid,
 		files: &'f [ItemFile],
@@ -351,12 +345,7 @@ impl<'a> ConsumerRunReader<'a> {
 			.collect())
 	}
 
-	async fn read_files(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sample: &Sample,
-		consumer: Uuid,
-	) -> Result<PilotReadOutcome> {
+	async fn read_files(&self, sample: &Sample, consumer: Uuid) -> Result<PilotReadOutcome> {
 		let tenant = sample.check.route.queue.tenant();
 		let Some(result) = &sample.result else {
 			return Ok(PilotReadOutcome::Unverifiable {
@@ -364,9 +353,7 @@ impl<'a> ConsumerRunReader<'a> {
 				detail: "The pilot sample has no recorded result yet.".into(),
 			});
 		};
-		let (found, before) = self
-			.locate(outside, tenant, consumer, &result.files)
-			.await?;
+		let (found, before) = self.locate(tenant, consumer, &result.files).await?;
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
 		let mut mismatched = Vec::new();
@@ -403,9 +390,7 @@ impl<'a> ConsumerRunReader<'a> {
 		}
 		// The read took time. What counts is what the consumer may read now.
 		// The same content again does not mean that nobody published in between.
-		let (current, places) = self
-			.locate(outside, tenant, consumer, &result.files)
-			.await?;
+		let (current, places) = self.locate(tenant, consumer, &result.files).await?;
 		if current != found || places != before {
 			return Ok(PilotReadOutcome::Unverifiable {
 				reason: UnverifiableReason::PublicationPending,
@@ -447,14 +432,9 @@ impl<'a> ConsumerRunReader<'a> {
 
 #[async_trait::async_trait]
 impl ConsumerReader for ConsumerRunReader<'_> {
-	async fn read(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sample: &Sample,
-		consumer: Uuid,
-	) -> PilotReadOutcome {
+	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome {
 		provider_io::require_no_transaction("pilot gate consumer read");
-		match self.read_files(outside, sample, consumer).await {
+		match self.read_files(sample, consumer).await {
 			Ok(outcome) => outcome,
 			Err(error) => unverifiable(&error),
 		}

@@ -59,7 +59,7 @@ impl<
 pub trait ReferenceRepository: Send + Sync {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>>;
 	async fn verified_health(&self, outside: &mut crate::OutsideTx) -> Result<Value>;
-	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record>;
+	async fn snapshot(&self, id: Uuid) -> Result<Record>;
 	async fn read_for_drive(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -80,13 +80,9 @@ pub trait ReferenceRepository: Send + Sync {
 		record: &mut Record,
 		output: Option<(Box<dyn StagedText>, u64, String)>,
 	) -> Result<()>;
-	async fn active(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
-	async fn receipts(
-		&self,
-		outside: &mut crate::OutsideTx,
-		after: Uuid,
-	) -> Result<Vec<(Uuid, Value)>>;
-	async fn acknowledge(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<()>;
+	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>>;
+	async fn receipts(&self, after: Uuid) -> Result<Vec<(Uuid, Value)>>;
+	async fn acknowledge(&self, id: Uuid) -> Result<()>;
 	async fn request(
 		&self,
 		outside: &mut crate::OutsideTx,

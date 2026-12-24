@@ -127,16 +127,11 @@ fn requester(tenant: &str, duty: &Duty) -> SubjectIdentity {
 	}
 }
 
-async fn load(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	tenant: &str,
-	id: Uuid,
-) -> Result<Option<Duty>> {
+async fn load(f: &Federation, tenant: &str, id: Uuid) -> Result<Option<Duty>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			duty_repository::load(&mut **tx, tenant, id, false).await
 		})
 		.await
@@ -189,7 +184,7 @@ async fn watch(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<Uuid>> {
-	let Some(duty) = load(outside, f, tenant, id).await? else {
+	let Some(duty) = load(f, tenant, id).await? else {
 		return Ok(None);
 	};
 	let mut authorized = false;
@@ -390,7 +385,7 @@ async fn settle(
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let tenant = script.tenant.as_str();
-	let Some(duty) = load(outside, f, tenant, script.duty).await? else {
+	let Some(duty) = load(f, tenant, script.duty).await? else {
 		return Ok(false);
 	};
 	let mut authorized = false;

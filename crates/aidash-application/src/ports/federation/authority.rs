@@ -36,18 +36,11 @@ impl Unreachable {
 pub trait Peers: Send + Sync {
 	async fn route(
 		&self,
-		outside: &mut crate::OutsideTx,
 		node: &str,
 		request: &crate::federation::inbound::RequestDigest<'_>,
 	) -> Result<Route>;
 }
 #[async_trait]
 pub trait Transport: Send + Sync {
-	async fn request(
-		&self,
-		outside: &mut crate::OutsideTx,
-		route: &Route,
-		path: &str,
-		body: &Value,
-	) -> Result<Reply>;
+	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply>;
 }

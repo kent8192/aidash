@@ -236,18 +236,13 @@ impl ThreadScope for Scope<'_> {
 		}
 		Ok(())
 	}
-	async fn delete_attachments(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		thread: Uuid,
-	) -> Result<()> {
+	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
 		let ids = crate::database::native::query_scalar::<Uuid>(
 			&card_threads(thread).to_string(PostgresQueryBuilder),
 		)
 		.scalar_all(&mut **self.access.tx)
 		.await?;
 		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
-			outside,
 			self.access.tx.native_mut(),
 			&self.access.identity.tenant,
 			&ids,

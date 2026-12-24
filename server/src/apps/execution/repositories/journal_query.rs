@@ -345,15 +345,9 @@ async fn attempt(
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
 	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
-	let snapshot = JournalSource::snapshot(
-		store,
-		outside,
-		tenancy,
-		run.id,
-		target_run.unwrap_or(run.id),
-		range,
-	)
-	.await?;
+	let snapshot =
+		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
+			.await?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
 		outside,
@@ -552,15 +546,8 @@ async fn attempt(
 	// Recheck the Journal the cell actually read: the same target Run and
 	// authorized range as the snapshot above. A reader that lost the target
 	// meanwhile gets nothing built from it either.
-	let recheck = JournalSource::snapshot(
-		store,
-		outside,
-		tenancy,
-		run.id,
-		target_run.unwrap_or(run.id),
-		range,
-	)
-	.await;
+	let recheck =
+		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range).await;
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
@@ -777,7 +764,7 @@ pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 			.limit(32)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(store.pool.in_scope_with(outside, &MAINTENANCE))
+	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
 	if rows.is_empty() {
 		*cursor = Uuid::nil();
@@ -795,7 +782,7 @@ pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(store.pool.in_scope_with(outside, &MAINTENANCE))
+			.scalar_optional(store.pool.in_scope(&MAINTENANCE))
 			.await?;
 			let terminal = is_terminal(phase.as_deref());
 			if terminal

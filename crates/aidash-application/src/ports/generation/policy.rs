@@ -51,7 +51,7 @@ pub type PolicySessionWork<'o> = Box<
 #[async_trait]
 pub trait GenerationPolicies: Send + Sync {
 	fn principal(&self) -> &Principal;
-	async fn ids(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<String>>;
+	async fn ids(&self, tenant: &str) -> Result<Vec<String>>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,

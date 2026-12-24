@@ -185,7 +185,6 @@ impl NodeRegistrations {
 	/// to that receiving Node. Only holders of `node.federation_tools.manage` read them.
 	pub(crate) async fn tool_asks(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -199,10 +198,10 @@ impl NodeRegistrations {
 		let f = self.runtime.clone();
 		let (hosted, issued, next_cursor) = self
 			.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						require_manage(administrator, tx, (tenant.as_str(), &node, &source))
 							.await?;
 						let after = match cursor {
@@ -350,12 +349,12 @@ impl NodeRegistrations {
 		let source = parse_address(&source_node)?;
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				let registration = (tenant.as_str(), &node, &source);
 				let found = f
 					.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						require_manage(administrator, tx, registration).await?;
 						if asks::admitted_from(tx, &tenant, node.as_str(), &source, id).await? {
 							return Ok(Found::Receiver(id));
@@ -374,7 +373,7 @@ impl NodeRegistrations {
 							.await
 					}
 					Found::Home(grant) => {
-						self.answer_as_home(outside, administrator, registration, grant, &input)
+						self.answer_as_home(administrator, registration, grant, &input)
 							.await
 					}
 				}
@@ -450,7 +449,7 @@ impl NodeRegistrations {
 				};
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						require_manage(administrator, tx, registration).await?;
 						match choice {
 							AskChoice::RunOnly => {
@@ -515,7 +514,6 @@ impl NodeRegistrations {
 	/// The Home's people answer for a Remote Grant it issued to the registered receiving Node.
 	async fn answer_as_home(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		administrator: &Arc<TenantAdministrator>,
 		registration: (&str, &NodeName, &NodeAddress),
 		grant: asks::HomeGrant,
@@ -561,7 +559,7 @@ impl NodeRegistrations {
 				// span: decide the permission again just before it, after the status request.
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						require_manage(administrator, tx, registration).await
 					})
 					.await?;
@@ -576,7 +574,7 @@ impl NodeRegistrations {
 				.map_err(Error::from)?;
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						audit(tx, &by, tenant).await
 					})
 					.await?;
@@ -590,7 +588,7 @@ impl NodeRegistrations {
 				};
 				f.store
 					.pool
-					.atomic_with(outside, &administrator.scope()?, async |tx| {
+					.atomic(&administrator.scope()?, async |tx| {
 						// Decided again here: the status request ran outside any transaction.
 						require_manage(administrator, tx, registration).await?;
 						if asks::home_grant(tx, tenant, node.as_str(), receiver, grant.id)

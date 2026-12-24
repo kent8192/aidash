@@ -41,31 +41,23 @@ pub(crate) struct Context<'a>(
 );
 
 impl Context<'_> {
-	async fn execution(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Cow<'_, Run>> {
+	async fn execution(&self, id: Uuid) -> Result<Cow<'_, Run>> {
 		if let Some((run, _)) = self.1 {
 			return Ok(Cow::Borrowed(run));
 		}
 		Ok(Cow::Owned(
 			self.0
 				.store
-				.run(&self.0.store.run_tenancy(outside, id).await?, id)
+				.run(&self.0.store.run_tenancy(id).await?, id)
 				.await?,
 		))
 	}
 
-	async fn tenant(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Cow<'_, TenantName>> {
+	async fn tenant(&self, id: Uuid) -> Result<Cow<'_, TenantName>> {
 		if let Some((_, tenant)) = self.1 {
 			return Ok(Cow::Borrowed(tenant));
 		}
-		Ok(Cow::Owned(self.0.store.run_tenant(outside, id).await?))
+		Ok(Cow::Owned(self.0.store.run_tenant(id).await?))
 	}
 }
 
@@ -74,17 +66,11 @@ impl Definitions for Context<'_> {
 	fn node(&self) -> &str {
 		self.0.config.deployment.as_str()
 	}
-	async fn definition(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &RunMetadata,
-		id: &str,
-		version: &str,
-	) -> Result<Entry> {
-		let tenant = self.tenant(outside, run.id).await?;
+	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry> {
+		let tenant = self.tenant(run.id).await?;
 		self.0
 			.registry
-			.get_for_run(outside, &tenant, run.clone(), id, version)
+			.get_for_run(&tenant, run.clone(), id, version)
 			.await
 			.map_err(Into::into)
 	}
@@ -92,38 +78,27 @@ impl Definitions for Context<'_> {
 
 #[async_trait]
 impl PromptSources for Context<'_> {
-	async fn snapshot(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &RunMetadata,
-	) -> Result<BindingSnapshot> {
-		binding_snapshot(&*self.execution(outside, run.id).await?)
+	async fn snapshot(&self, run: &RunMetadata) -> Result<BindingSnapshot> {
+		binding_snapshot(&*self.execution(run.id).await?)
 	}
 	async fn documents(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		run: &RunMetadata,
 		sources: &[Entry],
 		budget: &aidash_domain::registry::knowledge::delivery::Budget,
 	) -> Result<Value> {
-		let tenant = self.tenant(outside, run.id).await?;
+		let tenant = self.tenant(run.id).await?;
 		self.0
 			.registry
-			.deliver_documents(outside, &tenant, sources, budget)
+			.deliver_documents(&tenant, sources, budget)
 			.await
 			.map_err(Into::into)
 	}
 	fn validation(&self) -> DefinitionValidation {
 		crate::bootstrap::registry_validation_for(&self.0.store)
 	}
-	async fn standing_instructions(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &RunMetadata,
-	) -> Result<StandingInstructions> {
-		Ok(pinned_instructions(
-			&*self.execution(outside, run.id).await?,
-		))
+	async fn standing_instructions(&self, run: &RunMetadata) -> Result<StandingInstructions> {
+		Ok(pinned_instructions(&*self.execution(run.id).await?))
 	}
 	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
 		if self.1.is_some() {
@@ -165,16 +140,11 @@ impl<'a> Borrowed<'a> {
 
 #[async_trait]
 impl PromptSources for Borrowed<'_> {
-	async fn snapshot(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		_: &RunMetadata,
-	) -> Result<BindingSnapshot> {
+	async fn snapshot(&self, _: &RunMetadata) -> Result<BindingSnapshot> {
 		binding_snapshot(self.run)
 	}
 	async fn documents(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		_: &RunMetadata,
 		sources: &[Entry],
 		budget: &aidash_domain::registry::knowledge::delivery::Budget,
@@ -190,11 +160,7 @@ impl PromptSources for Borrowed<'_> {
 	fn validation(&self) -> DefinitionValidation {
 		crate::bootstrap::registry_validation_for(&self.federation.store)
 	}
-	async fn standing_instructions(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		_: &RunMetadata,
-	) -> Result<StandingInstructions> {
+	async fn standing_instructions(&self, _: &RunMetadata) -> Result<StandingInstructions> {
 		Ok(pinned_instructions(self.run))
 	}
 	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {

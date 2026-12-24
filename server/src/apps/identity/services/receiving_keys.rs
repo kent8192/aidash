@@ -30,14 +30,13 @@ pub(crate) trait RecoveryProof: Send + Sync {
 }
 
 pub(crate) async fn subject_may_use(
-	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	tenant: &TenantName,
 	receiver: &NodeName,
 	subject: &str,
 ) -> Result<bool> {
 	let outcome = pool
-		.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+		.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 			let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false).await?;
 			if !aidash_domain::identity::authority::enabled(&snapshot.bundle, subject) {
 				return Ok(None);
@@ -85,13 +84,8 @@ pub(crate) async fn subject_may_use(
 	}
 }
 
-pub(crate) async fn get(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	owner: &ReceivingKeyOwner,
-) -> Result<Option<ReceivingKeys>> {
-	pool.atomic_with(
-		outside,
+pub(crate) async fn get(pool: &Pool, owner: &ReceivingKeyOwner) -> Result<Option<ReceivingKeys>> {
+	pool.atomic(
 		&TenancyScope::Tenant(receiving_keys::tenant(owner).clone()),
 		async |tx| receiving_keys::get(tx, owner).await,
 	)
@@ -99,7 +93,6 @@ pub(crate) async fn get(
 }
 
 pub(crate) async fn advance(
-	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	owner: &ReceivingKeyOwner,
 	expected_keys_revision: i64,
@@ -107,7 +100,7 @@ pub(crate) async fn advance(
 	keys: &aidash_domain::nodes::keys::TrustedDeploymentKeys,
 ) -> Result<bool> {
 	let tenant = receiving_keys::tenant(owner);
-	pool.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+	pool.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 		// Deletion takes exclusive policy then capacity locks in this order.
 		let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false).await;
 		match snapshot {
@@ -139,7 +132,6 @@ pub(crate) async fn advance(
 }
 
 pub(crate) async fn advance_recovery(
-	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	owner: &ReceivingKeyOwner,
 	expected_keys_revision: i64,
@@ -148,7 +140,7 @@ pub(crate) async fn advance_recovery(
 	proof: &dyn RecoveryProof,
 ) -> Result<bool> {
 	let ReceivingKeyOwner::Registration { tenant, .. } = owner;
-	pool.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
+	pool.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 		match AuthorizationBundle::lock_snapshot(tx, tenant.as_str(), false).await {
 			Err(crate::Error::TenantDeleted | crate::Error::NotFound(_)) => {
 				return Ok(false);

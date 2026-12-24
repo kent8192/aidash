@@ -131,28 +131,19 @@ impl ExecutionGrantRepository for Grants<'_> {
 	fn node_id(&self) -> &str {
 		self.store.deployment.as_str()
 	}
-	async fn grant(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: Uuid,
-	) -> Result<Option<ExecutionGrant>> {
+	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>> {
 		// A worker learns a Run's Tenant from its grant (#265).
 		Grant::lookup(
-			self.store.pool.in_scope_with(
-				outside,
-				&TenancyScope::Deployment(DeploymentScopeReason::RunTenant),
-			),
+			self.store
+				.pool
+				.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::RunTenant)),
 			run,
 		)
 		.await
 		.map(|grant| grant.map(Into::into))
 		.map_err(Into::into)
 	}
-	async fn is_external_agent_seat(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: Uuid,
-	) -> Result<bool> {
+	async fn is_external_agent_seat(&self, run: Uuid) -> Result<bool> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
 		let mut tx = self.store.pool.begin(&scope).await?;
 		let is_ext =

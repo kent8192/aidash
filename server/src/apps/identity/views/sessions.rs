@@ -26,10 +26,7 @@ pub async fn login(
 	request: Request,
 	Query(query): Query<LoginQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.login(outside, request.headers, query).await)
-	}))
-	.await
+	crate::http::response(service.login(request.headers, query).await)
 }
 
 #[post("/auth/login", name = "sessions-login-discovery", auth = "public")]
@@ -38,14 +35,11 @@ pub async fn login_discovery(
 	request: Request,
 	Form(input): Form<LoginDiscovery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		let f = &service.runtime;
-		crate::http::response(match &f.config.sign_in {
-			Some(sign_in) => sign_in.discover(outside, f, request.headers, input).await,
-			None => Err(crate::Error::Unauthorized),
-		})
-	}))
-	.await
+	let f = &service.runtime;
+	crate::http::response(match &f.config.sign_in {
+		Some(sign_in) => sign_in.discover(f, request.headers, input).await,
+		None => Err(crate::Error::Unauthorized),
+	})
 }
 
 #[get("/auth/callback", name = "sessions-callback", auth = "public")]
@@ -54,10 +48,7 @@ pub async fn callback(
 	request: Request,
 	Query(query): Query<CallbackQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.callback(outside, request.headers, query).await)
-	}))
-	.await
+	crate::http::response(service.callback(request.headers, query).await)
 }
 
 #[get("/auth/session", name = "sessions-session-info", auth = "public")]
@@ -65,10 +56,7 @@ pub async fn session_info(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.session_info(outside, request.headers).await)
-	}))
-	.await
+	crate::http::response(service.session_info(request.headers).await)
 }
 
 #[get(
@@ -80,10 +68,7 @@ pub async fn registration_status(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.registration_status(outside, request.headers).await)
-	}))
-	.await
+	crate::http::response(service.registration_status(request.headers).await)
 }
 
 #[post(
@@ -95,10 +80,7 @@ pub async fn registration_create(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.registration_create(outside, request.headers).await)
-	}))
-	.await
+	crate::http::json(service.registration_create(request.headers).await)
 }
 
 #[get(
@@ -110,10 +92,7 @@ pub async fn admin_registrations(
 	#[inject] service: Depends<DashboardSessions>,
 	Query(page): Query<AdminMappingPage>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_registrations(outside, page).await)
-	}))
-	.await
+	crate::http::json(service.admin_registrations(page).await)
 }
 
 #[get(
@@ -125,10 +104,7 @@ pub async fn admin_identity(
 	#[inject] service: Depends<DashboardSessions>,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_identity(outside, id).await)
-	}))
-	.await
+	crate::http::json(service.admin_identity(id).await)
 }
 
 #[post(
@@ -141,10 +117,7 @@ pub async fn admin_restore_identity(
 	#[inject] actor: Option<BrowserOrigin>,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::status(service.admin_restore_identity(outside, actor, id).await)
-	}))
-	.await
+	crate::http::status(service.admin_restore_identity(actor, id).await)
 }
 
 #[post(
@@ -157,10 +130,7 @@ pub async fn admin_erase_display(
 	#[inject] actor: Option<BrowserOrigin>,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_erase_display(outside, actor, id).await)
-	}))
-	.await
+	crate::http::json(service.admin_erase_display(actor, id).await)
 }
 
 #[get(
@@ -172,10 +142,7 @@ pub async fn admin_identities(
 	#[inject] service: Depends<DashboardSessions>,
 	Query(page): Query<AdminIdentityPage>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_identities(outside, page).await)
-	}))
-	.await
+	crate::http::json(service.admin_identities(page).await)
 }
 
 #[get(
@@ -187,10 +154,7 @@ pub async fn admin_mappings(
 	#[inject] service: Depends<DashboardSessions>,
 	Query(page): Query<AdminMappingPage>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_mappings(outside, page).await)
-	}))
-	.await
+	crate::http::json(service.admin_mappings(page).await)
 }
 
 #[post(
@@ -204,10 +168,7 @@ pub async fn admin_approve(
 	Path(id): Path<Uuid>,
 	Json(input): Json<Approval>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_approve(outside, actor, id, input).await)
-	}))
-	.await
+	crate::http::json(service.admin_approve(actor, id, input).await)
 }
 
 #[post(
@@ -220,10 +181,7 @@ pub async fn admin_reject(
 	#[inject] actor: Option<BrowserOrigin>,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.admin_reject(outside, actor, id).await)
-	}))
-	.await
+	crate::http::json(service.admin_reject(actor, id).await)
 }
 
 #[post(
@@ -237,14 +195,11 @@ pub async fn deployment_administrator_grant(
 	Path(id): Path<Uuid>,
 	Json(input): Json<DeploymentAdministratorGrantInput>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.deployment_administrator_grant(outside, actor, id, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.deployment_administrator_grant(actor, id, input)
+			.await,
+	)
 }
 
 #[get(
@@ -255,10 +210,7 @@ pub async fn deployment_administrator_grant(
 pub async fn deployment_administrator_grants(
 	#[inject] service: Depends<DashboardSessions>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.deployment_administrator_grants(outside).await)
-	}))
-	.await
+	crate::http::json(service.deployment_administrator_grants().await)
 }
 
 #[post(
@@ -272,14 +224,7 @@ pub async fn admin_disable_mapping(
 	Path(id): Path<Uuid>,
 	Json(input): Json<MappingRevision>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::status(
-			service
-				.admin_disable_mapping(outside, actor, id, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::status(service.admin_disable_mapping(actor, id, input).await)
 }
 
 #[post("/auth/logout", name = "sessions-logout", auth = "public")]
@@ -287,10 +232,7 @@ pub async fn logout(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.logout(outside, request.headers).await)
-	}))
-	.await
+	crate::http::response(service.logout(request.headers).await)
 }
 
 #[post("/auth/activity", name = "sessions-activity", auth = "public")]
@@ -298,10 +240,7 @@ pub async fn activity(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::status(service.activity(outside, request.headers).await)
-	}))
-	.await
+	crate::http::status(service.activity(request.headers).await)
 }
 
 #[post("/auth/logout-all", name = "sessions-logout-all", auth = "public")]
@@ -309,10 +248,7 @@ pub async fn logout_all(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::response(service.logout_all(outside, request.headers).await)
-	}))
-	.await
+	crate::http::response(service.logout_all(request.headers).await)
 }
 
 #[post(

@@ -364,13 +364,7 @@ async fn lock_indexes(tx: &mut Tx, tenant: &str, ids: &[Uuid], action: &Kind) ->
 	Ok(())
 }
 
-pub(crate) async fn withdraw(
-	outside: &mut aidash_application::OutsideTx,
-	tx: &mut Tx,
-	tenant: &str,
-	id: Uuid,
-	action: Kind,
-) -> Result<()> {
+pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) -> Result<()> {
 	let recovery = tx
 		.pool()
 		.memory_recovery()
@@ -581,7 +575,6 @@ pub(crate) async fn withdraw(
 	recovery.withdraw(id, &prior, &action).await?;
 	for owner in indexes.into_values() {
 		publish::index(
-			outside,
 			tx,
 			&Job {
 				tenant: tenant.into(),
@@ -604,7 +597,6 @@ pub(crate) fn drive_entry() -> Expr {
 /// source is found here or the edit sees the deletion. A Drive source names an
 /// immutable entry; replacements alone do not withdraw earlier versions.
 pub(crate) async fn delete_inputs(
-	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	tenant: &str,
 	ids: &[Uuid],
@@ -650,19 +642,14 @@ pub(crate) async fn delete_inputs(
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("do_not_relearn").eq(false))
 		.cond_where(affected);
-	withdraw_all(outside, tx, tenant, q, Kind::Deletion).await
+	withdraw_all(tx, tenant, q, Kind::Deletion).await
 }
 
 /// Withdraw what was learned from an erased Run, together with the versions that
 /// name it. A Thread, a file or a Deliverable that the Run used or wrote is not a
 /// copy of its journal, so its source stays. An erased source keeps no metadata,
 /// so a repeated call finds only what is left.
-pub(crate) async fn erase_run(
-	outside: &mut aidash_application::OutsideTx,
-	tx: &mut Tx,
-	tenant: &str,
-	run: Uuid,
-) -> Result<()> {
+pub(crate) async fn erase_run(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<()> {
 	let learned = Condition::all()
 		.add(Expr::col("source_kind").is_not_in(["drive", "message", "deliverable"]))
 		.add(Expr::cust("metadata #>> '{origin,origin_run_id}'").eq(run.to_string()));
@@ -674,11 +661,10 @@ pub(crate) async fn erase_run(
 		.from("memory_sources")
 		.and_where(Expr::col("tenant").eq(tenant))
 		.cond_where(Condition::any().add(learned).add(edited));
-	withdraw_all(outside, tx, tenant, q, Kind::Erasure).await
+	withdraw_all(tx, tenant, q, Kind::Erasure).await
 }
 
 async fn withdraw_all(
-	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	tenant: &str,
 	mut q: reinhardt::query::SelectStatement,
@@ -702,7 +688,7 @@ async fn withdraw_all(
 	.collect::<Result<Vec<Uuid>>>()?;
 	lock_indexes(tx, tenant, &withdrawn, &action).await?;
 	for id in withdrawn {
-		withdraw(outside, tx, tenant, id, action.clone()).await?;
+		withdraw(tx, tenant, id, action.clone()).await?;
 	}
 	Ok(())
 }

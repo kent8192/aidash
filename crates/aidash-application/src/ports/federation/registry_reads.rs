@@ -33,12 +33,7 @@ pub enum Verification {
 }
 #[async_trait]
 pub trait RegistryTransport: Send + Sync {
-	async fn verify(
-		&self,
-		outside: &mut crate::OutsideTx,
-		route: &Route,
-		references: &[Reference],
-	) -> Verification;
+	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification;
 }
 #[async_trait]
 pub trait RegistryReadScope: Send + crate::ports::authorization::visibility::RowOutcome {

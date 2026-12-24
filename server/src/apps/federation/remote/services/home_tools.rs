@@ -15,7 +15,6 @@ impl Home {
 	/// is a new one that the Home judges as it does a local change.
 	pub(crate) async fn forward_assign(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 		policy: &str,
 		reason: &str,
@@ -23,34 +22,23 @@ impl Home {
 		let digest = crate::registry::digest(&json!([policy, reason]));
 		let key = format!("run:{}:assign:{}:{}", self.run.id, task, digest);
 		self.command(
-			outside,
 			"task_assign",
 			json!({"run_id":self.run.id,"key":key,"task_id":task,"policy":policy,"reason":reason}),
 		)
 		.await
 	}
 	/// `thread_search` over the Home's Thread, by text.
-	pub(crate) async fn forward_thread_search(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		input: Value,
-	) -> Result<Value> {
-		self.command(
-			outside,
-			"thread_search",
-			json!({"run_id":self.run.id,"input":input}),
-		)
-		.await
+	pub(crate) async fn forward_thread_search(&self, input: Value) -> Result<Value> {
+		self.command("thread_search", json!({"run_id":self.run.id,"input":input}))
+			.await
 	}
 	/// `connection_request`: the Home's person at the root of the chain is asked to connect.
 	pub(crate) async fn forward_connection_request(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
 		self.command(
-			outside,
 			"connection_request",
 			json!({"run_id":self.run.id,"key":key,"prompt":prompt}),
 		)
@@ -58,12 +46,10 @@ impl Home {
 	}
 	pub(crate) async fn forward_memory_amend(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
 		self.command(
-			outside,
 			"memory_amend",
 			json!({"run_id":self.run.id,"key":key,"edit":edit}),
 		)
@@ -73,14 +59,12 @@ impl Home {
 	/// `queue_delivery_read`: read one Work Queue Item Delivery owned by this Run's source Task.
 	pub(crate) async fn forward_queue_delivery_read(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		delivery_ref: uuid::Uuid,
 	) -> Result<serde_json::Value> {
 		if self.local() {
 			return Err(crate::Error::Forbidden);
 		}
 		self.command(
-			outside,
 			crate::authorization::remote::execution::queue_deliveries::READ_OPERATION,
 			json!({
 				"run_id": self.run.id,
@@ -94,7 +78,6 @@ impl Home {
 	/// the existing tool call `key` for durable replay.
 	pub(crate) async fn forward_queue_delivery_decide(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &serde_json::Value,
 	) -> Result<serde_json::Value> {
@@ -119,6 +102,6 @@ impl Home {
 		if let Some(explanation) = args.explanation {
 			payload["explanation"] = json!(explanation);
 		}
-		self.command(outside, DECIDE_OPERATION, payload).await
+		self.command(DECIDE_OPERATION, payload).await
 	}
 }

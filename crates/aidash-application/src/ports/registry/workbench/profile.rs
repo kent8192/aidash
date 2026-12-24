@@ -44,15 +44,10 @@ pub trait ProfileRepository: Send + Sync {
 		work: ProfileDraftScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Preserve the existing ordered 100-row native profile transaction.
-	async fn page(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<TestProfile>>;
+	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>>;
 	/// At most 100 ordered profiles after the exclusive ID cursor. A Subject
 	/// needs `workbench.test_profile.update` in the same transaction.
-	async fn administered(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		after: Option<&str>,
-	) -> Result<Vec<TestProfile>>;
+	async fn administered(&self, tenant: &str, after: Option<&str>) -> Result<Vec<TestProfile>>;
 	/// Decides `workbench.test_profile.update` for a Subject before anything
 	/// about the rules is read, keeping nothing; `save` decides it again with
 	/// the write, which keeps that decision.
@@ -60,32 +55,16 @@ pub trait ProfileRepository: Send + Sync {
 	/// The hosts the Tenant's active Tenant Secret `name` records, or `None`
 	/// when there is none. A Subject needs `secret.use` on it; a placement
 	/// without a Secret Store holds none.
-	async fn tenant_secret_hosts(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		name: &str,
-	) -> Result<Option<Vec<String>>> {
+	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
 		let _ = (tenant, name);
 		Ok(None)
 	}
 	/// The definition in the profile's Tenant, which the caller names.
-	async fn definition(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		reference: &EntityRef,
-	) -> Result<Entry>;
+	async fn definition(&self, tenant: &str, reference: &EntityRef) -> Result<Entry>;
 	/// Preserve the exclusive row lock, expected-revision fence and atomic
 	/// update/reload. A Subject needs `workbench.test_profile.update` in the
 	/// same transaction.
-	async fn save(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		id: &str,
-		input: &ProfileInput,
-	) -> Result<TestProfile>;
+	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile>;
 }
 
 pub async fn with_profile_draft<'o, T: Send + 'static>(

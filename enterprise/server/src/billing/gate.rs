@@ -35,13 +35,12 @@ impl Gate {
 	/// smaller of both Tiers.
 	async fn tier(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<super::settings::Tier>> {
 		if self.offering != Offering::Cloud {
 			return Ok(None);
 		}
-		let facts = store::tenant_facts(outside, &self.pool, tenant.as_str())
+		let facts = store::tenant_facts(&self.pool, tenant.as_str())
 			.await?
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let subscription = match facts.account {
@@ -79,40 +78,30 @@ impl Gate {
 impl aidash_application::ports::nodes::TierLimits for Gate {
 	async fn nodes(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<u32>> {
-		Ok(self.tier(outside, tenant).await?.map(|tier| tier.nodes))
+		Ok(self.tier(tenant).await?.map(|tier| tier.nodes))
 	}
 
 	/// The covering Tier's Duty cap, the only count limit on Duties (#557
 	/// decision 16, #1012).
 	async fn duties(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &aidash_domain::tenancy::TenantName,
 	) -> aidash_application::Result<Option<u32>> {
-		Ok(self
-			.tier(outside, tenant)
-			.await?
-			.and_then(|tier| tier.schedules))
+		Ok(self.tier(tenant).await?.and_then(|tier| tier.schedules))
 	}
 }
 
 #[async_trait]
 impl Admission for Gate {
-	async fn admit(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		work: Work,
-	) -> aidash_application::Result<Verdict> {
+	async fn admit(&self, tenant: &str, work: Work) -> aidash_application::Result<Verdict> {
 		// Dedicated meters and reports usage but charges through its contract.
 		if self.offering != Offering::Cloud {
 			return Ok(Verdict::Admit);
 		}
 		let now = Utc::now();
-		let Some(facts) = store::tenant_facts(outside, &self.pool, tenant).await? else {
+		let Some(facts) = store::tenant_facts(&self.pool, tenant).await? else {
 			// No such Tenant: every other boundary refuses it.
 			return Ok(Verdict::Admit);
 		};
@@ -142,9 +131,8 @@ impl Admission for Gate {
 			Err(denied) => Ok(Verdict::refuse(denied.code())),
 			Ok(Cover::Paid(_)) => Ok(Verdict::Admit),
 			Ok(Cover::Free(tier)) => {
-				let millis =
-					store::pod_millis_since(outside, &self.pool, tenant, month_start(now)).await?;
-				let storage = store::latest_storage_bytes(outside, &self.pool, tenant).await?;
+				let millis = store::pod_millis_since(&self.pool, tenant, month_start(now)).await?;
+				let storage = store::latest_storage_bytes(&self.pool, tenant).await?;
 				Ok(if rules::free_exhausted(tier, millis / 1000, storage) {
 					Verdict::refuse(FREE_USAGE_EXHAUSTED)
 				} else {

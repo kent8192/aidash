@@ -39,13 +39,10 @@ pub async fn create(
 	Path(tenant): Path<String>,
 	Json(input): Json<NodeCreation>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json_status(
-			service.create(outside, actor, origin, tenant, input).await,
-			StatusCode::CREATED,
-		)
-	}))
-	.await
+	crate::http::json_status(
+		service.create(actor, origin, tenant, input).await,
+		StatusCode::CREATED,
+	)
 }
 
 #[patch(
@@ -60,14 +57,7 @@ pub async fn relabel(
 	Path((tenant, node)): Path<(String, String)>,
 	Json(input): Json<NodeLabelUpdate>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.relabel(outside, actor, origin, tenant, node, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.relabel(actor, origin, tenant, node, input).await)
 }
 
 #[post(
@@ -81,14 +71,7 @@ pub async fn make_default(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, node)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.make_default(outside, actor, origin, tenant, node)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.make_default(actor, origin, tenant, node).await)
 }
 
 #[post(
@@ -103,14 +86,7 @@ pub async fn delete(
 	Path((tenant, node)): Path<(String, String)>,
 	Json(input): Json<NodeDeletionRequest>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.delete(outside, actor, origin, tenant, node, input)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.delete(actor, origin, tenant, node, input).await)
 }
 
 #[post(
@@ -124,10 +100,7 @@ pub async fn restore(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, node)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.restore(outside, actor, origin, tenant, node).await)
-	}))
-	.await
+	crate::http::json(service.restore(actor, origin, tenant, node).await)
 }
 
 #[post(
@@ -141,8 +114,5 @@ pub async fn purge(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, node)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.purge(outside, actor, origin, tenant, node).await)
-	}))
-	.await
+	crate::http::json(service.purge(actor, origin, tenant, node).await)
 }

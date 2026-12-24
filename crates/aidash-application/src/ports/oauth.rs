@@ -306,7 +306,6 @@ pub trait ConnectionPolicy: Send + Sync {
 	/// The person's own registered client for `issuer`, then the Tenant's.
 	async fn registered_clients(
 		&self,
-		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		subject: &str,
 		issuer: &str,
@@ -315,12 +314,7 @@ pub trait ConnectionPolicy: Send + Sync {
 		Option<aidash_domain::oauth_connections::OAuthClient>,
 	)>;
 	/// The Tenant's scope ceiling for a canonical resource, if it set one.
-	async fn scope_ceiling(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		resource: &str,
-	) -> Result<Option<Vec<String>>>;
+	async fn scope_ceiling(&self, tenant: &str, resource: &str) -> Result<Option<Vec<String>>>;
 }
 
 #[cfg(test)]

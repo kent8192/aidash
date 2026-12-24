@@ -49,8 +49,8 @@ pub(crate) async fn run_receipt(
 	) {
 		// A denied reader cannot erase another subject's valid cache. Recheck the
 		// original worker authority after releasing the reader's transaction.
-		let scope = f.store.run_tenancy(outside, id).await?;
-		if let Ok(run) = f.store.run(outside, &scope, id).await {
+		let scope = f.store.run_tenancy(id).await?;
+		if let Ok(run) = f.store.run(&scope, id).await {
 			match crate::apps::identity::services::peer::admission::worker_lease(
 				&f,
 				&run.metadata(),
@@ -71,14 +71,13 @@ pub(crate) async fn run_receipt(
 	result
 }
 pub(crate) async fn load(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	grant: Uuid,
 	binding: &Binding,
 	reason: Option<Failure>,
 ) -> Result<Status> {
 	// Home names only the grant it issued; no admission has the nil id.
-	let scope = store.remote_tenancy(outside, Uuid::nil(), grant).await?;
+	let scope = store.remote_tenancy(Uuid::nil(), grant).await?;
 	let status = aidash_application::semantic::remote_status::load(
 		&crate::bootstrap::semantic_status_repository(store, scope),
 		grant,

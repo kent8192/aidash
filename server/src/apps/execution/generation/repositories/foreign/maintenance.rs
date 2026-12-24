@@ -33,35 +33,23 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn begin_visibility(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Box<dyn ForeignGenerationVisibility>> {
+	async fn begin_visibility(&self) -> Result<Box<dyn ForeignGenerationVisibility>> {
 		Ok(Box::new(
 			VisibilityEpoch::begin_for(&self.federation.store, "maintenance").await?,
 		))
 	}
-	async fn reserve_retry(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<u64> {
+	async fn reserve_retry(&self, id: Uuid) -> Result<u64> {
 		let f = &self.federation;
 		let reserved = { let query_bind_1 = id; crate::database::native::query(&Query::update()
 			.table(Alias::new("generation_remote_intents")).value_expr(Alias::new("cancel_retry_at"), Expr::cust("CLOCK_TIMESTAMP() + INTERVAL '30 seconds'"))
 			.and_where(SimpleExpr::CustomWithExpr("(id=? AND cancelled AND NOT cancel_delivered AND (cancel_retry_at IS NULL OR cancel_retry_at<=CLOCK_TIMESTAMP()))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 			.to_string(PostgresQueryBuilder))
-	.execute(f.store.pool.in_scope_with(outside, &reconcile()))
+	.execute(f.store.pool.in_scope(&reconcile()))
 	.await? }
 	.rows_affected();
 		Ok(reserved)
 	}
-	async fn send_cancel(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		target: &str,
-		id: Uuid,
-	) -> Result<bool> {
+	async fn send_cancel(&self, target: &str, id: Uuid) -> Result<bool> {
 		let tenant: String = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("tenant"))
@@ -72,12 +60,7 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(
-			self.federation
-				.store
-				.pool
-				.in_scope_with(outside, &reconcile()),
-		)
+		.scalar_one(self.federation.store.pool.in_scope(&reconcile()))
 		.await?;
 		let home: String = crate::database::native::query_scalar(
 			&Query::select()
@@ -89,12 +72,7 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(
-			self.federation
-				.store
-				.pool
-				.in_scope_with(outside, &reconcile()),
-		)
+		.scalar_one(self.federation.store.pool.in_scope(&reconcile()))
 		.await?;
 		let home = aidash_domain::nodes::NodeAddress::parse(&home)?;
 		crate::authorization::peer::authority_request(
@@ -110,11 +88,7 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 		.await
 		.map_err(Into::into)
 	}
-	async fn mark_delivered(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<()> {
+	async fn mark_delivered(&self, id: Uuid) -> Result<()> {
 		let f = &self.federation;
 
 		{
@@ -129,15 +103,12 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(f.store.pool.in_scope_with(outside, &reconcile()))
+			.execute(f.store.pool.in_scope(&reconcile()))
 			.await?
 		};
 		Ok(())
 	}
-	async fn pending(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Vec<(Uuid, Value)>> {
+	async fn pending(&self) -> Result<Vec<(Uuid, Value)>> {
 		let f = &self.federation;
 		let pending: Vec<(Uuid, Value)> = crate::database::native::query_as(
 		&Query::select()
@@ -148,23 +119,18 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 			.limit(16)
 			.to_string(PostgresQueryBuilder),
 	).columns(&["id", "binding"])
-	.fetch_all(f.store.pool.in_scope_with(outside, &reconcile()))
+	.fetch_all(f.store.pool.in_scope(&reconcile()))
 	.await?;
 		Ok(pending)
 	}
-	async fn jobs(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Request>> {
+	async fn jobs(&self) -> Result<Vec<Request>> {
 		let f = &self.federation;
 		let jobs:Vec<Request>=crate::database::query_as(&Query::select().column(reinhardt::query::ColumnRef::table_asterisk("g")).from_as(Alias::new("generation_requests"),Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(Alias::new("task_executions"), Alias::new("r")), Expr::cust("r.id=g.admission_id AND r.home_node=g.home_node"))
     .and_where(Expr::cust("g.local_task_id IS NULL AND g.status IN ('PENDING_APPROVAL','QUEUED','ACTIVE') AND (g.expires_at<=CLOCK_TIMESTAMP() OR r.phase IN ('COMPLETED','FAILED','CANCELLED'))"))
-    .order_by((Alias::new("g"),Alias::new("created_at")),reinhardt::query::Order::Asc).limit(16).to_string(PostgresQueryBuilder)).fetch_all(f.store.pool.in_scope_with(outside, &reconcile())).await?;
+    .order_by((Alias::new("g"),Alias::new("created_at")),reinhardt::query::Order::Asc).limit(16).to_string(PostgresQueryBuilder)).fetch_all(f.store.pool.in_scope(&reconcile())).await?;
 		Ok(jobs)
 	}
-	async fn cancel_job(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		source: &str,
-		id: Uuid,
-	) -> Result<Option<Request>> {
+	async fn cancel_job(&self, source: &str, id: Uuid) -> Result<Option<Request>> {
 		let f = &self.federation;
 		let job: Option<Request> = {
 			let query_bind_1 = source;
@@ -182,22 +148,13 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(f.store.pool.in_scope_with(outside, &reconcile()))
+			.fetch_optional(f.store.pool.in_scope(&reconcile()))
 			.await?
 		};
 		Ok(job)
 	}
-	async fn run_phase(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<RunPhase> {
-		Ok(self
-			.federation
-			.store
-			.run(outside, &reconcile(), id)
-			.await?
-			.phase())
+	async fn run_phase(&self, id: Uuid) -> Result<RunPhase> {
+		Ok(self.federation.store.run(&reconcile(), id).await?.phase())
 	}
 	fn with_terminal<'o>(
 		&'o self,

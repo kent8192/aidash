@@ -452,14 +452,9 @@ impl TenantAdministrator {
 	/// its check then refuses it, and the Tenant's work never waits for it (ADR 0121).
 	/// The lock is taken with [`Self::lock_change`], which checks the decision
 	/// again against the policy it locked.
-	pub(crate) async fn may_change(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		action: &str,
-	) -> Result<bool> {
+	pub(crate) async fn may_change(&self, db: &Pool, action: &str) -> Result<bool> {
 		let snapshot = crate::authorization::Authorization { pool: db.clone() }
-			.snapshot(outside, self.tenant())
+			.snapshot(self.tenant())
 			.await?;
 		Ok(snapshot.bundle.may_allow(&self.identity.subject, action))
 	}
@@ -598,11 +593,10 @@ impl TenantAdministrator {
 impl TenantAdministrator {
 	pub(crate) async fn cache_diagnostics(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		filters: &crate::apps::execution::repositories::cache_report::Filters,
 	) -> Result<aidash_domain::provider::cache::report::Report> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			if !self
 				.allowed(
@@ -624,12 +618,8 @@ impl TenantAdministrator {
 
 	/// The Tenant Administrator and Registry actions this caller holds.
 	/// Ordinary members receive no administration actions and no policy details.
-	pub(crate) async fn overview(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-	) -> Result<TenantAdministration> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+	pub(crate) async fn overview(&self, db: &Pool) -> Result<TenantAdministration> {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			let mut actions = vec![];
 			for action in rules::ACTIONS {
@@ -761,10 +751,9 @@ impl TenantAdministrator {
 	/// Recent direct joins, restricted to the identities this administrator may read.
 	pub(crate) async fn invitation_approvals(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 	) -> Result<Vec<InvitationApprovalNotice>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -813,11 +802,10 @@ impl TenantAdministrator {
 	/// paging, so a large bound pool never loads its whole queue.
 	pub(crate) async fn registrations(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		offset: u64,
 	) -> Result<Vec<TenantRegistration>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -885,13 +873,8 @@ impl TenantAdministrator {
 
 	/// This Tenant's Mappings with each subject's Assignable Group memberships.
 	/// Mappings of hidden identities are excluded before paging.
-	pub(crate) async fn mappings(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		offset: u64,
-	) -> Result<Vec<TenantMapping>> {
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+	pub(crate) async fn mappings(&self, db: &Pool, offset: u64) -> Result<Vec<TenantMapping>> {
+		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
 			self.require(
 				tx,
@@ -977,17 +960,14 @@ impl TenantAdministrator {
 	/// administration history.
 	pub(crate) async fn update_memberships(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		actor: &AdministrationActor,
 		subject: String,
 		input: MembershipUpdate,
 	) -> Result<Membership> {
 		aidash_domain::policy::identifier(&subject)?;
-		let exclusive = self
-			.may_change(outside, db, rules::SUBJECT_GROUP_UPDATE)
-			.await?;
-		db.atomic_with(outside, &self.scope()?, async |tx| {
+		let exclusive = self.may_change(db, rules::SUBJECT_GROUP_UPDATE).await?;
+		db.atomic(&self.scope()?, async |tx| {
 			let mut snapshot = self
 				.lock_change(tx, exclusive, rules::SUBJECT_GROUP_UPDATE)
 				.await?;

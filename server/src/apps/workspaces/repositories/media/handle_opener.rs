@@ -51,7 +51,7 @@ impl StoreMediaOpener {
 		TenancyScope::tenant(&self.tenant).map_err(Into::into)
 	}
 
-	async fn verify_run_active(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+	async fn verify_run_active(&self) -> Result<()> {
 		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
 		let active: Option<Uuid> = native::query_scalar(
 			&Query::select()
@@ -419,7 +419,7 @@ async fn copy_scratch(
 #[async_trait]
 impl MediaOpener for StoreMediaOpener {
 	async fn recheck_authority(&self, handle: &MediaHandle) -> aidash_application::Result<()> {
-		self.verify_run_active(outside).await?;
+		self.verify_run_active().await?;
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => match selection {
 				ModelMedia::PageImage(page) => {

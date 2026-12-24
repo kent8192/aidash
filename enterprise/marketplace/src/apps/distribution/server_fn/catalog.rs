@@ -15,19 +15,15 @@ pub async fn marketplace_session(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Session, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::GET,
-				"/api/marketplace/session",
-				None,
-				None,
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::GET,
+			"/api/marketplace/session",
+			None,
+			None,
+		)
+		.await
 }
 
 #[server_fn]
@@ -35,19 +31,15 @@ pub async fn marketplace_catalog(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Catalog, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::GET,
-				"/api/marketplace/catalog",
-				None,
-				None,
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::GET,
+			"/api/marketplace/catalog",
+			None,
+			None,
+		)
+		.await
 }
 
 #[server_fn]
@@ -56,23 +48,16 @@ pub async fn marketplace_detail(
 	#[inject] runtime: Browser,
 	#[inject] request: ServerFnRequest,
 ) -> Result<Detail, ServerFnError> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		runtime
-			.call(
-				outside,
-				&request,
-				http::Method::GET,
-				&(format!(
-					"/api/marketplace/catalog/{}",
-					percent_encoding::utf8_percent_encode(
-						&slug,
-						percent_encoding::NON_ALPHANUMERIC
-					)
-				)),
-				None,
-				None,
-			)
-			.await
-	}))
-	.await
+	runtime
+		.call(
+			&request,
+			http::Method::GET,
+			&(format!(
+				"/api/marketplace/catalog/{}",
+				percent_encoding::utf8_percent_encode(&slug, percent_encoding::NON_ALPHANUMERIC)
+			)),
+			None,
+			None,
+		)
+		.await
 }

@@ -14,13 +14,7 @@ const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 
 #[async_trait]
 impl DependencyTransport for HttpTransport {
-	async fn check(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		route: &Route,
-		input: &Input,
-		remaining: Duration,
-	) -> Check {
+	async fn check(&self, route: &Route, input: &Input, remaining: Duration) -> Check {
 		// The caller's remaining time bounds the headers and the whole body.
 		let answered = tokio::time::timeout(remaining.min(Duration::from_secs(10)), async {
 			let reply = match self

@@ -208,7 +208,7 @@ impl JournalRepository for Repository<'_> {
 				})
 		})
 	}
-	async fn bound(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<State> {
+	async fn bound(&self, id: Uuid) -> Result<State> {
 		let result: NativeResult<Record> = run_settlement(
 			"remote_journal_bound",
 			SETTLE_POLICY,
@@ -225,7 +225,7 @@ impl JournalRepository for Repository<'_> {
 					)
 					.to_owned()))
 				.bind(id)
-				.fetch_optional(store.pool.in_scope_with(outside, &self.scope))
+				.fetch_optional(store.pool.in_scope(&self.scope))
 				.await?
 				.ok_or(NativeError::Forbidden)?;
 				Ok(record)
@@ -235,12 +235,7 @@ impl JournalRepository for Repository<'_> {
 		.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
-	async fn expire_cached(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		fence: i64,
-	) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		let result: NativeResult<()> = run_settlement(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
@@ -265,7 +260,7 @@ impl JournalRepository for Repository<'_> {
 							))
 							.to_string(PostgresQueryBuilder),
 					)
-					.execute(store.pool.in_scope_with(outside, &self.scope))
+					.execute(store.pool.in_scope(&self.scope))
 					.await?
 				};
 				Ok(())

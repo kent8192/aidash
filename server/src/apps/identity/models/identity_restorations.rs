@@ -96,13 +96,8 @@ impl IdentityRestoration {
 
 	/// Refuses a later confirmation. Returns whether the withdrawal is still to
 	/// be made.
-	pub(crate) async fn withdraw(
-		outside: &mut aidash_application::OutsideTx,
-		pool: &Pool,
-		identity: Uuid,
-		restoration: Uuid,
-	) -> Result<bool> {
-		pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn withdraw(pool: &Pool, identity: Uuid, restoration: Uuid) -> Result<bool> {
+		pool.atomic(&TenancyScope::NoTenant, async |tx| {
 			let settle_at =
 				database_time(tx).await? + chrono::Duration::seconds(SETTLE_AFTER_SECONDS);
 			let assignments: Vec<FieldAssignment> = vec![
@@ -120,13 +115,8 @@ impl IdentityRestoration {
 	}
 
 	/// The authentication service has withdrawn it for good.
-	pub(crate) async fn withdrawn(
-		outside: &mut aidash_application::OutsideTx,
-		pool: &Pool,
-		identity: Uuid,
-		restoration: Uuid,
-	) -> Result<()> {
-		pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn withdrawn(pool: &Pool, identity: Uuid, restoration: Uuid) -> Result<()> {
+		pool.atomic(&TenancyScope::NoTenant, async |tx| {
 			Self::objects()
 				.filter(Self::field_identity_id().eq(identity))
 				.filter(Self::field_restoration_id().eq(restoration))
@@ -138,11 +128,8 @@ impl IdentityRestoration {
 	}
 
 	/// Restorations whose request stopped before it settled them.
-	pub(crate) async fn unsettled(
-		outside: &mut aidash_application::OutsideTx,
-		pool: &Pool,
-	) -> Result<Vec<Self>> {
-		pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn unsettled(pool: &Pool) -> Result<Vec<Self>> {
+		pool.atomic(&TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			Ok(Self::objects()
 				.filter(Self::field_settle_at().lte(now))

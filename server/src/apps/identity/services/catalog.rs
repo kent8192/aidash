@@ -84,14 +84,11 @@ impl Authorization {
 
 	pub async fn catalog(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		node: &aidash_domain::nodes::NodeName,
 	) -> Result<Vec<Binding>> {
-		crate::apps::identity::repositories::catalog_mutation::bindings(
-			outside, &self.pool, tenant, node,
-		)
-		.await
+		crate::apps::identity::repositories::catalog_mutation::bindings(&self.pool, tenant, node)
+			.await
 	}
 }
 

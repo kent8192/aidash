@@ -110,19 +110,10 @@ pub trait GrantRepository: Send + Sync {
 	fn source_node_id(&self) -> &str;
 	fn source_identity(&self) -> Option<ExecutionPrincipal>;
 	fn validation(&self) -> DefinitionValidation;
-	async fn source_begin(&self, outside: &mut crate::OutsideTx) -> Result<Self::Scope>;
-	async fn source_grant(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		node: &str,
-	) -> Result<Option<Grant>>;
+	async fn source_begin(&self) -> Result<Self::Scope>;
+	async fn source_grant(&self, id: Uuid, node: &str) -> Result<Option<Grant>>;
 	/// Saved authority deliberately reconstructs no browser session.
-	async fn begin_grant(
-		&self,
-		outside: &mut crate::OutsideTx,
-		grant: &Grant,
-	) -> Result<Self::Scope>;
+	async fn begin_grant(&self, grant: &Grant) -> Result<Self::Scope>;
 	async fn source_request<T: DeserializeOwned + Send>(
 		&self,
 		home: &str,

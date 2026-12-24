@@ -160,10 +160,7 @@ pub async fn reports(
 	#[inject] actor: Actor,
 	Path(node): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.node_report(outside, actor, node).await)
-	}))
-	.await
+	crate::http::json(service.node_report(actor, node).await)
 }
 
 #[reinhardt::put(

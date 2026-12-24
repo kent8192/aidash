@@ -87,15 +87,11 @@ pub(crate) struct Headroom<'a> {
 }
 #[async_trait]
 impl SkillHeadroom for Headroom<'_> {
-	async fn pinned_data(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<Value>> {
+	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		let result: NativeResult<Option<Value>> = async {
-			let scope = self.store.run_tenancy(outside, id).await?;
+			let scope = self.store.run_tenancy(id).await?;
 			crate::database::native::query_scalar(&pinned_query(id))
-				.scalar_optional(self.store.pool.in_scope_with(outside, &scope))
+				.scalar_optional(self.store.pool.in_scope(&scope))
 				.await
 		}
 		.await;
@@ -107,11 +103,7 @@ impl SkillHeadroom for Headroom<'_> {
 pub(crate) struct BorrowedHeadroom<'a>(pub(crate) &'a mut dyn TransactionExecutor);
 #[async_trait]
 impl SkillHeadroom for BorrowedHeadroom<'_> {
-	async fn pinned_data(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<Value>> {
+	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		crate::database::native::query_scalar(&pinned_query(id))
 			.scalar_optional(&mut *self.0)
 			.await
@@ -130,13 +122,9 @@ fn pinned_query(run: Uuid) -> String {
 }
 /// Current revision of a Run's pinned Skill record. A plain read: reuse of the
 /// Skill context it keys is rechecked against current authority.
-pub(crate) async fn revision(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	run: Uuid,
-) -> Result<Option<i64>> {
+pub(crate) async fn revision(store: &Store, run: Uuid) -> Result<Option<i64>> {
 	let revision: NativeResult<Option<i64>> = async {
-		let scope = store.run_tenancy(outside, run).await?;
+		let scope = store.run_tenancy(run).await?;
 		crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("revision"))
@@ -145,7 +133,7 @@ pub(crate) async fn revision(
 				.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("skills")))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(store.pool.in_scope_with(outside, &scope))
+		.scalar_optional(store.pool.in_scope(&scope))
 		.await
 	}
 	.await;

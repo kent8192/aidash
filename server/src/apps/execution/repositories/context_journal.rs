@@ -124,7 +124,6 @@ async fn handed_grant(
 }
 
 pub(crate) async fn handed_to_run(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	run: &Run,
@@ -150,7 +149,6 @@ pub(crate) async fn handed_to_run(
 impl aidash_application::ports::journal_export::JournalSource for Store {
 	async fn snapshot(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -162,17 +160,13 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let lines = match self
-			.export(outside, scope, reader_run, target_run, None)
-			.await
-		{
+		let lines = match self.export(scope, reader_run, target_run, None).await {
 			Ok(lines) => lines,
 			Err(
 				aidash_application::Error::Forbidden
 				| aidash_application::Error::ForbiddenBecause(_),
 			) if reader_run != target_run && range.is_some() => {
-				self.export(outside, scope, reader_run, target_run, range)
-					.await?
+				self.export(scope, reader_run, target_run, range).await?
 			}
 			Err(error) => return Err(error),
 		};
@@ -180,7 +174,6 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 	}
 	async fn export(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -192,7 +185,7 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let reader = self.run(outside, scope, reader_run).await?;
+		let reader = self.run(scope, reader_run).await?;
 		let archived = match self.read_journal(scope, &reader, target_run, range).await? {
 			Stored::Events(lines) => return Ok(lines),
 			Stored::Archived(archived) => archived,
@@ -609,7 +602,6 @@ impl Store {
 	/// Original journal entries of `run` with `from <= seq <= through`, in order.
 	pub(crate) async fn context_journal(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		from: u64,

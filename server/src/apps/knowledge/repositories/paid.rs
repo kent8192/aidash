@@ -324,7 +324,7 @@ impl DispatchAttempt {
 		let scope = TenancyScope::tenant(&self.tenant)?;
 		let result = match outside {
 			Some(outside) => self.pool.atomic_with(outside, &scope, work).await,
-			None => self.pool.atomic_with(outside, &scope, work).await,
+			None => self.pool.atomic(&scope, work).await,
 		};
 		if result.as_ref().is_err_and(native::is_unconfirmed_disposal) {
 			self.unconfirmed.store(true, Ordering::SeqCst);
@@ -473,7 +473,7 @@ pub(crate) async fn run_reserved_index(
 	) -> aidash_application::Result<Vec<f32>>,
 ) -> aidash_application::Result<Vec<f32>> {
 	// A saved vector or blocked switch bypasses the reservation entirely.
-	run_index(outside, store, replacement, |dispatch| async move {
+	run_index(store, replacement, |dispatch| async move {
 		let allowance = reserve(outside).await?;
 		invoke(
 			outside,
@@ -488,7 +488,6 @@ pub(crate) async fn run_reserved_index(
 }
 
 pub(crate) async fn run_index<F>(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	replacement: Option<Replacement>,
 	invoke: impl FnOnce(Option<Dispatch>) -> F,
@@ -500,7 +499,6 @@ where
 		None => invoke(None).await,
 		Some(work) => {
 			run(
-				outside,
 				store,
 				&work.tenant,
 				Build::Switch(work.revision),
@@ -515,7 +513,6 @@ where
 /// The closure retains the normal authority, provider, reservation and settlement
 /// path. A preflight refusal never creates a possibly charged attempt.
 pub(crate) async fn run<F>(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	build: Build,
@@ -527,7 +524,7 @@ where
 {
 	let pool = &store.control_pool;
 	let cached = pool
-		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 			if let Some(vector) = saved(tx, tenant, &portion.key).await? {
 				return Ok(Some(vector));
 			}

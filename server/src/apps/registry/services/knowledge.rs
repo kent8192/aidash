@@ -6,12 +6,11 @@ use reinhardt::injectable;
 use serde_json::Value;
 use uuid::Uuid;
 pub async fn load(
-	outside: &mut aidash_application::OutsideTx,
 	registry: &crate::registry::Registry,
 	tenant: &aidash_domain::tenancy::TenantName,
 	entry: &Entry,
 ) -> Result<Value> {
-	registry.private_documents(outside, tenant, entry).await
+	registry.private_documents(tenant, entry).await
 }
 
 /// Complete provider calls without retaining the Registry write transaction.

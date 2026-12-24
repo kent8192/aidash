@@ -44,7 +44,6 @@ const CLAIM_DISCONNECTING: &str = "disconnecting";
 
 /// Service subjects, remote Runs and calls without a durable Run grant have no person owner.
 pub async fn owner_of_run(
-	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 ) -> Result<Option<Owner>> {
@@ -53,13 +52,13 @@ pub async fn owner_of_run(
 	}
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let grants = super::execution::Grants { store };
-	let Some(grant) = grants.grant(outside, run.id).await? else {
+	let Some(grant) = grants.grant(run.id).await? else {
 		return Ok(None);
 	};
 	let snapshot = crate::apps::identity::services::core::Authorization {
 		pool: store.pool.clone(),
 	}
-	.snapshot(outside, &grant.tenant)
+	.snapshot(&grant.tenant)
 	.await?;
 	if !super::approval_preferences::is_person(&snapshot.bundle, &grant.root_subject) {
 		return Ok(None);
@@ -1253,13 +1252,9 @@ fn dynamic(r: OAuthDynamicClient) -> DynamicClient {
 	}
 }
 impl OAuthAuthorization {
-	pub(crate) async fn reserve(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		pool: &crate::database::native::Pool,
-	) -> crate::Result<()> {
+	pub(crate) async fn reserve(&self, pool: &crate::database::native::Pool) -> crate::Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
-		pool.atomic_with(outside, &scope, async |tx| {
+		pool.atomic(&scope, async |tx| {
 			lock(tx, "pending".into(), 554_002)
 				.await
 				.map_err(crate::Error::from)?;
@@ -1291,13 +1286,12 @@ impl OAuthAuthorization {
 		.await
 	}
 	pub(crate) async fn consume(
-		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		state_hash: String,
 	) -> crate::Result<Self> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		let (row, now) = pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 					tx,
 					crate::database::lock_order::LockResource::OauthAuthorizations,

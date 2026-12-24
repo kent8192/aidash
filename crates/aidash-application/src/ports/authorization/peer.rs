@@ -131,21 +131,11 @@ pub trait PeerAdmissionScope: PeerReceiverScope + Sized {
 	/// lease of the same Run, this scope's included once it reads the record, holds a share of
 	/// that row while its transaction stays open, and waiting for it could wait forever. A
 	/// row another transaction holds is left for the Run's next worker boundary.
-	async fn save_tool_request(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		description: &Description,
-	) -> Result<()>;
+	async fn save_tool_request(&mut self, id: Uuid, description: &Description) -> Result<()>;
 	async fn activation_record(&mut self, id: Uuid) -> Result<Option<Record>>;
 	async fn lock_activation(&mut self, source: &str, description: &Description) -> Result<()>;
-	async fn insert_run(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		source: &str,
-		id: Uuid,
-		description: &Description,
-	) -> Result<()>;
+	async fn insert_run(&mut self, source: &str, id: Uuid, description: &Description)
+	-> Result<()>;
 	async fn accept_message(
 		self,
 		id: Uuid,
@@ -158,8 +148,8 @@ pub trait PeerAdmissionScope: PeerReceiverScope + Sized {
 }
 #[async_trait]
 pub trait PeerAdmissionRecords: Send + Sync {
-	async fn record(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<Record>>;
-	async fn description(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Value>;
+	async fn record(&self, id: Uuid) -> Result<Option<Record>>;
+	async fn description(&self, id: Uuid) -> Result<Value>;
 }
 #[async_trait]
 pub trait AdmissionMessages: Send + Sync {
@@ -174,46 +164,20 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	/// A callback to `source`, sent from the receiving Node `receiver`.
 	async fn request(
 		&self,
-		outside: &mut crate::OutsideTx,
 		receiver: &NodeName,
 		source: &str,
 		path: &str,
 		input: &Value,
 	) -> Result<Value>;
-	async fn mapped(
-		&self,
-		outside: &mut crate::OutsideTx,
-		receiver: &NodeName,
-		source: &str,
-		subject: &str,
-	) -> Result<Self::Scope>;
-	async fn verify_record(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		source: &str,
-	) -> Result<Option<Record>>;
-	async fn status_record(
-		&self,
-		outside: &mut crate::OutsideTx,
-		source: &str,
-		grant: Uuid,
-	) -> Result<Option<Record>>;
-	async fn status_run(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		source: &str,
-	) -> Result<Option<(RunInspection, PeerWait)>>;
-	async fn leaf_record(
-		&self,
-		outside: &mut crate::OutsideTx,
-		source: &str,
-		grant: Uuid,
-		id: Uuid,
-	) -> Result<Option<Record>>;
-	async fn run(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Run>;
-	async fn inspect_run(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<RunInspection>;
+	async fn mapped(&self, receiver: &NodeName, source: &str, subject: &str)
+	-> Result<Self::Scope>;
+	async fn verify_record(&self, id: Uuid, source: &str) -> Result<Option<Record>>;
+	async fn status_record(&self, source: &str, grant: Uuid) -> Result<Option<Record>>;
+	async fn status_run(&self, id: Uuid, source: &str)
+	-> Result<Option<(RunInspection, PeerWait)>>;
+	async fn leaf_record(&self, source: &str, grant: Uuid, id: Uuid) -> Result<Option<Record>>;
+	async fn run(&self, id: Uuid) -> Result<Run>;
+	async fn inspect_run(&self, id: Uuid) -> Result<RunInspection>;
 	/// Cancel and project the exact response atomically from its receiver binding.
 	async fn cancel_admission(
 		&self,
@@ -243,13 +207,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	)>;
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_>;
 	async fn message_limit(&self, run: &Run) -> Result<usize>;
-	async fn message_recorded(
-		&self,
-		outside: &mut crate::OutsideTx,
-		id: Uuid,
-		key: &str,
-		content: &str,
-	) -> bool;
+	async fn message_recorded(&self, id: Uuid, key: &str, content: &str) -> bool;
 	async fn deliver(&self, run: &Run) -> Result<()>;
 	fn notify(&self);
 }

@@ -11,14 +11,12 @@ use uuid::Uuid;
 pub trait PromptSources: Send + Sync {
 	async fn snapshot(
 		&self,
-		outside: &mut crate::OutsideTx,
 		run: &RunMetadata,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot>;
 	/// The `reference_documents` value of these private Sources under
 	/// `budget`: their documents, or their table of contents (#624).
 	async fn documents(
 		&self,
-		outside: &mut crate::OutsideTx,
 		run: &RunMetadata,
 		sources: &[Entry],
 		budget: &aidash_domain::registry::knowledge::delivery::Budget,
@@ -29,7 +27,6 @@ pub trait PromptSources: Send + Sync {
 	/// The Tenant and Node Instructions the Run pinned at claim (#1010).
 	async fn standing_instructions(
 		&self,
-		outside: &mut crate::OutsideTx,
 		_run: &RunMetadata,
 	) -> Result<aidash_domain::standing_instructions::StandingInstructions> {
 		Ok(Default::default())
@@ -39,11 +36,5 @@ pub trait PromptSources: Send + Sync {
 #[async_trait]
 pub trait Definitions: PromptSources {
 	fn node(&self) -> &str;
-	async fn definition(
-		&self,
-		outside: &mut crate::OutsideTx,
-		run: &RunMetadata,
-		id: &str,
-		version: &str,
-	) -> Result<Entry>;
+	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry>;
 }

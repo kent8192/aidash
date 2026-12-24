@@ -7,18 +7,10 @@ use async_trait::async_trait;
 #[async_trait]
 pub trait TierLimits: Send + Sync {
 	/// The most Nodes `tenant`'s Tier allows, or `None` when the Tier sets no limit.
-	async fn nodes(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &TenantName,
-	) -> Result<Option<u32>>;
+	async fn nodes(&self, tenant: &TenantName) -> Result<Option<u32>>;
 	/// The most Duties `tenant`'s Tier allows, or `None` when the Tier sets no
 	/// limit, which is the only count limit on Duties (#1012).
-	async fn duties(
-		&self,
-		outside: &mut crate::OutsideTx,
-		_tenant: &TenantName,
-	) -> Result<Option<u32>> {
+	async fn duties(&self, _tenant: &TenantName) -> Result<Option<u32>> {
 		Ok(None)
 	}
 }
@@ -29,7 +21,7 @@ pub struct NoTierLimits;
 
 #[async_trait]
 impl TierLimits for NoTierLimits {
-	async fn nodes(&self, outside: &mut crate::OutsideTx, _: &TenantName) -> Result<Option<u32>> {
+	async fn nodes(&self, _: &TenantName) -> Result<Option<u32>> {
 		Ok(None)
 	}
 }

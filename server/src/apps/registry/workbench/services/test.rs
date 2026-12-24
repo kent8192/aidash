@@ -4,17 +4,12 @@ use crate::apps::registry::workbench::models::AgentTestSession;
 use reinhardt::injectable;
 
 /// Remove ordinary test payloads. The metadata and expiry marker remain.
-pub async fn purge_expired(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &crate::database::native::Pool,
-) -> Result<u64> {
+pub async fn purge_expired(pool: &crate::database::native::Pool) -> Result<u64> {
 	let scope = aidash_application::tenancy::TenancyScope::Deployment(
 		aidash_application::tenancy::DeploymentScopeReason::Retention,
 	);
-	pool.atomic_with(outside, &scope, async |tx| {
-		AgentTestSession::purge(tx).await
-	})
-	.await
+	pool.atomic(&scope, async |tx| AgentTestSession::purge(tx).await)
+		.await
 }
 
 pub use crate::apps::registry::workbench::serializers::test::{TestInput, TestLimits, TestSession};

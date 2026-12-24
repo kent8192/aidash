@@ -15,14 +15,7 @@ pub async fn get_policy(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.data_protection(outside, actor, origin, tenant, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.data_protection(actor, origin, tenant, None).await)
 }
 #[put(
 	"/api/tenants/{tenant}/data-protection",
@@ -36,14 +29,11 @@ pub async fn update_policy(
 	Path(tenant): Path<String>,
 	Json(policy): Json<super::super::serializers::data_protection::Update>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.data_protection(outside, actor, origin, tenant, Some(policy))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.data_protection(actor, origin, tenant, Some(policy))
+			.await,
+	)
 }
 #[post(
 	"/api/tenants/{tenant}/data-protection/impact",
@@ -57,14 +47,11 @@ pub async fn impact(
 	Path(tenant): Path<String>,
 	Json(policy): Json<DataProtection>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.data_protection_impact(outside, actor, origin, tenant, policy)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.data_protection_impact(actor, origin, tenant, policy)
+			.await,
+	)
 }
 
 #[get(
@@ -79,12 +66,9 @@ pub async fn impact_preview(
 	Path(tenant): Path<String>,
 	Query(policy): Query<DataProtection>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.data_protection_impact(outside, actor, origin, tenant, policy)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.data_protection_impact(actor, origin, tenant, policy)
+			.await,
+	)
 }

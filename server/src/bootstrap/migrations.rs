@@ -58,10 +58,7 @@ pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Resul
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
 #[allow(clippy::disallowed_methods)] // The owner applies migrations; no Tenant data is read.
-pub async fn run(
-	outside: &mut aidash_application::OutsideTx,
-	context: &CommandContext,
-) -> Result<()> {
+pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
@@ -396,19 +393,15 @@ fn refuse_fake_baseline_rollback(
 }
 
 /// The standalone local migration binary holds its issuing key for the full command.
-pub async fn run_local(
-	outside: &mut aidash_application::OutsideTx,
-	context: &CommandContext,
-) -> Result<()> {
+pub async fn run_local(context: &CommandContext) -> Result<()> {
 	let settings = crate::config::startup::load_settings()?;
 	let _issuer = super::workload::prepare_migration(&settings).await?;
-	run(outside, context).await
+	run(context).await
 }
 
 /// Reuse Reinhardt's argument grammar and selected settings. Other management
 /// commands, including their help and static discovery paths, use the generated driver.
 pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
-	outside: &mut aidash_application::OutsideTx,
 	provider: &P,
 ) -> Option<reinhardt::commands::CommandResult<()>> {
 	use clap::Parser;
@@ -514,7 +507,7 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
 			for (alias, url) in targets {
 				context.set_option("database".into(), url);
-				run(outside, &context).await.map_err(|error| {
+				run(&context).await.map_err(|error| {
 					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
 				})?;
 			}

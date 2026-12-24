@@ -88,7 +88,7 @@ async fn run_scoped<T, E: Send>(
 			.await
 		}
 		None => {
-			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
+			pool.scoped(scope, async |tx| match work(tx).await {
 				Ok(value) => Ok(value),
 				Err(error) => Err(roll_back(error)),
 			})

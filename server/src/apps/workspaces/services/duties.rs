@@ -384,11 +384,7 @@ impl DutyScope for Adapter<'_> {
 			.open_in(Uuid::new_v4(), &place, definition, None)
 			.await?)
 	}
-	async fn require_scratch_space(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		duty: &Duty,
-	) -> aidash_application::Result<()> {
+	async fn require_scratch_space(&mut self, duty: &Duty) -> aidash_application::Result<()> {
 		// The Duty already names this space, so a space that is gone, or that
 		// the Requester left, is refused naming it, as its stop did (#1377).
 		// A newly chosen space stays a bare refusal, so nobody learns the name
@@ -416,7 +412,6 @@ impl DutyScope for Adapter<'_> {
 	}
 	async fn reopen_thread(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		deleted: Uuid,
 		deleted_at: DateTime<Utc>,
 		definition: &Definition,
@@ -1328,9 +1323,9 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 		use crate::apps::workspaces::repositories::duty_events::{
 			claim_deletions, finish_deletion,
 		};
-		for job in claim_deletions(outside, &f.store.pool, now).await? {
+		for job in claim_deletions(&f.store.pool, now).await? {
 			match store.delete(&job.tenant, job.id).await {
-				Ok(()) => finish_deletion(outside, &f.store.pool, job).await?,
+				Ok(()) => finish_deletion(&f.store.pool, job).await?,
 				Err(error) => {
 					tracing::warn!(%error, trigger = %job.id, "retrying webhook key deletion later")
 				}
@@ -1391,7 +1386,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 		},
 	))
 	.await?;
-	if let Err(error) = dispatch_node_handoffs(outside, f).await {
+	if let Err(error) = dispatch_node_handoffs(f).await {
 		tracing::warn!(%error, "Duty Node handoffs could not be loaded");
 	}
 	if !report.started.is_empty()
@@ -1405,10 +1400,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 
 /// Dispatch committed Node handoffs created for Duties. The OPEN child, its
 /// asking Run and the pinned Task model are the durable retry record.
-async fn dispatch_node_handoffs(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-) -> Result<()> {
+async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
@@ -1434,7 +1426,7 @@ async fn dispatch_node_handoffs(
 			.order_by(("child", "id"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(f.store.pool.in_scope_with(outside, &scope))
+	.fetch_all(f.store.pool.in_scope(&scope))
 	.await?;
 	let executor = EntityRef {
 		id: aidash_domain::tool::conductor::ID.into(),
@@ -1454,7 +1446,7 @@ async fn dispatch_node_handoffs(
 			let executor = route.agent.as_ref().unwrap_or(&executor);
 			let run = f
 				.store
-				.run(outside, &TenancyScope::tenant(&tenant)?, route.asking_run)
+				.run(&TenancyScope::tenant(&tenant)?, route.asking_run)
 				.await?;
 			let parent: Uuid = row.try_get("parent_id")?;
 			if run.task_id != parent
@@ -1505,15 +1497,14 @@ async fn forget(
 	/// Rows of each kind forgotten per pass; the rest wait for the next.
 	const FORGET: u64 = 1000;
 	let before = now - Duration::days(duty_events::DELIVERY_RETENTION_DAYS);
-	if let Err(error) = duty_events::forget_deliveries(outside, &f.store.pool, before, FORGET).await
-	{
+	if let Err(error) = duty_events::forget_deliveries(&f.store.pool, before, FORGET).await {
 		tracing::warn!(%error, "old Duty webhook deliveries could not be forgotten");
 	}
 	if let Err(error) = duty_events::finish_plan_observations(outside, &f.store.pool).await {
 		tracing::warn!(%error, "ended Task Plan observations could not be settled");
 		outside.continue_after(error)?;
 	}
-	if let Err(error) = duty_events::forget_ended_bookings(outside, &f.store.pool, FORGET).await {
+	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");
 	}
 	Ok(())
@@ -1654,7 +1645,7 @@ async fn fire(
 	let Some(duty) = f
 		.store
 		.pool
-		.scoped_with(outside, &scope, async |tx| {
+		.scoped(&scope, async |tx| {
 			repository::load(&mut **tx, tenant, id, false).await
 		})
 		.await?
@@ -2143,10 +2134,9 @@ pub async fn agent_tool(
 			.grant(run.id)
 			.await?
 	};
-	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
-			.await?
-			.map(|owner| owner.subject);
+	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
+		.await?
+		.map(|owner| owner.subject);
 	let (tenant, credential) = match &grant {
 		Some(grant) => (grant.tenant.clone(), grant.credential_id),
 		None => (String::new(), Uuid::nil()),

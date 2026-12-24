@@ -48,14 +48,9 @@ pub struct SafetyStopInput {
 
 /// The Run's Tenant, when the Run exists and belongs to `tenant`. A missing Run
 /// and another Tenant's Run are the same answer.
-async fn target(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	tenant: &str,
-	run: Uuid,
-) -> Result<TenancyScope> {
+async fn target(f: &Federation, tenant: &str, run: Uuid) -> Result<TenancyScope> {
 	let named = TenantName::new(tenant)?;
-	match f.store.run_tenancy(outside, run).await {
+	match f.store.run_tenancy(run).await {
 		Ok(scope) if scope.tenant_name() == Some(&named) => Ok(scope),
 		Ok(_) | Err(Error::NotFound(_)) => Err(Error::NotFound("run".into())),
 		Err(error) => Err(error),
@@ -105,7 +100,7 @@ pub(crate) async fn facts(
 	let tenant = tenant.ok_or_else(|| {
 		Error::Invalid("a Deployment Administrator names the Tenant with ?tenant=".into())
 	})?;
-	let scope = target(outside, f, &tenant, id).await?;
+	let scope = target(f, &tenant, id).await?;
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
@@ -209,7 +204,7 @@ pub(crate) async fn stop(
 		operation,
 		&input.reason,
 	)?;
-	let scope = target(outside, f, &command.tenant, id).await?;
+	let scope = target(f, &command.tenant, id).await?;
 	let done = f
 		.store
 		.pool

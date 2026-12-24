@@ -867,19 +867,14 @@ impl PeerAdmissionScope for Owned {
 			.await
 			.map_err(Into::into)
 	}
-	async fn save_tool_request(
-		&mut self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		description: &Description,
-	) -> Result<()> {
+	async fn save_tool_request(&mut self, id: Uuid, description: &Description) -> Result<()> {
 		let identity = self.identity();
 		let subjects = self.access.subjects.clone();
 		let tenancy = self.access.tenancy()?;
 		self.runtime
 			.store
 			.pool
-			.scoped_with(outside, &tenancy, async |tx| {
+			.scoped(&tenancy, async |tx| {
 				save_tool_request(&mut **tx, id, &identity, &subjects, description).await
 			})
 			.await
@@ -929,7 +924,6 @@ impl PeerAdmissionScope for Owned {
 	}
 	async fn insert_run(
 		&mut self,
-		outside: &mut aidash_application::OutsideTx,
 		source: &str,
 		id: Uuid,
 		description: &Description,
@@ -955,7 +949,6 @@ impl PeerAdmissionScope for Owned {
 			// the scoped admission's mapped Tenant salts it.
 			self.runtime.store.require_run_projection(&snapshot)?;
 			aidash_application::usage::require(
-				outside,
 				self.runtime.store.admission.as_ref(),
 				&access.identity.tenant,
 				aidash_application::usage::Work::Run,
@@ -1097,20 +1090,12 @@ pub(crate) async fn record_in(
 
 #[async_trait]
 impl PeerAdmissionRecords for Records<'_> {
-	async fn record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<State>> {
-		record_in(self.store.pool.in_scope_with(outside, &inbound()), id)
+	async fn record(&self, id: Uuid) -> Result<Option<State>> {
+		record_in(self.store.pool.in_scope(&inbound()), id)
 			.await
 			.map_err(Into::into)
 	}
-	async fn description(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Value> {
+	async fn description(&self, id: Uuid) -> Result<Value> {
 		let result: NativeResult<Value> = async {
 			let f_store = self.store;
 			let run_id = id;
@@ -1130,7 +1115,7 @@ impl PeerAdmissionRecords for Records<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_one(f_store.pool.in_scope_with(outside, &inbound()))
+				.scalar_one(f_store.pool.in_scope(&inbound()))
 				.await?
 			})
 		}
@@ -1140,26 +1125,18 @@ impl PeerAdmissionRecords for Records<'_> {
 }
 #[async_trait]
 impl PeerAdmissionRecords for Repository<'_> {
-	async fn record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Option<State>> {
+	async fn record(&self, id: Uuid) -> Result<Option<State>> {
 		Records {
 			store: &self.runtime.store,
 		}
 		.record(id)
 		.await
 	}
-	async fn description(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Value> {
+	async fn description(&self, id: Uuid) -> Result<Value> {
 		Records {
 			store: &self.runtime.store,
 		}
-		.description(outside, id)
+		.description(id)
 		.await
 	}
 }
@@ -1171,14 +1148,13 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 	async fn request(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		receiver: &aidash_domain::nodes::NodeName,
 		source: &str,
 		path: &str,
 		input: &Value,
 	) -> Result<Value> {
 		let sender = aidash_domain::federation::route::Sender {
-			tenant: self.runtime.node_tenant_of(outside, receiver).await?,
+			tenant: self.runtime.node_tenant_of(receiver).await?,
 			node: Some(receiver.clone()),
 			subject: None,
 		};
@@ -1188,7 +1164,6 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 	async fn mapped(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		receiver: &aidash_domain::nodes::NodeName,
 		source: &str,
 		subject: &str,
@@ -1202,16 +1177,11 @@ impl PeerAdmissionRepository for Repository<'_> {
 			receiver: receiver.clone(),
 		})
 	}
-	async fn verify_record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		source: &str,
-	) -> Result<Option<State>> {
+	async fn verify_record(&self, id: Uuid, source: &str) -> Result<Option<State>> {
 		let f = self.runtime;
 		f.store
 			.pool
-			.atomic_with(outside, &inbound(), async |tx| {
+			.atomic(&inbound(), async |tx| {
 				crate::apps::federation::peer::models::AuthorizationRemoteAdmission::by_id(
 					tx, id, source,
 				)
@@ -1221,12 +1191,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 			.map(|row| row.map(Into::into))
 			.map_err(Into::into)
 	}
-	async fn status_record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		source: &str,
-		grant: Uuid,
-	) -> Result<Option<State>> {
+	async fn status_record(&self, source: &str, grant: Uuid) -> Result<Option<State>> {
 		let result: NativeResult<Option<State>> = async {
 			let f = self.runtime;
 			let input =
@@ -1247,7 +1212,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						))
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(f.store.pool.in_scope_with(outside, &inbound()))
+				.fetch_optional(f.store.pool.in_scope(&inbound()))
 				.await?
 			};
 			Ok(row.map(Into::into))
@@ -1257,7 +1222,6 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 	async fn status_run(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		source: &str,
 	) -> Result<Option<(RunInspection, PeerWait)>> {
@@ -1300,13 +1264,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn leaf_record(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		source: &str,
-		grant: Uuid,
-		id: Uuid,
-	) -> Result<Option<State>> {
+	async fn leaf_record(&self, source: &str, grant: Uuid, id: Uuid) -> Result<Option<State>> {
 		let result: NativeResult<Option<State>> = async {
 			let f = self.runtime;
 			let admission = id;
@@ -1328,7 +1286,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						))
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(f.store.pool.in_scope_with(outside, &inbound()))
+				.fetch_optional(f.store.pool.in_scope(&inbound()))
 				.await?
 			};
 			Ok(row.map(Into::into))
@@ -1336,22 +1294,15 @@ impl PeerAdmissionRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn run(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<Run> {
+	async fn run(&self, id: Uuid) -> Result<Run> {
 		let store = &self.runtime.store;
-		let scope = store.run_tenancy(outside, id).await?;
+		let scope = store.run_tenancy(id).await?;
 		store.run(&scope, id).await.map_err(Into::into)
 	}
-	async fn inspect_run(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<RunInspection> {
+	async fn inspect_run(&self, id: Uuid) -> Result<RunInspection> {
 		let store = &self.runtime.store;
-		let scope = store.run_tenancy(outside, id).await?;
-		store
-			.inspect_run(outside, &scope, id)
-			.await
-			.map_err(Into::into)
+		let scope = store.run_tenancy(id).await?;
+		store.inspect_run(&scope, id).await.map_err(Into::into)
 	}
 	async fn cancel_admission(
 		&self,
@@ -1473,7 +1424,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 		tool_ask: Option<&ToolAskTarget>,
 	) -> Result<(RunInspection, PeerWait)> {
 		let store = &self.runtime.store;
-		let scope = store.run_tenancy(outside, id).await?;
+		let scope = store.run_tenancy(id).await?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
@@ -1578,7 +1529,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 		let store = self.runtime.store.clone();
 		let call = call.to_owned();
 		let tool_ask_key = tool_ask_key.map(str::to_owned);
-		let scope = store.run_tenancy(outside, id).await?;
+		let scope = store.run_tenancy(id).await?;
 		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
 				store
@@ -1634,17 +1585,11 @@ impl PeerAdmissionRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn message_recorded(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		key: &str,
-		content: &str,
-	) -> bool {
+	async fn message_recorded(&self, id: Uuid, key: &str, content: &str) -> bool {
 		let store = &self.runtime.store;
-		match store.run_tenancy(outside, id).await {
+		match store.run_tenancy(id).await {
 			Ok(scope) => store
-				.run_input_sequence(outside, &scope, id, key, content)
+				.run_input_sequence(&scope, id, key, content)
 				.await
 				.is_ok(),
 			Err(_) => false,

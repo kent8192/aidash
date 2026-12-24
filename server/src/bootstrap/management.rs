@@ -131,7 +131,7 @@ fn exit(code: i32) -> ! {
 	process::exit(code)
 }
 
-async fn run(outside: &mut aidash_application::OutsideTx, compatibility: bool) {
+async fn run(compatibility: bool) {
 	let build = build::current();
 	let cargo_context = CargoCheckContext::from_launcher(
 		PathBuf::from(build.manifest_dir).join("Cargo.toml"),
@@ -140,7 +140,7 @@ async fn run(outside: &mut aidash_application::OutsideTx, compatibility: bool) {
 	);
 	let provider = ProjectProvider;
 
-	if let Some(result) = crate::bootstrap::migrations::manage(outside, &provider).await {
+	if let Some(result) = crate::bootstrap::migrations::manage(&provider).await {
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
 			exit(command_error_exit_code(&error));

@@ -208,14 +208,13 @@ fn handoff_query(id: Uuid) -> String {
 		.to_string(PostgresQueryBuilder)
 }
 pub(crate) async fn authorize(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: AuthorizationRequest,
 ) -> Result<Response> {
 	let config = required_config(f)?;
 	let handoff: Handoff = query_as(&handoff_query(input.request))
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if handoff.expires_at <= Utc::now()
@@ -227,7 +226,7 @@ pub(crate) async fn authorize(
 	let callback_origin = callback_url(&handoff.redirect_uri)?
 		.origin()
 		.ascii_serialization();
-	let session = match oidc::browser_session_from_headers(outside, f, &headers).await {
+	let session = match oidc::browser_session_from_headers(f, &headers).await {
 		Ok(session) => session,
 		Err(Error::Unauthorized) => {
 			return Ok(
@@ -254,7 +253,7 @@ pub(crate) async fn authorize(
 		)
 		.to_string(PostgresQueryBuilder);
 	if execute_query(&bind)
-		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.rows_affected()
 		!= 1
@@ -289,7 +288,7 @@ pub(crate) async fn consent(
 	input: Consent,
 ) -> Result<Response> {
 	let config = required_config(f)?;
-	let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
+	let session = oidc::browser_session_from_headers(f, &headers).await?;
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
@@ -351,7 +350,7 @@ pub(crate) async fn exchange(
 		.cond_where(proof.clone())
 		.to_string(PostgresQueryBuilder);
 	let browser_id = query_scalar::<Option<Uuid>>(&lookup)
-		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.flatten()
 		.ok_or(Error::Unauthorized)?;
@@ -361,7 +360,7 @@ pub(crate) async fn exchange(
 		.and_where(Expr::col(table("id")).eq(Expr::value(browser_id)))
 		.to_string(PostgresQueryBuilder);
 	let browser: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if browser.desktop
@@ -374,7 +373,7 @@ pub(crate) async fn exchange(
 	let identity_id = browser.identity_id();
 	// Provider validation may perform pooled reads and writes. Finish it before
 	// reserving a transaction connection, even when the pool has only one slot.
-	oidc::validate_session_identity(outside, f, browser).await?;
+	oidc::validate_session_identity(f, browser).await?;
 	f.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
@@ -553,7 +552,7 @@ pub(crate) async fn refresh(
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(&input.refresh_token))))
 		.to_string(PostgresQueryBuilder);
 	let id: Uuid = query_scalar(&lookup)
-		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	// Preflight and provider validation use the pool without holding a
@@ -564,11 +563,11 @@ pub(crate) async fn refresh(
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
 		.to_string(PostgresQueryBuilder);
 	let candidate: BrowserSession = query_as(&preflight)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	let identity_id = candidate.identity_id();
-	oidc::validate_session_identity(outside, f, candidate).await?;
+	oidc::validate_session_identity(f, candidate).await?;
 	let tokens = f
 		.store
 		.pool
@@ -710,18 +709,14 @@ fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 	}
 	Ok(())
 }
-pub(crate) async fn session_record(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	token: &str,
-) -> Result<BrowserSession> {
+pub(crate) async fn session_record(f: &Federation, token: &str) -> Result<BrowserSession> {
 	let query = Query::select()
 		.columns(SESSION_COLUMNS.map(table))
 		.from(table("dashboard_sessions"))
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(token))))
 		.to_string(PostgresQueryBuilder);
 	let session: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	valid_session(&session, true)?;

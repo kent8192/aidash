@@ -43,12 +43,7 @@ pub type ForeignGenerationReceiverWork<'o> = Box<
 pub trait ForeignGenerationReceiver: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn now(&self) -> DateTime<Utc>;
-	async fn describe(
-		&self,
-		outside: &mut crate::OutsideTx,
-		source: &str,
-		id: Uuid,
-	) -> Result<Intent>;
+	async fn describe(&self, source: &str, id: Uuid) -> Result<Intent>;
 	/// Run `work` under the mapped authority of `subject` of `source` at the
 	/// receiving Node this repository was built for.
 	fn with_scope<'o>(

@@ -220,7 +220,6 @@ impl Runtime {
 	/// inaccessible first page could prevent recovery for every other Tenant.
 	pub(crate) async fn reap_transfers(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
 		after: Option<Uuid>,
 		deletes: Duration,
@@ -242,7 +241,7 @@ impl Runtime {
 				.to_string(PostgresQueryBuilder),
 		)
 		.columns(&["tenant", "id"])
-		.fetch_all(pool.in_scope_with(outside, &MAINTENANCE))
+		.fetch_all(pool.in_scope(&MAINTENANCE))
 		.await?;
 		let next = candidates
 			.last()

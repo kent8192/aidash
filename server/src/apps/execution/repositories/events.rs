@@ -20,10 +20,7 @@ struct Batch {
 }
 #[async_trait]
 impl EventOutbox for Outbox {
-	async fn claim(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Box<dyn EventOutboxBatch>> {
+	async fn claim(&self) -> Result<Box<dyn EventOutboxBatch>> {
 		let visibility = VisibilityEpoch::begin_for(&self.store, "outbox").await?;
 		let records = Record::claim_outbox(&self.store.pool).await?;
 		Ok(Box::new(Batch {
@@ -45,12 +42,7 @@ impl EventOutboxBatch for Batch {
 	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch> {
 		self.expected_epoch
 	}
-	async fn finish(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		error: Option<String>,
-	) -> Result<bool> {
+	async fn finish(&self, id: Uuid, error: Option<String>) -> Result<bool> {
 		let record = self
 			.records
 			.iter()
@@ -59,7 +51,7 @@ impl EventOutboxBatch for Batch {
 				aidash_application::Error::Conflict("event is not in the claimed batch".into())
 			})?;
 		record
-			.finish_publication(outside, &self.pool, error)
+			.finish_publication(&self.pool, error)
 			.await
 			.map_err(Into::into)
 	}
@@ -69,10 +61,8 @@ pub(crate) struct NativeInbox {
 }
 #[async_trait]
 impl EventInbox for NativeInbox {
-	async fn receive(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<bool> {
-		Inbox::receive(outside, &self.pool, id)
-			.await
-			.map_err(Into::into)
+	async fn receive(&self, id: Uuid) -> Result<bool> {
+		Inbox::receive(&self.pool, id).await.map_err(Into::into)
 	}
 }
 impl EventWakeup for crate::federation::Federation {

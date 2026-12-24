@@ -56,7 +56,7 @@ pub trait HomeGenerationRepository: Send + Sync {
 	fn receiver(&self) -> Option<&str>;
 	fn credential_id(&self) -> Option<Uuid>;
 	fn now(&self) -> DateTime<Utc>;
-	async fn load(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record>;
+	async fn load(&self, id: Uuid) -> Result<Record>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,

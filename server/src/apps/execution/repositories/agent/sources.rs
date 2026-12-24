@@ -731,7 +731,7 @@ impl Environment<'_> {
 						..
 					}) = &native
 					{
-						let tenant = self.federation.store.run_tenant(outside, run.id).await?;
+						let tenant = self.federation.store.run_tenant(run.id).await?;
 						// A table of contents places each of this Source's
 						// documents on its own line, if it is listed (#624).
 						if let Some(lines) =
@@ -741,7 +741,6 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
-									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									false,
@@ -760,7 +759,6 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
-									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									true,

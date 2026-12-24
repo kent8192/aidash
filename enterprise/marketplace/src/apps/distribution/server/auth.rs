@@ -103,11 +103,7 @@ impl Marketplace {
 		}
 		Ok(())
 	}
-	pub(crate) async fn authenticate(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		request: &Request,
-	) -> Result<Session> {
+	pub(crate) async fn authenticate(&self, request: &Request) -> Result<Session> {
 		let token = self
 			.cookie_value(request, self.session_cookie())
 			.ok_or(Error::Unauthorized)?;
@@ -116,7 +112,7 @@ impl Marketplace {
 		// from turning a legitimate rotation into an inconsistent token replay.
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock_key(tx, &key).await?;
 				let mut session: Session =
 					store::get(tx, &key).await?.ok_or(Error::Unauthorized)?;
@@ -212,10 +208,7 @@ impl Marketplace {
 		.map_err(|_| Error::Unavailable)?;
 		Ok((metadata, http))
 	}
-	pub(crate) async fn login(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Response> {
+	pub(crate) async fn login(&self) -> Result<Response> {
 		let (metadata, _) = self.metadata().await?;
 		let client = CoreClient::from_provider_metadata(
 			metadata,
@@ -243,7 +236,7 @@ impl Marketplace {
 			.url();
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::put(
 					tx,
 					&format!("login:{}", hash(&state)),
@@ -261,11 +254,7 @@ impl Marketplace {
 			.with_header("location", url.as_str())
 			.with_header("set-cookie", &self.cookie(self.login_cookie(), &state, 600)))
 	}
-	pub(crate) async fn callback(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		request: &Request,
-	) -> Result<Response> {
+	pub(crate) async fn callback(&self, request: &Request) -> Result<Response> {
 		let params: std::collections::HashMap<String, String> =
 			url::form_urlencoded::parse(request.uri.query().unwrap_or("").as_bytes())
 				.into_owned()
@@ -278,7 +267,7 @@ impl Marketplace {
 		let login: Login = self
 			.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let login = store::get(tx, &key).await?.ok_or(Error::Unauthorized)?;
 				store::remove(tx, &key).await?;
@@ -335,7 +324,7 @@ impl Marketplace {
 		};
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::put(
 					tx,
 					&format!("session:{}", hash(&token)),
@@ -362,25 +351,17 @@ impl Marketplace {
 		);
 		Ok(response)
 	}
-	pub(crate) async fn session(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		request: &Request,
-	) -> Result<Response> {
+	pub(crate) async fn session(&self, request: &Request) -> Result<Response> {
 		if self.cookie_value(request, self.session_cookie()).is_none() {
 			return json(serde_json::json!({"authenticated":false}));
 		}
-		let session = self.authenticate(outside, request).await?;
+		let session = self.authenticate(request).await?;
 		json(
 			serde_json::json!({"authenticated":true,"account_id":session.account_id,"csrf_token":session.csrf_token}),
 		)
 	}
 
-	pub(crate) async fn logout(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		request: &Request,
-	) -> Result<Response> {
+	pub(crate) async fn logout(&self, request: &Request) -> Result<Response> {
 		let token = self
 			.cookie_value(request, self.session_cookie())
 			.ok_or(Error::Unauthorized)?;
@@ -390,7 +371,7 @@ impl Marketplace {
 		let session: Session = self
 			.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock_key(tx, &key).await?;
 				let session: Session = store::get(tx, &key).await?.ok_or(Error::Unauthorized)?;
 				self.csrf(request, &session)?;

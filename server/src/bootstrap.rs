@@ -273,7 +273,7 @@ async fn initialize_as(
 		.with_provider_credentials(store.provider_credentials.is_some())
 		.with_plan_connections(store.plan_connections.is_some())
 		.with_tenant_secrets(store.tenant_secrets.is_some());
-	registry.seed_system(outside).await?;
+	registry.seed_system().await?;
 	let client = reqwest::Client::builder()
 		.timeout(Duration::from_secs(120))
 		.connect_timeout(Duration::from_secs(10))
@@ -300,7 +300,7 @@ async fn initialize_as(
 	.await?;
 	// Persist removed restrictions even for inactive Identities before this
 	// policy can serve requests or start workers. Provider IO is unnecessary.
-	crate::apps::identity::services::sign_in::check_restrictions(outside, &federation).await?;
+	crate::apps::identity::services::sign_in::check_restrictions(&federation).await?;
 	dashboard_authority(&federation).reconcile_policy().await?;
 	if let Some(sign_in) = &federation.config.sign_in {
 		sign_in.reconcile(&federation).await?;

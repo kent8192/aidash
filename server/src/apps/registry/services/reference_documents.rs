@@ -524,11 +524,7 @@ const STORE_PAUSE: Duration = Duration::from_secs(1);
 const STORE_PAUSE_MAX: Duration = Duration::from_secs(10);
 
 /// Try to extend `claimed`'s claim by a whole lease.
-async fn try_renew(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	claimed: &Claimed,
-) -> RenewAction {
+async fn try_renew(store: &Store, claimed: &Claimed) -> RenewAction {
 	let until = chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECONDS);
 	renew_claim_with(
 		"refdoc_extract_renew",
@@ -536,7 +532,7 @@ async fn try_renew(
 		|deadline| async move {
 			store
 				.pool
-				.atomic_with(outside, &MAINTENANCE, async |tx| {
+				.atomic(&MAINTENANCE, async |tx| {
 					extraction_records::renew_with_deadline(tx, &deadline, claimed, until).await
 				})
 				.await
@@ -546,12 +542,8 @@ async fn try_renew(
 }
 
 /// Renew `claimed`'s claim. `false` once the row no longer waits for it.
-async fn renew_claim(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	claimed: &mut Claimed,
-) -> Result<bool> {
-	match try_renew(outside, store, claimed).await {
+async fn renew_claim(store: &Store, claimed: &mut Claimed) -> Result<bool> {
+	match try_renew(store, claimed).await {
 		RenewAction::Continue(Some(until)) => {
 			claimed.claimed_until = until;
 			Ok(true)
@@ -564,7 +556,6 @@ async fn renew_claim(
 
 /// Try once to save what the extraction settled to.
 async fn save_settlement(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &TenancyScope,
 	claimed: &Claimed,
@@ -578,7 +569,7 @@ async fn save_settlement(
 		move |deadline| async move {
 			store
 				.pool
-				.atomic_with(outside, tenant, async |tx| match prepared {
+				.atomic(tenant, async |tx| match prepared {
 					PreparedSettlement::Ready {
 						size,
 						sha256,
@@ -608,7 +599,7 @@ async fn save_settlement(
 		move |deadline| async move {
 			store
 				.pool
-				.atomic_with(outside, tenant, async |tx| {
+				.atomic(tenant, async |tx| {
 					extraction_records::unfinished_with_deadline(
 						tx,
 						&deadline,
@@ -651,12 +642,7 @@ where
 	.await
 }
 
-async fn release_unexecuted_claim(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	claimed: &Claimed,
-	dispatch_state: AttemptState,
-) {
+async fn release_unexecuted_claim(store: &Store, claimed: &Claimed, dispatch_state: AttemptState) {
 	let fence = extraction_records::attempt_fence(claimed);
 	let revocation_key = extraction_records::revocation_key(claimed);
 	let lease = Duration::from_secs(LEASE_SECONDS.unsigned_abs());
@@ -669,7 +655,7 @@ async fn release_unexecuted_claim(
 			move |deadline| async move {
 				store
 					.pool
-					.atomic_with(outside, &MAINTENANCE, async |tx| {
+					.atomic(&MAINTENANCE, async |tx| {
 						extraction_records::revoke_never_dispatched(tx, &deadline, claimed).await
 					})
 					.await
@@ -677,7 +663,7 @@ async fn release_unexecuted_claim(
 			move |proof, deadline| async move {
 				store
 					.pool
-					.atomic_with(outside, &MAINTENANCE, async |tx| {
+					.atomic(&MAINTENANCE, async |tx| {
 						extraction_records::release_fenced(tx, &deadline, claimed, &proof).await
 					})
 					.await
@@ -716,10 +702,7 @@ async fn release_unexecuted_claim(
 /// lost, renewing that claim tells whether it took effect: the renewal waits for a
 /// COMMIT that is still running, and matches only the same ID. So a slow COMMIT
 /// never leaves a claim behind that would lapse as a failed extraction.
-async fn claim_next(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<Option<Claimed>> {
+async fn claim_next(store: &Store) -> Result<Option<Claimed>> {
 	let lease = chrono::Duration::seconds(LEASE_SECONDS);
 	loop {
 		let claim_id = uuid::Uuid::now_v7();
@@ -731,7 +714,7 @@ async fn claim_next(
 			|deadline| async move {
 				store
 					.pool
-					.atomic_with(outside, &MAINTENANCE, async |tx| {
+					.atomic(&MAINTENANCE, async |tx| {
 						let next =
 							extraction_records::claim_with_deadline(tx, &deadline, claim_id, lease)
 								.await?;
@@ -759,7 +742,7 @@ async fn claim_next(
 				let Some(mut claimed) = asked else {
 					return Err(error);
 				};
-				if let Some(until) = confirm_claim(|| try_renew(outside, store, &claimed)).await? {
+				if let Some(until) = confirm_claim(|| try_renew(store, &claimed)).await? {
 					claimed.claimed_until = until;
 					return Ok(Some(claimed));
 				}
@@ -793,11 +776,10 @@ where
 /// Claim one waiting extraction, run it holding the claim, and store what it
 /// settled to. `false` when nothing waits.
 pub async fn work_once(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
 ) -> Result<bool> {
-	let Some(mut claimed) = claim_next(outside, store).await? else {
+	let Some(mut claimed) = claim_next(store).await? else {
 		return Ok(false);
 	};
 	let dispatch_state = AttemptState::ReservedNeverDispatched;
@@ -820,7 +802,7 @@ pub async fn work_once(
 		match tokio::time::timeout(RENEW, &mut running).await {
 			Ok(attempt) => break attempt,
 			Err(_) => {
-				if !renew_claim(outside, store, &mut claimed).await? {
+				if !renew_claim(store, &mut claimed).await? {
 					// Another worker claimed it, or it was cancelled.
 					return Ok(true);
 				}
@@ -840,7 +822,7 @@ pub async fn work_once(
 				|deadline| async move {
 					store
 						.pool
-						.atomic_with(outside, tenant_ref, async |tx| {
+						.atomic(tenant_ref, async |tx| {
 							extraction_records::unfinished_with_deadline(
 								tx,
 								&deadline,
@@ -870,7 +852,7 @@ pub async fn work_once(
 			error,
 			outcome,
 			reason,
-		} = save_settlement(outside, store, &tenant, &claimed, &prepared).await?
+		} = save_settlement(store, &tenant, &claimed, &prepared).await?
 		else {
 			return Ok(true);
 		};
@@ -891,7 +873,7 @@ pub async fn work_once(
 		pause = pause.saturating_mul(2).min(STORE_PAUSE_MAX);
 		let ends = claimed.claimed_until - chrono::Utc::now();
 		if ends < chrono::Duration::seconds(LEASE_SECONDS / 2)
-			&& !renew_claim(outside, store, &mut claimed).await?
+			&& !renew_claim(store, &mut claimed).await?
 		{
 			return Ok(true);
 		}
@@ -901,17 +883,12 @@ pub async fn work_once(
 /// The extraction worker: it shares the capability worker's lifetime and
 /// resumes from the stored rows after a restart.
 pub(crate) async fn run(
-	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
 	while !*stopping.borrow() {
 		loop {
-			match work_once(outside, &store, async |claimed| {
-				extract(&store, claimed).await
-			})
-			.await
-			{
+			match work_once(&store, async |claimed| extract(&store, claimed).await).await {
 				Ok(true) if !*stopping.borrow() => continue,
 				Ok(_) => break,
 				Err(error) => {

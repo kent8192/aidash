@@ -363,7 +363,7 @@ impl<'a> RunDecisionJournal<'a> {
 		outside: &mut aidash_application::OutsideTx,
 		work: impl for<'t> AsyncFnOnce(&'t mut native::Transaction) -> Result<T>,
 	) -> Result<T> {
-		let scope = self.store.run_tenancy(outside, self.run.id).await?;
+		let scope = self.store.run_tenancy(self.run.id).await?;
 		self.store.pool.scoped_with(outside, &scope, work).await
 	}
 

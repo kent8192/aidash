@@ -111,11 +111,7 @@ pub trait DutyScope: Send {
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
 	/// Refuses, naming the space and saying why, a Duty whose named Scratch
 	/// Space its Requester can no longer use for new Tasks (#1377).
-	async fn require_scratch_space(
-		&mut self,
-		outside: &mut crate::OutsideTx,
-		duty: &Duty,
-	) -> Result<()>;
+	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
 	/// When the Thread was deleted, or None while it is not. A deleted Thread
 	/// keeps its row, so this reads it whoever may see it.
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
@@ -129,7 +125,6 @@ pub trait DutyScope: Send {
 	/// why, when that Scratch Space cannot be used (ADR 0145).
 	async fn reopen_thread(
 		&mut self,
-		outside: &mut crate::OutsideTx,
 		deleted: Uuid,
 		deleted_at: DateTime<Utc>,
 		definition: &Definition,
@@ -375,18 +370,13 @@ async fn permitted(scope: &mut dyn DutyScope, duty: &Duty, change: Change) -> Re
 
 /// Changes a Duty's settings. Only its Requester may, and only while it
 /// holds `duty.create` there.
-pub async fn update(
-	outside: &mut crate::OutsideTx,
-	scope: &mut dyn DutyScope,
-	id: Uuid,
-	patch: Patch,
-) -> Result<Duty> {
+pub async fn update(scope: &mut dyn DutyScope, id: Uuid, patch: Patch) -> Result<Duty> {
 	let mut duty = visible(scope, id, true).await?;
 	permitted(scope, &duty, Change::Edit).await?;
 	if patch.is_empty() {
 		return Ok(duty);
 	}
-	change(outside, scope, &mut duty, &patch).await?;
+	change(scope, &mut duty, &patch).await?;
 	scope.save(&duty).await?;
 	Ok(duty)
 }
@@ -396,7 +386,6 @@ pub async fn update(
 /// scripts replace the Duty's, and its title, Agent and triggers stay.
 /// Nothing moves a Duty to a new version but this.
 pub async fn update_from_template(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn DutyScope,
 	id: Uuid,
 	template: &Template,
@@ -414,7 +403,7 @@ pub async fn update_from_template(
 		));
 	}
 	template.validate(scope.now())?;
-	change(outside, scope, &mut duty, &template.update_patch()).await?;
+	change(scope, &mut duty, &template.update_patch()).await?;
 	duty.template = Some(Source {
 		install_key: duty
 			.template
@@ -440,15 +429,10 @@ pub async fn own(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 }
 
 /// Applies `patch` to a loaded Duty as its Requester's edit; the caller saves.
-async fn change(
-	outside: &mut crate::OutsideTx,
-	scope: &mut dyn DutyScope,
-	duty: &mut Duty,
-	patch: &Patch,
-) -> Result<()> {
+async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Result<()> {
 	let (definition, retimed) = patch.apply(&duty.definition);
 	// A new Thread opens with the title and mission as edited.
-	replace_deleted_thread(outside, scope, duty, &definition).await?;
+	replace_deleted_thread(scope, duty, &definition).await?;
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &definition).await?;
 	let rewatched = definition.watcher != duty.definition.watcher;
@@ -492,7 +476,6 @@ pub async fn pause(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 /// Thread it was registered in; that Thread becomes its origin, so the new
 /// one is handed over with the Duty like any Duty's own Thread.
 async fn replace_deleted_thread(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn DutyScope,
 	duty: &mut Duty,
 	definition: &Definition,
@@ -501,9 +484,7 @@ async fn replace_deleted_thread(
 		return Ok(());
 	};
 	let deleted = duty.thread_id;
-	duty.thread_id = scope
-		.reopen_thread(outside, deleted, deleted_at, definition)
-		.await?;
+	duty.thread_id = scope.reopen_thread(deleted, deleted_at, definition).await?;
 	duty.origin_thread_id.get_or_insert(deleted);
 	// The replacement must bear the Duty ID when policy checks its Thread.
 	scope.bind_replacement_thread(duty, deleted).await
@@ -532,22 +513,18 @@ pub async fn take_over(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 
 /// Resumes a Duty as its Requester's own action. A named successor takes
 /// it over first (ADR 0145). A Duty whose Thread was deleted gets a new one.
-pub async fn resume(
-	outside: &mut crate::OutsideTx,
-	scope: &mut dyn DutyScope,
-	id: Uuid,
-) -> Result<Duty> {
+pub async fn resume(scope: &mut dyn DutyScope, id: Uuid) -> Result<Duty> {
 	let mut duty = visible(scope, id, true).await?;
 	permitted(scope, &duty, Change::Resume).await?;
 	let definition = duty.definition.clone();
-	replace_deleted_thread(outside, scope, &mut duty, &definition).await?;
+	replace_deleted_thread(scope, &mut duty, &definition).await?;
 	// Resuming is registering again: the person must still be allowed to,
 	// within the limits, with what the Duty names.
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &duty.definition).await?;
 	// Its named Scratch Space may have been deleted, or the person removed
 	// from it, since it stopped; editing it to another space comes first.
-	scope.require_scratch_space(outside, &duty).await?;
+	scope.require_scratch_space(&duty).await?;
 	let now = scope.now();
 	// The person resumes it as their own action, with their Mapping's
 	// credential as it stands now (ADR 0134).

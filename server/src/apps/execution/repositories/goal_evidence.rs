@@ -73,7 +73,7 @@ pub(super) async fn collect(
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(outside, scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {

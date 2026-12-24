@@ -15,13 +15,12 @@ use aidash_domain::{
 impl TenantAdministrations {
 	pub(crate) async fn data_protection(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		update: Option<Update>,
 	) -> Result<Settings> {
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let floor = self.runtime.store.data_protection_floor;
 		if let Some(Update { policy, .. }) = &update {
 			policy.validate()?;
@@ -36,7 +35,7 @@ impl TenantAdministrations {
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				let (_, (evaluation, decision)) = administrator
 					.locked_authorized(
 						tx,
@@ -95,14 +94,13 @@ impl TenantAdministrations {
 	}
 	pub(crate) async fn data_protection_impact(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		policy: DataProtection,
 	) -> Result<Impact> {
 		policy.validate()?;
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let effective = policy.with_floor(self.runtime.store.data_protection_floor);
 		// Read outside the transaction: which models OpenRouter's ZDR list can
 		// serve at the previewed level (#963). Unknown when it is unavailable.
@@ -122,7 +120,7 @@ impl TenantAdministrations {
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				administrator.locked_for(tx, POLICY_READ, false).await?;
 				repository::impact(
 					tx,

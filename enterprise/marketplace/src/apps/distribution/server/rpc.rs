@@ -26,7 +26,6 @@ impl Injectable for Browser {
 impl Browser {
 	pub(crate) async fn call<T: DeserializeOwned>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		source: &ServerFnRequest,
 		method: Method,
 		path: &str,

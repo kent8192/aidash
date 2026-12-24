@@ -95,19 +95,17 @@ pub(crate) fn subject_nodes<'a>(snapshot: &'a Snapshot, subject: &str) -> Result
 impl Authorization {
 	pub async fn issue_credential(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		subject: &str,
 		lifetime: i64,
 		actor: &str,
 	) -> Result<IssuedCredential> {
-		self.issue_host_credential(outside, tenant, subject, lifetime, actor, None)
+		self.issue_host_credential(tenant, subject, lifetime, actor, None)
 			.await
 	}
 
 	pub(in crate::apps::identity::services) async fn issue_host_credential(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		subject: &str,
 		lifetime: i64,
@@ -122,15 +120,12 @@ impl Authorization {
 		let token = credentials::subject_token(&name);
 		let scope = TenancyScope::Tenant(name);
 		let mut cells = match host {
-			Some(host) => {
-				self.open_owner(outside, host, &scope, tenant, subject)
-					.await?
-			}
+			Some(host) => self.open_owner(host, &scope, tenant, subject).await?,
 			None => CrossCellPrepared::empty(),
 		};
 		let credential = self
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -173,7 +168,6 @@ impl Authorization {
 	/// Open the Cell that owns `subject` before the home policy is locked.
 	async fn open_owner(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		host: &Host<'_>,
 		scope: &TenancyScope,
 		tenant: &str,
@@ -182,7 +176,7 @@ impl Authorization {
 		if host.layout.nodes.is_empty() {
 			return Ok(CrossCellPrepared::empty());
 		}
-		let policy = self.snapshot(outside, tenant).await?;
+		let policy = self.snapshot(tenant).await?;
 		let mut plan = CrossCellPlan::at_home(&host.layout.home, &self.pool);
 		if let Some(cell) = credential_cells::owner_away(&host.layout, &policy, subject) {
 			plan = plan.with(cell, CellRole::NodeOwner, &host.connect(cell).await?);
@@ -190,46 +184,32 @@ impl Authorization {
 		plan.open(scope).await
 	}
 
-	pub async fn credentials(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<Vec<Credential>> {
-		self.credentials_page(outside, tenant, 0, false).await
+	pub async fn credentials(&self, tenant: &str) -> Result<Vec<Credential>> {
+		self.credentials_page(tenant, 0, false).await
 	}
 	pub async fn credentials_page(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		offset: u64,
 		active: bool,
 	) -> Result<Vec<Credential>> {
 		self.pool
-			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				crate::authorization::remote::deployment_administrator::tenant(tx, tenant).await?;
 				AuthorizationCredential::visible_page(tx, tenant, None, offset, active).await
 			})
 			.await
 	}
 
-	pub async fn revoke_credential(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		id: Uuid,
-	) -> Result<Credential> {
-		AuthorizationCredential::revoke(outside, &self.pool, tenant, id).await
+	pub async fn revoke_credential(&self, tenant: &str, id: Uuid) -> Result<Credential> {
+		AuthorizationCredential::revoke(&self.pool, tenant, id).await
 	}
 
-	pub async fn authenticate(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		token: &str,
-	) -> Result<Actor> {
+	pub async fn authenticate(&self, token: &str) -> Result<Actor> {
 		let name = credentials::subject_tenant(token).ok_or(Error::Unauthorized)?;
 		let (credential_id, tenant, subject) = self
 			.pool
-			.atomic_with(outside, &TenancyScope::Tenant(name.clone()), async |tx| {
+			.atomic(&TenancyScope::Tenant(name.clone()), async |tx| {
 				// A deleted Tenant's credentials look like an unknown Tenant's,
 				// so nobody outside learns that it was deleted (ADR 0060).
 				if crate::apps::identity::repositories::tenant_deletions::is_deleted(
@@ -286,35 +266,27 @@ impl SubjectIdentity {
 	}
 
 	/// Persist missing-Binding disablement before taking any execution lease.
-	pub(crate) async fn check_binding(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		pool: &crate::database::native::Pool,
-	) -> Result<()> {
-		self.check_binding_with_mode(outside, pool, true).await
+	pub(crate) async fn check_binding(&self, pool: &crate::database::native::Pool) -> Result<()> {
+		self.check_binding_with_mode(pool, true).await
 	}
 	/// Maintenance proofs deny a removed Binding without changing live Identity or Run state.
 	pub(crate) async fn check_binding_read_only(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		self.check_binding_with_mode(outside, pool, false).await
+		self.check_binding_with_mode(pool, false).await
 	}
 	async fn check_binding_with_mode(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		persist: bool,
 	) -> Result<()> {
 		let row = pool
-			.scoped_with(outside, &self.tenancy()?, async |tx| {
-				self.binding(&mut **tx).await
-			})
+			.scoped(&self.tenancy()?, async |tx| self.binding(&mut **tx).await)
 			.await?;
 		if let Some(id) = self.removed_binding(pool, row).await? {
 			if persist {
-				Self::retire_binding(outside, pool, id).await?;
+				Self::retire_binding(pool, id).await?;
 			}
 			return Err(Error::Forbidden);
 		}
@@ -392,18 +364,15 @@ impl SubjectIdentity {
 	}
 
 	pub(super) async fn retire_binding(
-		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		id: Uuid,
 	) -> Result<()> {
-		if crate::apps::identity::models::DashboardIdentity::disable_if_current(
-			outside, pool, id, None,
-		)
-		.await?
+		if crate::apps::identity::models::DashboardIdentity::disable_if_current(pool, id, None)
+			.await?
 		{
 			// The identity's Runs may belong to any Tenant.
 			let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
-			pool.atomic_with(outside, &scope, async |tx| {
+			pool.atomic(&scope, async |tx| {
 				let runs =
 					crate::apps::identity::models::DashboardExecutionOrigin::status_waiting(tx, id)
 						.await?;

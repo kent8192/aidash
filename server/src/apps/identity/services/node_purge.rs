@@ -49,7 +49,7 @@ pub async fn sweep(
 	store: &Store,
 	audit_retention_days: u32,
 ) -> Result<()> {
-	for deletion in claim(outside, store).await? {
+	for deletion in claim(store).await? {
 		let tenant = deletion.tenant.clone();
 		let node = deletion.node.clone();
 		if let Err(error) = purge_node(outside, store, deletion).await {
@@ -57,18 +57,15 @@ pub async fn sweep(
 			outside.continue_after(error)?;
 		}
 	}
-	erase_audit(outside, store, audit_retention_days).await
+	erase_audit(store, audit_retention_days).await
 }
 
 /// Discovers candidates without writing across Tenants, then claims each one
 /// under policy -> capacity -> deletion locks. Claim sets FIRST before any I/O.
-pub async fn claim(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<Vec<NodeDeletion>> {
+pub async fn claim(store: &Store) -> Result<Vec<NodeDeletion>> {
 	let candidates = store
 		.pool
-		.atomic_with(outside, &DISCOVERY, async |tx| {
+		.atomic(&DISCOVERY, async |tx| {
 			rows::coverage(tx).await?;
 			let now = database_time(tx).await?;
 			let blocked = Query::select()
@@ -118,7 +115,7 @@ pub async fn claim(
 		let scope = TenancyScope::tenant(&candidate.tenant)?;
 		let result = store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				AuthorizationBundle::lock_snapshot(tx, &candidate.tenant, true).await?;
 				nodes::lock_tenant(tx, &candidate.tenant).await?;
 				progress::claim_one(tx, &candidate).await
@@ -367,14 +364,10 @@ async fn lock_audit_owner(tx: &mut dyn TransactionExecutor, deletion: &NodeDelet
 
 /// At the final purge's audit deadline, erase every deletion cycle for this
 /// Node, including earlier restores. Only node_names remains permanently.
-pub async fn erase_audit(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	retention_days: u32,
-) -> Result<()> {
+pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 	let due = store
 		.pool
-		.atomic_with(outside, &DISCOVERY, async |tx| {
+		.atomic(&DISCOVERY, async |tx| {
 			let now = database_time(tx).await?;
 			Ok(NodeDeletion::objects()
 				.filter(
@@ -391,51 +384,47 @@ pub async fn erase_audit(
 	for deletion in due {
 		let erased = store
 			.pool
-			.atomic_with(
-				outside,
-				&TenancyScope::tenant(&deletion.tenant)?,
-				async |tx| {
-					// Keep management response snapshots and expiry serialized. Never
-					// remove the current deletion while its catalog could appear live.
-					lock_audit_owner(tx, &deletion).await?;
-					rows::coverage(tx).await?;
-					let now = database_time(tx).await?;
-					let (sql, values) = Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("node_deletions"))
-						.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
-						.and_where(
-							Expr::col("purged_at")
-								.lte(Expr::value(now - Duration::days(i64::from(retention_days)))),
-						)
+			.atomic(&TenancyScope::tenant(&deletion.tenant)?, async |tx| {
+				// Keep management response snapshots and expiry serialized. Never
+				// remove the current deletion while its catalog could appear live.
+				lock_audit_owner(tx, &deletion).await?;
+				rows::coverage(tx).await?;
+				let now = database_time(tx).await?;
+				let (sql, values) = Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("node_deletions"))
+					.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
+					.and_where(
+						Expr::col("purged_at")
+							.lte(Expr::value(now - Duration::days(i64::from(retention_days)))),
+					)
+					.build(PostgresQueryBuilder);
+				if tx
+					.fetch_optional(&sql, convert_values(values))
+					.await?
+					.is_none()
+				{
+					return Ok(());
+				}
+				// Final purge is immutable and Node names are never reused. Concurrent
+				// expiry is idempotent; delete in audit-table order instead of locking
+				// the last table first and inverting whole-Tenant purge's lock order.
+				// Task2 provides the explicit nullable administration-history.node column.
+				for (table, key) in [
+					("nodes", "name"),
+					("authorization_catalog_history", "node"),
+					("dashboard_administration_history", "node"),
+					("node_deletions", "node"),
+				] {
+					let (sql, values) = Query::delete()
+						.from_table(Alias::new(table))
+						.and_where(Expr::col("tenant").eq(Expr::value(&deletion.tenant)))
+						.and_where(Expr::col(key).eq(Expr::value(&deletion.node)))
 						.build(PostgresQueryBuilder);
-					if tx
-						.fetch_optional(&sql, convert_values(values))
-						.await?
-						.is_none()
-					{
-						return Ok(());
-					}
-					// Final purge is immutable and Node names are never reused. Concurrent
-					// expiry is idempotent; delete in audit-table order instead of locking
-					// the last table first and inverting whole-Tenant purge's lock order.
-					// Task2 provides the explicit nullable administration-history.node column.
-					for (table, key) in [
-						("nodes", "name"),
-						("authorization_catalog_history", "node"),
-						("dashboard_administration_history", "node"),
-						("node_deletions", "node"),
-					] {
-						let (sql, values) = Query::delete()
-							.from_table(Alias::new(table))
-							.and_where(Expr::col("tenant").eq(Expr::value(&deletion.tenant)))
-							.and_where(Expr::col(key).eq(Expr::value(&deletion.node)))
-							.build(PostgresQueryBuilder);
-						tx.execute(&sql, convert_values(values)).await?;
-					}
-					Ok(())
-				},
-			)
+					tx.execute(&sql, convert_values(values)).await?;
+				}
+				Ok(())
+			})
 			.await;
 		match erased {
 			Ok(()) => {}
@@ -454,15 +443,10 @@ pub async fn erase_audit(
 /// ordinary Node selector. This is not a billing or physical-space projection.
 /// Store wrapper for independent reads; lifecycle/list callers must reuse their
 /// existing transaction through [`retained_storage_bytes_in`].
-pub async fn retained_storage_bytes(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	tenant: &str,
-	node: &str,
-) -> Result<u64> {
+pub async fn retained_storage_bytes(store: &Store, tenant: &str, node: &str) -> Result<u64> {
 	store
 		.pool
-		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 			retained_storage_bytes_in(tx, tenant, node).await
 		})
 		.await

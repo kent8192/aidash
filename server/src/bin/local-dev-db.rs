@@ -8,29 +8,23 @@ use std::{env, error::Error, io, path::PathBuf};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-		let database_urls: Vec<String> = env::args().skip(1).collect();
-		if database_urls.is_empty() {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				"usage: local-dev-db <database-url> [database-url...]",
-			)
-			.into());
-		}
-		for (index, database_url) in database_urls.iter().enumerate() {
-			prepare_database(outside, database_url).await?;
-			println!("Prepared local Aidash database {}.", index + 1);
-		}
-		Ok(())
-	}))
-	.await
+	let database_urls: Vec<String> = env::args().skip(1).collect();
+	if database_urls.is_empty() {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"usage: local-dev-db <database-url> [database-url...]",
+		)
+		.into());
+	}
+	for (index, database_url) in database_urls.iter().enumerate() {
+		prepare_database(database_url).await?;
+		println!("Prepared local Aidash database {}.", index + 1);
+	}
+	Ok(())
 }
 
 #[allow(clippy::disallowed_methods)] // The owner prepares a local database; no Tenant data is read.
-async fn prepare_database(
-	outside: &mut aidash_application::OutsideTx,
-	database_url: &str,
-) -> Result<(), Box<dyn Error>> {
+async fn prepare_database(database_url: &str) -> Result<(), Box<dyn Error>> {
 	let directory = env::var_os("AIDASH_BASE_DIR")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
@@ -41,7 +35,7 @@ async fn prepare_database(
 		"migrations-dir".into(),
 		directory.to_string_lossy().into_owned(),
 	);
-	aidash_server::bootstrap::migrations::run_local(outside, &context).await?;
+	aidash_server::bootstrap::migrations::run_local(&context).await?;
 
 	let database = DatabaseConnection::connect_postgres(database_url).await?;
 	let (sql, values) = Query::select()

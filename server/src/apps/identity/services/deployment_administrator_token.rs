@@ -29,12 +29,7 @@ pub(crate) fn recognizes(token: &str) -> bool {
 }
 
 /// Issues a Host Access credential and returns its secret once.
-pub async fn issue(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	identity_id: Uuid,
-	lifetime: i64,
-) -> Result<Issued> {
+pub async fn issue(pool: &Pool, identity_id: Uuid, lifetime: i64) -> Result<Issued> {
 	if !(1..=MAX_LIFETIME).contains(&lifetime) {
 		return Err(Error::Invalid(
 			"token lifetime must be between 1 and 3600 seconds".into(),
@@ -44,7 +39,7 @@ pub async fn issue(
 	getrandom::fill(&mut bytes).map_err(|error| Error::Unavailable(error.to_string()))?;
 	let token = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
 	let expires_at = pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		.atomic(&TenancyScope::NoTenant, async |tx| {
 			let (status, revision) = deployment_administrator_grant(tx, identity_id, true).await?;
 			super::identity::validate_dashboard_status(Some(status))?;
 			let expires_at = database_time(tx).await? + TimeDelta::seconds(lifetime);
@@ -67,11 +62,7 @@ pub async fn issue(
 	})
 }
 
-pub(crate) async fn origin(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	token: &str,
-) -> Result<BrowserOrigin> {
+pub(crate) async fn origin(f: &Federation, token: &str) -> Result<BrowserOrigin> {
 	if !recognizes(token) || token.len() != PREFIX.len() + 43 {
 		return Err(Error::Unauthorized);
 	}
@@ -80,7 +71,7 @@ pub(crate) async fn origin(
 	let identity_id = f
 		.store
 		.pool
-		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		.atomic(&TenancyScope::NoTenant, async |tx| {
 			let row = DeploymentAdministratorToken::objects()
 				.filter(DeploymentAdministratorToken::field_token_hash().eq(ByteKey(hash.clone())))
 				.all_with_db(tx)
@@ -170,34 +161,29 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		crate::database::run_owner(crate::database::run_root(async |outside| {
-			let result: Result<()> = async {
-				let identity = matches
-					.get_one::<String>("identity")
-					.and_then(|value| Uuid::parse_str(value).ok())
-					.ok_or_else(|| {
-						Error::Invalid("--identity requires an External Identity UUID".into())
-					})?;
-				let lifetime = matches
-					.get_one::<i64>("lifetime")
-					.copied()
-					.unwrap_or(MAX_LIFETIME);
-				let settings = crate::config::startup::load_settings()?;
-				crate::bootstrap::require_migrated(&settings).await?;
-				let config = crate::config::Config::from_settings(&settings)?;
-				let database =
-					crate::database::runtime::connect_command(&config.database_url, 4).await?;
-				let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
-				let issued = issue(outside, &pool, identity, lifetime).await;
-				pool.close().await;
-				println!("{}", serde_json::to_string(&issued?)?);
-				Ok(())
-			}
-			.await;
-			result.map_err(|error| {
-				reinhardt::commands::CommandError::ExecutionError(error.to_string())
-			})
-		}))
-		.await
+		let result: Result<()> = async {
+			let identity = matches
+				.get_one::<String>("identity")
+				.and_then(|value| Uuid::parse_str(value).ok())
+				.ok_or_else(|| {
+					Error::Invalid("--identity requires an External Identity UUID".into())
+				})?;
+			let lifetime = matches
+				.get_one::<i64>("lifetime")
+				.copied()
+				.unwrap_or(MAX_LIFETIME);
+			let settings = crate::config::startup::load_settings()?;
+			crate::bootstrap::require_migrated(&settings).await?;
+			let config = crate::config::Config::from_settings(&settings)?;
+			let database =
+				crate::database::runtime::connect_command(&config.database_url, 4).await?;
+			let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+			let issued = issue(&pool, identity, lifetime).await;
+			pool.close().await;
+			println!("{}", serde_json::to_string(&issued?)?);
+			Ok(())
+		}
+		.await;
+		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
 	}
 }

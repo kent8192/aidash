@@ -53,7 +53,7 @@ pub(crate) async fn search(
 	// The remote grant this Home issued names the Tenant of the search.
 	let scope = f
 		.store
-		.remote_tenancy(outside, operation.admission_id, operation.grant_id)
+		.remote_tenancy(operation.admission_id, operation.grant_id)
 		.await?;
 	let repo = crate::bootstrap::source_semantic_search_repository(&f, &admitted.receiver, scope);
 	// The search commits its description lease for the query embedding and

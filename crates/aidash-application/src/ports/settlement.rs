@@ -32,7 +32,6 @@ pub trait SettlementRepository: Send + Sync {
 	/// Fold, any Fold failure, and a verdict this Home did not adopt.
 	async fn settle(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		transition: &TerminalTransition,
 		fence: &TerminalFence,
@@ -40,28 +39,24 @@ pub trait SettlementRepository: Send + Sync {
 
 	async fn by_id(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		id: SettlementId,
 	) -> Result<Option<SettlementRecord>>;
 
 	async fn latest_for_task(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 	) -> Result<Option<SettlementRecord>>;
 
 	async fn latest_for_run(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<Option<SettlementRecord>>;
 
 	async fn acknowledgements_for(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		settlement_id: SettlementId,
 	) -> Result<Vec<ExternalEffectAcknowledgement>>;
@@ -70,7 +65,6 @@ pub trait SettlementRepository: Send + Sync {
 	/// The underlying `UnrecordedCallRecord` remains immutable.
 	async fn acknowledge_external_effect(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		settlement_id: SettlementId,
 		acknowledgement: &ExternalEffectAcknowledgement,

@@ -21,13 +21,10 @@ pub async fn create(
 	request: Request,
 	Json(input): Json<TenantCreation>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json_status(
-			service.create(outside, request.headers, input).await,
-			StatusCode::CREATED,
-		)
-	}))
-	.await
+	crate::http::json_status(
+		service.create(request.headers, input).await,
+		StatusCode::CREATED,
+	)
 }
 
 #[get("/api/tenants", name = "tenants-list", auth = "protected")]
@@ -36,10 +33,7 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Query(page): Query<PageQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.list(outside, actor, page).await)
-	}))
-	.await
+	crate::http::json(service.list(actor, page).await)
 }
 
 #[put(
@@ -69,13 +63,10 @@ pub async fn recreate_personal(
 	#[inject] service: Depends<Tenants>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json_status(
-			service.recreate_personal(outside, request.headers).await,
-			StatusCode::CREATED,
-		)
-	}))
-	.await
+	crate::http::json_status(
+		service.recreate_personal(request.headers).await,
+		StatusCode::CREATED,
+	)
 }
 
 /// Records a Tenant Deletion (ADR 0060).
@@ -91,10 +82,7 @@ pub async fn delete(
 	Path(tenant): Path<String>,
 	Json(input): Json<TenantDeletionRequest>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.delete(outside, actor, origin, tenant, input).await)
-	}))
-	.await
+	crate::http::json(service.delete(actor, origin, tenant, input).await)
 }
 
 /// Restores a deleted Tenant within its grace period. The route boundary is
@@ -125,8 +113,5 @@ pub async fn purge(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.purge_now(outside, actor, origin, tenant).await)
-	}))
-	.await
+	crate::http::json(service.purge_now(actor, origin, tenant).await)
 }

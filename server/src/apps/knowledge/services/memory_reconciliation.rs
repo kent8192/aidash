@@ -299,7 +299,7 @@ pub(crate) async fn run_reconciliation_cycle(
 		})
 		.await?;
 	if !shadow && (counts.supersessions > 0 || counts.counter_evidence > 0) {
-		phase2::sweep_tenant(outside, &store.pool, tenant).await?;
+		phase2::sweep_tenant(&store.pool, tenant).await?;
 	}
 	Ok((outcome, counts))
 }
@@ -561,12 +561,8 @@ async fn node_access(access: &mut Access, node: &NodeName, write: bool) -> Resul
 }
 
 /// What a decision changed shows at once. If that fails, the next sweep does it.
-async fn rebuild_topics(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	tenant: &str,
-) -> usize {
-	phase2::sweep_tenant(outside, &store.pool, tenant)
+async fn rebuild_topics(store: &Store, tenant: &str) -> usize {
+	phase2::sweep_tenant(&store.pool, tenant)
 		.await
 		.unwrap_or_else(|error| {
 			tracing::warn!(%error, %tenant, "deferred topic rebuild after a reconciliation decision");
@@ -676,7 +672,7 @@ pub(crate) async fn undo_supersession(
 		reconciliation_store::undo_supersession(tx, &tenant, supersession_id, &person.subject).await
 	})
 	.await?;
-	let rebuilt_topics = rebuild_topics(outside, store, &tenant).await;
+	let rebuilt_topics = rebuild_topics(store, &tenant).await;
 	Ok(UndoSupersessionResponse {
 		supersession_id: sup.id,
 		pin_id: pin.id,
@@ -858,7 +854,7 @@ pub(crate) async fn acknowledge_counter_evidence(
 		.await
 	})
 	.await?;
-	let rebuilt_topics = rebuild_topics(outside, store, &tenant).await;
+	let rebuilt_topics = rebuild_topics(store, &tenant).await;
 	Ok(AcknowledgeCounterEvidenceResponse {
 		id: row.id,
 		acknowledged_at: row.acknowledged_at.unwrap_or_else(Utc::now),

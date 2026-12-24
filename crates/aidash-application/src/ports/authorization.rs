@@ -13,17 +13,9 @@ pub trait ExecutionGrantRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	/// Every Run executes under a grant; a Run without one belongs to no Tenant
 	/// and is refused (ADR 0043).
-	async fn grant(
-		&self,
-		outside: &mut crate::OutsideTx,
-		run: Uuid,
-	) -> Result<Option<ExecutionGrant>>;
+	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>>;
 	/// True only when the Run's stored context pins a direct External Agent seat (ADR 0252).
-	async fn is_external_agent_seat(
-		&self,
-		outside: &mut crate::OutsideTx,
-		_run: Uuid,
-	) -> Result<bool> {
+	async fn is_external_agent_seat(&self, _run: Uuid) -> Result<bool> {
 		Ok(false)
 	}
 }

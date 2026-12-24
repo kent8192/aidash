@@ -78,7 +78,7 @@ async fn answered<T>(
 		};
 		let read = StoredFiles::Stored { tenant, query };
 		let drawn = authority
-			.outside_transaction(outside, read.execute(store, outside))
+			.outside_transaction(read.execute(store, outside))
 			.await??;
 		if let Drawn::Stored(key, answer) = drawn {
 			stored = Some((key, answer));

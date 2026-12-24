@@ -28,13 +28,9 @@ pub struct StorageSample {
 
 #[async_trait]
 pub trait UsageEvents: Send + Sync {
-	async fn pod_time(&self, outside: &mut crate::OutsideTx, event: PodTime) -> Result<()>;
+	async fn pod_time(&self, event: PodTime) -> Result<()>;
 	/// One daily sampling pass, so that an adapter can store it as one unit.
-	async fn storage_sampled(
-		&self,
-		outside: &mut crate::OutsideTx,
-		samples: Vec<StorageSample>,
-	) -> Result<()>;
+	async fn storage_sampled(&self, samples: Vec<StorageSample>) -> Result<()>;
 }
 
 /// Reports nowhere.
@@ -42,15 +38,11 @@ pub struct NoUsage;
 
 #[async_trait]
 impl UsageEvents for NoUsage {
-	async fn pod_time(&self, outside: &mut crate::OutsideTx, _: PodTime) -> Result<()> {
+	async fn pod_time(&self, _: PodTime) -> Result<()> {
 		Ok(())
 	}
 
-	async fn storage_sampled(
-		&self,
-		outside: &mut crate::OutsideTx,
-		_: Vec<StorageSample>,
-	) -> Result<()> {
+	async fn storage_sampled(&self, _: Vec<StorageSample>) -> Result<()> {
 		Ok(())
 	}
 }
@@ -89,12 +81,7 @@ impl Verdict {
 /// stops a running Tenant from starting work.
 #[async_trait]
 pub trait Admission: Send + Sync {
-	async fn admit(
-		&self,
-		outside: &mut crate::OutsideTx,
-		tenant: &str,
-		work: Work,
-	) -> Result<Verdict>;
+	async fn admit(&self, tenant: &str, work: Work) -> Result<Verdict>;
 }
 
 /// Admits everything.
@@ -102,19 +89,14 @@ pub struct AlwaysAdmit;
 
 #[async_trait]
 impl Admission for AlwaysAdmit {
-	async fn admit(&self, outside: &mut crate::OutsideTx, _: &str, _: Work) -> Result<Verdict> {
+	async fn admit(&self, _: &str, _: Work) -> Result<Verdict> {
 		Ok(Verdict::Admit)
 	}
 }
 
 /// Admit `work` or fail with the build's refusal.
-pub async fn require(
-	outside: &mut crate::OutsideTx,
-	admission: &dyn Admission,
-	tenant: &str,
-	work: Work,
-) -> Result<()> {
-	match admission.admit(outside, tenant, work).await? {
+pub async fn require(admission: &dyn Admission, tenant: &str, work: Work) -> Result<()> {
+	match admission.admit(tenant, work).await? {
 		Verdict::Admit => Ok(()),
 		Verdict::Refuse(refusal) => Err(crate::Error::Refused(refusal.code)),
 	}

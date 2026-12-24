@@ -295,11 +295,7 @@ impl SendPhases for Local<'_> {
 		// began to move.
 		let current = self
 			.store
-			.run(
-				outside,
-				&TenancyScope::tenant(&admitted.tenant)?,
-				self.run.id,
-			)
+			.run(&TenancyScope::tenant(&admitted.tenant)?, self.run.id)
 			.await?;
 		if current.metadata().phase.is_terminal()
 			|| current.control != aidash_domain::RunControl::Active

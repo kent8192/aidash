@@ -32,9 +32,9 @@ impl WorkerResumeRepository for Resume<'_> {
 	fn remote(&self) -> bool {
 		self.authority.remote().is_some()
 	}
-	async fn refresh_remote(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+	async fn refresh_remote(&self) -> Result<()> {
 		// The guard below reads it; the step then keeps or ends it.
-		self.authority.take_back(outside).await.map_err(Into::into)
+		self.authority.take_back().await.map_err(Into::into)
 	}
 	async fn guard_remote_scratch(&self) -> Result<()> {
 		let lease = self.authority.exclusive().await;
@@ -65,9 +65,9 @@ impl WorkerResumeRepository for Resume<'_> {
 }
 #[async_trait]
 impl WorkerResumeScope for Scope<'_> {
-	async fn refresh(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+	async fn refresh(&mut self) -> Result<()> {
 		self.authority
-			.retake(outside, &mut self.lease)
+			.retake(&mut self.lease)
 			.await
 			.map_err(Into::into)
 	}

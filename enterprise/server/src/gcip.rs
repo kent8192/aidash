@@ -112,14 +112,12 @@ impl Gcip {
 
 	async fn begin(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: &HeaderMap,
 		destination: &str,
 		tenant: &str,
 	) -> Result<Response> {
 		sign_in::begin(
-			outside,
 			f,
 			headers,
 			destination,
@@ -132,12 +130,11 @@ impl Gcip {
 	/// The GCIP Tenant of the pending sign-in `state` names.
 	async fn pending(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: &HeaderMap,
 		state: &str,
 	) -> Result<(sign_in::Pending, String)> {
-		let pending = sign_in::pending(outside, f, headers, state, &self.callback()).await?;
+		let pending = sign_in::pending(f, headers, state, &self.callback()).await?;
 		let tenant = tenant(&self.config.project_id, &pending.issuer)
 			.ok_or(Error::Unauthorized)?
 			.to_owned();
@@ -182,17 +179,16 @@ impl SignInProvider for Gcip {
 	/// which is how second-factor enrollment starts.
 	async fn login(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		query: LoginQuery,
 	) -> Result<Response> {
 		let destination = sign_in::return_path(query.return_to.as_deref())?;
-		let pool = sign_in::session_issuer(outside, f, &headers)
+		let pool = sign_in::session_issuer(f, &headers)
 			.await
 			.and_then(|issuer| tenant(&self.config.project_id, &issuer).map(str::to_owned));
 		match pool {
-			Some(pool) => self.begin(outside, f, &headers, destination, &pool).await,
+			Some(pool) => self.begin(f, &headers, destination, &pool).await,
 			None => sign_in::sign_in_page(&[("return_to", destination)]),
 		}
 	}
@@ -203,7 +199,6 @@ impl SignInProvider for Gcip {
 	/// nothing about the address is retained.
 	async fn discover(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		input: LoginDiscovery,
@@ -213,19 +208,18 @@ impl SignInProvider for Gcip {
 		match settings::routed_gcip_tenant(&self.config.sign_in_domains, &input.email)
 			.or(self.config.shared_pool.as_deref())
 		{
-			Some(pool) => self.begin(outside, f, &headers, destination, pool).await,
+			Some(pool) => self.begin(f, &headers, destination, pool).await,
 			None => Self::not_found(destination),
 		}
 	}
 
 	async fn transaction(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		state: String,
 	) -> Result<Response> {
-		let (_, tenant) = self.pending(outside, f, &headers, &state).await?;
+		let (_, tenant) = self.pending(f, &headers, &state).await?;
 		if self.config.status(&tenant).is_none() {
 			return Err(Error::Forbidden);
 		}
@@ -245,25 +239,20 @@ impl SignInProvider for Gcip {
 
 	/// Disable every identity whose GCIP Tenant changed between shared and
 	/// bound since it was admitted.
-	async fn reconcile(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		f: &Federation,
-	) -> Result<()> {
-		admission::reconcile(outside, f, None, |pool| self.config.status(pool)).await?;
+	async fn reconcile(&self, f: &Federation) -> Result<()> {
+		admission::reconcile(f, None, |pool| self.config.status(pool)).await?;
 		Ok(())
 	}
 
 	async fn exchange(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		state: String,
 		id_token: String,
 	) -> Result<Response> {
 		sign_in::require_origin(&headers, &self.config.public_origin)?;
-		let (pending, tenant) = self.pending(outside, f, &headers, &state).await?;
+		let (pending, tenant) = self.pending(f, &headers, &state).await?;
 		if self.services.verifier.project != self.config.project_id {
 			return Err(Error::Unauthorized);
 		}
@@ -283,25 +272,17 @@ impl SignInProvider for Gcip {
 			}
 			// An identity first admitted under another status is disabled
 			// before the authority could apply this one's Tenancy Rules.
-			if let Some(existing) = sign_in::existing_identity(outside, f, &signed_in).await?
-				&& admission::reconcile(outside, f, Some(existing), |pool| self.config.status(pool))
-					.await?
+			if let Some(existing) = sign_in::existing_identity(f, &signed_in).await?
+				&& admission::reconcile(f, Some(existing), |pool| self.config.status(pool)).await?
 			{
 				return Err(Error::Forbidden);
 			}
-			let identity = sign_in::admit(outside, f, &signed_in).await?;
-			admission::record(outside, f, identity.id, &tenant, status.tenant()).await?;
-			return sign_in::start_session(
-				outside,
-				f,
-				&headers,
-				&state,
-				&identity,
-				signed_in.auth_time,
-			)
-			.await;
+			let identity = sign_in::admit(f, &signed_in).await?;
+			admission::record(f, identity.id, &tenant, status.tenant()).await?;
+			return sign_in::start_session(f, &headers, &state, &identity, signed_in.auth_time)
+				.await;
 		}
-		sign_in::admit(outside, f, &signed_in).await?;
+		sign_in::admit(f, &signed_in).await?;
 		Err(Error::Forbidden)
 	}
 }

@@ -42,7 +42,6 @@ struct Admission {
 
 /// Resolve the message destination from the live grant and its admission.
 async fn admit(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: &Admitted,
 	grant: Uuid,
@@ -83,7 +82,7 @@ async fn admit(
 			access.require(&thread, "message.create").await?;
 		}
 		let row = crate::bootstrap::peer_home_execution_repository(f)
-			.source_grant(outside, grant, &node)
+			.source_grant(grant, &node)
 			.await?
 			.ok_or(crate::Error::Forbidden)?;
 		let node_id = f
@@ -134,13 +133,8 @@ fn repository<'a>(
 }
 
 /// The description a staged delivery was opened with, from its record.
-async fn stored(
-	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
-	admitted: &Admitted,
-	id: Uuid,
-) -> Result<Option<Description>> {
-	transfer::incoming(outside, f, &admitted.receiver.node, id).await
+async fn stored(f: &Federation, admitted: &Admitted, id: Uuid) -> Result<Option<Description>> {
+	transfer::incoming(f, &admitted.receiver.node, id).await
 }
 
 fn key(input_key: &str) -> Result<()> {
@@ -159,15 +153,7 @@ pub(crate) async fn prepare(
 ) -> Result<Value> {
 	key(&input.key)?;
 	let tool = input.purpose.tool();
-	let admission = admit(
-		outside,
-		&f,
-		&admitted,
-		input.grant_id,
-		input.admission_id,
-		tool,
-	)
-	.await?;
+	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
 	let bytes = deliveries::check_manifest(&input.purpose, &input.files)?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
@@ -178,7 +164,7 @@ pub(crate) async fn prepare(
 		&input.files,
 	);
 	let node = admitted.sender.to_string();
-	let description = match stored(outside, &f, &admitted, id).await? {
+	let description = match stored(&f, &admitted, id).await? {
 		Some(existing) => {
 			if existing.input_digest != digest {
 				return Err(crate::Error::Conflict(
@@ -236,14 +222,12 @@ pub(crate) async fn prepare(
 
 /// Stage one chunk. The bytes of a chunk are checked against what the first request staged.
 pub(crate) async fn chunk(
-	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryChunk,
 ) -> Result<Value> {
 	key(&input.key)?;
 	admit(
-		outside,
 		&f,
 		&admitted,
 		input.grant_id,
@@ -252,7 +236,7 @@ pub(crate) async fn chunk(
 	)
 	.await?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
-	let description = stored(outside, &f, &admitted, id)
+	let description = stored(&f, &admitted, id)
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	let digest = description.input_digest.clone();
@@ -276,22 +260,13 @@ pub(crate) async fn chunk(
 
 /// Store a staged delivery. A repeat returns the receipt the first commit made.
 pub(crate) async fn commit(
-	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryOpen,
 ) -> Result<Value> {
 	key(&input.key)?;
 	let tool = input.purpose.tool();
-	let admission = admit(
-		outside,
-		&f,
-		&admitted,
-		input.grant_id,
-		input.admission_id,
-		tool,
-	)
-	.await?;
+	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
 		input.grant_id,
@@ -300,7 +275,7 @@ pub(crate) async fn commit(
 		&input.purpose,
 		&input.files,
 	);
-	let description = stored(outside, &f, &admitted, id)
+	let description = stored(&f, &admitted, id)
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {

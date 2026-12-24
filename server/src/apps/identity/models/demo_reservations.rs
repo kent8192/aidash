@@ -70,7 +70,6 @@ impl DemoReservation {
 	/// nobody can have signed in, and a Binding is known only from the policy,
 	/// so the Reservation is only held.
 	pub async fn provide(
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		policy: Option<&AccountPolicy>,
 		tenant: &str,
@@ -79,7 +78,7 @@ impl DemoReservation {
 	) -> Result<()> {
 		let email = email.to_lowercase();
 		let scope = TenancyScope::tenant(tenant)?;
-		db.atomic_with(outside, &scope, async |tx| {
+		db.atomic(&scope, async |tx| {
 			let reservation = Self::hold(tx, tenant, &email, subject, "demo_data").await?;
 			if reservation.spent_at.is_some() || policy.is_none() {
 				return Ok(());
@@ -96,13 +95,9 @@ impl DemoReservation {
 
 	/// The unspent Reservations held for `email`, oldest first, across every
 	/// Tenant. `email` is lowercased.
-	pub(crate) async fn unspent(
-		outside: &mut aidash_application::OutsideTx,
-		db: &Pool,
-		email: &str,
-	) -> Result<Vec<Self>> {
+	pub(crate) async fn unspent(db: &Pool, email: &str) -> Result<Vec<Self>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityTenants);
-		db.atomic_with(outside, &scope, async |tx| {
+		db.atomic(&scope, async |tx| {
 			Ok(Self::objects()
 				.filter(Self::field_email().eq(email.to_owned()))
 				.filter(Self::field_spent_at().is_null())
@@ -150,13 +145,12 @@ impl DemoReservation {
 	/// scope.
 	pub(crate) async fn fulfil(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		policy: Option<&AccountPolicy>,
 		identity: Uuid,
 	) -> Result<Fulfilment> {
 		let scope = TenancyScope::tenant(&self.tenant)?;
-		db.atomic_with(outside, &scope, async |tx| {
+		db.atomic(&scope, async |tx| {
 			if self.source == "host_access" {
 				lock_email(tx, &self.email).await?;
 			}

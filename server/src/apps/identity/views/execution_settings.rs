@@ -16,14 +16,11 @@ pub async fn get(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.execution_settings(outside, actor, origin, tenant, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.execution_settings(actor, origin, tenant, None)
+			.await,
+	)
 }
 
 #[put(
@@ -38,14 +35,11 @@ pub async fn update(
 	Path(tenant): Path<String>,
 	Json(update): Json<TenantExecutionSettingsUpdate>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.execution_settings(outside, actor, origin, tenant, Some(update))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.execution_settings(actor, origin, tenant, Some(update))
+			.await,
+	)
 }
 
 #[get(
@@ -59,14 +53,7 @@ pub async fn judge_get(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.goal_judge_model(outside, actor, origin, tenant, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.goal_judge_model(actor, origin, tenant, None).await)
 }
 
 #[put(
@@ -81,14 +68,11 @@ pub async fn judge_update(
 	Path(tenant): Path<String>,
 	Json(update): Json<super::super::serializers::execution_settings::GoalJudgeModel>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.goal_judge_model(outside, actor, origin, tenant, Some(update))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.goal_judge_model(actor, origin, tenant, Some(update))
+			.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/conductor-model",
@@ -101,14 +85,7 @@ pub async fn conductor_get(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.conductor_model(outside, actor, origin, tenant, None)
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(service.conductor_model(actor, origin, tenant, None).await)
 }
 
 #[put(
@@ -123,14 +100,11 @@ pub async fn conductor_update(
 	Path(tenant): Path<String>,
 	Json(update): Json<super::super::serializers::execution_settings::ConductorModel>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			service
-				.conductor_model(outside, actor, origin, tenant, Some(update))
-				.await,
-		)
-	}))
-	.await
+	crate::http::json(
+		service
+			.conductor_model(actor, origin, tenant, Some(update))
+			.await,
+	)
 }
 
 #[post(

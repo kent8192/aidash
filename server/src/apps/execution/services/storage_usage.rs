@@ -29,16 +29,11 @@ struct Total {
 
 /// One sample per registered Tenant, including zero stored bytes, at `now`.
 /// The usage adapter owns the exemption for deleted Tenants.
-pub async fn samples(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	now: DateTime<Utc>,
-) -> Result<Vec<StorageSample>> {
+pub async fn samples(store: &Store, now: DateTime<Utc>) -> Result<Vec<StorageSample>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::UsageSampling);
 	// A physical purge removes the last source row, but the active Tenant still
 	// needs a zero sample to replace its previous nonzero usage.
-	let tenants =
-		crate::apps::identity::services::tenants::names_for_usage(outside, &store.pool).await?;
+	let tenants = crate::apps::identity::services::tenants::names_for_usage(&store.pool).await?;
 	let mut totals: BTreeMap<String, u64> = tenants
 		.into_iter()
 		.map(|tenant| (tenant.into_inner(), 0))
@@ -60,7 +55,7 @@ pub async fn samples(
 		let (sql, values) = query.build(PostgresQueryBuilder);
 		let rows = store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				Ok(tx.fetch_all(&sql, convert_values(values)).await?)
 			})
 			.await?;

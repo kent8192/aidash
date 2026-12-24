@@ -54,10 +54,7 @@ impl OutboundRepository for Repository {
 			output_bytes: self.store.capabilities.0.output_bytes,
 		}
 	}
-	async fn active_operations(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Vec<Uuid>> {
+	async fn active_operations(&self) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			let ids: Vec<Uuid> = crate::database::native::query_scalar(
 				&Query::select()
@@ -87,18 +84,14 @@ impl OutboundRepository for Repository {
 					.limit(8)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
+			.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
 			.await?;
 			Ok(ids)
 		}
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn snapshot(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-	) -> Result<Record> {
+	async fn snapshot(&self, id: Uuid) -> Result<Record> {
 		let result: NativeResult<Record> = async {
 			let snapshot: NativeRecord = {
 				let query_bind_1 = id;
@@ -114,7 +107,7 @@ impl OutboundRepository for Repository {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_one(self.store.pool.in_scope_with(outside, &MAINTENANCE))
+				.fetch_one(self.store.pool.in_scope(&MAINTENANCE))
 				.await?
 			};
 			Ok(domain(snapshot))
@@ -207,12 +200,7 @@ impl OutboundRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn fail(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		id: Uuid,
-		message: &str,
-	) -> Result<()> {
+	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -239,7 +227,7 @@ impl OutboundRepository for Repository {
 						.and_where(Expr::col(Alias::new("state")).is_in(["approved", "attempted"]))
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
+				.execute(self.store.pool.in_scope(&MAINTENANCE))
 				.await?
 			};
 			Ok(())

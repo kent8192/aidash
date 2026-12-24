@@ -50,7 +50,6 @@ pub struct PublishTemplate {
 /// caller has checked that the person is the Requester of the Duty the
 /// template comes from.
 pub async fn publish(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	template: &Template,
 	input: &PublishTemplate,
@@ -69,7 +68,6 @@ pub async fn publish(
 		.await?;
 	scope.audit_resource(json!({"key":version.key,"repository":version.repository,"owner_tenant":version.owner_tenant,"package_id":version.package_id,"version":version.version,"digest":version.digest,"kind":KIND}));
 	record(
-		outside,
 		scope,
 		&version,
 		key(&(KIND, template, input)),
@@ -124,7 +122,6 @@ fn prepare(
 /// digest is the one they reviewed, and the template passes the checks a
 /// published one does, whichever Tenant published it.
 pub async fn installable(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn DistributionScope,
 	package: &str,
 	digest: &str,

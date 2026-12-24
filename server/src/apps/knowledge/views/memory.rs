@@ -176,19 +176,15 @@ pub(crate) async fn promotion_preview(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<crate::apps::knowledge::services::memory_promotion::PromotionPreviewRequest>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			crate::apps::knowledge::services::memory_promotion::preview(
-				outside,
-				&runtime.store,
-				actor,
-				thread,
-				input,
-			)
-			.await,
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::preview(
+			&runtime.store,
+			actor,
+			thread,
+			input,
 		)
-	}))
-	.await
+		.await,
+	)
 }
 
 #[post(
@@ -202,24 +198,19 @@ pub(crate) async fn promotion_create(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<crate::apps::knowledge::services::memory_promotion::PromoteRequest>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			crate::apps::knowledge::services::memory_promotion::promote(
-				outside,
-				&runtime.store,
-				actor,
-				thread,
-				input,
-			)
-			.await,
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::promote(
+			&runtime.store,
+			actor,
+			thread,
+			input,
 		)
-	}))
-	.await
+		.await,
+	)
 }
 
 #[reinhardt::get("/api/memory/grants", name = "memory-grants-list", auth = "protected")]
 pub(crate) async fn grants_list(
-	outside: &mut aidash_application::OutsideTx,
 	#[inject] runtime: crate::federation::Federation,
 	#[inject] actor: Actor,
 	reinhardt::Query(query): reinhardt::Query<
@@ -228,7 +219,6 @@ pub(crate) async fn grants_list(
 ) -> ViewResult<Response> {
 	crate::http::json(
 		crate::apps::knowledge::services::memory_promotion::list_grants(
-			outside,
 			&runtime.store,
 			actor,
 			query,
@@ -247,18 +237,10 @@ pub(crate) async fn grant_unshare(
 	#[inject] actor: Actor,
 	Path(grant): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(
-			crate::apps::knowledge::services::memory_promotion::unshare(
-				outside,
-				&runtime.store,
-				actor,
-				grant,
-			)
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::unshare(&runtime.store, actor, grant)
 			.await,
-		)
-	}))
-	.await
+	)
 }
 
 #[reinhardt::get(

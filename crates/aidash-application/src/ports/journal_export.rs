@@ -41,7 +41,6 @@ pub trait JournalSource: Send + Sync {
 	/// Export an inclusive sequence range under the reader Run's authority.
 	async fn export(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -50,7 +49,6 @@ pub trait JournalSource: Send + Sync {
 
 	async fn snapshot(
 		&self,
-		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -59,9 +57,7 @@ pub trait JournalSource: Send + Sync {
 		if range.is_some_and(|(from, through)| from > through || through > i64::MAX as u64) {
 			return Err(Error::Invalid("invalid journal range".into()));
 		}
-		let lines = self
-			.export(outside, scope, reader_run, target_run, None)
-			.await?;
+		let lines = self.export(scope, reader_run, target_run, None).await?;
 		Ok(snapshot_from_lines(lines, range))
 	}
 }

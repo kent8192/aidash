@@ -518,13 +518,7 @@ impl Management {
 				.await
 		} else {
 			authorized
-				.revoke(
-					outside,
-					&tenant,
-					id,
-					input.expected_revision,
-					Self::actor(&actor),
-				)
+				.revoke(&tenant, id, input.expected_revision, Self::actor(&actor))
 				.await
 		};
 		let result = authority

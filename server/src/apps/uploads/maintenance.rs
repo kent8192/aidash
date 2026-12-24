@@ -32,7 +32,6 @@ const DELETES: Duration = Duration::from_secs(60);
 /// Releases expired blob reservations, every page of them in one pass: a
 /// writer that gives up expires a whole chunk at once, far more than one page.
 pub(crate) async fn release(
-	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
@@ -41,7 +40,7 @@ pub(crate) async fn release(
 		loop {
 			match store
 				.capabilities
-				.reap_transfers(outside, &store.pool, after, DELETES)
+				.reap_transfers(&store.pool, after, DELETES)
 				.await
 			{
 				Ok(next) => after = next,
@@ -63,15 +62,14 @@ pub(crate) async fn release(
 }
 
 pub(crate) async fn run(
-	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
 	while !*stopping.borrow() {
-		if let Err(error) = sweep(outside, &store).await {
+		if let Err(error) = sweep(&store).await {
 			tracing::warn!(%error, "expired upload sweep failed");
 		}
-		if let Err(error) = resume_assemblies(outside, &store).await {
+		if let Err(error) = resume_assemblies(&store).await {
 			tracing::warn!(%error, "unassembled upload sweep failed");
 		}
 		let _ = tokio::time::timeout(SWEEP, stopping.changed()).await;
@@ -80,10 +78,7 @@ pub(crate) async fn run(
 }
 
 /// Removes every expired upload, a batch at a time. Returns how many went.
-pub(crate) async fn sweep(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<u64> {
+pub(crate) async fn sweep(store: &Store) -> Result<u64> {
 	let mut removed = 0;
 	loop {
 		let now = Utc::now();
@@ -100,7 +95,7 @@ pub(crate) async fn sweep(
 		// admitted just before the lock may now protect the parts.
 		let count = store
 			.pool
-			.atomic_with(outside, &MAINTENANCE, async |tx| {
+			.atomic(&MAINTENANCE, async |tx| {
 				let candidates = crate::database::lock_order::locked_ids(
 					tx,
 					crate::database::lock_order::LockResource::CoreTusUploads,
@@ -139,10 +134,7 @@ const RESUMED: u64 = 64;
 /// Starts the assembly of every fully received, unassembled upload that no
 /// assembly on this replica runs. One running on another replica holds the
 /// upload, so the assembly started here waits its turn and finds it done.
-pub(crate) async fn resume_assemblies(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<usize> {
+pub(crate) async fn resume_assemblies(store: &Store) -> Result<usize> {
 	#[derive(serde::Deserialize)]
 	struct Received {
 		id: uuid::Uuid,
@@ -161,7 +153,7 @@ pub(crate) async fn resume_assemblies(
 		.to_owned();
 	let received = store
 		.pool
-		.atomic_with(outside, &MAINTENANCE, async |tx| {
+		.atomic(&MAINTENANCE, async |tx| {
 			super::repository::rows::<Received>(tx, &query).await
 		})
 		.await?;

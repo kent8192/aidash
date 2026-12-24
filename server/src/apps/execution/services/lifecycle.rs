@@ -60,7 +60,7 @@ pub async fn provide_health(
 }
 
 impl ProcessHealth {
-	pub async fn ready(&self, outside: &mut aidash_application::OutsideTx) -> bool {
+	pub async fn ready(&self) -> bool {
 		let seconds = tokio::fs::read(self.lifecycle.workload_directory.join("tls.crt"))
 			.await
 			.ok()
@@ -73,7 +73,7 @@ impl ProcessHealth {
 		// Probe connection capacity outside any Visibility Epoch.
 		let available = tokio::time::timeout(
 			Duration::from_secs(2),
-			super::super::models::health::probe(outside, &self.pool),
+			super::super::models::health::probe(&self.pool),
 		)
 		.await
 		.is_ok_and(|result| result.is_ok());

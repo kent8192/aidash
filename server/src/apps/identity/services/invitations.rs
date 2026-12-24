@@ -101,7 +101,6 @@ struct JoinDecision<'a> {
 impl Invitations {
 	async fn issuer(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: &str,
@@ -118,9 +117,7 @@ impl Invitations {
 				if identity.tenant != tenant {
 					return Err(Error::Forbidden);
 				}
-				identity
-					.check_binding(outside, &self.runtime.store.pool)
-					.await?;
+				identity.check_binding(&self.runtime.store.pool).await?;
 				Ok(Issuer::TenantAdministrator(Arc::new(
 					TenantAdministrator::new(
 						identity,
@@ -158,7 +155,6 @@ impl Invitations {
 
 	pub(crate) async fn issue(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -168,12 +164,12 @@ impl Invitations {
 		self.require_enabled()?;
 		let lifetime = invitation::lifetime(input.expires_in_seconds)?;
 		let public_origin = required_config(&self.runtime)?.public_origin.to_owned();
-		let issuer = self.issuer(outside, actor, origin, &tenant).await?;
+		let issuer = self.issuer(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
 				let snapshot = issuer
 					.authorize(tx, &tenant, INVITATION_CREATE, COLLECTION)
 					.await?;
@@ -217,17 +213,16 @@ impl Invitations {
 
 	pub(crate) async fn list(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Vec<InvitationView>> {
-		let issuer = self.issuer(outside, actor, origin, &tenant).await?;
+		let issuer = self.issuer(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
 				issuer
 					.authorize(tx, &tenant, INVITATION_READ, COLLECTION)
 					.await?;
@@ -244,18 +239,17 @@ impl Invitations {
 
 	pub(crate) async fn revoke(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		id: Uuid,
 	) -> Result<InvitationView> {
-		let issuer = self.issuer(outside, actor, origin, &tenant).await?;
+		let issuer = self.issuer(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
 				issuer
 					.authorize(tx, &tenant, INVITATION_REVOKE, &id.to_string())
 					.await?;
@@ -269,22 +263,18 @@ impl Invitations {
 	/// The browser session of the External Identity presenting a link.
 	/// Tenancy Rules do not cover identities with a Tenant Binding, so they
 	/// cannot redeem. Redemption rechecks the session under lock.
-	async fn holder(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		headers: &HeaderMap,
-	) -> Result<BrowserOrigin> {
+	async fn holder(&self, headers: &HeaderMap) -> Result<BrowserOrigin> {
 		self.require_enabled()?;
 		let f = &self.runtime;
 		let config = required_config(f)?;
-		let session = session_from_headers(outside, f, headers).await?;
+		let session = session_from_headers(f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
 		let identity = f
 			.store
 			.pool
-			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+			.atomic(&TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, session.identity_id()).await
 			})
 			.await?;
@@ -302,16 +292,15 @@ impl Invitations {
 	/// Shows the inviting Tenant's label without spending the link.
 	pub(crate) async fn inspect(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		input: InvitationLink,
 	) -> Result<InvitationPreview> {
 		validate(&input)?;
-		self.holder(outside, &headers).await?;
+		self.holder(&headers).await?;
 		self.runtime
 			.store
 			.pool
-			.atomic_with(outside, &link_scope(&input.tenant)?, async |tx| {
+			.atomic(&link_scope(&input.tenant)?, async |tx| {
 				invitations::usable(tx, &input.tenant, &input.secret, false)
 					.await?
 					.ok_or_else(invalid_link)?;
@@ -466,12 +455,11 @@ impl Invitations {
 	/// Spends the link on a Registration Request addressed to its Tenant.
 	pub(crate) async fn redeem(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		input: InvitationLink,
 	) -> Result<Registration> {
 		validate(&input)?;
-		let holder = self.holder(outside, &headers).await?;
+		let holder = self.holder(&headers).await?;
 		// Admission may use another database connection. Evaluate it before the
 		// write transaction, as the ordinary approval route does, but only apply
 		// its verdict if the issuer still authorizes a direct join.
@@ -479,7 +467,7 @@ impl Invitations {
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &link_scope(&input.tenant)?, async |tx| {
+			.atomic(&link_scope(&input.tenant)?, async |tx| {
 				let Some(row) =
 					invitations::usable(tx, &input.tenant, &input.secret, false).await?
 				else {
@@ -513,7 +501,7 @@ impl Invitations {
 			let snapshot = crate::authorization::Authorization {
 				pool: self.runtime.store.pool.clone(),
 			}
-			.snapshot(outside, &input.tenant)
+			.snapshot(&input.tenant)
 			.await?;
 			issuer_subjects
 				.iter()
@@ -522,7 +510,6 @@ impl Invitations {
 		let admission: Option<Result<()>> = if needs_admission {
 			Some(
 				aidash_application::usage::require(
-					outside,
 					self.runtime.store.admission.as_ref(),
 					&input.tenant,
 					aidash_application::usage::Work::Member,
@@ -548,7 +535,7 @@ impl Invitations {
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &link_scope(&input.tenant)?, async |tx| {
+			.atomic(&link_scope(&input.tenant)?, async |tx| {
 				// Read the immutable issuer first. Approval takes policy and issuer
 				// authority locks before the Invitation, holder identity and request,
 				// matching the ordinary approval path and avoiding inverted locks.

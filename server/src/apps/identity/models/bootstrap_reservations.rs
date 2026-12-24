@@ -43,14 +43,12 @@ pub(crate) enum GrantTarget {
 
 impl BootstrapDeploymentAdministratorReservation {
 	pub(crate) async fn grant_or_hold(
-		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
 		policy: Option<&AccountPolicy>,
 		email: &str,
 		target: GrantTarget,
 	) -> Result<&'static str> {
-		pool.atomic_with(
-			outside,
+		pool.atomic(
 			&TenancyScope::Deployment(DeploymentScopeReason::Bootstrap),
 			async |tx| {
 				lock_email(tx, email).await?;
@@ -160,14 +158,12 @@ impl BootstrapDeploymentAdministratorReservation {
 	/// identity signing in with it as its verified address. An identity that
 	/// may not hold the role leaves the reservation for one that may.
 	pub async fn consume(
-		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
 		policy: Option<&AccountPolicy>,
 		email: &str,
 		identity: Uuid,
 	) -> Result<()> {
-		pool.atomic_with(
-			outside,
+		pool.atomic(
 			&TenancyScope::Deployment(DeploymentScopeReason::Bootstrap),
 			async |tx| {
 				lock_email(tx, email).await?;

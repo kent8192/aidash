@@ -277,7 +277,7 @@ pub(super) async fn prefetch(
 	let mut runs = BTreeMap::new();
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
-		let run = f.store.run(outside, scope, source.run).await?;
+		let run = f.store.run(scope, source.run).await?;
 		if run.task_id != source.task || run.id != source.run {
 			return Err(Error::Forbidden);
 		}
@@ -305,7 +305,7 @@ pub(super) async fn prefetch(
 	if paths_by_run.is_empty() {
 		return Ok(storage::FetchedFiles::default());
 	}
-	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
+	let creator = f.store.run(scope, c.creator_run_id).await?;
 	let targets = crate::authorization::execution::with_run_access(
 		outside,
 		&f.store,
@@ -336,7 +336,7 @@ pub(super) async fn collect(
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
 	let files = prefetch(outside, f, scope, c).await?;
-	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
+	let creator = f.store.run(scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
 	let metadata = creator.metadata();
 	Access::scoped_with_setup(

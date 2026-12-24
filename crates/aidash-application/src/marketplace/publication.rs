@@ -56,14 +56,12 @@ fn conflict() -> Error {
 }
 
 pub async fn prepare(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	validation: &DefinitionValidation,
 	input: &PublishCommand,
 	node: &str,
 ) -> Result<Version> {
 	prepared(
-		outside,
 		scope,
 		validation,
 		input,
@@ -76,7 +74,6 @@ pub async fn prepare(
 /// [`prepare`], also serving the preview that names the digest a Playbook
 /// publication must confirm.
 async fn prepared(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	validation: &DefinitionValidation,
 	input: &PublishCommand,
@@ -229,7 +226,6 @@ async fn prepared(
 }
 
 pub async fn publish(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	validation: &DefinitionValidation,
 	input: &PublishCommand,
@@ -240,17 +236,9 @@ pub async fn publish(
 		json!({"source":input.source,"package_id":input.package_id}),
 		Some(input.idempotency_key),
 	);
-	let version = prepare(outside, scope, validation, input, node).await?;
+	let version = prepare(scope, validation, input, node).await?;
 	scope.audit_resource(json!({"key":version.key,"repository":version.repository,"owner_tenant":version.owner_tenant,"package_id":version.package_id,"version":version.version,"digest":version.digest,"source":version.source}));
-	record(
-		outside,
-		scope,
-		&version,
-		key(input),
-		input.idempotency_key,
-		node,
-	)
-	.await
+	record(scope, &version, key(input), input.idempotency_key, node).await
 }
 
 /// Saves a prepared version once, or returns what an earlier request with
@@ -258,7 +246,6 @@ pub async fn publish(
 /// other content, and a package id already used for another kind, conflict.
 /// Shared by Registry packages and Duty templates (#1011 D4).
 pub(super) async fn record(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	version: &Version,
 	fingerprint: String,
@@ -394,7 +381,6 @@ pub async fn share(
 mod tests;
 
 pub async fn preview(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn PublicationScope,
 	validation: &crate::registry::DefinitionValidation,
 	input: &PublishCommand,
@@ -402,7 +388,6 @@ pub async fn preview(
 ) -> Result<aidash_domain::marketplace::PublicationPreview> {
 	scope.operation("marketplace.publication_preview", json!({"source":input.source,"package_id":input.package_id.chars().take(256).collect::<String>()}), None);
 	match prepared(
-		outside,
 		scope,
 		validation,
 		input,

@@ -326,11 +326,7 @@ pub(crate) struct Ended {
 }
 
 /// Script Tasks that ended and are not yet settled, across Tenants, oldest first.
-pub(crate) async fn ended(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	limit: u64,
-) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let runs = Alias::new("duty_script_runs");
 	let rows: Vec<(String, Uuid, Uuid, String, Option<Uuid>, String)> = native::query_as(
@@ -362,7 +358,7 @@ pub(crate) async fn ended(
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "task_id", "duty_id", "role", "event_id", "status"])
-	.fetch_all(pool.in_scope_with(outside, &scope))
+	.fetch_all(pool.in_scope(&scope))
 	.await?;
 	rows.into_iter()
 		.map(|(tenant, task, duty, role, event, status)| {
@@ -520,7 +516,6 @@ pub(crate) async fn active_run(
 
 /// Duties whose Watcher is due, across Tenants, oldest first.
 pub(crate) async fn due_watchers(
-	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	limit: u64,
@@ -538,7 +533,7 @@ pub(crate) async fn due_watchers(
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "id"])
-	.fetch_all(pool.in_scope_with(outside, &scope))
+	.fetch_all(pool.in_scope(&scope))
 	.await
 }
 

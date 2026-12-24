@@ -2219,7 +2219,6 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn issue_credential(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2236,7 +2235,7 @@ impl PolicyAdministration {
 				return Err(Error::Forbidden);
 			}
 			let mut issuer = routes
-				.issuer(outside, &identity, super::credential_cells::Beside::Nothing)
+				.issuer(&identity, super::credential_cells::Beside::Nothing)
 				.await?;
 			let result = async {
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
@@ -2263,7 +2262,6 @@ impl PolicyAdministration {
 			}
 			let mut issuer = routes
 				.issuer(
-					outside,
 					&identity,
 					super::credential_cells::Beside::Subject(&input.subject),
 				)
@@ -2371,10 +2369,9 @@ impl PolicyAdministration {
 			return issuer.finish(result).await;
 		}
 		TenantAdministrations { runtime: f.clone() }
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
 					.issue_credential(
-						outside,
 						&routes,
 						&input.subject,
 						input.expires_in_seconds,
@@ -2386,7 +2383,6 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn credentials(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2395,16 +2391,15 @@ impl PolicyAdministration {
 		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		TenantAdministrations { runtime: f.clone() }
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.credentials(outside, &routes, page.offset, page.mine, page.active)
+					.credentials(&routes, page.offset, page.mine, page.active)
 					.await
 			})
 			.await
 	}
 	pub(crate) async fn revoke_credential(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		(tenant, id): (String, Uuid),
@@ -2412,9 +2407,9 @@ impl PolicyAdministration {
 		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		let credential = TenantAdministrations { runtime: f.clone() }
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				// Revocation keeps its own pool so a busy API pool cannot delay it.
-				administrator.revoke_credential(outside, &routes, id).await
+				administrator.revoke_credential(&routes, id).await
 			})
 			.await?;
 		let pending_transactions =
@@ -2434,18 +2429,17 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn snapshot(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Snapshot> {
 		let f = self.runtime.clone();
 		if matches!(actor, Actor::DeploymentAdministrator) {
-			return control_service(f).snapshot(outside, &tenant).await;
+			return control_service(f).snapshot(&tenant).await;
 		}
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				administrator.policy_snapshot(outside, &f.store.pool).await
+			.run(actor, origin, &tenant, async |administrator| {
+				administrator.policy_snapshot(&f.store.pool).await
 			})
 			.await
 	}
@@ -2517,10 +2511,9 @@ impl PolicyAdministration {
 			Snapshot { revision, bundle }
 		} else {
 			self.administrations()
-				.run(outside, actor, origin, &tenant, async |administrator| {
+				.run(actor, origin, &tenant, async |administrator| {
 					administrator
 						.replace_policy(
-							outside,
 							&f.store.control_pool,
 							&AdministrationActor::TenantAdministrator(administrator.clone()),
 							input.expected_revision,
@@ -2582,7 +2575,6 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn simulate(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2590,14 +2582,13 @@ impl PolicyAdministration {
 	) -> Result<Decision> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
-				administrator.simulate(outside, &f.store.pool, &input).await
+			.run(actor, origin, &tenant, async |administrator| {
+				administrator.simulate(&f.store.pool, &input).await
 			})
 			.await
 	}
 	pub(crate) async fn revisions(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2605,16 +2596,15 @@ impl PolicyAdministration {
 	) -> Result<Vec<Value>> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.policy_revisions(outside, &f.store.pool, page.after, page.limit)
+					.policy_revisions(&f.store.pool, page.after, page.limit)
 					.await
 			})
 			.await
 	}
 	pub(crate) async fn decisions(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2622,15 +2612,9 @@ impl PolicyAdministration {
 	) -> Result<Vec<Value>> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.decisions(
-						outside,
-						&f.store.pool,
-						page.after,
-						page.limit,
-						page.include_counts,
-					)
+					.decisions(&f.store.pool, page.after, page.limit, page.include_counts)
 					.await
 			})
 			.await
@@ -2640,7 +2624,6 @@ impl PolicyAdministration {
 	/// the Tenant's audit history, so an administrator is refused.
 	pub(crate) async fn safety_stops(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2651,8 +2634,7 @@ impl PolicyAdministration {
 			// A deleted Tenant answers 410 to everyone before any other refusal.
 			f.store
 				.pool
-				.atomic_with(
-					outside,
+				.atomic(
 					&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 					async |tx| {
 						crate::authorization::remote::deployment_administrator::tenant(tx, &tenant)
@@ -2663,9 +2645,9 @@ impl PolicyAdministration {
 			return Err(Error::Forbidden);
 		}
 		self.administrations()
-			.run(outside, actor, origin, &tenant, async |administrator| {
+			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.safety_stops(outside, &f.store.pool, page.offset, page.limit)
+					.safety_stops(&f.store.pool, page.offset, page.limit)
 					.await
 			})
 			.await

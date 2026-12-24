@@ -278,26 +278,22 @@ pub async fn stream(
 	request: Request,
 	Query(q): Query<EventQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		match service
-			.stream(
-				outside,
-				actor,
-				browser,
-				request.headers.clone(),
-				q,
-				request.extensions.get::<crate::http::SseLeaseHandle>(),
-			)
-			.await
-		{
-			Ok(stream) => Ok(Response::ok()
-				.with_stream(stream)
-				.with_header("Content-Type", "text/event-stream")
-				.with_header("Cache-Control", "no-cache")),
-			Err(error) => Ok(error.http_response()),
-		}
-	}))
-	.await
+	match service
+		.stream(
+			actor,
+			browser,
+			request.headers.clone(),
+			q,
+			request.extensions.get::<crate::http::SseLeaseHandle>(),
+		)
+		.await
+	{
+		Ok(stream) => Ok(Response::ok()
+			.with_stream(stream)
+			.with_header("Content-Type", "text/event-stream")
+			.with_header("Cache-Control", "no-cache")),
+		Err(error) => Ok(error.http_response()),
+	}
 }
 
 #[get(
@@ -313,33 +309,26 @@ pub async fn run_inference_stream(
 	Path(id): Path<Uuid>,
 	Query(q): Query<InferenceStreamQuery>,
 ) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		match service
-			.run_inference_stream(
-				outside,
-				actor,
-				browser,
-				request.headers.clone(),
-				id,
-				q,
-				request.extensions.get::<crate::http::SseLeaseHandle>(),
-			)
-			.await
-		{
-			Ok(stream) => Ok(Response::ok()
-				.with_stream(stream)
-				.with_header("Content-Type", "text/event-stream")
-				.with_header("Cache-Control", "no-cache")),
-			Err(error) => Ok(error.http_response()),
-		}
-	}))
-	.await
+	match service
+		.run_inference_stream(
+			actor,
+			browser,
+			request.headers.clone(),
+			id,
+			q,
+			request.extensions.get::<crate::http::SseLeaseHandle>(),
+		)
+		.await
+	{
+		Ok(stream) => Ok(Response::ok()
+			.with_stream(stream)
+			.with_header("Content-Type", "text/event-stream")
+			.with_header("Cache-Control", "no-cache")),
+		Err(error) => Ok(error.http_response()),
+	}
 }
 
 #[get("/health", name = "health", auth = "public")]
 pub async fn health(#[inject] service: Depends<HarnessManagement>) -> ViewResult<Response> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		crate::http::json(service.health(outside).await)
-	}))
-	.await
+	crate::http::json(service.health().await)
 }

@@ -111,17 +111,16 @@ impl TenantAdministrations {
 	/// The Budgets this person may set, with their spend.
 	pub(crate) async fn budgets(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Vec<BudgetView>> {
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				let mut views = vec![];
 				for budget in repository::list(tx, &tenant).await? {
@@ -146,19 +145,18 @@ impl TenantAdministrations {
 
 	pub(crate) async fn create_budget(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		definition: Definition,
 	) -> Result<BudgetView> {
 		definition.validate()?;
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				if !may_manage(tx, &administrator, &snapshot, &definition.scope, None, true).await?
 				{
@@ -175,7 +173,6 @@ impl TenantAdministrations {
 
 	pub(crate) async fn update_budget(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -183,12 +180,12 @@ impl TenantAdministrations {
 		update: BudgetUpdate,
 	) -> Result<BudgetView> {
 		update.definition.validate()?;
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				let current = repository::get(tx, &tenant, id, true).await?;
 				if !may_manage(
@@ -220,18 +217,17 @@ impl TenantAdministrations {
 
 	pub(crate) async fn delete_budget(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		id: Uuid,
 	) -> Result<()> {
-		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let administrator = self.administrator(actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic_with(outside, &administrator.scope()?, async |tx| {
+			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = administrator.lock(tx, false).await?;
 				let current = repository::get(tx, &tenant, id, true).await?;
 				if !may_manage(
@@ -255,10 +251,7 @@ impl TenantAdministrations {
 
 /// Claims and delivers Soft Limit notices. Each window stays pending until
 /// SMTP accepts its message or the Deployment has no SMTP configuration.
-pub async fn notice_pass(
-	outside: &mut aidash_application::OutsideTx,
-	f: &crate::federation::Federation,
-) -> Result<usize> {
+pub async fn notice_pass(f: &crate::federation::Federation) -> Result<usize> {
 	use repository::NoticeDelivery;
 	let now = Utc::now();
 	let mut completed = 0;
@@ -271,7 +264,7 @@ pub async fn notice_pass(
 		let notice = f
 			.store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				if let Some(pending) = repository::reclaim_notice(tx, &budget).await? {
 					return Ok(Some(pending));
 				}
@@ -303,7 +296,7 @@ pub async fn notice_pass(
 		let handled = !matches!(delivery, NoticeDelivery::Retry);
 		if f.store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.atomic(&scope, async |tx| {
 				repository::finish_notice(tx, &budget, &notice, delivery).await
 			})
 			.await? && handled

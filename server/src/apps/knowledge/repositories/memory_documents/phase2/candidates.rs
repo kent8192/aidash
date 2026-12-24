@@ -147,7 +147,6 @@ pub(super) async fn sources_shareable(
 /// into the Tenant Registry and submit open `CatalogApprovalRequest` rows for
 /// human review. Never enables `authorization_catalog`.
 pub(super) async fn maybe_draft(
-	outside: &mut aidash_application::OutsideTx,
 	tx: &mut Tx,
 	tenant: &str,
 	doc: &Document,
@@ -621,11 +620,7 @@ async fn scrub_registry_definition(
 /// Tenant-scope episodes/topics, synthesizes them in parallel under optimistic
 /// locks, updates `INDEX.md`, and drafts eligible unapproved `Skill`/`Playbook`
 /// candidates into the Registry + Catalog Approval Request queue.
-pub(crate) async fn distill_tenant(
-	outside: &mut aidash_application::OutsideTx,
-	pool: &Pool,
-	tenant: &str,
-) -> Result<TenantDreamingOutcome> {
+pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDreamingOutcome> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = pool.begin(&scope).await?;
 	if !tenant_dreaming_enabled(&mut tx, tenant).await? {

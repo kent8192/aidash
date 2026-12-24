@@ -183,11 +183,7 @@ pub(crate) struct Repository<'a> {
 }
 #[async_trait]
 impl StatusRepository for Repository<'_> {
-	async fn latest(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		grant: Uuid,
-	) -> Result<Option<State>> {
+	async fn latest(&self, grant: Uuid) -> Result<Option<State>> {
 		use super::remote_journal::Record;
 		let result: NativeResult<Option<Record>> = async {
 			Ok({
@@ -205,7 +201,7 @@ impl StatusRepository for Repository<'_> {
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(self.store.pool.in_scope_with(outside, &self.scope))
+				.fetch_optional(self.store.pool.in_scope(&self.scope))
 				.await?
 			})
 		}

@@ -275,7 +275,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.store.pool.in_scope_with(outside, &self.scope))
+		.fetch_optional(self.store.pool.in_scope(&self.scope))
 		.await?;
 		if let Some(row) = row {
 			if row.kind == aidash_domain::external_agent::TOOL {

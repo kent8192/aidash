@@ -147,13 +147,9 @@ impl Authorization {
 		Ok(Snapshot { revision, bundle })
 	}
 
-	pub async fn snapshot(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-	) -> Result<Snapshot> {
+	pub async fn snapshot(&self, tenant: &str) -> Result<Snapshot> {
 		self.pool
-			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				AuthorizationBundle::lock_snapshot(tx, tenant, false).await
 			})
 			.await
@@ -235,30 +231,18 @@ impl Authorization {
 		Ok(output.value?)
 	}
 
-	pub async fn revisions(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		after: i64,
-		limit: i64,
-	) -> Result<Vec<Value>> {
+	pub async fn revisions(&self, tenant: &str, after: i64, limit: i64) -> Result<Vec<Value>> {
 		self.pool
-			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				crate::authorization::remote::deployment_administrator::tenant(tx, tenant).await?;
 				AuthorizationRevision::page(tx, tenant, after, limit).await
 			})
 			.await
 	}
 
-	pub async fn decisions(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		tenant: &str,
-		after: i64,
-		limit: i64,
-	) -> Result<Vec<Value>> {
+	pub async fn decisions(&self, tenant: &str, after: i64, limit: i64) -> Result<Vec<Value>> {
 		self.pool
-			.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				crate::authorization::remote::deployment_administrator::tenant(tx, tenant).await?;
 				AuthorizationDecision::page(tx, tenant, after, limit).await
 			})
