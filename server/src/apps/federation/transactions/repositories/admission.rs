@@ -4,7 +4,6 @@ use crate::apps::federation::transactions::{
 	models::coordinator_records, serializers::authority as dto, services::fault,
 };
 use crate::{
-	Error,
 	database::native::{Open, Transaction},
 	federation::Federation,
 };
