@@ -256,6 +256,9 @@ pub enum DriveRefusal {
 		emptied: bool,
 		cause: Box<DriveRefusal>,
 	},
+	/// A copy is recorded under this call's key, and the call may not read its Drive file, so
+	/// the recorded result is withheld.
+	CopyWithheld,
 	/// A publication job exists, and this call could not read how it stands.
 	PublicationUnread {
 		job: Uuid,
@@ -386,6 +389,13 @@ impl Explain for DriveRefusal {
 					.cloned()
 					.fold(explanation, Explanation::quoting)
 			}
+			Self::CopyWithheld => Explanation::new(
+				agent_code!("drive_copy_result_withheld"),
+				statement!(
+					"A result is recorded under this key for an earlier copy of a Drive file into the Scratch Space. This call cannot read that file, so the recorded result is not given."
+				),
+				Unknown,
+			),
 			Self::PublicationUnread { job, detail } => quoting(
 				Explanation::new(
 					agent_code!("drive_publication_unread"),
@@ -488,7 +498,7 @@ impl DataRefusal {
 	fn status(&self) -> &'static str {
 		match self {
 			Self::Drive(refusal) => match refusal {
-				DriveRefusal::PublicationUnread { .. } => "uncertain",
+				DriveRefusal::PublicationUnread { .. } | DriveRefusal::CopyWithheld => "uncertain",
 				DriveRefusal::PublicationFailed { .. } => "failed",
 				DriveRefusal::PublicationConflict { .. } => "conflict",
 				DriveRefusal::Access

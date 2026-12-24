@@ -361,11 +361,17 @@ async fn admit(
 	};
 
 	// Repeating a call with the same key returns its first result, so that record answers
-	// before any check can refuse.
+	// before any check can refuse. The record describes the Drive file, so a call that may no
+	// longer read it learns only that a copy ran: an outcome it cannot call nothing (ADR 0258).
 	if let Some(first) =
 		sessions::completed_copy(access, input.idempotency_key, &copy_call(run, input)).await?
 	{
-		return Ok(Admission::Answer(first));
+		let answer = if source_readable(store, access, &input.drive, &first).await? {
+			first
+		} else {
+			DataRefusal::Drive(DriveRefusal::CopyWithheld).receipt()
+		};
+		return Ok(Admission::Answer(answer));
 	}
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
@@ -480,7 +486,27 @@ async fn admit(
 	})))
 }
 
-fn copy_call(run: &Run, input: &Copy) -> crate::apps::execution::capabilities::sessions::CopyCall {
+/// Whether this call may read the Drive file that a recorded copy describes, at the version
+/// that was copied. A hidden file and a missing one answer alike.
+async fn source_readable(
+	store: &Store,
+	access: &mut Access,
+	asked: &aidash_domain::drive::FileLocation,
+	record: &Value,
+) -> Result<bool> {
+	let node = store.deployment.parse_tool_node(&asked.node)?;
+	let version = record["source"]["drive"]["version"].as_i64();
+	match db::authorize_drive_file_digest(access, &node, &asked.path, version).await {
+		Ok(digest) => Ok(digest.is_some()),
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+pub(super) fn copy_call(
+	run: &Run,
+	input: &Copy,
+) -> crate::apps::execution::capabilities::sessions::CopyCall {
 	crate::apps::execution::capabilities::sessions::CopyCall {
 		run: run.id,
 		arguments: crate::registry::digest(&json!([

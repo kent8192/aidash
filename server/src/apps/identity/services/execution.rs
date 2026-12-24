@@ -366,6 +366,51 @@ pub(crate) async fn open_delivered_attachment(
 	Ok(source)
 }
 
+/// The attachment `run` names, as it may read it now: the Thread it was delivered from, when
+/// another team sent it, and its record. `shared` is the record a Home Node confirmed for a
+/// remote Run.
+async fn attachment_source(
+	access: &mut Access,
+	run: &Run,
+	shared: Option<&Value>,
+	attachment: Uuid,
+) -> Result<(Option<Uuid>, Value)> {
+	let delivered = open_delivered_attachment(access, run.id, attachment).await?;
+	let record = match shared {
+		Some(record) => {
+			if conductor::teams::node_input_admission(access, &run.metadata())
+				.await?
+				.is_none()
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
+			record.clone()
+		}
+		None => {
+			access
+				.tool_thread_record(
+					run.thread_id,
+					delivered.unwrap_or(run.thread_id),
+					"attachment",
+					attachment,
+				)
+				.await?
+		}
+	};
+	Ok((delivered, record))
+}
+
+/// What a repeat of a completed `attachment_copy` answers when the Run can no longer read the
+/// attachment. A missing one and a hidden one read alike.
+fn withheld_attachment_copy(operation: &str) -> Value {
+	aidash_domain::capabilities::faults::PodEnd::ResultWithheld {
+		words: "The attachment this call names cannot be read by this Run.".into(),
+	}
+	.receipt(operation)
+}
+
 pub(crate) async fn inherit_run_authority(access: &mut Access, run: &Run) -> Result<()> {
 	aidash_application::authorization::execution::inherit_run(
 		&mut crate::bootstrap::execution_grant_scope(access),
@@ -1836,34 +1881,28 @@ impl WorkerAuthority {
 			let result = async {
 				let metadata = run.metadata();
 				let access = lease.access_mut();
+				let shared = remote_attachment.as_ref().map(|(record, _)| record);
 				// A repeat of a completed copy returns its first result before any check can
-				// refuse.
+				// refuse. The result describes the attachment, so a Run that can no longer
+				// read it learns only that a copy ran (ADR 0258).
 				let call = sessions::CopyCall { run: run.id, arguments: crate::registry::digest(&input) };
 				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
-					return Ok(first);
+					return match attachment_source(access, run, shared, attachment_id).await {
+						Ok(_) => Ok(first),
+						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+							Ok(withheld_attachment_copy(&key.to_string()))
+						}
+						Err(error) => Err(error),
+					};
 				}
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active
 				{
 					return Err(PodFault::RunNotActive.into());
 				}
-				let local_input = open_delivered_attachment(access,
-					run.id,
-					attachment_id
-				)
-				.await?;
+				let (local_input, record) =
+					attachment_source(access, run, shared, attachment_id).await?;
 				let source_thread = local_input.unwrap_or(run.thread_id);
-				let record = match &remote_attachment {
-					Some((record, _)) => {
-						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
-							return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted));
-						}
-						record.clone()
-					}
-					None => access
-						.tool_thread_record(run.thread_id, source_thread, "attachment", attachment_id)
-						.await?,
-				};
 				// The recipient may require the exact bytes the sender named (#1341).
 				aidash_application::tools::attachment_copy_digest(
 					&input,
