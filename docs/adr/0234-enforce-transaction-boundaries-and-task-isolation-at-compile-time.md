@@ -156,9 +156,12 @@ parent can release.
   Only a step that calls tools, or takes up a call that waited for its
   operation, keeps this lease. Every other step, the one that ends the Run with
   an answer included, commits its admission and works in phases, each with the
-  full recheck. A call that has to read stored bytes, embed a query, have a Pod
-  placed or wait for the Runner of a Journal Query gives the lease up for it and
-  takes it back with that recheck. A withdrawal can land meanwhile; the call is then refused.
+  full recheck. A call that has to read stored bytes, embed a query or have a Pod
+  placed gives the lease up for it and takes it back with that recheck. So does
+  a call that is itself a request to a service or the Runner, once it is
+  admitted ([ADR 0010](0010-tool-batches-share-one-authority-lease.md) lists
+  them). A withdrawal can land meanwhile; the Run then pauses and adopts nothing
+  of the call.
   An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
   still stops new work at entry and withdrawal waits for admitted calls.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
