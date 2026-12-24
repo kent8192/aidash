@@ -8,6 +8,7 @@ use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use std::future::Future;
 

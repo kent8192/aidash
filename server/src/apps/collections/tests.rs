@@ -13,6 +13,7 @@ use crate::authorization::{
 };
 use crate::config::{Config, OidcConfig, settings::ProjectSettings};
 use crate::database::classification::node::{Ownership, ownership};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::federation::Federation;
 use crate::registry::Registry;

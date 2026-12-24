@@ -169,7 +169,6 @@ pub fn test_fixture_driver(
 /// fixtures that write Tenant-owned rows through a pool with no scope of its
 /// own. Only debug builds have it, and clippy keeps it out of server code.
 #[cfg(debug_assertions)]
-#[deprecated]
 pub async fn begin_fixture_deployment(
 	pool: &sqlx::PgPool,
 ) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {

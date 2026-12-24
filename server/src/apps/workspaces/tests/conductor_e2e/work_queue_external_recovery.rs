@@ -10,6 +10,7 @@ use super::conductor_requests::{delivery_refs, seat_marker, unquoted};
 use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{query, query_scalar};
 use aidash_server::database::test_root;
 use reinhardt::query::{

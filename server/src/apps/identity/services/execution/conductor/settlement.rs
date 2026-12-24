@@ -520,6 +520,7 @@ pub(crate) async fn failed(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunControl,
 		nodes::DeploymentId,

@@ -191,6 +191,7 @@ pub(crate) async fn home_hosts(
 #[cfg(test)]
 mod tests {
 	use crate::apps::execution::test_database::{DatabaseFixture, database, fixture_scratch_space};
+	use crate::database::fixture::PoolFixture as _;
 	use rstest::rstest;
 	use uuid::Uuid;
 

@@ -4,6 +4,7 @@
 //! Thread and children of its own Task, and inputs inside the tool's bounds.
 //! Each refusal leaves the Home's Task unchanged.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 
 async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
 	command_as(p, p.grant, p.admission, operation, data).await

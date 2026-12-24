@@ -15,6 +15,8 @@ use super::super::super::{
 	view,
 };
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		models::task_pods::TaskLayer,

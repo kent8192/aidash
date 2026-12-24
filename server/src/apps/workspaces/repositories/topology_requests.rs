@@ -844,6 +844,7 @@ mod tests {
 		super::topology::test_fixtures::{FixtureEnv, doc_agents},
 		*,
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use crate::{
 		apps::execution::test_database::{DatabaseFuture, database},
 		authorization::identity::SubjectIdentity,

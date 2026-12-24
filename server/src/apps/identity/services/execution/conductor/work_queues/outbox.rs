@@ -2596,6 +2596,8 @@ pub(super) async fn legacy_recovery_cards(
 mod tests {
 	use super::super::{WorkQueueRuntime, fixtures, settled};
 	use super::*;
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// A held result as Aidash labels it: the reference, then the words.
 	fn referenced(delivery: Uuid, words: &str) -> NoticeText {

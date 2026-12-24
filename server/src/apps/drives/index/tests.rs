@@ -1,5 +1,7 @@
 //! Exercise the real publication, policy, provider and PostgreSQL commit boundaries.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{

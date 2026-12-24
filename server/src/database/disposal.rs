@@ -1151,8 +1151,8 @@ impl Drop for OwnerGuard {
 	}
 }
 
-pub(super) async fn scope<T>(slot: Slot, work: impl AsyncFnOnce() -> T) -> T {
-	ACTIVE_SLOT.scope(slot, work()).await
+pub(super) async fn scope<T>(slot: Slot, work: impl Future<Output = T>) -> T {
+	ACTIVE_SLOT.scope(slot, work).await
 }
 
 pub(super) fn has_slot() -> bool {
@@ -1531,6 +1531,7 @@ mod test_pki;
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{dispatch_provider, run_owner, run_root};
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;

@@ -5,6 +5,7 @@ mod common;
 static ACME: std::sync::LazyLock<aidash_application::tenancy::TenancyScope> =
 	std::sync::LazyLock::new(|| aidash_application::tenancy::TenancyScope::tenant("acme").unwrap());
 
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{domain::NewTask, registry::Entry};
 use common::cleanup;

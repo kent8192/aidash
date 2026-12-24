@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::knowledge::repositories::memory_documents::phase2::fences::withdraw;
 use crate::apps::knowledge::services::memory_lookup::local;
+use crate::database::fixture::PoolFixture as _;
 use aidash_domain::agent_result::Explain as _;
 use aidash_domain::memory::{
 	documents::{PersonalOwner, SourceRevocationKind},

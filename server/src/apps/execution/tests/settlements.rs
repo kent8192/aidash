@@ -16,6 +16,7 @@ use crate::apps::identity::services::interaction;
 use crate::apps::workspaces::repositories::{
 	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::database::{
 	lock_order::{self, LockKey, LockMode, LockResource},

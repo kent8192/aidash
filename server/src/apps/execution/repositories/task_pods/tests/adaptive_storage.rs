@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::ports::capabilities::runner::RunnerTransport;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};

@@ -1,4 +1,6 @@
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 
 use crate::apps::execution::test_database as native_database;

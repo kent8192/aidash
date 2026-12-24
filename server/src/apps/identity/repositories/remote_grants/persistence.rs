@@ -698,8 +698,8 @@ impl GrantRepository for Repository {
 				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
 			))?
 		} else {
-			let mut access = crate::database::native::Open::with(outside, async || {
-				Access::begin(&self.runtime.store, identity).await
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				Access::open(&opening, &self.runtime.store, identity).await
 			})
 			.await?;
 			if let Some(chain) = &self.chain {
@@ -741,8 +741,8 @@ impl GrantRepository for Repository {
 		Ok(Scope {
 			runtime: self.runtime.clone(),
 			access: Box::new(
-				crate::database::native::Open::with(outside, async || {
-					Access::begin(&self.runtime.store, &identity).await
+				crate::database::native::Open::with(outside, async |opening| {
+					Access::open(&opening, &self.runtime.store, &identity).await
 				})
 				.await?
 				.detach(),

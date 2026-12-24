@@ -2,6 +2,7 @@
 #[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{federation::Federation, store::Store};
 use common::*;
 use serde_json::{Value, json};

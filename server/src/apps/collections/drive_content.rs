@@ -55,8 +55,8 @@ pub async fn drive_content(
 				.get::<AppCallerScope>()
 				.unwrap_or_else(AppCallerScope::browser_session);
 			let node_name = NodeName::parse(&input.node)?;
-			let mut access = crate::database::native::Open::with(outside, async || {
-				open_app_access(&f.store, &identity).await
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				open_app_access(&opening, &f.store, &identity).await
 			})
 			.await?;
 			let tenant = access.identity.tenant.clone();

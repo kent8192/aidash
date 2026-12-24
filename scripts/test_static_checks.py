@@ -163,6 +163,25 @@ class OneRootPerTaskTests(unittest.TestCase):
         """))
 
 
+class FixtureOpenersTests(unittest.TestCase):
+    def test_production_code_imports_no_opener_of_the_tests(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/cards.rs", textwrap.dedent("""
+            use crate::database::fixture::PoolFixture as _;
+            #[cfg(test)]
+            mod tests {
+                use crate::database::fixture::PoolFixture as _;
+            }
+        """))
+        tree.write("server/src/apps/cards/tests.rs", "use crate::database::fixture::*;")
+        tree.write("server/src/database/fixture.rs", "pub trait PoolFixture {}")
+        errors = static_checks.check_fixture_openers(tree.commit().root)
+        self.assertTrue(errors)
+        self.assertEqual({e.split(":")[0] for e in errors}, {"server/src/apps/cards.rs"})
+        self.assertEqual({e.split(":")[1] for e in errors}, {"2"})
+
+
 class TransactionOwnershipTests(unittest.TestCase):
     def check(self, source, path="execution/repositories/queue.rs"):
         tree = Tree()
@@ -3420,6 +3439,9 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
             "    .begin(&scope)\n"
             "    .await;\n"
             "  let _ = self.begin(f, &headers, destination, pool).await;\n"
+            "  let _ = pool.open_unlent(&scope, false, site).await;\n"
+            "  let _ = Access::open(&Opening::lent(), store, &identity).await;\n"
+            "  let _ = access.detach();\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -3430,6 +3452,9 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
         self.assertIn("owners.rs:5: forbidden tx-owner (connection.begin()", joined)
         self.assertIn("owners.rs:6: forbidden tx-owner (pool .begin()", joined)
         self.assertNotIn("owners.rs:9:", joined)
+        self.assertIn("owners.rs:10: forbidden tx-owner (pool.open_unlent()", joined)
+        self.assertIn("owners.rs:11: forbidden tx-owner (Opening::lent()", joined)
+        self.assertIn("owners.rs:12: forbidden tx-owner (.detach())", joined)
 
     def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
         tree = Tree()

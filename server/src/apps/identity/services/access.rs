@@ -6,7 +6,7 @@ use super::{
 };
 use crate::apps::identity::models::{AuthorizationDecision, DecisionOwner, DecisionRow};
 use crate::apps::identity::repositories::visibility::journals::RegistryReads;
-use crate::database::native::{Pool, SavepointMark};
+use crate::database::native::{Opening, Pool, SavepointMark};
 use crate::{Error, Result, store::Store};
 use aidash_application::authorization::refusal_note;
 use aidash_domain::tool::RefusalCheck;
@@ -805,7 +805,7 @@ impl Access {
 	) -> Result<Option<T>> {
 		Self::scoped_with_setup(
 			outside,
-			async || match Self::begin_with_lock(store, identity, false).await {
+			async |opening| match Self::open_with_lock(&opening, store, identity, false).await {
 				Ok(access) => Ok(Some(access)),
 				Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
 					Err(error)
@@ -829,7 +829,11 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || Ok(Some(Self::begin_with_lock(store, identity, false).await?)),
+			async |opening| {
+				Ok(Some(
+					Self::open_with_lock(&opening, store, identity, false).await?,
+				))
+			},
 			work,
 		)
 		.await
@@ -846,9 +850,9 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || {
+			async |opening| {
 				Ok(Some(
-					Self::begin_with_lock(store, identity, exclusive).await?,
+					Self::open_with_lock(&opening, store, identity, exclusive).await?,
 				))
 			},
 			work,
@@ -868,8 +872,8 @@ impl Access {
 		let read = Self::policy_before_change(outside, store, identity).await?;
 		Self::scoped_with_setup(
 			outside,
-			async || {
-				Self::begin_change(store, identity, actions, &read)
+			async |opening| {
+				Self::open_change(&opening, store, identity, actions, &read)
 					.await
 					.map(Some)
 			},
@@ -890,9 +894,9 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || {
+			async |opening| {
 				Ok(Some(
-					Self::begin_subject(store, tenant, subject, exclusive).await?,
+					Self::open_subject(&opening, store, tenant, subject, exclusive).await?,
 				))
 			},
 			work,
@@ -910,7 +914,7 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || Ok(Some(Self::begin_proof(store, identity).await?)),
+			async |opening| Ok(Some(Self::open_proof(&opening, store, identity).await?)),
 			work,
 		)
 		.await
@@ -928,22 +932,24 @@ impl Access {
 	) -> BoxFuture<'o, Result<T>> {
 		let setup_store = store.clone();
 		let setup_identity = identity.clone();
-		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let opened = if proof {
-				Self::begin_proof(&setup_store, &setup_identity).await
-			} else {
-				Self::begin_with_lock(&setup_store, &setup_identity, false).await
-			};
-			let mut access = match opened {
-				Ok(access) => access,
-				Err(error) => {
-					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-					return (Err(error), disposed);
-				}
-			};
-			let outcome = work(&mut access, PhantomData).await;
-			access.settle(outcome).await
-		});
+		let operation = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let opened = if proof {
+					Self::open_proof(&opening, &setup_store, &setup_identity).await
+				} else {
+					Self::open_with_lock(&opening, &setup_store, &setup_identity, false).await
+				};
+				let mut access = match opened {
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access, PhantomData).await;
+				access.settle(outcome).await
+			})
+		};
 		Box::pin(async move {
 			let (value, starts) = crate::database::native::with_disposal_fence(
 				outside,
@@ -952,7 +958,7 @@ impl Access {
 				} else {
 					"Access::scoped"
 				},
-				async move || operation.await,
+				operation,
 			)
 			.await?;
 			if let Some(starts) = starts {
@@ -973,18 +979,23 @@ impl Access {
 	) -> BoxFuture<'o, Result<T>> {
 		let setup_store = store.clone();
 		let setup_identity = identity.clone();
-		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let mut access =
-				match Self::begin_with_lock(&setup_store, &setup_identity, exclusive).await {
-					Ok(access) => access,
-					Err(error) => {
-						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-						return (Err(error), disposed);
-					}
-				};
-			let outcome = work(&mut access, PhantomData).await;
-			access.settle(outcome).await
-		});
+		let operation = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let mut access =
+					match Self::open_with_lock(&opening, &setup_store, &setup_identity, exclusive)
+						.await
+					{
+						Ok(access) => access,
+						Err(error) => {
+							let disposed =
+								!crate::database::native::is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+				let outcome = work(&mut access, PhantomData).await;
+				access.settle(outcome).await
+			})
+		};
 		Box::pin(async move {
 			let (value, starts) = crate::database::native::with_disposal_fence(
 				outside,
@@ -993,7 +1004,7 @@ impl Access {
 				} else {
 					"Access::scoped"
 				},
-				async move || operation.await,
+				operation,
 			)
 			.await?;
 			if let Some(starts) = starts {
@@ -1016,10 +1027,16 @@ impl Access {
 		let setup_store = store.clone();
 		let setup_tenant = tenant.to_owned();
 		let setup_subject = subject.to_owned();
-		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let mut access =
-				match Self::begin_subject(&setup_store, &setup_tenant, &setup_subject, exclusive)
-					.await
+		let operation = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let mut access = match Self::open_subject(
+					&opening,
+					&setup_store,
+					&setup_tenant,
+					&setup_subject,
+					exclusive,
+				)
+				.await
 				{
 					Ok(access) => access,
 					Err(error) => {
@@ -1027,14 +1044,15 @@ impl Access {
 						return (Err(error), disposed);
 					}
 				};
-			let outcome = work(&mut access, PhantomData).await;
-			access.settle(outcome).await
-		});
+				let outcome = work(&mut access, PhantomData).await;
+				access.settle(outcome).await
+			})
+		};
 		Box::pin(async move {
 			let (value, starts) = crate::database::native::with_disposal_fence(
 				outside,
 				"Access::scoped_subject",
-				async move || operation.await,
+				operation,
 			)
 			.await?;
 			if let Some(starts) = starts {
@@ -1140,29 +1158,33 @@ impl Access {
 				)),
 				None => None,
 			};
-			let operation: BoxFuture<'_, _> = Box::pin(async move {
-				let opened = match &change {
-					Some((actions, read)) => {
-						let refs: Vec<&str> = actions.iter().map(String::as_str).collect();
-						Self::begin_change(&setup_store, &setup_identity, &refs, read).await
-					}
-					None => Self::begin_with_lock(&setup_store, &setup_identity, false).await,
-				};
-				let mut access = match opened {
-					Ok(access) => access,
-					Err(error) => {
-						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-						return (Err(error), disposed);
-					}
-				};
-				let outcome = work(&mut access, PhantomData).await;
-				access.settle(outcome).await
-			});
-			let (value, starts) =
-				crate::database::native::with_disposal_fence(outside, label, async move || {
-					operation.await
+			let operation = move |opening: Opening| -> BoxFuture<'_, _> {
+				Box::pin(async move {
+					let opened = match &change {
+						Some((actions, read)) => {
+							let refs: Vec<&str> = actions.iter().map(String::as_str).collect();
+							Self::open_change(&opening, &setup_store, &setup_identity, &refs, read)
+								.await
+						}
+						None => {
+							Self::open_with_lock(&opening, &setup_store, &setup_identity, false)
+								.await
+						}
+					};
+					let mut access = match opened {
+						Ok(access) => access,
+						Err(error) => {
+							let disposed =
+								!crate::database::native::is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+					let outcome = work(&mut access, PhantomData).await;
+					access.settle(outcome).await
 				})
-				.await?;
+			};
+			let (value, starts) =
+				crate::database::native::with_disposal_fence(outside, label, operation).await?;
 			if let Some(starts) = starts {
 				starts.after_commit(outside).await;
 			}
@@ -1182,8 +1204,9 @@ impl Access {
 		let (value, starts) = crate::database::native::with_disposal_fence(
 			outside,
 			"Access::scoped_deciding",
-			async || {
-				let mut access = match Self::begin_with_lock(store, identity, false).await {
+			async |opening| {
+				let mut access = match Self::open_with_lock(&opening, store, identity, false).await
+				{
 					Ok(access) => access,
 					Err(error) => {
 						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
@@ -1223,12 +1246,14 @@ impl Access {
 	/// guaranteeing disposal and post-commit hook ordering on `outside`.
 	pub(crate) async fn scoped_with_setup<T>(
 		outside: &mut aidash_application::OutsideTx,
-		setup: impl AsyncFnOnce() -> Result<Option<Self>>,
+		setup: impl AsyncFnOnce(Opening) -> Result<Option<Self>>,
 		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
 	) -> Result<Option<T>> {
-		let (value, starts) =
-			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
-				let mut access = match setup().await {
+		let (value, starts) = crate::database::native::with_disposal_fence(
+			outside,
+			"Access::scoped",
+			async |opening| {
+				let mut access = match setup(opening).await {
 					Ok(Some(access)) => access,
 					Ok(None) => return (Ok((None, None)), true),
 					Err(error) => {
@@ -1238,8 +1263,9 @@ impl Access {
 				};
 				let outcome = work(&mut access).await;
 				access.settle(outcome).await
-			})
-			.await?;
+			},
+		)
+		.await?;
 		if let Some(starts) = starts {
 			starts.after_commit(outside).await;
 		}
@@ -1293,28 +1319,27 @@ impl Access {
 	/// does not go through async closures nested over a borrowed `Access`.
 	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
 		outside: &'o mut aidash_application::OutsideTx,
-		setup: BoxFuture<'o, Result<Option<Self>>>,
+		setup: impl FnOnce(Opening) -> BoxFuture<'o, Result<Option<Self>>> + Send + 'o,
 		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
 	) -> BoxFuture<'o, Result<Option<T>>> {
-		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let mut access = match setup.await {
-				Ok(Some(access)) => access,
-				Ok(None) => return (Ok((None, None)), true),
-				Err(error) => {
-					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-					return (Err(error), disposed);
-				}
-			};
-			let outcome = work(&mut access, PhantomData).await;
-			access.settle(outcome).await
-		});
+		let operation = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let mut access = match setup(opening).await {
+					Ok(Some(access)) => access,
+					Ok(None) => return (Ok((None, None)), true),
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access, PhantomData).await;
+				access.settle(outcome).await
+			})
+		};
 		Box::pin(async move {
-			let (value, starts) = crate::database::native::with_disposal_fence(
-				outside,
-				"Access::scoped",
-				async move || operation.await,
-			)
-			.await?;
+			let (value, starts) =
+				crate::database::native::with_disposal_fence(outside, "Access::scoped", operation)
+					.await?;
 			if let Some(starts) = starts {
 				starts.after_commit(outside).await;
 			}
@@ -1333,13 +1358,16 @@ impl Access {
 	) -> Result<T> {
 		let setup_store = store.clone();
 		let setup_identity = identity.clone();
-		let setup = Box::pin(async move {
-			let mut access = Self::begin_with_lock(&setup_store, &setup_identity, false).await?;
-			if let Err(error) = prepare(&mut access).await {
-				return Err(access.abandon(error).await);
-			}
-			Ok(Some(access))
-		});
+		let setup = move |opening: Opening| -> BoxFuture<'_, _> {
+			Box::pin(async move {
+				let mut access =
+					Self::open_with_lock(&opening, &setup_store, &setup_identity, false).await?;
+				if let Err(error) = prepare(&mut access).await {
+					return Err(access.abandon(error).await);
+				}
+				Ok(Some(access))
+			})
+		};
 		Self::scoped_boxed(outside, setup, move |access, _within| work(access))
 			.await
 			.map(|value| value.expect("ordinary Access::scoped_boxed_with always opens"))
@@ -1358,18 +1386,24 @@ impl Access {
 		(completed.map(|value| (Some(value), starts)), disposed)
 	}
 
-	#[deprecated]
-	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		Self::begin_with_lock(store, identity, false).await
+	pub(crate) async fn open(
+		opening: &Opening,
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
+		Self::open_with_lock(opening, store, identity, false).await
 	}
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
-	#[deprecated]
-	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
+	pub(crate) async fn open_proof(
+		opening: &Opening,
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
 		identity
-			.check_binding_read_only_opening(&store.pool)
+			.check_binding_read_only_opening(opening, &store.pool)
 			.await?;
-		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
+		let mut tx = store.pool.open(opening, &identity.tenancy()?).await?;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1389,12 +1423,13 @@ impl Access {
 	/// A new transaction for `identity` that proves nothing yet: it holds no
 	/// policy or credential lock, and its empty policy allows nothing.
 	/// [`Self::refresh_execution`] takes the locks and loads the policy.
-	#[deprecated]
-	pub(in crate::apps::identity) async fn begin_unproven(
+	pub(in crate::apps::identity) async fn open_unproven(
+		opening: &Opening,
 		store: &Store,
 		identity: &SubjectIdentity,
 	) -> Result<Self> {
-		Self::begin_on(
+		Self::open_on(
+			opening,
 			&store.pool,
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, false)),
@@ -1405,7 +1440,7 @@ impl Access {
 	}
 
 	/// The policy an Authority Change reads before it opens its transaction, to
-	/// choose the lock that [`Self::begin_change`] takes.
+	/// choose the lock that [`Self::open_change`] takes.
 	async fn policy_before_change(
 		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
@@ -1426,8 +1461,8 @@ impl Access {
 	/// actions after all, and a change that holds the policy only shared would
 	/// replace it with no flag and no limit, so that is answered like a stale
 	/// revision: send the change again.
-	#[deprecated]
-	async fn begin_change(
+	pub(crate) async fn open_change(
+		opening: &Opening,
 		store: &Store,
 		identity: &SubjectIdentity,
 		actions: &[&str],
@@ -1439,7 +1474,7 @@ impl Access {
 				.any(|action| bundle.may_allow(&identity.subject, action))
 		};
 		let exclusive = may_allow(read);
-		let access = Self::begin_with_lock(store, identity, exclusive).await?;
+		let access = Self::open_with_lock(opening, store, identity, exclusive).await?;
 		if !exclusive && may_allow(&access.snapshot.bundle) {
 			return Err(access
 				.abandon(Error::Conflict("authorization revision changed".into()))
@@ -1448,13 +1483,14 @@ impl Access {
 		Ok(access)
 	}
 
-	#[deprecated]
-	async fn begin_with_lock(
+	async fn open_with_lock(
+		opening: &Opening,
 		store: &Store,
 		identity: &SubjectIdentity,
 		exclusive: bool,
 	) -> Result<Self> {
-		Self::begin_on(
+		Self::open_on(
+			opening,
 			&store.pool,
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, exclusive)),
@@ -1484,8 +1520,8 @@ impl Access {
 	/// (ADR 0064). Its policy snapshot is locked like any authority's; code
 	/// that needs a credential, such as a durable Run identity, fails closed on
 	/// the nil credential.
-	#[deprecated]
-	pub(crate) async fn begin_subject(
+	pub(crate) async fn open_subject(
+		opening: &Opening,
 		store: &Store,
 		tenant: &str,
 		subject: &str,
@@ -1497,7 +1533,7 @@ impl Access {
 			tenant: tenant.into(),
 			subject: subject.into(),
 		};
-		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
+		let mut tx = store.pool.open(opening, &identity.tenancy()?).await?;
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1518,8 +1554,8 @@ impl Access {
 	}
 
 	/// Revalidate another saved disclosure authority using existing pool capacity.
-	#[deprecated]
-	pub(crate) fn begin_on<'a>(
+	pub(crate) fn open_on<'a>(
+		opening: &'a Opening,
 		pool: &'a Pool,
 		node: &'a str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -1528,9 +1564,9 @@ impl Access {
 	) -> BoxFuture<'a, Result<Self>> {
 		Box::pin(async move {
 			if matches!(proof, Proof::Now { .. }) {
-				identity.check_binding_opening(pool).await?;
+				identity.check_binding_opening(opening, pool).await?;
 			}
-			let mut tx = pool.begin(&identity.tenancy()?).await?;
+			let mut tx = pool.open(opening, &identity.tenancy()?).await?;
 			let snapshot = match proof {
 				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
 				{
@@ -1822,11 +1858,9 @@ impl Access {
 
 	// The caller retains the outer Access until this mutation commits. Reusing
 	// its locks avoids queuing a second shared lock behind a waiting revoker.
-	#[deprecated]
 	pub async fn under_lease(lease: &Self) -> Result<Self> {
 		Self::under_lease_on(lease, &lease.pool).await
 	}
-	#[deprecated]
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
 		lease.tx.ensure_usable()?;
 		let tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
@@ -1834,7 +1868,6 @@ impl Access {
 	}
 	/// [`Self::under_lease_on`] with a transaction of `pool` that the caller's
 	/// Cross-Cell plan opened before the lease was taken.
-	#[deprecated]
 	pub(crate) fn under_lease_with(
 		lease: &Self,
 		pool: &Pool,
@@ -3105,25 +3138,29 @@ impl NativeAccess {
 	) -> BoxFuture<'o, Result<T>> {
 		let setup_store = store.clone();
 		let setup_identity = identity.clone();
-		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let mut access = match Access::begin_with_lock(&setup_store, &setup_identity, false)
-				.await
-				.and_then(Access::into_native)
-			{
-				Ok(access) => access,
-				Err(error) => {
-					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-					return (Err(error), disposed);
-				}
-			};
-			let outcome = work(&mut access, PhantomData).await;
-			access.access.settle(outcome).await
-		});
+		let operation = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				let mut access =
+					match Access::open_with_lock(&opening, &setup_store, &setup_identity, false)
+						.await
+						.and_then(Access::into_native)
+					{
+						Ok(access) => access,
+						Err(error) => {
+							let disposed =
+								!crate::database::native::is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+				let outcome = work(&mut access, PhantomData).await;
+				access.access.settle(outcome).await
+			})
+		};
 		Box::pin(async move {
 			let (value, starts) = crate::database::native::with_disposal_fence(
 				outside,
 				"NativeAccess::scoped",
-				async move || operation.await,
+				operation,
 			)
 			.await?;
 			if let Some(starts) = starts {

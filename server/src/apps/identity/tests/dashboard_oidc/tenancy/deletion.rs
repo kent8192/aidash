@@ -1,6 +1,7 @@
 //! Tenant Deletion, restore, leaving and Personal Tenant re-creation (#239,
 //! ADR 0060), over HTTP and PostgreSQL.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 
 impl Deployment {

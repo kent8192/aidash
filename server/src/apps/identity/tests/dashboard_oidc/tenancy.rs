@@ -3,6 +3,7 @@
 use super::*;
 use aidash_domain::identity::tenancy::TenancyRules;
 use aidash_domain::offering::Offering;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 
 use aidash_server::apps::identity::services::deployment_administrator_token::{self, Issued};

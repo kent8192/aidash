@@ -21,6 +21,7 @@ use super::inheritance::{
 };
 use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
 use aidash_domain::agent_result::{Notify, PodNotice};

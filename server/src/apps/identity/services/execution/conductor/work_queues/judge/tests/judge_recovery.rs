@@ -1,5 +1,7 @@
 use super::*;
 use crate::apps::execution::models::CardHead;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use std::{
 	sync::{

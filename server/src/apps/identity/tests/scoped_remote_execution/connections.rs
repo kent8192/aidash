@@ -5,6 +5,7 @@ use aidash_domain::{
 	agent_plugin::ConnectionCause,
 	oauth_connections::{ClientRef, ConnectionState, OAuthConnection},
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::tool::{PluginTool, Tool, ToolContext};
 use reinhardt::query::{ExprTrait, QueryStatementBuilder};

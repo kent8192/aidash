@@ -1116,7 +1116,7 @@ impl ExecutionHome for NativeHome {
 		};
 		// Identical Tenant names on different Deployments confer no trust.
 		let sibling =
-			f.tenant_of_node_address(&record.source_node)
+			f.tenant_of_node_address(outside, &record.source_node)
 				.await?
 				.as_deref() == Some(record.tenant.as_str());
 		Ok(Some(if sibling {

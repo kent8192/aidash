@@ -785,6 +785,7 @@ mod semantic_fixture_composition {
 	// Keep the distinct scenario inputs and owned infrastructure visible in this fixture graph.
 	#![allow(clippy::too_many_arguments)]
 	use super::*;
+	use aidash_server::database::fixture::PoolFixture as _;
 	#[rstest::fixture]
 	pub(super) fn semantic_fixture(
 		#[default(None)] allowance: Option<i64>,

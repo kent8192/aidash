@@ -7,6 +7,7 @@ use super::{Access, Error, Federation, Result, conductor};
 use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
@@ -957,7 +958,10 @@ pub async fn recheck_admitting_run(
 	.await;
 	if let Some(failure) = failure {
 		if let Some(id) = failure.retire_binding {
-			SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
+			test_root(async |outside| {
+				SubjectIdentity::retire_binding(outside, &f.store.pool, id).await
+			})
+			.await?;
 		}
 		return Err(failure.error);
 	}

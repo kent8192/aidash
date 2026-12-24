@@ -1,3 +1,4 @@
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 // Some isolated test binaries use just this fixture and others use both.
 #[allow(clippy::duplicate_mod)]

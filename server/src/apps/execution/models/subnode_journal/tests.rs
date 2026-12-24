@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::topology::journal::{AppliedTopology, Change};
 use serde_json::json;

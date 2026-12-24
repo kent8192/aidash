@@ -140,6 +140,7 @@ pub(super) async fn run_under(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use std::collections::HashSet;
 	use std::sync::{
 		Arc, Mutex,

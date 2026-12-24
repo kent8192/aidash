@@ -73,7 +73,8 @@ impl TenantAdministrations {
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let maximum = routes.home.config.credential_max_seconds;
 		let home = Self {
 			runtime: routes.home,
@@ -112,7 +113,8 @@ impl TenantAdministrations {
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
 		let deployment = self.runtime.config.credential_max_seconds;
 		aidash_domain::identity::credentials::validate_tenant_maximum(input.seconds, deployment)?;
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		Self {
 			runtime: routes.home.clone(),
 		}

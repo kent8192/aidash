@@ -1,5 +1,6 @@
 //! Exercise the private download, paid dispatch and final cache as one path.
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt_test::msw::{InterceptedRequest, MockResponse, MockServiceWorker, UrlMatcher, rest};

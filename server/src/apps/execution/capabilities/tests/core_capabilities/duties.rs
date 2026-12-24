@@ -4,6 +4,7 @@
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{DateTime, Duration as Span, Utc};
 use common::duty_tools::agent_tool;
 
@@ -5172,6 +5173,7 @@ async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
 /// and exact newly-admitted Run discovery for #1656 tests.
 mod intake_fixtures {
 	use super::*;
+	use aidash_server::database::fixture::PoolFixture as _;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, Func, PostgresQueryBuilder, Query, SimpleExpr,
 	};

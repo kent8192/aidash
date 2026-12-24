@@ -52,7 +52,7 @@ impl Channels {
 		let directory = &self.runtime.store;
 		let location = directory
 			.cells
-			.thread(&directory.pool, &identity.tenant, thread)
+			.thread(outside, &directory.pool, &identity.tenant, thread)
 			.await?;
 		let runtime = self.runtime.in_cell(&location.placement.cell).await?;
 		let store = &runtime.store;

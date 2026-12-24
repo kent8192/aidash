@@ -111,7 +111,7 @@ pub(crate) async fn authenticate(
 	let scope = TenancyScope::tenant(tenant)?;
 	let layout = store
 		.cells
-		.tenant_placements(&store.pool, tenant)
+		.tenant_placements(outside, &store.pool, tenant)
 		.await
 		.map_err(|error| match error {
 			Error::NotFound(_) | Error::TenantDeleted => Error::Unauthorized,
@@ -327,7 +327,12 @@ pub(crate) struct Routes<'a> {
 }
 
 impl<'a> Routes<'a> {
-	pub async fn load(directory: &'a Federation, actor: &Actor, tenant: &str) -> Result<Self> {
+	pub async fn load(
+		outside: &mut aidash_application::OutsideTx,
+		directory: &'a Federation,
+		actor: &Actor,
+		tenant: &str,
+	) -> Result<Self> {
 		if !matches!(actor, Actor::Subject(identity) if identity.tenant == tenant) {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -336,7 +341,7 @@ impl<'a> Routes<'a> {
 		let layout = directory
 			.store
 			.cells
-			.tenant_placements(&directory.store.control_pool, tenant)
+			.tenant_placements(outside, &directory.store.control_pool, tenant)
 			.await?;
 		let home = directory.in_cell(&layout.home).await?;
 		Ok(Self {

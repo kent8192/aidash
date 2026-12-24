@@ -264,8 +264,8 @@ async fn run_list(
 		.copied()
 		.collect();
 	let identity = authenticate_operator(outside, store, token).await?;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		Access::begin(store, &identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &identity).await
 	})
 	.await?;
 	let result: Result<Vec<UnknownJudgeDispatch>> = async {
@@ -389,8 +389,8 @@ async fn run_resolve(
 	};
 	let identity = authenticate_operator(outside, store, token).await?;
 	batch::retry!(async {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			Access::begin(store, &identity).await
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, store, &identity).await
 		})
 		.await?;
 		batch::begin(&mut **access.tx).await?;

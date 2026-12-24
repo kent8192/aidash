@@ -10,6 +10,7 @@ mod otlp;
 #[path = "sse_delivery/process.rs"]
 mod process;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{domain::Event, federation::Federation, sse};
 use common::*;

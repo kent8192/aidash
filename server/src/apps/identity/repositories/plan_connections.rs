@@ -1,7 +1,7 @@
 //! Native Plan Connection persistence (#159, ADR 0007, ADR 0234).
 //!
-//! Every repository method runs inside a short `Pool::scoped` or
-//! `Pool::scoped_with` transaction that commits or rolls back before
+//! Every repository method runs inside a short `Pool::scoped_with`
+//! transaction that commits or rolls back before
 //! returning. Cross-worker OIDC refresh serialization uses a durable row in
 //! `plan_connection_refresh_claims` carrying a monotonic fencing generation,
 //! owner token, database-clock lease expiry, dispatch phase, and intent

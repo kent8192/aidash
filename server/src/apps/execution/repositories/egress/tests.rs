@@ -4,6 +4,7 @@ pub(crate) mod settings;
 #[path = "../../tests/support/statements.rs"]
 pub(crate) mod statements;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::tenant_roots;
 

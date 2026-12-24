@@ -6,6 +6,7 @@ use aidash_server::apps::identity::models::{
 };
 use aidash_server::authorization::Authorization;
 use aidash_server::config::OidcConfig;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
 use http::{HeaderMap, Method};

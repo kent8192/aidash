@@ -9003,10 +9003,12 @@ async fn with_pass_access<T>(
 	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, grant, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
 			.map(Some)

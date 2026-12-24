@@ -2227,7 +2227,8 @@ impl PolicyAdministration {
 		tenant: String,
 		input: CredentialInput,
 	) -> Result<IssuedCredential> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
@@ -2410,7 +2411,8 @@ impl PolicyAdministration {
 		tenant: String,
 		page: CredentialPage,
 	) -> Result<Vec<Credential>> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		TenantAdministrations { runtime: f.clone() }
 			.run(
@@ -2433,7 +2435,8 @@ impl PolicyAdministration {
 		origin: Option<BrowserOrigin>,
 		(tenant, id): (String, Uuid),
 	) -> Result<(reinhardt::StatusCode, CredentialRevocation)> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		let credential = TenantAdministrations { runtime: f.clone() }
 			.run(

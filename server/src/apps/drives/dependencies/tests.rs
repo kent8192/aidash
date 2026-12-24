@@ -1,5 +1,6 @@
 //! Deterministic publication interleavings on the real temporal manifest.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{drives::tools, execution::test_database},

@@ -359,7 +359,6 @@ impl VisibilityEpoch {
 	/// Begin a unit labelled `unit` (for `aidash_visibility_checks_total`).
 	/// Inside another unit of the same task that is looking, it fails as Stale
 	/// if an Atomic Transaction committed since that unit last looked.
-	#[deprecated]
 	pub async fn begin_for(
 		outside: &mut aidash_application::OutsideTx,
 		store: &crate::store::Store,
@@ -368,7 +367,6 @@ impl VisibilityEpoch {
 		Self::begin_on_pool(outside, &store.control_pool, unit).await
 	}
 
-	#[deprecated]
 	pub(crate) async fn begin_on_pool(
 		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
@@ -534,6 +532,7 @@ async fn read(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{run_owner, run_root};
 	use aidash_application::{
 		task_group::{ExpectedVisibilityEpoch, spawn_isolated_with_epoch},

@@ -6,6 +6,7 @@ use crate::apps::knowledge::repositories::{
 	memory_edit::{Reader, inputs},
 	memory_lookup as journal,
 };
+use crate::database::fixture::PoolFixture as _;
 use aidash_domain::{
 	memory::documents::{MemoryScope, PersonalOwner, ProvenanceRef, SourceRevocationKind},
 	nodes::NodeName,

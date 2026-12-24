@@ -1,5 +1,6 @@
 //! The origin of an embedding, checked again after the caller's lease (#2144).
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},

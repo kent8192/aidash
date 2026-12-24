@@ -3,6 +3,7 @@ use crate::apps::{
 	execution::test_database::{DatabaseFixture, database},
 	knowledge::repositories::recovery::FileRecovery,
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use candidates::distill_tenant;
 use fences::{read_revision, withdraw};

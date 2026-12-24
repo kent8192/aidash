@@ -1,6 +1,7 @@
 //! A Tenant decides its own policy, Subject Credentials and Peer Mappings
 //! through its members' Mappings, without a Deployment Administrator (#363).
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 
 /// A Tenant created by alice, who administers it, with bob as a member.

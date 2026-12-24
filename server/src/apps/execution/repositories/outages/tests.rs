@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 
 #[rstest::rstest]
 #[tokio::test]

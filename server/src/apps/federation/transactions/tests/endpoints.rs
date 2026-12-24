@@ -3,6 +3,7 @@ use crate::endpoint::{
 };
 use aidash_server::apps::federation::transactions::models::states::AtomicCoordinatorDecision;
 use aidash_server::apps::federation::transactions::models::{AtomicCoordinator, AtomicHistory};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use rstest::rstest;

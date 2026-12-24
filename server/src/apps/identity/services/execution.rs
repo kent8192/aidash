@@ -2,6 +2,7 @@
 pub(crate) mod conductor;
 #[path = "execution/lease.rs"]
 pub(crate) mod lease;
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 #[path = "execution/testing.rs"]
 pub mod testing;
@@ -180,8 +181,8 @@ pub(crate) async fn with_run_access<T>(
 	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
-			access_under_grant(store, run, grant, durable_audit)
+		async |opening| {
+			access_under_grant(&opening, store, run, grant, durable_audit)
 				.await
 				.map(Some)
 		},
@@ -208,11 +209,13 @@ pub(crate) fn with_run_access_boxed<'o, T: Send + 'o>(
 		let Some(grant) = grant(outside, store, run).await? else {
 			return Ok(None);
 		};
-		let setup = Box::pin(async move {
-			open_under_grant(store, run, grant, RunAudit::AtEnd, None)
-				.await
-				.map(Some)
-		});
+		let setup = move |opening: crate::database::native::Opening| -> futures_util::future::BoxFuture<'o, _> {
+			Box::pin(async move {
+				open_under_grant(&opening, store, run, grant, RunAudit::AtEnd, None)
+					.await
+					.map(Some)
+			})
+		};
 		Access::scoped_boxed(outside, setup, work).await
 	})
 }
@@ -229,12 +232,21 @@ pub(crate) async fn access_for_run<'o>(
 /// [`access_for_run`] for the setup of a scope, which holds the token already
 /// and read `grant` before it.
 pub(super) async fn access_under_grant(
+	opening: &crate::database::native::Opening,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	grant: Grant,
 	durable_audit: bool,
 ) -> Result<Access> {
-	open_under_grant(store, run, grant, RunAudit::of(durable_audit), None).await
+	open_under_grant(
+		opening,
+		store,
+		run,
+		grant,
+		RunAudit::of(durable_audit),
+		None,
+	)
+	.await
 }
 
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
@@ -256,6 +268,7 @@ pub(crate) async fn required_access_for_run<'o>(
 /// checking the worker's authority locks, so the pass waits for the Card
 /// first. It must still find the Card open once it holds the authority.
 pub(super) async fn access_for_card_pass(
+	opening: &crate::database::native::Opening,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	grant: Grant,
@@ -263,6 +276,7 @@ pub(super) async fn access_for_card_pass(
 	deadline: Option<tokio::time::Instant>,
 ) -> Result<Access> {
 	open_under_grant(
+		opening,
 		store,
 		run,
 		grant,
@@ -310,14 +324,15 @@ async fn access_for_run_with_mode<'o>(
 	let Some(grant) = grant(outside, store, run).await? else {
 		return Ok(None);
 	};
-	Open::with(outside, async || {
-		open_under_grant(store, run, grant, audit, None).await
+	Open::with(outside, async |opening| {
+		open_under_grant(&opening, store, run, grant, audit, None).await
 	})
 	.await
 	.map(Some)
 }
 
 async fn open_under_grant(
+	opening: &crate::database::native::Opening,
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	grant: Grant,
@@ -326,9 +341,9 @@ async fn open_under_grant(
 ) -> Result<Access> {
 	let identity = grant.identity();
 	let mut access = if audit == RunAudit::Proof {
-		Access::begin_proof(store, &identity).await?
+		Access::open_proof(opening, store, &identity).await?
 	} else {
-		Access::begin(store, &identity).await?
+		Access::open(opening, store, &identity).await?
 	};
 	access.conductor_requests = store.conductor_requests.clone();
 	if audit == RunAudit::AtEnd {
@@ -521,8 +536,8 @@ pub async fn pod_work_may_commit(
 		tenant: record.tenant,
 		subject: record.subject_chain.first().cloned().unwrap_or_default(),
 	};
-	let mut access = crate::database::native::Open::with(outside, async || {
-		Access::begin(store, &identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &identity).await
 	})
 	.await?;
 	access.subjects = record.subject_chain;
@@ -5590,7 +5605,7 @@ impl Guard {
 		)
 		.await?;
 		let scope = if !entry.remote {
-			Self::require_node_inputs(f, entry.scope, &run.metadata(), parent).await?
+			Self::require_node_inputs(outside, f, entry.scope, &run.metadata(), parent).await?
 		} else {
 			entry.scope
 		};
@@ -5781,13 +5796,15 @@ impl Guard {
 			let access = lease.take().await.ok_or_else(|| {
 				Error::Internal("the worker authority slot is already empty".into())
 			})?;
-			let access = Self::require_node_inputs(f, access, &self.run.metadata(), parent).await?;
+			let access =
+				Self::require_node_inputs(outside, f, access, &self.run.metadata(), parent).await?;
 			lease.install(access);
 		}
 		lease.resumed().await
 	}
 
 	fn require_node_inputs<'a>(
+		outside: &'a mut aidash_application::OutsideTx,
 		f: &'a Federation,
 		mut access: Access,
 		run: &'a RunMetadata,
@@ -5796,7 +5813,7 @@ impl Guard {
 		Box::pin(async move {
 			match conductor::teams::node_input_admission(&mut access, run).await {
 				Ok(Some(admission)) => {
-					super::peer::parent::require(f, access, admission, prepared).await
+					super::peer::parent::require(outside, f, access, admission, prepared).await
 				}
 				Ok(None) => Ok(access),
 				Err(error) => {

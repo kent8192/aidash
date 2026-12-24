@@ -2,6 +2,7 @@
 //! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::PodNotice;

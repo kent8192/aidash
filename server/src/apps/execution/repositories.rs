@@ -29,15 +29,9 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		.snapshot(outside, &owner.tenant)
 		.await?;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&owner.tenant)?;
-		let mut tx = self
-			.store
-			.control_pool
-			.begin(&scope)
-			.await?
-			.into_executor()
-			.await?;
+		let mut tx = self.store.control_pool.begin_with(outside, &scope).await?;
 		let covering = crate::apps::identity::repositories::approval_preferences::covering(
-			tx.as_mut(),
+			&mut **tx,
 			&snapshot.bundle,
 			self.store.deployment.as_str(),
 			Some(&owner.subject),

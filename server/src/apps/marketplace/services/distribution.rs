@@ -180,6 +180,7 @@ pub(crate) async fn resume_deliveries(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 	use reinhardt::core::validators::Validate as _;
 	use rstest::rstest;
 	use uuid::Uuid;

@@ -795,6 +795,7 @@ mod migration_tests {
 		},
 		*,
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use crate::{
 		apps::execution::{
 			models::event_records,

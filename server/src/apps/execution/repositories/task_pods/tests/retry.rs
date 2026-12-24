@@ -1,6 +1,7 @@
 //! A retry of the same logical Node Task continues the failed attempt's tree (#1374).
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::Notify as _;

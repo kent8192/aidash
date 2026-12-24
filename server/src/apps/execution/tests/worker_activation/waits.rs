@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 #[path = "../support/isolated.rs"]
 mod isolated;
 

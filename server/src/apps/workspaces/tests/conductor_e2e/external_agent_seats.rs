@@ -33,6 +33,7 @@ use aidash_server::authorization::services::execution::{
 	testing::{ExternalAccount, work_queue_evaluation_pass},
 	use_recheck_blocks,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{query, query_scalar};
 use futures_util::FutureExt as _;
 use pod_runner::FakeRunner;

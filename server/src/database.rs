@@ -6,6 +6,8 @@ pub mod classification;
 pub(crate) mod contention;
 pub(crate) mod disposal;
 pub(crate) mod fair_share;
+#[cfg(debug_assertions)]
+pub mod fixture;
 pub(crate) mod gateway_locks;
 pub(crate) mod held;
 pub mod labels;

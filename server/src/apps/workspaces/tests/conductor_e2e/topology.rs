@@ -4,6 +4,7 @@
 #![allow(unused_imports)]
 use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

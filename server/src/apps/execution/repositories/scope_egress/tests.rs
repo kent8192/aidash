@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;

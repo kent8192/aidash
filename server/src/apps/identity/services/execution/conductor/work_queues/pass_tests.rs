@@ -2,6 +2,8 @@
 use super::super::journal;
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{

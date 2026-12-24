@@ -6,6 +6,7 @@ use aidash_server::authorization::{
 	identity::{Actor, SubjectIdentity},
 	models::AuthorizationDecision,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::db::orm::Model;
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 

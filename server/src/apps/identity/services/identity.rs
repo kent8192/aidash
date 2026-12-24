@@ -4,7 +4,7 @@ use crate::apps::identity::models::{
 };
 use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
 use crate::database::cells::{CellRole, CrossCellPlan, CrossCellPrepared};
-use crate::database::native::{ended, with_disposal_fence};
+use crate::database::native::{Opening, ended, with_disposal_fence};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -310,31 +310,31 @@ impl SubjectIdentity {
 		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		with_disposal_fence(outside, "SubjectIdentity::check_binding", async || {
-			ended(self.check_binding_opening(pool).await)
+		with_disposal_fence(outside, "SubjectIdentity::check_binding", async |opening| {
+			ended(self.check_binding_opening(&opening, pool).await)
 		})
 		.await
 	}
 	/// [`Self::check_binding`] for a function that opens a transaction, which its
 	/// caller already runs on the token.
-	#[deprecated]
 	pub(super) async fn check_binding_opening(
 		&self,
+		opening: &Opening,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		let missing = self.missing_binding(pool).await?;
+		let missing = self.missing_binding(opening, pool).await?;
 		if let Some(id) = missing {
-			Self::retire_binding_opening(pool, id).await?;
+			Self::retire_binding_opening(opening, pool, id).await?;
 		}
 		Self::refuse_missing(missing)
 	}
 	/// Maintenance proofs deny a removed Binding without changing live Identity or Run state.
-	#[deprecated]
 	pub(super) async fn check_binding_read_only_opening(
 		&self,
+		opening: &Opening,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		Self::refuse_missing(self.missing_binding(pool).await?)
+		Self::refuse_missing(self.missing_binding(opening, pool).await?)
 	}
 	fn refuse_missing(binding: Option<Uuid>) -> Result<()> {
 		binding.map_or(Ok(()), |_| {
@@ -343,9 +343,15 @@ impl SubjectIdentity {
 			))
 		})
 	}
-	async fn missing_binding(&self, pool: &crate::database::native::Pool) -> Result<Option<Uuid>> {
+	async fn missing_binding(
+		&self,
+		opening: &Opening,
+		pool: &crate::database::native::Pool,
+	) -> Result<Option<Uuid>> {
 		let row = pool
-			.scoped(&self.tenancy()?, async |tx| self.binding(&mut **tx).await)
+			.open_scoped(opening, &self.tenancy()?, async |tx| {
+				self.binding(&mut **tx).await
+			})
 			.await?;
 		self.removed_binding(pool, row).await
 	}
@@ -425,20 +431,22 @@ impl SubjectIdentity {
 		pool: &crate::database::native::Pool,
 		id: Uuid,
 	) -> Result<()> {
-		with_disposal_fence(outside, "SubjectIdentity::retire_binding", async || {
-			ended(Self::retire_binding_opening(pool, id).await)
-		})
+		with_disposal_fence(
+			outside,
+			"SubjectIdentity::retire_binding",
+			async |opening| ended(Self::retire_binding_opening(&opening, pool, id).await),
+		)
 		.await
 	}
 	/// [`Self::retire_binding`] for a function that opens a transaction, which its
 	/// caller already runs on the token.
-	#[deprecated]
 	pub(super) async fn retire_binding_opening(
+		opening: &Opening,
 		pool: &crate::database::native::Pool,
 		id: Uuid,
 	) -> Result<()> {
 		let disabled = pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.open_atomic(opening, &TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::models::DashboardIdentity::disable_current_in(tx, id, None)
 					.await
 			})
@@ -446,7 +454,7 @@ impl SubjectIdentity {
 		if disabled {
 			// The identity's Runs may belong to any Tenant.
 			let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
-			pool.atomic(&scope, async |tx| {
+			pool.open_atomic(opening, &scope, async |tx| {
 				let runs =
 					crate::apps::identity::models::DashboardExecutionOrigin::status_waiting(tx, id)
 						.await?;
@@ -493,7 +501,10 @@ impl SubjectIdentity {
 			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
 		}
 		let pool = directory.cells.pool(&directory.pool, home).await?;
-		crate::database::native::in_other_cell(self.check_binding_opening(&pool)).await?;
+		crate::database::native::opening_in_other_cell(async |opening| {
+			self.check_binding_opening(&opening, &pool).await
+		})
+		.await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
 			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {

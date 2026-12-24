@@ -64,7 +64,7 @@ async fn run(
 	let config = Config::from_settings(&settings)?;
 	let directory = cells::command_pool(&config.database_url).await?;
 	let host = Host {
-		layout: cells::TenantPlacements::read(&directory, tenant).await?,
+		layout: cells::TenantPlacements::read(outside, &directory, tenant).await?,
 		config: &config,
 		settings: &settings,
 	};

@@ -142,8 +142,8 @@ pub(crate) async fn mapped_access(
 	if source_addr.deployment == f.config.deployment
 		&& f.node_tenant_of(outside, &source_addr.node).await? == tenant
 	{
-		let mut access = crate::database::native::Open::with(outside, async || {
-			Access::begin_subject(&f.store, tenant.as_str(), subject, false).await
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open_subject(&opening, &f.store, tenant.as_str(), subject, false).await
 		})
 		.await
 		.map(crate::database::native::Open::detach)
@@ -196,8 +196,8 @@ pub(crate) async fn mapped_access(
 		tenant: mapping.tenant.clone(),
 		subject: local_subject,
 	};
-	let mut access = crate::database::native::Open::with(outside, async || {
-		Access::begin(&f.store, &identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, &f.store, &identity).await
 	})
 	.await
 	.map(crate::database::native::Open::detach)

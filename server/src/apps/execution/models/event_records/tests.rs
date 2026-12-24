@@ -6,6 +6,7 @@ use super::{
 use crate::Result;
 use crate::apps::execution::models::Event;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;

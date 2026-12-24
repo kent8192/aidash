@@ -1,6 +1,8 @@
 //! Real PostgreSQL transactions, the semantic worker and an HTTP embedding endpoint.
 //! Stop between preparation and activation to control the order of competing writes.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{

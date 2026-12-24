@@ -1,5 +1,6 @@
 #![recursion_limit = "256"] // Layout of nested postgres test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use http::Method;

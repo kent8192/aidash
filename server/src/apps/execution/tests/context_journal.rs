@@ -10,6 +10,7 @@ use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
 	recovery::{Attempt, Outcome, Settlement, Stage, SummaryAllowance, SummaryScope},
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	database::lock_order::LockResource, domain::Run, federation::Federation, store::Store,
 };

@@ -27,7 +27,12 @@ impl TenantAdministrations {
 		let store = &self.runtime.store;
 		let pool = store
 			.cells
-			.work(&store.pool, &tenant, crate::database::cells::Data::Tenant)
+			.work(
+				outside,
+				&store.pool,
+				&tenant,
+				crate::database::cells::Data::Tenant,
+			)
 			.await?;
 		let result = pool
 			.atomic_with(outside, &administrator.scope()?, async |tx| {
@@ -94,6 +99,7 @@ impl TenantAdministrations {
 		let (pool, placement) = store
 			.cells
 			.work_with_home(
+				outside,
 				&store.pool,
 				&tenant,
 				crate::database::cells::Data::TenantAndNode(&node),

@@ -3,6 +3,7 @@ use super::{
 	machines::{Rig, observation_runner, observed, started},
 	*,
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd},

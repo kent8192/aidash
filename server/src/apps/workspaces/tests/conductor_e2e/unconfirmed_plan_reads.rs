@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use std::sync::atomic::{AtomicBool, Ordering};
 

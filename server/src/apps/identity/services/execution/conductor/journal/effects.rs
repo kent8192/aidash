@@ -387,6 +387,8 @@ async fn close_open_node_task(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{nodes::DeploymentId, tenancy::TenantName};
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,

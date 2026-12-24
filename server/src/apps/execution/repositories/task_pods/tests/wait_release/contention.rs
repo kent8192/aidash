@@ -2,6 +2,8 @@
 //! Production settlement and admission have separate owners.
 //! The tests exercise those primitives without a model response or a live queue.
 use super::{Completion, DatabaseFixture, Rig, StubState, database, running};
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	Error, Result,
 	apps::{

@@ -11,6 +11,7 @@ mod policy_assets;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;

@@ -4,6 +4,7 @@
 //! The creator here starts from a conversation, and agents hold what a Tenant's
 //! members hold, not the fixture's `*`.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 
 const MEMBERS: [&str; 3] = ["subnode-leader", "subnode-second", "delegate-target"];

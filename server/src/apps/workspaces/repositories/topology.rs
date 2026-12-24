@@ -947,6 +947,7 @@ mod tests {
 		models::event_records,
 		test_database::{DatabaseFuture, database},
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use aidash_domain::topology::migration::{Mode, PieceRef};
 	use rstest::rstest;
 	use serde_json::json;

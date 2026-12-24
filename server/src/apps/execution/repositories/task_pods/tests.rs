@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::scratch::space_base::SpaceBaseRepository;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};

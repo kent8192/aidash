@@ -393,6 +393,7 @@ impl Staged {
 pub(crate) mod fixtures {
 	use super::*;
 	use crate::apps::execution::repositories::task_pods::locks;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// Store `contents` outside any transaction and keep them catalogued.
 	pub(crate) async fn store_blobs(

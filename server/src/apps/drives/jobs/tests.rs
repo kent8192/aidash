@@ -2,6 +2,7 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::test_root;
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};

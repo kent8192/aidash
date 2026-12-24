@@ -72,7 +72,13 @@ impl Attacher {
 		node: &str,
 	) -> Result<Option<&Store>> {
 		use crate::database::cells::{Data, resolve, verify_active};
-		let placement = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
+		let placement = resolve(
+			outside,
+			&self.federation.store.pool,
+			tenant,
+			Data::Node(node),
+		)
+		.await?;
 		if placement.cell != certified {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -81,7 +87,8 @@ impl Attacher {
 		let Some(home) = placement.home else {
 			return Ok(None);
 		};
-		verify_active(&self.store(outside, certified).await?.pool, tenant, node).await?;
+		let serving = self.store(outside, certified).await?;
+		verify_active(outside, &serving.pool, tenant, node).await?;
 		self.store(outside, &home).await.map(Some)
 	}
 

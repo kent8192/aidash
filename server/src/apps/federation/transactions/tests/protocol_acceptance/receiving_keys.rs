@@ -15,6 +15,7 @@ use aidash_capability::{
 	},
 };
 use aidash_domain::{nodes::DeploymentKeyId, tenancy::TenantName};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;

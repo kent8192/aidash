@@ -9,6 +9,7 @@ use aidash_application::{
 use aidash_server::apps::identity::repositories::oauth_connections::{
 	NativeRepository, answer_pending,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{

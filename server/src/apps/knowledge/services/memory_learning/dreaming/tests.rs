@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::test_database as native_database;
 use crate::authorization::{Authorization, identity::SubjectIdentity};
+use crate::database::fixture::AccessFixture as _;
 use crate::database::test_root;
 use aidash_application::{
 	plan_connections::{self as plans, ExchangeRequest, Issued, RefreshFailure},

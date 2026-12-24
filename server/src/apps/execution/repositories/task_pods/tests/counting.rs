@@ -2,6 +2,7 @@
 //! a database transaction, and can stop a call half-way as a slow object store
 //! would, so a test can look at what is locked meanwhile.
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::blob_store::{
 	BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
 };

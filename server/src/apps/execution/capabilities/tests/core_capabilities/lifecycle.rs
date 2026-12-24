@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 
 async fn pending_question(c: &CoreFixture, run: Uuid, thread: Uuid) -> Uuid {
 	let id = Uuid::new_v4();

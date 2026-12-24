@@ -2,6 +2,7 @@ use super::*;
 use crate::apps::execution::models::event_records;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use crate::database::test_root;
+use aidash_server::database::fixture::PoolFixture as _;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::{collections::BTreeSet, time::Duration as Timeout};

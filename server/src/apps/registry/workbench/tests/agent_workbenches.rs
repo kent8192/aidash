@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;

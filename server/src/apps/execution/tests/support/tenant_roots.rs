@@ -1,6 +1,7 @@
 //! Fixtures create Tenants under fixed names, which the Tenant creation API
 //! never does: it assigns them (ADR 0050). These write the root record a
 //! Tenant needs before its first policy, as the API's creation steps would.
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 

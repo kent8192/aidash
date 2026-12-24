@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)] // This fixture verifies persisted key transitions.
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use common::{bootstrap, cleanup};

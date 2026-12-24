@@ -9,6 +9,27 @@ use std::{
 
 const OPEN: &str = "an open transaction";
 
+/// Leave to open a transaction, which [`with_disposal_fence`] gives to the
+/// work it runs while the task's token is lent to it. [`Pool::open`] and what is
+/// built on it ask for one, so that a function which opens a transaction for its
+/// caller shows it in its signature and cannot be called without the token.
+///
+/// It has no lifetime, because a future that carries one is not `Send`
+/// (rust-lang/rust#100013). Never return or store it.
+pub(crate) struct Opening(());
+
+impl Opening {
+	pub(super) fn lent() -> Self {
+		Self(())
+	}
+
+	/// Leave without a token, for [`fixture`](crate::database::fixture) alone.
+	#[cfg(debug_assertions)]
+	pub(in crate::database) fn fixture() -> Self {
+		Self(())
+	}
+}
+
 /// Work in an open transaction, with the loan of the token that opened it.
 /// While it lives, its task can neither open another transaction nor call out.
 ///
@@ -52,10 +73,11 @@ impl<'o, T> Open<'o, T> {
 	/// Open the transaction in `open` on the token.
 	pub(crate) async fn with(
 		outside: &'o mut OutsideTx,
-		open: impl AsyncFnOnce() -> Result<T>,
+		open: impl AsyncFnOnce(Opening) -> Result<T>,
 	) -> Result<Self> {
 		outside.may_leave(OPEN);
-		let work = with_disposal_fence(outside, OPEN, async || ended(open().await)).await?;
+		let work =
+			with_disposal_fence(outside, OPEN, async |opening| ended(open(opening).await)).await?;
 		outside.may_leave(OPEN);
 		Ok(Self { outside, work })
 	}
@@ -148,7 +170,9 @@ impl Pool {
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
-		Open::with(outside, async move || self.open(scope, false, site).await)
+		Open::with(outside, async move |_opening| {
+			self.open_unlent(scope, false, site).await
+		})
 	}
 
 	/// Like [`Self::begin_with`], at the serializable isolation level.
@@ -159,6 +183,8 @@ impl Pool {
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<Open<'o, Transaction>>> + use<'a, 'o> {
 		let site = Location::caller();
-		Open::with(outside, async move || self.open(scope, true, site).await)
+		Open::with(outside, async move |_opening| {
+			self.open_unlent(scope, true, site).await
+		})
 	}
 }

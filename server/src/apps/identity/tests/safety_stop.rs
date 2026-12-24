@@ -1,6 +1,7 @@
 //! A Deployment Administrator's Safety Stop of one Run (#485, ADR 0101).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
 use reinhardt::query::QueryStatementBuilder as _;
 use serde_json::{Value, json};

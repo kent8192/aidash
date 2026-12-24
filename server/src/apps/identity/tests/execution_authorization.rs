@@ -1,6 +1,7 @@
 #![recursion_limit = "256"] // Layout of nested execution authorization test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
@@ -4136,6 +4137,7 @@ async fn a_pending_tool_call_approval_closes_when_its_run_ends(
 /// so these tests write the rows the endpoints write and drive the Run.
 mod approval_modes {
 	use super::*;
+	use aidash_server::database::fixture::PoolFixture as _;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};

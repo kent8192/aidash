@@ -6,6 +6,7 @@
 //! apply its answers directly.
 use super::{final_completion::running, *};
 use crate::apps::execution::models::RunInput;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;

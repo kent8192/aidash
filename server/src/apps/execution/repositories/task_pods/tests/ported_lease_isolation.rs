@@ -6,6 +6,7 @@ use super::machines::{
 	Gate, GatedBlobs, Rig, catalogue, observation_runner, observed, started as machine_started,
 };
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_domain::scratch::{
 	execution_pod::ExecutionFence,

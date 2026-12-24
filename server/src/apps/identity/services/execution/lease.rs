@@ -11,7 +11,7 @@ use super::{
 	authority_gone_after_effect, catalog, memory_run_check, refresh_access_for_run,
 };
 use crate::apps::identity::services::access::Posture;
-use crate::database::native::{is_unconfirmed_disposal, with_disposal_fence};
+use crate::database::native::{Opening, ended, with_disposal_fence};
 use aidash_application::{OutsideTx, task_group::LeaseUse, tenancy::TenancyScope};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -336,17 +336,11 @@ impl WorkerAuthority {
 		meta: AuthorityMeta,
 	) -> Result<Phase<'o>> {
 		let authority = self.clone();
-		let opening: BoxFuture<'static, _> = Box::pin(async move {
-			match authority.open(&meta).await {
-				Ok(access) => (Ok(access), true),
-				Err(error) => {
-					let disposed = !is_unconfirmed_disposal(&error);
-					(Err(error), disposed)
-				}
-			}
-		});
+		let open = move |opening: Opening| -> BoxFuture<'static, _> {
+			Box::pin(async move { ended(authority.open(&opening, &meta).await) })
+		};
 		// Until the phase ends, dropping it stops the task ([`Phase`]).
-		let access = with_disposal_fence(outside, PHASE, async move || opening.await).await?;
+		let access = with_disposal_fence(outside, PHASE, open).await?;
 		Ok(Phase {
 			outside,
 			work: Some(Work::Own(Box::new(access))),
@@ -357,18 +351,23 @@ impl WorkerAuthority {
 	/// Home it checks what this Node holds of it: the mapping, the admission and
 	/// the chain's right to read the Home's Thread (ADR 0255 §4). The Home is
 	/// asked only where the lease is taken again.
-	fn open<'a>(&'a self, meta: &'a AuthorityMeta) -> BoxFuture<'a, Result<Access>> {
+	fn open<'a>(
+		&'a self,
+		opening: &'a Opening,
+		meta: &'a AuthorityMeta,
+	) -> BoxFuture<'a, Result<Access>> {
 		Box::pin(async move {
 			if self.remote.is_none() {
 				// The refresh takes every lock and rechecks the sign-in, once.
-				let mut access = Access::begin_unproven(&self.store, &meta.identity).await?;
+				let mut access =
+					Access::open_unproven(opening, &self.store, &meta.identity).await?;
 				meta.restore_node(&mut access);
 				return match refresh_access_for_run(&mut access, &self.store, &self.run).await {
 					Ok(()) => Ok(access),
 					Err(error) => Err(access.discard_failed_execution_refresh(error).await),
 				};
 			}
-			let mut access = Access::begin(&self.store, &meta.identity).await?;
+			let mut access = Access::open(opening, &self.store, &meta.identity).await?;
 			let held = async {
 				meta.restore_node(&mut access);
 				access.resume_posture(&meta.posture).await?;
@@ -451,8 +450,8 @@ impl WorkerAuthority {
 		}
 		if !lease.is_held() {
 			// The refresh below takes every lock and rechecks the sign-in, once.
-			let mut fresh = crate::database::native::Open::with(outside, async || {
-				Access::begin_unproven(&self.store, lease.identity()).await
+			let mut fresh = crate::database::native::Open::with(outside, async |opening| {
+				Access::open_unproven(&opening, &self.store, lease.identity()).await
 			})
 			.await?;
 			lease.meta.restore_node(&mut fresh);

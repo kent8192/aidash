@@ -8,6 +8,7 @@ mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{RunControl, context::recovery::Failure};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	context::ContextEvent,

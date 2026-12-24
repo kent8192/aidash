@@ -364,11 +364,11 @@ pub(super) async fn collect(
 		))?;
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			super::super::during_pass(
 				nonblocking_lock,
 				crate::authorization::execution::access_under_grant(
-					&f.store, &metadata, grant, true,
+					&opening, &f.store, &metadata, grant, true,
 				),
 			)
 			.await

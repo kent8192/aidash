@@ -1537,6 +1537,7 @@ fn change_name(change: &Change) -> String {
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunPhase,
 		nodes::DeploymentId,

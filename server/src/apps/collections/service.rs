@@ -20,7 +20,7 @@ use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
 use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
-use crate::database::native::Open;
+use crate::database::native::{Open, Opening};
 use crate::federation::Federation;
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
@@ -79,8 +79,8 @@ impl<'a> RecordsCaller<'a> {
 		action: &str,
 	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = Open::with(outside, async || {
-			open_app_access(&f.store, self.identity).await
+		let mut access = Open::with(outside, async |opening| {
+			open_app_access(&opening, &f.store, self.identity).await
 		})
 		.await?;
 		let revision = access.snapshot.revision;
@@ -265,17 +265,18 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 /// Scoped `aidash_app_` bearer tokens carry `http_session: None` and a nil
 /// `credential_id` because they are short-lived HMAC-signed scopes verified by
 /// `AccessBoundary` rather than rows in `authorization_credentials`. Use
-/// `Access::begin_subject` for those callers so the Tenant policy snapshot is
+/// `Access::open_subject` for those callers so the Tenant policy snapshot is
 /// still locked and `require_live_subject` still fails closed on disabled or
 /// removed subjects.
 pub(crate) async fn open_app_access(
+	opening: &Opening,
 	store: &crate::store::Store,
 	identity: &SubjectIdentity,
 ) -> crate::Result<Access> {
 	if identity.http_session.is_none() && identity.credential_id.is_nil() {
-		Access::begin_subject(store, &identity.tenant, &identity.subject, false).await
+		Access::open_subject(opening, store, &identity.tenant, &identity.subject, false).await
 	} else {
-		Access::begin(store, identity).await
+		Access::open(opening, store, identity).await
 	}
 }
 

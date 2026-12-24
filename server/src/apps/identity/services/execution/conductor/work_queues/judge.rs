@@ -4034,11 +4034,11 @@ async fn prepare_judge_call(
 	};
 	let prepared = Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			super::during_pass(
 				nonblocking_lock,
 				crate::authorization::execution::access_under_grant(
-					&f.store, &metadata, grant, true,
+					&opening, &f.store, &metadata, grant, true,
 				),
 			)
 			.await
@@ -5493,6 +5493,7 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::identity::services::execution::conductor::journal::reconcile::tests::test_federation as judge_test_federation;
+	use crate::database::fixture::PoolFixture as _;
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{
 		self,
@@ -6363,8 +6364,8 @@ mod tests {
 			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await
 		};
 
-		let mut access = crate::database::native::Open::with(outside, async || {
-			Access::begin(&store, &identity).await
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, &store, &identity).await
 		})
 		.await
 		.unwrap();

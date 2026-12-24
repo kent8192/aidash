@@ -2,6 +2,7 @@
 //! trigger-maintained activations and the ordinary invocation journal.
 use super::*;
 use crate::apps::execution::repositories::placement::monitor::Observer;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::execution::{

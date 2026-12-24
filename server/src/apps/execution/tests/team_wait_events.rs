@@ -7,6 +7,7 @@ use super::targeted_leases::run_fixtures::run;
 use crate::apps::execution::activation::repositories::scheduling;
 use crate::apps::execution::models::{Run as Record, states::RunPhase};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::activation::SchedulingScope;
 use aidash_application::ports::execution::{ExecutionStore, ThreadEvent, WaitEvents};
 use aidash_application::tenancy::{DeploymentScopeReason, TEST_FIXTURE, TenancyScope};

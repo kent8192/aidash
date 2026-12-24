@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::identity::models::DashboardIdentity;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::{
 	accounts::Authority,
 	authorization::dashboard::{AccountPolicy, Issuer},

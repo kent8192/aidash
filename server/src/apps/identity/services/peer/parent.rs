@@ -291,6 +291,7 @@ pub(crate) async fn check_in(
 }
 
 pub(crate) async fn require(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	mut owner: Access,
 	id: Uuid,
@@ -320,7 +321,7 @@ pub(crate) async fn require(
 	};
 	let rejected = owner.reject_worker(error).await;
 	if let Some(id) = retire {
-		SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
+		SubjectIdentity::retire_binding(outside, &f.store.pool, id).await?;
 	}
 	Err(rejected.err().unwrap_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::AuthorityChanged,

@@ -596,8 +596,8 @@ where
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
 	};
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();
@@ -2919,8 +2919,8 @@ pub async fn send_notification(
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();
@@ -3028,8 +3028,8 @@ pub async fn require_browser_session(
 	if scope.caller_kind == AppCallerKind::BrowserSession {
 		return Ok(());
 	}
-	let policy_revision = match crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let policy_revision = match crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await
 	{
@@ -3066,8 +3066,8 @@ pub async fn list_my_notifications(
 	limit: Option<usize>,
 ) -> Result<Vec<AppNotificationView>> {
 	require_browser_session(outside, f, identity, scope, "myNotifications").await?;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();
@@ -3125,8 +3125,8 @@ pub async fn mark_notification_read(
 	id: Uuid,
 ) -> Result<bool> {
 	require_browser_session(outside, f, identity, scope, "markNotificationRead").await?;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();
@@ -3159,8 +3159,8 @@ pub async fn load_run_for_version(
 	run_id: Uuid,
 ) -> Result<Option<AidashRunItem>> {
 	let caller_run_id = scope.run_id;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();
@@ -3304,8 +3304,8 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		open_app_access(&f.store, identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity).await
 	})
 	.await?;
 	let tenant = access.identity.tenant.clone();

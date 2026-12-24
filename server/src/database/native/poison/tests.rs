@@ -1,5 +1,6 @@
 use super::Remembering;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::db::backends::TransactionExecutor;
@@ -434,6 +435,7 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 mod lost_reply {
 	use super::*;
 	use crate::apps::execution::models::event_records;
+	use crate::database::fixture::PoolFixture as _;
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	use reinhardt::db::backends::{QueryResult, QueryValue, Row, error::Result};
 	use serde_json::json;

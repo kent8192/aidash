@@ -407,7 +407,11 @@ impl Federation {
 	}
 	/// The Tenant that holds the Node at `address`, or `None` when the address
 	/// is not a Node of this Deployment.
-	pub(crate) async fn tenant_of_node_address(&self, address: &str) -> Result<Option<String>> {
+	pub(crate) async fn tenant_of_node_address(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		address: &str,
+	) -> Result<Option<String>> {
 		let Ok(address) = aidash_domain::nodes::NodeAddress::parse(address) else {
 			return Ok(None);
 		};
@@ -416,7 +420,7 @@ impl Federation {
 		}
 		self.store
 			.control_pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::node_registrations::name_tenant(
 					tx,
 					address.node.as_str(),
@@ -431,15 +435,18 @@ impl Federation {
 	/// its transaction on a task of its own (ADR 0220, ADR 0234).
 	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
 		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
-		crate::database::provider_io::try_isolated_task(async move {
-			let own = &runtime.config.deployment;
-			runtime
-				.store
-				.pool
-				.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-					routes::route_to(tx, own, &sender, &node, false).await
-				})
-				.await
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				let own = &runtime.config.deployment;
+				let scope = TenancyScope::Tenant(sender.tenant.clone());
+				runtime
+					.store
+					.pool
+					.atomic_with(outside, &scope, async |tx| {
+						routes::route_to(tx, own, &sender, &node, false).await
+					})
+					.await
+			})
 		})
 		.await
 		.map_err(route_draining)??
@@ -464,16 +471,19 @@ impl Federation {
 		let body = request.body.to_vec();
 		// On a task of its own, as in `route`: a submission sends to every
 		// participant at once while its own transaction is open.
-		crate::database::provider_io::try_isolated_task(async move {
-			let request = aidash_application::federation::inbound::RequestDigest {
-				method: &method,
-				path: &path,
-				body: &body,
-			};
-			pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_delivery(tx, &own, &sender, &target, &request).await
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				let request = aidash_application::federation::inbound::RequestDigest {
+					method: &method,
+					path: &path,
+					body: &body,
+				};
+				let scope = TenancyScope::Tenant(sender.tenant.clone());
+				pool.atomic_with(outside, &scope, async |tx| {
+					routes::route_delivery(tx, &own, &sender, &target, &request).await
+				})
+				.await
 			})
-			.await
 		})
 		.await
 		.map_err(route_draining)??

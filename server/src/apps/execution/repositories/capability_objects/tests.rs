@@ -1,5 +1,6 @@
 //! Two logical writers can finish the same immutable digest in either order.
 use super::{NewObject, Runtime, SealedObject, digest, lease_until};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::{
 		repositories::blob_fencing::deletion::{self, Collection},

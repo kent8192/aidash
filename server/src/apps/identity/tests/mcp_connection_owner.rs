@@ -1,6 +1,7 @@
 //! The persisted chain root, rather than the executing agent, owns MCP credentials.
 use super::common;
 use aidash_server::apps::identity::repositories::oauth_connections::owner_of_run as owner;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };

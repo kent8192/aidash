@@ -14,6 +14,8 @@ use crate::cache::{
 	JournalCache, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION, binding_snapshot_key,
 	journal_latest_key, journal_versioned_key,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::ports::authorization::guard::UseRecheckScope;
 use aidash_application::tenancy::TenancyScope;

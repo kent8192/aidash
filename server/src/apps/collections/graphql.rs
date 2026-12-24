@@ -84,8 +84,8 @@ async fn audit_records_denial(
 	node: &str,
 	reason: &str,
 ) {
-	let policy_revision = match crate::database::native::Open::with(outside, async || {
-		open_app_access(&gql.store, &gql.identity).await
+	let policy_revision = match crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &gql.store, &gql.identity).await
 	})
 	.await
 	{

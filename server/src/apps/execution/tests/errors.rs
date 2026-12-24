@@ -1,4 +1,5 @@
 use super::Error;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::tools::ListFailure;
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use rstest::{fixture, rstest};

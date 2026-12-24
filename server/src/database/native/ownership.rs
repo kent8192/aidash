@@ -81,16 +81,23 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 	USE.scope(Use::Cell, work).await
 }
 
+/// Open short transactions on the pool of another Cell than the one the caller
+/// has open, and end them before it goes on (ADR 0234).
+pub(crate) async fn opening_in_other_cell<T>(work: impl AsyncFnOnce(Opening) -> T) -> T {
+	in_other_cell(work(Opening::lent())).await
+}
+
 impl Pool {
 	#[track_caller]
-	#[deprecated]
 	pub(crate) fn begin_audit<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
 		let site = std::panic::Location::caller();
 		async move {
-			let mut audit = USE.scope(Use::Audit, self.open(scope, false, site)).await?;
+			let mut audit = USE
+				.scope(Use::Audit, self.open_unlent(scope, false, site))
+				.await?;
 			// An audit cursor, a unique key or a reference can be held by the
 			// caller. Fail before disclosure or dispatch if evidence cannot commit.
 			crate::database::authority_change::limit_locks(
@@ -103,42 +110,53 @@ impl Pool {
 	}
 
 	#[track_caller]
-	#[deprecated]
 	pub(crate) fn begin_under_lease<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
 		USE.scope(
 			Use::Lease,
-			self.open(scope, false, std::panic::Location::caller()),
+			self.open_unlent(scope, false, std::panic::Location::caller()),
 		)
 	}
 
 	#[track_caller]
-	#[deprecated]
 	pub(crate) fn begin_in_cell<'a>(
 		&'a self,
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<Transaction>> + use<'a> {
-		in_other_cell(self.open(scope, false, std::panic::Location::caller()))
+		in_other_cell(self.open_unlent(scope, false, std::panic::Location::caller()))
 	}
 
 	/// A short read in its own transaction that takes no token, for a port that
 	/// answers a caller whose transaction may still be open. It keeps to the
 	/// bounds of [`beside`].
-	#[deprecated]
 	pub async fn scoped_beside<T>(
 		&self,
 		site: &'static str,
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 	) -> Result<T> {
-		beside(site, self.scoped(scope, work)).await
+		beside(
+			site,
+			self.scoped_disposing(scope, std::panic::Location::caller(), work),
+		)
+		.await
+		.0
 	}
 
-	#[deprecated]
+	/// [`Self::scoped_beside`] for a record in a Reinhardt ORM transaction.
+	pub(crate) async fn atomic_beside<T>(
+		&self,
+		site: &'static str,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		beside(site, self.run_atomic(scope, work)).await
+	}
+
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
-		in_other_cell(self.begin_serializable(scope)).await
+		in_other_cell(self.open_unlent(scope, true, std::panic::Location::caller())).await
 	}
 }
 
