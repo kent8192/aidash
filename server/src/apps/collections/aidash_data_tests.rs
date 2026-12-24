@@ -1443,9 +1443,10 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
 }
 
+/// A built-in app, which no Catalog Approval bounds.
 fn board_app() -> aidash_domain::registry::EntityRef {
 	aidash_domain::registry::EntityRef {
-		id: "board".into(),
+		id: "aidash.collection-view".into(),
 		version: "1.0.0".into(),
 	}
 }
@@ -1792,7 +1793,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				run_task_id: None,
 				duty_id: None,
 				script_tool_version: None,
-				app: None,
+				app: Some(board_app()),
 				node: None,
 				invocation_id: None,
 				exp: future_exp(),

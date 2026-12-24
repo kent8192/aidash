@@ -475,15 +475,15 @@ async fn upstream_of(
 			&mut marketplace_distribution_scope(access),
 			origin,
 			registered.map_or(from, |version| &version.manifest.version),
+			// A version withdrawn here is not offered again.
+			&known
+				.iter()
+				.map(|version| version.manifest.version.as_str())
+				.collect(),
 			f.store.deployment.as_str(),
 		)
 		.await?;
-		// A version withdrawn here is not offered again.
-		if let Some(offered) = offered.filter(|offered| {
-			known
-				.iter()
-				.all(|version| version.manifest.version != offered.version)
-		}) {
+		if let Some(offered) = offered {
 			let customizable = AppListing::from_package(&manifest(&offered)?)?.customizable;
 			return Ok(Some(update(
 				&offered.version,
@@ -638,6 +638,22 @@ pub(crate) struct RecalledApp {
 	version: String,
 }
 
+/// Every Tenant's app version that came from the Listing `key`, and its
+/// publisher's own.
+async fn holders(
+	tx: &mut crate::database::native::Transaction,
+	key: &str,
+	app: &PublishedApp,
+) -> Result<Vec<(String, StoredAppVersion)>> {
+	let mut holders = repository::list_versions_of_listing(&mut *tx, key).await?;
+	if let Some(source) =
+		repository::get_app_version(&mut *tx, &app.owner, &app.app_id, &app.version).await?
+	{
+		holders.push((app.owner.clone(), source));
+	}
+	Ok(holders)
+}
+
 /// Recalls a published app version: no Tenant can take it in, and every Tenant
 /// that did, its publisher included, has it withdrawn. The caller holds a
 /// Deployment transaction and ends the Pods with [`stop_recalled`] after it.
@@ -663,12 +679,13 @@ pub(crate) async fn recall(
 		recalled_by,
 	)
 	.await?;
-	let mut holders = repository::list_versions_of_listing(&mut *tx, key).await?;
-	if let Some(source) =
-		repository::get_app_version(&mut *tx, &app.owner, &app.app_id, &app.version).await?
-	{
-		holders.push((app.owner, source));
-	}
+	// Every app is locked before the first one changes, and read again then.
+	let apps = holders(&mut *tx, key, &app)
+		.await?
+		.into_iter()
+		.map(|(tenant, version)| (tenant, version.manifest.id));
+	repository::lock_apps(&mut *tx, apps, false).await?;
+	let holders = holders(&mut *tx, key, &app).await?;
 	let shown = format!("Recalled from the Marketplace: {}", recall.reason);
 	let mut stopped = Vec::with_capacity(holders.len());
 	for (tenant, version) in holders {

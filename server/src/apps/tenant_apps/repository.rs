@@ -15,14 +15,14 @@ use aidash_domain::{
 	},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
-	registry::Entry,
+	registry::{EntityRef, Entry},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden as _, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -462,6 +462,52 @@ pub async fn list_serving_versions(
 		.await
 		.map_err(framework)?;
 	rows.into_iter().map(serving_from_row).collect()
+}
+
+/// Orders everything that changes which versions of an app exist, serve or are
+/// tried. Each of them decides on rows it read before, so it takes this lock
+/// first and holds it until it commits.
+pub(crate) async fn lock_app(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	app_id: &str,
+) -> Result<()> {
+	let (key, args) = app_lock(tenant, app_id);
+	lock_order::advisory_xact(tx, LockResource::AdvisoryTenantApp, key, args).await
+}
+
+/// [`lock_app`] for apps of any Tenant, in the one order every caller uses.
+/// `late` is for a transaction that may hold later locks already: it is refused
+/// instead of waiting then.
+pub(crate) async fn lock_apps(
+	tx: &mut dyn TransactionExecutor,
+	apps: impl IntoIterator<Item = (String, String)>,
+	late: bool,
+) -> Result<()> {
+	let mut locks: Vec<_> = apps
+		.into_iter()
+		.map(|(tenant, app_id)| app_lock(&tenant, &app_id))
+		.collect();
+	locks.sort_by(|left, right| left.0.cmp(&right.0));
+	locks.dedup_by(|left, right| left.0 == right.0);
+	for (key, args) in locks {
+		let resource = LockResource::AdvisoryTenantApp;
+		if late {
+			lock_order::queries::advisory_xact_late(&mut *tx, resource, key, args).await?;
+		} else {
+			lock_order::advisory_xact(&mut *tx, resource, key, args).await?;
+		}
+	}
+	Ok(())
+}
+
+fn app_lock(tenant: &str, app_id: &str) -> (LockKey, Vec<SimpleExpr>) {
+	let key = format!("tenant-app:{tenant}:{app_id}");
+	let args = vec![SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![Expr::value(key.clone()).into(), Expr::value(0_i64).into()],
+	)];
+	(LockKey::Text(key), args)
 }
 
 pub async fn upsert_serving_version(
@@ -1154,35 +1200,83 @@ pub async fn get_app_version(
 		.transpose()
 }
 
-/// Inserts or updates a `kind = 'app'` version row in `registry`.
-pub async fn upsert_app_version(
+/// Stores a new app version. False when the Registry has an entry of any kind
+/// under its id and version, which stays as it is.
+pub async fn insert_app_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	stored: &StoredAppVersion,
-) -> Result<()> {
-	let metadata = stored.to_metadata()?;
+) -> Result<bool> {
+	insert_definition(
+		tx,
+		tenant,
+		&stored.manifest.reference(),
+		REGISTRY_KIND,
+		stored.to_metadata()?,
+	)
+	.await
+}
+
+async fn insert_definition(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	reference: &EntityRef,
+	kind: &str,
+	metadata: Value,
+) -> Result<bool> {
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("registry"))
 		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
 		.from_subquery(
 			Query::select()
 				.expr(Expr::value(tenant.to_owned()))
-				.expr(Expr::value(stored.manifest.id.clone()))
-				.expr(Expr::value(stored.manifest.version.clone()))
-				.expr(Expr::value("app"))
+				.expr(Expr::value(reference.id.clone()))
+				.expr(Expr::value(reference.version.clone()))
+				.expr(Expr::value(kind.to_owned()))
 				.expr(Expr::value(metadata))
 				.to_owned(),
 		)
 		.on_conflict(
 			OnConflict::columns(["tenant", "id", "version"].map(Alias::new))
-				.update_columns([Alias::new("metadata")])
+				.do_nothing()
 				.to_owned(),
 		)
 		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
+	let inserted = tx
+		.execute(&sql, convert_values(values))
 		.await
-		.map_err(framework)?;
-	Ok(())
+		.map_err(framework)?
+		.rows_affected;
+	Ok(inserted == 1)
+}
+
+/// Changes the approval or the withdrawal of a stored app version. The caller
+/// read `stored` under [`lock_app`].
+pub async fn update_app_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	stored: &StoredAppVersion,
+) -> Result<()> {
+	let (sql, values) = Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_kind().eq(DefinitionKind::App))
+		.filter(Definition::field_id().eq(stored.manifest.id.clone()))
+		.filter(Definition::field_version().eq(stored.manifest.version.clone()))
+		.update_fields_query([(Definition::field_metadata(), Json(stored.to_metadata()?))])
+		.map_err(framework)?
+		.build(PostgresQueryBuilder);
+	let updated = tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?
+		.rows_affected;
+	if updated == 1 {
+		return Ok(());
+	}
+	Err(Error::Conflict(format!(
+		"app version '{}@{}' is gone",
+		stored.manifest.id, stored.manifest.version
+	)))
 }
 
 /// Registers every bundled Script tool of an app version whose approval the
@@ -1198,29 +1292,36 @@ pub async fn register_bundled_script_tools(
 		sources.get(path).cloned()
 	})?;
 	for entry in entries {
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("registry"))
-			.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(tenant.to_owned()))
-					.expr(Expr::value(entry.id.clone()))
-					.expr(Expr::value(entry.version.clone()))
-					.expr(Expr::value(entry.kind.clone()))
-					.expr(Expr::value(serde_json::to_value(&entry)?))
-					.to_owned(),
-			)
-			.on_conflict(
-				OnConflict::columns(["tenant", "id", "version"].map(Alias::new))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
+		let reference = EntityRef::from(&entry);
+		let metadata = serde_json::to_value(&entry)?;
+		if insert_definition(&mut *tx, tenant, &reference, &entry.kind, metadata).await? {
+			continue;
+		}
+		// Approved on another Node before, the tool is there already.
+		let registered = Definition::objects()
+			.filter(Definition::field_tenant().eq(tenant.to_owned()))
+			.filter(Definition::field_id().eq(reference.id.clone()))
+			.filter(Definition::field_version().eq(reference.version.clone()))
+			.all_with_executor(&mut *tx)
 			.await
 			.map_err(framework)?;
+		if !registered
+			.iter()
+			.any(|row| bundled_app(row).as_ref() == Some(&manifest.reference()))
+		{
+			return Err(Error::Conflict(format!(
+				"the Registry has another entry '{}@{}', which the app's tool would replace",
+				reference.id, reference.version
+			)));
+		}
 	}
 	Ok(())
+}
+
+/// The app version a registered Script tool belongs to.
+fn bundled_app(row: &Definition) -> Option<EntityRef> {
+	let app = row.metadata.0.pointer("/config/transport/bundled_app")?;
+	serde_json::from_value(app.clone()).ok()
 }
 
 /// Removes all bundled Script tools registered for `(app_id, app_version)`
@@ -1240,17 +1341,7 @@ pub async fn delete_bundled_script_tools(
 		.map_err(framework)?;
 	let mut removed = 0;
 	for row in rows {
-		let bundled_id = row
-			.metadata
-			.0
-			.pointer("/config/transport/bundled_app/id")
-			.and_then(Value::as_str);
-		let bundled_version = row
-			.metadata
-			.0
-			.pointer("/config/transport/bundled_app/version")
-			.and_then(Value::as_str);
-		if bundled_id == Some(app_id) && bundled_version == Some(app_version) {
+		if bundled_app(&row).is_some_and(|app| app.id == app_id && app.version == app_version) {
 			let (sql, values) = Definition::objects()
 				.filter(Definition::field_tenant().eq(tenant.to_owned()))
 				.filter(Definition::field_kind().eq(DefinitionKind::Tool))

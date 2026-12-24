@@ -4,9 +4,10 @@
 #![allow(clippy::disallowed_methods)] // Fixtures seed rows outside a tenancy scope.
 
 use super::app_agents_tests::{APP, call, package};
+use super::app_trials_tests::until_waiting;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
-use crate::apps::tenant_apps::{builtins, tools};
+use crate::apps::tenant_apps::{builtins, repository, tools};
 use crate::authorization::identity::SubjectIdentity;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -289,4 +290,303 @@ async fn a_listing_that_allows_no_customization_is_only_used_as_it_is(
 	)
 	.await;
 	assert_eq!(status, 400, "{body}");
+}
+
+/// What the Registry keeps under the id of [`APP`] in `globex`.
+async fn stored(env: &TestEnv) -> Vec<(String, String, String)> {
+	sqlx::query_as(
+		"SELECT version, kind, metadata::text FROM registry \
+		 WHERE tenant = 'globex' AND id = $1 ORDER BY version",
+	)
+	.bind(APP)
+	.fetch_all(env.driver())
+	.await
+	.unwrap()
+}
+
+async fn approve(
+	env: &TestEnv,
+	person: &BrowserPerson,
+	tenant: &str,
+	node: &str,
+	version: &str,
+) -> (u16, Value) {
+	let path = format!("/api/authorization/{tenant}/catalog");
+	let input = json!({
+		"node": node, "entry": { "id": APP, "version": version },
+		"expected_revision": 0, "enabled": true,
+	});
+	post(env, person, &path, input).await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum From {
+	File(&'static str),
+	Listing,
+}
+
+#[rstest]
+#[case::one_version_twice(From::File("1.0.0"), From::File("1.0.0"), Some("VERSION_EXISTS"))]
+#[case::two_versions_of_one_place(From::File("1.0.0"), From::File("1.1.0"), None)]
+#[case::a_file_and_a_listing(From::File("2.0.0"), From::Listing, Some("APP_ID_TAKEN"))]
+#[case::a_listing_and_a_file(From::Listing, From::File("2.0.0"), Some("APP_ID_TAKEN"))]
+#[tokio::test]
+async fn versions_registered_at_once_keep_one_origin(
+	#[from(database)] database: DatabaseFuture,
+	#[case] first: From,
+	#[case] second: From,
+	#[case] refused: Option<&str>,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (_, acme) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&acme, "acme", "alice").await;
+	let (node, globex) = env
+		.seed_tenant_with_policy("globex", full_policy("globex", &["gina"]))
+		.await;
+	let gina = env.browser_person(&globex, "globex", "gina").await;
+	install(&env, &alice, app(APP, "1.0.0", "listed")).await;
+	let listing = publish(&env, &alice, "1.0.0", true, &["acme", "globex"]).await;
+
+	// Both requests passed their first check and wait to store their version.
+	let mut barrier = env.database.begin_fixture().await;
+	repository::lock_app(&mut *barrier, "globex", APP)
+		.await
+		.unwrap();
+	let register = async |from: From, text: &str, before: i64| {
+		until_waiting(&env, before).await;
+		match from {
+			From::File(version) => {
+				let bundle = app(APP, version, text);
+				post(&env, &gina, "/api/tenant-apps/install", bundle).await
+			}
+			From::Listing => take_in(&env, &gina, &listing).await,
+		}
+	};
+	let (won, lost, ()) = tokio::join!(
+		register(first, "first", 0),
+		register(second, "second", 1),
+		async {
+			until_waiting(&env, 2).await;
+			barrier.commit().await.unwrap();
+		},
+	);
+	assert_eq!(won.0, 201, "{}", won.1);
+	let kept = stored(&env).await;
+	let Some(refused) = refused else {
+		assert_eq!(lost.0, 201, "{}", lost.1);
+		assert_eq!(kept.len(), 2);
+		return;
+	};
+	assert_eq!(
+		(lost.0, &lost.1["code"]),
+		(409, &json!(refused)),
+		"{}",
+		lost.1
+	);
+	let [(version, _, metadata)] = kept.as_slice() else {
+		panic!("one version is stored: {kept:?}");
+	};
+	let listed = matches!(first, From::Listing);
+	assert!(metadata.contains(if listed { "// listed" } else { "// first" }));
+	assert!(!metadata.contains("// second"));
+
+	// Registering it again changes nothing an approval decided.
+	let (status, body) = approve(&env, &gina, "globex", &node, version).await;
+	assert_eq!(status, 200, "{body}");
+	let approved = stored(&env).await;
+	let (status, body) = register(first, "again", 0).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(stored(&env).await, approved);
+
+	// The next version from the same place is welcome.
+	let (status, body) = if listed {
+		install(&env, &alice, app(APP, "1.1.0", "listed")).await;
+		let next = publish(&env, &alice, "1.1.0", true, &["acme", "globex"]).await;
+		take_in(&env, &gina, &next).await
+	} else {
+		post(
+			&env,
+			&gina,
+			"/api/tenant-apps/install",
+			app(APP, "3.0.0", "next"),
+		)
+		.await
+	};
+	assert_eq!(status, 201, "{body}");
+	assert_eq!(stored(&env).await.len(), 2);
+}
+
+/// Puts an ordinary definition into the Registry of `globex`.
+async fn define(env: &TestEnv, id: &str, kind: &str) {
+	sqlx::query(
+		"INSERT INTO registry (tenant, id, version, kind, metadata) \
+		 VALUES ('globex', $1, '1.0.0', $2, $3)",
+	)
+	.bind(id)
+	.bind(kind)
+	.bind(json!({
+		"id": id, "version": "1.0.0", "kind": kind, "name": { "en": "Mine" },
+		"description": { "en": "Mine" }, "capabilities": [], "tags": [],
+		"languages": [], "schema": {}, "config": {},
+	}))
+	.execute(env.driver())
+	.await
+	.unwrap();
+}
+
+#[rstest]
+#[case::agent("agent")]
+#[case::tool("tool")]
+#[tokio::test]
+async fn an_app_never_replaces_another_kind_of_definition(
+	#[from(database)] database: DatabaseFuture,
+	#[case] kind: &str,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, globex) = env
+		.seed_tenant_with_policy("globex", full_policy("globex", &["gina"]))
+		.await;
+	let gina = env.browser_person(&globex, "globex", "gina").await;
+	define(&env, APP, kind).await;
+	let before = stored(&env).await;
+	let bundle = app(APP, "1.0.0", "app");
+	let (status, body) = post(&env, &gina, "/api/tenant-apps/install", bundle).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["code"], "REGISTRY_ID_TAKEN", "{body}");
+	assert_eq!(stored(&env).await, before);
+
+	// Nor does a tool an app bundles, which its approval registers.
+	install(&env, &gina, app(APP, "1.1.0", "app")).await;
+	sqlx::query(
+		"UPDATE registry SET metadata = jsonb_set(jsonb_set(metadata, \
+		 '{config,manifest,bundled_tools}', $2), '{config,bundled_tool_sources}', $3) \
+		 WHERE tenant = 'globex' AND id = $1 AND kind = 'app'",
+	)
+	.bind(APP)
+	.bind(json!([{
+		"name": "count", "runtime": "python", "entry": "tools/count.py",
+		"declared_effects": ["records:read"],
+		"examples": [{ "name": "counts", "input": {}, "expected_output": {} }],
+	}]))
+	.bind(json!({ "tools/count.py": "print('{}')" }))
+	.execute(env.driver())
+	.await
+	.unwrap();
+	let tool = format!("{APP}.count");
+	define(&env, &tool, kind).await;
+	sqlx::query("UPDATE registry SET version = '1.1.0' WHERE tenant = 'globex' AND id = $1")
+		.bind(&tool)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let definition = async || -> (String, String) {
+		sqlx::query_as(
+			"SELECT kind, metadata::text FROM registry WHERE tenant = 'globex' AND id = $1",
+		)
+		.bind(&tool)
+		.fetch_one(env.driver())
+		.await
+		.unwrap()
+	};
+	let before = definition().await;
+	let (status, body) = approve(&env, &gina, "globex", &node, "1.1.0").await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(definition().await, before);
+	assert_eq!(
+		version_of(&env, &gina, APP, "1.1.0").await["approved"],
+		false
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_version_withdrawn_here_does_not_hide_the_one_before_it(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (_, acme) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&acme, "acme", "alice").await;
+	// Gil uses the Tenant's apps and does not administer it.
+	let mut policy = full_policy("globex", &["gina", "gil"]);
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "gil-administers-nothing", "effect": "deny",
+		"subjects": { "ids": ["gil"] }, "actions": ["policy.update"],
+		"resources": { "kinds": ["*"] },
+	}));
+	let (node, globex) = env.seed_tenant_with_policy("globex", policy).await;
+	let gina = env.browser_person(&globex, "globex", "gina").await;
+	let gil = env.browser_person(&globex, "globex", "gil").await;
+	let mut listings = Vec::new();
+	for version in ["1.0.0", "2.0.0", "3.0.0"] {
+		install(&env, &alice, app(APP, version, version)).await;
+		listings.push(publish(&env, &alice, version, true, &["acme", "globex"]).await);
+	}
+	for listing in [&listings[0], &listings[2]] {
+		let (status, body) = take_in(&env, &gina, listing).await;
+		assert_eq!(status, 201, "{body}");
+	}
+	let mut custom = app(CUSTOM, "1.0.0", "1.0.0");
+	custom["customized_from"] = json!(format!("{APP}@1.0.0"));
+	install(&env, &gina, custom).await;
+	let (status, body) = post(
+		&env,
+		&gina,
+		&format!("/api/tenant-apps/{APP}/versions/3.0.0/withdraw"),
+		json!({ "reason": "It is slow." }),
+	)
+	.await;
+	assert_eq!(status, 204, "{body}");
+
+	let path = format!("/api/tenant-apps/{CUSTOM}");
+	let (_, body) = get(&env, &gina, &path).await;
+	assert_eq!(
+		body["upstream_update"],
+		json!({
+			"app_id": APP, "from": "1.0.0", "latest": "2.0.0",
+			"listing": listings[1]["key"], "mergeable": true,
+		}),
+		"{body}"
+	);
+	let (status, body) = get(&env, &gil, &path).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["upstream_update"], Value::Null, "{body}");
+
+	let (_, run) = env.seed_run("globex", &node, &gina).await;
+	let shipped = builtins::shipped().unwrap();
+	let merged = tools::execute(
+		&env.federation,
+		&run,
+		shipped,
+		"app_scaffold",
+		json!({ "source": "upstream", "app_id": CUSTOM }),
+	)
+	.await
+	.unwrap();
+	assert_eq!(merged["customized_from"], format!("{APP}@2.0.0"));
+	assert!(
+		merged["files"]["server.ts"]
+			.as_str()
+			.unwrap()
+			.contains("// 2.0.0")
+	);
+	tools::execute(
+		&env.federation,
+		&run,
+		shipped,
+		"app_register",
+		json!({
+			"manifest": merged["manifest"], "files": merged["files"],
+			"customized_from": merged["customized_from"],
+		}),
+	)
+	.await
+	.unwrap();
+	let (_, body) = get(&env, &gina, &path).await;
+	assert_eq!(body["upstream_update"], Value::Null, "{body}");
+	let withdrawn = version_of(&env, &gina, APP, "3.0.0").await;
+	assert_eq!(withdrawn["withdrawn"], true, "{withdrawn}");
 }

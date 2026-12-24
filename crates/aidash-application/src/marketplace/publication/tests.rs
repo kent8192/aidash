@@ -908,12 +908,12 @@ mod apps {
 	use super::*;
 	use crate::{
 		marketplace::{
-			apps::{installable, publish},
+			apps::{installable, newer, publish},
 			distribution::summary,
 		},
 		ports::marketplace::PlaybookRecall,
 	};
-	use aidash_domain::apps::{AppListing, REGISTRY_KIND};
+	use aidash_domain::apps::{AppListing, ListingOrigin, REGISTRY_KIND};
 
 	fn listing() -> AppListing {
 		AppListing {
@@ -983,6 +983,43 @@ mod apps {
 		scope.denied = Some("marketplace.install".into());
 		let denied = installable(&mut scope, &key, None, "node").await;
 		assert!(matches!(denied, Err(Error::Forbidden)));
+	}
+
+	#[rstest]
+	#[case::all_offered(&[], Some("3.0.0"))]
+	#[case::the_latest_is_known(&["3.0.0"], Some("2.0.0"))]
+	#[case::a_middle_one_is_known(&["2.0.0"], Some("3.0.0"))]
+	#[case::every_later_one_is_known(&["2.0.0", "3.0.0"], None)]
+	#[tokio::test]
+	async fn a_later_version_is_offered_unless_it_is_known(
+		#[case] known: &[&str],
+		#[case] offered: Option<&str>,
+	) {
+		let mut scope = Fixture::new();
+		let (first, _) = published(&mut scope).await;
+		for (number, version) in [(1, "2.0.0"), (2, "3.0.0")] {
+			let mut later = listing();
+			later.manifest.version = version.into();
+			publish(&mut scope, &later, "Acme", Uuid::from_u128(number), "node")
+				.await
+				.unwrap();
+		}
+		let origin = ListingOrigin::of(&scope.versions[&first], true);
+
+		let found = newer(
+			&mut scope,
+			&origin,
+			"1.0.0",
+			&known.iter().copied().collect(),
+			"node",
+		)
+		.await
+		.unwrap();
+
+		assert_eq!(
+			found.as_ref().map(|version| version.version.as_str()),
+			offered
+		);
 	}
 
 	#[tokio::test]

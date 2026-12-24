@@ -4,7 +4,9 @@
 //! No Configurator tool may choose, change, or roll back an app's `serving_version`.
 use super::{
 	builtins::{self, BuiltinAppPackage},
-	listings, repository,
+	listings,
+	reach::AppApprovals,
+	repository,
 	service::{
 		self, CreatePlacementRequest, MarketplacePackageBundle, TenantAppsError,
 		UpdatePlacementRequest, ViewerRestrictionDto,
@@ -354,7 +356,8 @@ async fn handle_app_request(
 				parsed.app_id, parsed.version
 			)));
 		}
-		if stored.approved {
+		let approvals = AppApprovals::of(access.tx.native_mut(), &tenant, &stored).await?;
+		if approvals.covers(&node) {
 			return Ok(json!({
 				"status": "already_approved",
 				"app_id": parsed.app_id,

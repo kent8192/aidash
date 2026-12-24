@@ -128,11 +128,13 @@ pub async fn installable(
 }
 
 /// The latest version of the app behind `origin` that is later than `current`
-/// and that the scope's person may take in.
+/// and that the scope's person may take in, apart from the versions `known`
+/// already where it is asked.
 pub async fn newer(
 	scope: &mut dyn MarketplaceRead,
 	origin: &ListingOrigin,
 	current: &str,
+	known: &BTreeSet<&str>,
 	node: &str,
 ) -> Result<Option<Version>> {
 	let candidates = scope
@@ -141,6 +143,7 @@ pub async fn newer(
 	let mut latest: Option<Version> = None;
 	for candidate in candidates {
 		if candidate.kind != REGISTRY_KIND
+			|| known.contains(candidate.version.as_str())
 			|| !is_later(
 				latest
 					.as_ref()

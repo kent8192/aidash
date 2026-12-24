@@ -6,6 +6,7 @@ import {
   BRIDGE_OPEN_TARGETS,
   POD_READY_TIMEOUT_SECONDS,
   WITHDRAW_UNAVAILABLE_SECONDS,
+  agentsToChoose,
   allUnifiedEffects,
   appTicketErrorKey,
   buildAppPath,
@@ -820,4 +821,35 @@ test("only the Tenant's own uncustomized version is publishable", async () => {
     isPublishable(app, { ...own, customized_from: "acme/a@1.0.0" }),
     false,
   );
+});
+
+test("agentsToChoose offers approved Agents and the built-in ones once each", () => {
+  const agent = (id, version = "1.0.0") => ({ id, version });
+  const approval = (entry_id, enabled = true) => ({
+    entry_id,
+    entry_version: "1.0.0",
+    enabled,
+  });
+  const readable = [
+    agent("checker"),
+    agent("checker", "2.0.0"),
+    agent("withdrawn"),
+    agent("aidash.general-assistant"),
+    agent("aidash.conductor"),
+  ];
+  const approvals = [
+    approval("checker"),
+    approval("withdrawn", false),
+    approval("aidash.general-assistant"),
+  ];
+  assert.deepEqual(
+    agentsToChoose(readable, approvals, [
+      "aidash.general-assistant",
+      "aidash.unreadable",
+    ]),
+    ["aidash.general-assistant", "checker"],
+  );
+  assert.deepEqual(agentsToChoose(readable, [approval("checker")]), [
+    "checker",
+  ]);
 });

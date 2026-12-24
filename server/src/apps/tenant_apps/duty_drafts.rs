@@ -3,11 +3,9 @@
 //! Duty it makes, and the person creates it, with its triggers, as themselves.
 use super::{
 	builtins::{self, BuiltinAppPackage},
+	reach::Viewer,
 	repository,
-	service::{
-		TenantAppsError, TenantAppsResult, can_view_placement_in_node, package_text,
-		readable_local_nodes, scoped, subject_groups_of,
-	},
+	service::{TenantAppsError, TenantAppsResult, package_text, scoped},
 };
 use crate::{
 	Error,
@@ -137,15 +135,16 @@ async fn draft_in(
 	request: DutyDraftRequest,
 ) -> TenantAppsResult<(NodeName, ShownDutyDraft)> {
 	let tenant = access.identity.tenant.clone();
-	let viewer = access.identity.subject.clone();
 	let node = NodeName::parse(&request.node).map_err(Error::from)?;
 	let placement = repository::get_placement(&mut **access.tx, &tenant, placement)
 		.await?
 		.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-	let groups = subject_groups_of(access, &viewer);
-	let readable = readable_local_nodes(access).await?.into_iter().collect();
-	// The app reaches only the Nodes its Placement and the viewer both allow.
-	if !can_view_placement_in_node(&placement, &viewer, &groups, &readable, Some(&node)) {
+	// The app reaches only the Nodes its approval, its Placement and the viewer allow.
+	if !Viewer::of(access)
+		.await?
+		.opens(access, builtins, &placement, Some(&node))
+		.await?
+	{
 		return Err(TenantAppsError::Server(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		)));

@@ -86,6 +86,10 @@ pub struct AppReview {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub nodes: Option<Vec<String>>,
 	pub agents: Vec<AppReviewAgent>,
+	/// The built-in Agents a place may be given without an approval, when the
+	/// approver has a place to fill.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub builtin_agents: Vec<String>,
 	pub tools: Vec<AppReviewTool>,
 }
 
