@@ -392,6 +392,17 @@ fn reviewed_wait_paths_increase_strictly() {
 			AdvisoryAuthorizationDecision,
 		],
 		&[DemoReservations, AdvisoryPlanConnection, PlanConnections],
+		// A change of an OAuth Client or a Tenant Secret, also as the answer to a Setting Request.
+		&[
+			AuthorizationCredentials,
+			DashboardSessions,
+			TenantSecretClaims,
+			TenantSecrets,
+			AdvisoryOauthClient,
+			OauthClients,
+			Threads,
+			HumanRequests,
+		],
 		&[PersonalTenants, AdvisoryInvitation, TenantInvitations],
 		// An admission of a Run, and a worker that opens its Run.
 		&[
