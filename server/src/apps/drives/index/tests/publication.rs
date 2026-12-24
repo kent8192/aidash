@@ -328,11 +328,7 @@ async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
 	assert_eq!(first[32], "y".repeat(500));
 	assert_eq!(f.records("drive_index_parts").await.len(), 32);
 	assert!(f.records("drive_index_inputs").await[0]["passage_count"].is_null());
-	assert!(
-		crate::database::test_root(async |outside| f.records(outside, "drive_index_files").await)
-			.await
-			.is_empty()
-	);
+	assert!(f.records("drive_index_files").await.is_empty());
 	assert!(f.hits("alice").await.is_empty());
 	let (prompts, progress) = f.status("alice").await;
 	assert_eq!(progress[0].prepared, 0);
@@ -789,11 +785,7 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 		.await
 		.unwrap();
 	let path = plan.missing[0].entry.file.path.clone();
-	let replacement = crate::database::test_root(async |outside| {
-		f.put(outside, &mut access, path.clone(), "corrected".into())
-			.await
-	})
-	.await;
+	let replacement = f.put(&mut access, path.clone(), "corrected".into()).await;
 	let next = f
 		.commit_at(
 			access,

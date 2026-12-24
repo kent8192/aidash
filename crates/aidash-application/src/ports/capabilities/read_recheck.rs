@@ -27,15 +27,19 @@ pub enum Outcome {
 #[async_trait]
 pub trait ReadRecheckRepository: Send + Sync {
 	async fn targets(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Target>>;
-	async fn check(&self, target: Target) -> Result<Outcome>;
+	async fn check(&self, outside: &mut crate::OutsideTx, target: Target) -> Result<Outcome>;
 	/// Withdraw the command or stop the Live preview as an authority revocation.
-	async fn stop_refused(&self, target: Target) -> Result<()>;
+	async fn stop_refused(&self, outside: &mut crate::OutsideTx, target: Target) -> Result<()>;
 	/// Hold back a Live preview's responses while its reads cannot be confirmed.
 	/// Returns since when they have been held back, or `None` once the preview
 	/// no longer serves (ADR 0129).
-	async fn withhold(&self, preview: Uuid) -> Result<Option<DateTime<Utc>>>;
+	async fn withhold(
+		&self,
+		outside: &mut crate::OutsideTx,
+		preview: Uuid,
+	) -> Result<Option<DateTime<Utc>>>;
 	/// Let a withheld Live preview serve again once a check is confirmed.
-	async fn serve_again(&self, preview: Uuid) -> Result<()>;
+	async fn serve_again(&self, outside: &mut crate::OutsideTx, preview: Uuid) -> Result<()>;
 	/// Stop a Live preview whose reads could not be confirmed for too long.
-	async fn stop_unconfirmed(&self, preview: Uuid) -> Result<()>;
+	async fn stop_unconfirmed(&self, outside: &mut crate::OutsideTx, preview: Uuid) -> Result<()>;
 }

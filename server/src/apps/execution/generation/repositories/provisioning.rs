@@ -71,13 +71,14 @@ impl GenerationProvisioning for NativeProvisioning {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
-	async fn reconcile_foreign(&self) -> aidash_application::Result<()> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| crate::generation::foreign::reconcile(outside, &self.runtime).await,
-		))
-		.await
-		.map(|_| ())
-		.map_err(Into::into)
+	async fn reconcile_foreign(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		crate::generation::foreign::reconcile(outside, &self.runtime)
+			.await
+			.map(|_| ())
+			.map_err(Into::into)
 	}
 	async fn reconcile_retirements(
 		&self,

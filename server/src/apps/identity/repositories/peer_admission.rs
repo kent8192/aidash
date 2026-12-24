@@ -1360,6 +1360,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 	async fn cancel_admission(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: &aidash_application::federation::inbound::Admitted,
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,
 		id: Uuid,
@@ -1371,100 +1372,95 @@ impl PeerAdmissionRepository for Repository<'_> {
 		let source = source.as_str();
 		let subject = admitted.subject().unwrap_or("");
 		let store = &self.runtime.store;
-		let activation = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-					outside,
-					&store.pool,
-					&TenancyScope::tenant(tenant)?,
-					async |tx| {
-						// A stop waits for no Authority Change (ADR 0121). The admission's own row
-						// lock below is enough: its Run's step holds that row shared for as long as
-						// it runs, and the Home Node learns the admission's id only once it has
-						// committed, so a cancel cannot overtake its admission.
-						crate::authorization::Authorization::load_with_mode(tx, tenant, false)
-							.await?;
-						super::nodes::lock_tenant(&mut **tx, tenant).await?;
-						crate::transactions::gate::read_in(tx).await?;
-						let owner = store.deployment.node(receiver.clone());
-						let sender = aidash_domain::nodes::NodeAddress::parse(source)?;
-						let record: Option<Record> = crate::database::lock_order::queries::query_optional_as(
-							&mut **tx,
+		let activation = crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
+			&store.pool,
+			&TenancyScope::tenant(tenant)?,
+			async |tx| {
+				// A stop waits for no Authority Change (ADR 0121). The admission's own row
+				// lock below is enough: its Run's step holds that row shared for as long as
+				// it runs, and the Home Node learns the admission's id only once it has
+				// committed, so a cancel cannot overtake its admission.
+				crate::authorization::Authorization::load_with_mode(tx, tenant, false).await?;
+				super::nodes::lock_tenant(&mut **tx, tenant).await?;
+				crate::transactions::gate::read_in(tx).await?;
+				let owner = store.deployment.node(receiver.clone());
+				let sender = aidash_domain::nodes::NodeAddress::parse(source)?;
+				let record: Option<Record> =
+					crate::database::lock_order::queries::query_optional_as(
+						&mut **tx,
 						crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
 						vec![crate::database::lock_order::LockKey::Uuid(id)],
 						crate::database::lock_order::LockMode::Update,
 						None,
 						Query::select()
-								.column(Asterisk)
-								.from(Alias::new("authorization_remote_admissions"))
-								.and_where(Expr::col("id").eq(Expr::value(id)))
-								.and_where(Expr::col("tenant").eq(tenant))
-								.to_owned(),
+							.column(Asterisk)
+							.from(Alias::new("authorization_remote_admissions"))
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(tenant))
+							.to_owned(),
+					)
+					.await?;
+				let mut record = if let Some(record) = record {
+					record
+				} else {
+					if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
+						return Err(crate::Error::Forbidden);
+					}
+					if crate::apps::identity::serializers::peer_admission::cancel_request(request)
+						== Some((id, grant))
+						&& let Some(saved) = terminal::replay_in(
+							&mut **tx, tenant, &owner, &sender, subject, request,
 						)
-						.await?;
-						let mut record = if let Some(record) = record {
-							record
-						} else {
-							if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
-								return Err(crate::Error::Forbidden);
-							}
-							if crate::apps::identity::serializers::peer_admission::cancel_request(
-								request,
-							) == Some((id, grant)) && let Some(saved) = terminal::replay_in(
-								&mut **tx, tenant, &owner, &sender, subject, request,
-							)
-							.await?
-							{
-								return Ok(saved);
-							}
-							return Err(crate::Error::Forbidden);
-						};
-						if record.node != receiver.as_str()
-							|| record.source_node != source
-							|| record.grant_id != grant
-						{
-							return Err(crate::Error::Forbidden);
-						}
-						cancel_in(tx.as_mut(), tenant, id).await?;
-						record.cancelled = true;
-						let run: Option<aidash_domain::run_state::RawRun> =
-							crate::database::lock_order::queries::query_optional_record(
-								&mut **tx,
-								crate::database::lock_order::LockResource::TaskExecutions,
-								vec![crate::database::lock_order::LockKey::Uuid(id)],
-								crate::database::lock_order::LockMode::Update,
-								None,
-								Query::select()
-									.column(Asterisk)
-									.from(Alias::new("task_executions"))
-									.and_where(Expr::col("id").eq(Expr::value(id)))
-									.and_where(Expr::col("tenant").eq(tenant))
-									.to_owned(),
-							)
+						.await?
+					{
+						return Ok(saved);
+					}
+					return Err(crate::Error::Forbidden);
+				};
+				if record.node != receiver.as_str()
+					|| record.source_node != source
+					|| record.grant_id != grant
+				{
+					return Err(crate::Error::Forbidden);
+				}
+				cancel_in(tx.as_mut(), tenant, id).await?;
+				record.cancelled = true;
+				let run: Option<aidash_domain::run_state::RawRun> =
+					crate::database::lock_order::queries::query_optional_record(
+						&mut **tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						Query::select()
+							.column(Asterisk)
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(tenant))
+							.to_owned(),
+					)
+					.await?;
+				if let Some(raw) = run {
+					if raw.metadata.node != *receiver
+						|| raw.metadata.home_node != source
+						|| raw.metadata.task_id != record.task_id
+					{
+						return Err(crate::Error::Forbidden);
+					}
+					if !raw.metadata.phase.is_terminal()
+						&& raw.metadata.control != aidash_domain::RunControl::Cancelled
+					{
+						store
+							.control_in(tx, id, aidash_domain::RunControlAction::Cancel)
 							.await?;
-						if let Some(raw) = run {
-							if raw.metadata.node != *receiver
-								|| raw.metadata.home_node != source
-								|| raw.metadata.task_id != record.task_id
-							{
-								return Err(crate::Error::Forbidden);
-							}
-							if !raw.metadata.phase.is_terminal()
-								&& raw.metadata.control != aidash_domain::RunControl::Cancelled
-							{
-								store
-									.control_in(tx, id, aidash_domain::RunControlAction::Cancel)
-									.await?;
-							}
-						}
-						let activation =
-							terminal::response_in(&mut **tx, &store.deployment, &record).await?;
+					}
+				}
+				let activation =
+					terminal::response_in(&mut **tx, &store.deployment, &record).await?;
 
-						Ok(activation)
-					},
-				)
-				.await
-			}),
+				Ok(activation)
+			},
 		)
 		.await?;
 		self.runtime.notify.notify_waiters();

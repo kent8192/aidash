@@ -38,7 +38,7 @@ impl ReadRecheckRepository for Repository {
 	async fn targets(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Target>> {
 		Ok(self.targets.clone())
 	}
-	async fn check(&self, target: Target) -> Result<Outcome> {
+	async fn check(&self, _outside: &mut crate::OutsideTx, target: Target) -> Result<Outcome> {
 		self.checks.lock().unwrap().push(target);
 		if self.check_fails {
 			return Err(Error::Internal("database unavailable".into()));
@@ -51,7 +51,7 @@ impl ReadRecheckRepository for Repository {
 			.copied()
 			.unwrap_or(Outcome::Allowed))
 	}
-	async fn stop_refused(&self, target: Target) -> Result<()> {
+	async fn stop_refused(&self, _outside: &mut crate::OutsideTx, target: Target) -> Result<()> {
 		self.stop_attempts.lock().unwrap().push(target);
 		if self.stop_fails {
 			return Err(Error::upstream(
@@ -63,7 +63,11 @@ impl ReadRecheckRepository for Repository {
 		self.refused.lock().unwrap().push(target);
 		Ok(())
 	}
-	async fn withhold(&self, preview: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	async fn withhold(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		preview: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Ok(Some(
 			*self
 				.withheld
@@ -73,11 +77,11 @@ impl ReadRecheckRepository for Repository {
 				.or_insert_with(chrono::Utc::now),
 		))
 	}
-	async fn serve_again(&self, preview: Uuid) -> Result<()> {
+	async fn serve_again(&self, _outside: &mut crate::OutsideTx, preview: Uuid) -> Result<()> {
 		self.withheld.lock().unwrap().remove(&preview);
 		Ok(())
 	}
-	async fn stop_unconfirmed(&self, preview: Uuid) -> Result<()> {
+	async fn stop_unconfirmed(&self, _outside: &mut crate::OutsideTx, preview: Uuid) -> Result<()> {
 		self.unconfirmed.lock().unwrap().push(preview);
 		Ok(())
 	}

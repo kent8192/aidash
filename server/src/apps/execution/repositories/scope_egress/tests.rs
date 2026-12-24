@@ -96,7 +96,7 @@ impl ScopeAuthority for FlakyAuthority {
 				"authority unavailable".into(),
 			));
 		}
-		test_root(async |outside| self.inner.current(outside, id).await).await
+		self.inner.current(id).await
 	}
 	async fn admit_external(
 		&self,

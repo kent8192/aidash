@@ -695,11 +695,10 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	);
 	assert_eq!(f.calls(), 0);
 	f.expire().await;
-	crate::database::test_root(async |outside| {
-		f.stage(outside).await.activate(outside, &f.store).await
-	})
-	.await
-	.unwrap();
+	let staged = f.stage().await;
+	crate::database::test_root(async |outside| staged.activate(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.calls(), 1);
 }
 

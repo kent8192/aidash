@@ -227,7 +227,7 @@ impl GenerationProvisioning for Repository {
 	async fn dispatch_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "dispatch").await
 	}
-	async fn reconcile_foreign(&self) -> Result<()> {
+	async fn reconcile_foreign(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "foreign").await
 	}
 	async fn reconcile_retirements(&self, _outside: &mut crate::OutsideTx) -> Result<()> {

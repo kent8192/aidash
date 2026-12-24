@@ -863,10 +863,7 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
 	let (provider, log) = provider_losing_reply(3).await;
-	let f = crate::database::test_root(async |outside| {
-		Fixture::new(outside, database.await, &provider.url).await
-	})
-	.await;
+	let f = Fixture::new(database.await, &provider.url).await;
 	let previous = f.publish("previous", 1).await;
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await

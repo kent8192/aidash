@@ -211,19 +211,39 @@ impl ReadRecheckRepository for StuckRechecks {
 	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		std::future::pending().await
 	}
-	async fn check(&self, _: Target) -> Result<Outcome> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<Outcome> {
 		Err(Error::Forbidden)
 	}
-	async fn stop_refused(&self, _: Target) -> Result<()> {
+	async fn stop_refused(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	async fn withhold(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Err(Error::Forbidden)
 	}
-	async fn serve_again(&self, _: Uuid) -> Result<()> {
+	async fn serve_again(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
+	async fn stop_unconfirmed(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 }
@@ -281,19 +301,39 @@ impl ReadRecheckRepository for Repository {
 	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
 		Ok(vec![])
 	}
-	async fn check(&self, _: Target) -> Result<Outcome> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<Outcome> {
 		Err(Error::Forbidden)
 	}
-	async fn stop_refused(&self, _: Target) -> Result<()> {
+	async fn stop_refused(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Target,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+	async fn withhold(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
 		Err(Error::Forbidden)
 	}
-	async fn serve_again(&self, _: Uuid) -> Result<()> {
+	async fn serve_again(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
+	async fn stop_unconfirmed(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 }

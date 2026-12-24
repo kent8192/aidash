@@ -75,13 +75,13 @@ pub async fn pass(
 		// A scheduled stop retry carries forward the original refusal.
 		let failures = schedule.failed.remove(&target).map_or(0, |(_, n)| n);
 		let result = if failures > 0 {
-			let stopped = repository.stop_refused(target).await;
+			let stopped = repository.stop_refused(outside, target).await;
 			if stopped.is_err() {
 				schedule.stop_failed(target, now, failures + 1);
 			}
 			stopped
 		} else {
-			check(repository, schedule, target, now, failures).await
+			check(outside, repository, schedule, target, now, failures).await
 		};
 		if let Err(error) = result {
 			// Nothing was decided: try again at the next period. A refused target
@@ -93,22 +93,23 @@ pub async fn pass(
 }
 
 async fn check(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReadRecheckRepository,
 	schedule: &mut Schedule,
 	target: Target,
 	now: Instant,
 	failures: u32,
 ) -> Result<()> {
-	match repository.check(target).await? {
+	match repository.check(outside, target).await? {
 		Outcome::Allowed => {
 			// A confirmed check lets a withheld preview serve again.
 			if let Target::LivePreview(preview) = target {
-				repository.serve_again(preview).await?;
+				repository.serve_again(outside, preview).await?;
 			}
 			Ok(())
 		}
 		Outcome::Refused => {
-			let stopped = repository.stop_refused(target).await;
+			let stopped = repository.stop_refused(outside, target).await;
 			if stopped.is_err() {
 				schedule.stop_failed(target, now, failures + 1);
 			}
@@ -123,14 +124,14 @@ async fn check(
 			// as `node_unreachable` once that wait reaches its bound (ADR 0129).
 			// Its own absolute limit may stop it first.
 			Target::LivePreview(preview) => {
-				let Some(since) = repository.withhold(preview).await? else {
+				let Some(since) = repository.withhold(outside, preview).await? else {
 					return Ok(());
 				};
 				tracing::warn!(?target, %since, "live preview withheld: reads unconfirmed");
 				if chrono::Utc::now() - since < aidash_domain::run_state::OUTAGE_BOUND {
 					return Ok(());
 				}
-				repository.stop_unconfirmed(preview).await
+				repository.stop_unconfirmed(outside, preview).await
 			}
 		},
 	}

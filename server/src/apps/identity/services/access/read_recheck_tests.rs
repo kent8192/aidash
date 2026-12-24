@@ -1108,11 +1108,21 @@ async fn remote_preview_recheck_without_receiver_thread(#[future] database: Data
 		store: &fixture.store,
 	};
 	let target = Target::LivePreview(preview);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	fixture
 		.set_policy(1, Some(("helper", "message.read")))
 		.await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 }
 
 #[rstest]
@@ -1130,13 +1140,25 @@ async fn remote_preview_recheck_stops_when_a_chain_member_loses_read(
 		store: &fixture.store,
 	};
 	let target = Target::LivePreview(preview);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	fixture
 		.set_policy(1, Some(("helper", "message.read")))
 		.await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 	assert!(
-		repository.stop_refused(target).await.is_err(),
+		test_root(async |outside| repository.stop_refused(outside, target).await)
+			.await
+			.is_err(),
 		"no Runner is configured"
 	);
 	assert_eq!(
@@ -1163,17 +1185,29 @@ async fn remote_preview_recheck_stops_when_the_peer_mapping_is_disabled(
 		store: &fixture.store,
 	};
 	let target = Target::LivePreview(preview);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	sqlx::query("UPDATE authorization_peer_mappings SET enabled = false, revision = revision + 1 WHERE tenant = 'acme' AND source_node = $1")
 		.bind(home_node())
 		.execute(fixture.driver())
 		.await
 		.unwrap();
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 	// The Pod stop of the Run's processes needs a Runner (ADR 0136); the preview row
 	// stops regardless.
 	assert!(
-		repository.stop_refused(target).await.is_err(),
+		test_root(async |outside| repository.stop_refused(outside, target).await)
+			.await
+			.is_err(),
 		"no Runner is configured"
 	);
 	assert_eq!(
@@ -1197,10 +1231,20 @@ async fn remote_preview_recheck_stops_when_the_admission_expires(
 		store: &fixture.store,
 	};
 	let target = Target::LivePreview(preview);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	remote.description.expires_at = chrono::Utc::now() - chrono::Duration::minutes(1);
 	remote.pin(&fixture).await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 }
 
 #[rstest]
@@ -1222,9 +1266,19 @@ async fn remote_preview_recheck_stops_when_a_chain_member_loses_the_run(
 		store: &fixture.store,
 	};
 	let target = Target::LivePreview(preview);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	fixture.set_policy(1, Some(("helper", action))).await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 }
 
 #[rstest]
@@ -1247,10 +1301,11 @@ async fn remote_preview_recheck_without_admission_is_unconfirmed(
 		store: &fixture.store,
 	};
 	assert_eq!(
-		repository
-			.check(Target::LivePreview(preview))
-			.await
-			.unwrap(),
+		test_root(async |outside| repository
+			.check(outside, Target::LivePreview(preview))
+			.await)
+		.await
+		.unwrap(),
 		Outcome::Unconfirmed
 	);
 }
@@ -1276,10 +1331,11 @@ async fn remote_preview_recheck_without_admission_is_withheld_then_stops_at_the_
 		store: &fixture.store,
 	};
 	assert_eq!(
-		repository
-			.check(Target::LivePreview(preview))
-			.await
-			.unwrap(),
+		test_root(async |outside| repository
+			.check(outside, Target::LivePreview(preview))
+			.await)
+		.await
+		.unwrap(),
 		Outcome::Unconfirmed
 	);
 	// Unanswered checks withhold the preview's responses but keep it (ADR 0129).
@@ -1339,10 +1395,11 @@ async fn remote_preview_recheck_with_an_empty_chain_is_unconfirmed(
 		store: &fixture.store,
 	};
 	assert_eq!(
-		repository
-			.check(Target::LivePreview(preview))
-			.await
-			.unwrap(),
+		test_root(async |outside| repository
+			.check(outside, Target::LivePreview(preview))
+			.await)
+		.await
+		.unwrap(),
 		Outcome::Unconfirmed
 	);
 }
@@ -1376,16 +1433,28 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 		"{targets:?}"
 	);
 	for target in [Target::Operation(operation), Target::LivePreview(preview)] {
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+		assert_eq!(
+			test_root(async |outside| repository.check(outside, target).await)
+				.await
+				.unwrap(),
+			Outcome::Allowed
+		);
 	}
 
 	// Act
 	fixture.set_policy(1, Some((subject, "message.read"))).await;
 	let targets = [Target::Operation(operation), Target::LivePreview(preview)];
 	for target in targets {
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+		assert_eq!(
+			test_root(async |outside| repository.check(outside, target).await)
+				.await
+				.unwrap(),
+			Outcome::Refused
+		);
 		assert!(
-			repository.stop_refused(target).await.is_err(),
+			test_root(async |outside| repository.stop_refused(outside, target).await)
+				.await
+				.is_err(),
 			"no Runner is configured"
 		);
 	}
@@ -1438,11 +1507,19 @@ async fn a_run_whose_command_left_background_processes_is_still_rechecked(
 	fixture
 		.set_policy(1, Some(("reader", "message.read")))
 		.await;
-	let checked = repository
-		.check(Target::Operation(operation))
-		.await
-		.unwrap();
-	let stopped = repository.stop_refused(Target::Operation(operation)).await;
+	let checked = test_root(async |outside| {
+		repository
+			.check(outside, Target::Operation(operation))
+			.await
+	})
+	.await
+	.unwrap();
+	let stopped = test_root(async |outside| {
+		repository
+			.stop_refused(outside, Target::Operation(operation))
+			.await
+	})
+	.await;
 
 	// Assert: the refusal marks the Run, which ends the target.
 	assert_eq!(checked, Outcome::Refused);
@@ -1581,7 +1658,12 @@ async fn background_targets_retire_after_runner_proof_and_keep_the_background_id
 			.expect(1)
 			.respond(MockResponse::json(json!({"ended":false}))),
 	);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	assert!(runner.all_calls().is_empty());
 	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
 		.await
@@ -1643,8 +1725,17 @@ async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
 	fixture
 		.set_policy(1, Some(("reader", "message.read")))
 		.await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
-	assert!(repository.stop_refused(target).await.is_err());
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
+	assert!(
+		test_root(async |outside| repository.stop_refused(outside, target).await)
+			.await
+			.is_err()
+	);
 	let targets = crate::database::test_root(async |outside| repository.targets(outside).await)
 		.await
 		.unwrap();
@@ -1833,7 +1924,12 @@ async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 		store: &fixture.store,
 	};
 	let target = Target::Operation(operation);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
 		.await
 		.unwrap();
@@ -1967,7 +2063,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 			.unwrap()
 			.contains(&target)
 	);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 
 	phase("COMPLETED").await;
 	let expected = json!({"scratch_space_id": &space, "run_id": fixture.run, "placement": binding});
@@ -1991,7 +2092,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 			.expect(1)
 			.respond(MockResponse::json(json!({"code":"stop_failed"})).with_status(503)),
 	);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	assert!(runner.all_calls().is_empty());
 	test_root(async |outside| repository.maintain_read_recheck_targets(outside).await)
 		.await
@@ -2066,7 +2172,7 @@ async fn a_live_preview_that_cannot_be_confirmed_stops_without_blaming_authority
 		.unwrap();
 
 	// Act
-	let stop = repository.stop_unconfirmed(preview);
+	let stop = test_root(async |outside| repository.stop_unconfirmed(outside, preview).await);
 	tokio::pin!(stop);
 	let blocked = Query::select()
 		.expr(Expr::cust("COUNT(*)"))
@@ -2415,7 +2521,12 @@ async fn account_suspension_refuses_running_commands_and_previews(
 		store: &fixture.store,
 	};
 	for target in [Target::Operation(operation), Target::LivePreview(preview)] {
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+		assert_eq!(
+			test_root(async |outside| repository.check(outside, target).await)
+				.await
+				.unwrap(),
+			Outcome::Refused
+		);
 	}
 }
 
@@ -2745,7 +2856,12 @@ async fn a_recheck_that_only_repeats_adds_no_rows_for_a_running_command(
 		store: &fixture.store,
 	};
 	let target = Target::Operation(operation);
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 	let written = fixture.rows("true").await;
 	assert_eq!(
 		fixture.rows("NOT coalesced").await,
@@ -2754,7 +2870,12 @@ async fn a_recheck_that_only_repeats_adds_no_rows_for_a_running_command(
 	);
 
 	// Act
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Allowed
+	);
 
 	// Assert
 	assert_eq!(fixture.rows("true").await, written);
@@ -3523,10 +3644,15 @@ async fn a_command_is_marked_withdrawn_even_when_the_runner_cannot_be_asked(
 	fixture
 		.set_policy(1, Some(("reader", "message.read")))
 		.await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 
 	// Act
-	let stopped = repository.stop_refused(target).await;
+	let stopped = test_root(async |outside| repository.stop_refused(outside, target).await).await;
 
 	// Assert
 	assert!(stopped.is_err(), "no Runner could stop it");
@@ -3852,10 +3978,11 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		.set_policy(1, Some(("reader", "message.read")))
 		.await;
 	assert!(
-		repository
-			.stop_refused(Target::Operation(operation))
-			.await
-			.is_err()
+		test_root(async |outside| repository
+			.stop_refused(outside, Target::Operation(operation))
+			.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(operation_state(&fixture, operation).await.0, "withdrawn");
 	let pending = Target::RevokedRun(fixture.run);
@@ -5609,7 +5736,12 @@ async fn scheduled_operation_rechecks_isolate_steps_and_recheck_a_revoked_drive(
 	};
 	let target = Target::Operation(operation);
 	for _ in 0..2 {
-		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+		assert_eq!(
+			test_root(async |outside| repository.check(outside, target).await)
+				.await
+				.unwrap(),
+			Outcome::Allowed
+		);
 	}
 	let counts = fixture.counted(0).await;
 	let completed: Vec<_> = counts
@@ -5629,7 +5761,12 @@ async fn scheduled_operation_rechecks_isolate_steps_and_recheck_a_revoked_drive(
 	let mut revoked = policy(Some(("reader", "node.administer")));
 	revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
 	fixture.replace_policy(2, revoked).await;
-	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert_eq!(
+		test_root(async |outside| repository.check(outside, target).await)
+			.await
+			.unwrap(),
+		Outcome::Refused
+	);
 	assert_eq!(fixture.counted(0).await, counts);
 	assert_eq!(
 		fixture

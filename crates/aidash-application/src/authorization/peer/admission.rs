@@ -577,7 +577,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 	}
 	if matches!(action, RemoteExecutionControl::Cancel) {
 		return repository
-			.cancel_admission(admitted, request, id, grant)
+			.cancel_admission(outside, admitted, request, id, grant)
 			.await;
 	}
 	let tenant = admitted.tenant.as_str();

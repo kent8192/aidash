@@ -208,7 +208,7 @@ pub async fn reconcile_remote(
 	repository: &dyn GenerationProvisioning,
 ) -> Result<()> {
 	next_pass_if_busy(repository.dispatch_remote(outside).await)?;
-	next_pass_if_busy(repository.reconcile_foreign().await)?;
+	next_pass_if_busy(repository.reconcile_foreign(outside).await)?;
 	Ok(())
 }
 

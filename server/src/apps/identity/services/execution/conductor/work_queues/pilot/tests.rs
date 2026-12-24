@@ -1580,9 +1580,7 @@ fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFu
 				..file
 			});
 		}
-		crate::database::test_root(async |outside| tx.commit(outside).await)
-			.await
-			.unwrap();
+		tx.commit().await.unwrap();
 
 		card.finish(1, &outputs[..1]).await;
 		assert_eq!(
@@ -1624,7 +1622,7 @@ fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFu
 			},
 		);
 		assert!(matches!(
-			card.reader().read(&sample, run).await,
+			crate::database::test_root(async |outside| card.reader().read(outside, &sample, run).await).await,
 			PilotReadOutcome::Read { mismatched, .. } if mismatched.is_empty()
 		));
 		// Without the copy it may read, the consumer is refused.
@@ -1720,10 +1718,7 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 #[rstest]
 fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) {
 	on_deep_stack(database, |database| async move {
-		let card = crate::database::test_root(async |outside| {
-			PilotCard::new(outside, &database, "pilot-space", 15).await
-		})
-		.await;
+		let card = PilotCard::new(&database, "pilot-space", 15).await;
 		let read = "a".repeat(64);
 		let mut tx = card.env.begin().await;
 		let space_id = space_base(&card, &mut tx, &read).await;
@@ -2042,7 +2037,8 @@ fn a_missing_file_does_not_hide_a_changed_one(#[from(database)] database: Databa
 				observed,
 				mismatched,
 				..
-			} = reader.read(&sample, run).await
+			} = crate::database::test_root(async |outside| reader.read(outside, &sample, run).await)
+				.await
 			else {
 				panic!("the changed file is a finding of its own");
 			};

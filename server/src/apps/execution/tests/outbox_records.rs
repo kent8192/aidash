@@ -154,7 +154,7 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 	// Act
 	assert!(
 		crate::database::test_root(async |outside| first
-			.finish_publication(outside, outside, &pool, Some("broker unavailable".into()))
+			.finish_publication(outside, &pool, Some("broker unavailable".into()))
 			.await)
 		.await
 		.unwrap()

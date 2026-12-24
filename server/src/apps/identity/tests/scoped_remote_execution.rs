@@ -1464,12 +1464,12 @@ async fn configure_semantic(
 	assert_eq!(status, 200, "{body}");
 	// Thread indexes take the Tenant embedding over HTTP; this fixture pins
 	// its own model through the service, as the semantic tests do.
-	let token = common::tenant_token(&a.store, "acme").await;
+	let service_token = common::tenant_token(&a.store, "acme").await;
 	let actor = aidash_server::database::test_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: a.store.pool.clone(),
 		}
-		.authenticate(outside, &token)
+		.authenticate(outside, &service_token)
 		.await
 	})
 	.await

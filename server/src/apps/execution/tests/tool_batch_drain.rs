@@ -447,7 +447,7 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 	}
 	let agent = crate::database::test_root(async |outside| {
 		f.registry
-			.get(outside, outside, &name, "batch-drain-agent", "1.0.0")
+			.get(outside, &name, "batch-drain-agent", "1.0.0")
 			.await
 	})
 	.await
