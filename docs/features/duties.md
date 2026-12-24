@@ -277,8 +277,16 @@ starts:
 | finds the Task open but no Run working on it | `failed`, with the Task named                                         |
 
 The comparison covers the whole payload, so a sender leaves out observation times
-and counters. A delivery goes through while the Duty is paused or over its Budget,
-because the work it belongs to is already running.
+and counters. The events of a paused Duty, or of one over its Budget, wait or are
+skipped before the Router runs, as for any trigger. Once the Router has decided, a
+delivery goes through all the same, because the work it belongs to is already
+running.
+
+A key is free again only when the Router has read how the work under it ended:
+the result is routed before any other waiting event, and until then an event with
+the key goes back to waiting. An event that was delivered to work which ended
+without reading it goes back to waiting too. The Router is then asked about it
+again, so what a Router writes must be safe to repeat.
 
 **The result.** When work the Conductor did for the Duty ends, the Duty receives
 an event with source `conductor_result`: `task_id`, `thread_id`, `key`, `goal`,
@@ -288,9 +296,10 @@ needs no trigger, waits while the Duty is paused, and counts as one more step in
 the chain of causes, so work that starts work from its own result stops at the
 eighth step. Only a Router acts on it. Without one, the event is recorded as
 `skipped`, because starting the Duty's work for it would never end. "Run now"
-sends none: its Thread belongs to the person who clicked. In the list of events,
-the content of a result is shown only to someone who may read the Thread the
-Conductor worked in.
+sends none: its Thread belongs to the person who clicked. The content of a result,
+and what the Router made of it, is shown only to someone who may read the Thread
+the Conductor worked in. The Router gets it only while the Duty's Requester may
+read that Thread; otherwise the event is recorded as `failed`.
 
 A result says how the work ended, not whether a condition holds. The built-in
 Skill `aidash.configuring-apps-and-scripts`, chapter `keeping-a-condition-true.md`,

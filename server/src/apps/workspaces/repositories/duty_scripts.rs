@@ -562,6 +562,72 @@ pub(crate) async fn open_work(
 	}))
 }
 
+/// Whether work of the Duty under `key` ended without its Router having seen the
+/// end: its tick is not settled, or its result is not routed. Work the Router
+/// starts before that would miss what the result says, such as the last of a
+/// number of tries (#1659). The caller knows no Task under the key is open, and
+/// is deciding about `event`.
+pub(crate) async fn unsettled_work(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	key: &str,
+	event: Uuid,
+) -> Result<bool> {
+	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty)
+		.await?
+		.into_iter()
+		.map(|task| task.task_id)
+		.collect();
+	// orm-query-exception: filters on a key inside the router JSON document
+	let keyed = Query::select()
+		.column(Alias::new("task_id"))
+		.from(Alias::new("duty_events"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("task_id").is_not_null())
+		.and_where(router_key().eq(key.to_owned()))
+		.to_owned();
+	// orm-query-exception: joins the keyed events as a subquery
+	let mut ticks = Query::select()
+		.column(Alias::new("task_id"))
+		.from(Alias::new("duty_ticks"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("status").eq("started"))
+		.and_where(Expr::col("task_id").in_subquery(keyed))
+		.limit(1)
+		.to_owned();
+	if !open.is_empty() {
+		ticks.and_where(
+			Expr::col("task_id").is_not_in(open.into_iter().map(Expr::value).collect::<Vec<_>>()),
+		);
+	}
+	let unsettled: Option<Uuid> = native::query_scalar(&ticks.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut *tx)
+		.await?;
+	if unsettled.is_some() {
+		return Ok(true);
+	}
+	let result: Option<Uuid> = native::query_scalar(
+		// orm-query-exception: filters on a key inside the payload JSON document
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("source").eq("conductor_result"))
+			.and_where(Expr::col("outcome").is_in(["pending", "routing"]))
+			.and_where(Expr::col("id").ne(Expr::value(event)))
+			.and_where(Expr::cust("payload->>'key'").eq(key.to_owned()))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(result.is_some())
+}
+
 /// The key the Router started `task` under, if it gave one.
 pub(crate) async fn work_key(
 	tx: &mut dyn TransactionExecutor,

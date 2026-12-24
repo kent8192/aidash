@@ -31,6 +31,7 @@ A Router answers `{"action": "task", "title": "...", "description": "...", "key"
 - While work started under that `key` is open, an event with the same `key` goes to it and starts nothing.
 - If the event says the same as the last one that work received, it is recorded and wakes no model. So put **no observation time, counter or request id** in the event: keep those on the Record.
 - Add `"conductor": {"goal": "..."}` to give this work to the Conductor, which chooses the team. Nobody is asked to approve the start, and the cost counts against the Duty's Budget. Set a Budget on the Duty.
+- An event under a `key` whose work just ended waits until the Router has read the result, and an event that work ended without reading comes back to the Router. So the Router may be asked about the same event again: give every write it makes an idempotency key or a Record version.
 - Write the Goal as fixed text in the Router. Text that came from the event belongs in `description`, which the Conductor reads as data.
 
 A Duty whose own target is the Conductor (`"conductor": true` with a `goal`, on `POST /api/threads/{thread}/duties` or `PATCH /api/duties/{id}`) sends all its work there. It has no Agent, so its scripts run in Script Runner. It needs a model for the Conductor: the Tenant's choice, or the Duty's `task_model`.
@@ -61,8 +62,12 @@ When work the Conductor did for the Duty ends, the Duty's Router gets an event w
 Work can end well every time and leave the item broken, and then every check would start it again. Aidash cannot see that, so the Router must count:
 
 1. On `conductor_result`, add 1 to `tries` on the item's Record, unless the item is fine. Do not start work from this event; the next check decides.
-2. On a mismatch with `tries` of 3 or more, start nothing. Tell a person once with `aidash.notify`, and mark the Record so that you do not tell them at every check.
+2. On a mismatch with `tries` of 3 or more, start nothing. Tell a person with `aidash.notify`, and mark the Record so that you do not tell them at every check.
 3. The check sets `tries` back to 0 when the item is fine.
+
+The result of the third piece of work always reaches the Router before a mismatch that was seen while it ran, so no fourth one starts.
+
+`aidash.notify` takes no idempotency key. The Router below tells the person first and marks the Record after, so a script that is interrupted between the two tells them again. The other order could tell nobody.
 
 If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own try to the Record as its first step.
 

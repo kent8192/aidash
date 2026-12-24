@@ -382,10 +382,32 @@ async fn hide_unreadable_result(access: &mut Access, event: &mut DutyEvent) -> R
 		Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 			event.payload = Value::Null;
 			event.payload_visible = false;
+			// The Router may have copied the result into its decision or its error.
+			event.router = None;
+			if event
+				.reason
+				.as_deref()
+				.is_some_and(|reason| reason.starts_with("Router: "))
+			{
+				event.reason = Some("Router: the reason is hidden with the result".into());
+			}
 		}
 		Err(error) => return Err(error),
 	}
 	Ok(())
+}
+
+/// Whether the person may read what `event` says the Conductor reached. True for
+/// any other event. Asked before the Duty's row is locked: the Threads a person
+/// may read come before it in the lock order.
+async fn result_readable(access: &mut Access, event: Uuid) -> Result<bool> {
+	let tenant = access.identity.tenant.clone();
+	let Some(mut event) = repository::peek_event(&mut **access.tx, &tenant, event).await? else {
+		return Ok(true);
+	};
+	let visible = event.payload_visible;
+	hide_unreadable_result(access, &mut event).await?;
+	Ok(event.payload_visible == visible)
 }
 
 /// Runs one person's trigger operation. Only the Requester adds or removes a
@@ -579,6 +601,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 								aidash_domain::ForbiddenReason::WrongScope,
 							));
 						}
+						hidden = !result_readable(scope.access, event_row_id).await?;
 						let Some(_) = duty_repository::load(
 							&mut *scope.access.tx,
 							&tenant,
@@ -625,9 +648,6 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							.into(),
 					));
 						}
-						let mut shown = source_event.clone();
-						hide_unreadable_result(scope.access, &mut shown).await?;
-						hidden = shown.payload.is_null();
 						let new_id = Uuid::now_v7();
 						let mut replay = DutyEvent {
 							id: new_id,
@@ -1835,14 +1855,22 @@ enum PayloadVisibility {
 
 /// Checks Section B `node.read` visibility before handover on `topic`,
 /// `delayed`, or `data_change` events, and evaluates optional `filter_json`
-/// against the referenced record version for `data_change` events. Only a
+/// against the referenced record version for `data_change` events. A
+/// `conductor_result` is handed over only while the Requester may read the
+/// Thread the Conductor worked in: a Duty may have changed hands since. Only a
 /// definite refusal marks the row `failed`; transient errors propagate so the
 /// event stays `pending` and retries.
 async fn ensure_payload_visible(
 	lease: &mut Lease<'_>,
 	kind: &TriggerKind,
 	event: &mut DutyEvent,
+	result_readable: bool,
 ) -> Result<PayloadVisibility> {
+	if event.source == EventSource::ConductorResult && !result_readable {
+		return Ok(PayloadVisibility::Refused(
+			aidash_domain::duties::skip::RESULT_UNREADABLE.into(),
+		));
+	}
 	if matches!(event.source, EventSource::Topic | EventSource::Delayed) && !event.payload_visible {
 		let TriggerKind::Topic { node, .. } = kind else {
 			return Ok(PayloadVisibility::Refused(
@@ -1963,7 +1991,7 @@ async fn deliver_if_booked(
 		if !repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
 			return Ok(false);
 		}
-		match ensure_payload_visible(lease, &kind, &mut event).await? {
+		match ensure_payload_visible(lease, &kind, &mut event, false).await? {
 			PayloadVisibility::Visible => {}
 			PayloadVisibility::Filtered(reason) => {
 				event.outcome = EventOutcome::Filtered;
@@ -2039,6 +2067,7 @@ async fn advance_head_event(
 	now: DateTime<Utc>,
 ) -> Result<HeadStep> {
 	match with_requester_lease(outside, f, tenant, duty_id, async |lease| {
+		let readable = result_readable(lease.access_mut(), event_id).await?;
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(HeadStep::Done);
 		};
@@ -2083,7 +2112,7 @@ async fn advance_head_event(
 		}
 		let mut run = None;
 		if repository::has_booking(lease.tx(), tenant, event.trigger_id).await? {
-			match ensure_payload_visible(lease, &kind, &mut event).await? {
+			match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 				PayloadVisibility::Visible => {}
 				PayloadVisibility::Filtered(reason) => {
 					event.outcome = EventOutcome::Filtered;
@@ -2134,7 +2163,7 @@ async fn advance_head_event(
 				{
 					return Ok(HeadStep::Hold);
 				}
-				match ensure_payload_visible(lease, &kind, &mut event).await? {
+				match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 					PayloadVisibility::Visible => {}
 					PayloadVisibility::Filtered(reason) => {
 						event.outcome = EventOutcome::Filtered;
@@ -2170,7 +2199,7 @@ async fn advance_head_event(
 				event.reason = Some(reason);
 			// Section D (5): start Task
 			} else {
-				match ensure_payload_visible(lease, &kind, &mut event).await? {
+				match ensure_payload_visible(lease, &kind, &mut event, readable).await? {
 					PayloadVisibility::Visible => {}
 					PayloadVisibility::Filtered(reason) => {
 						event.outcome = EventOutcome::Filtered;

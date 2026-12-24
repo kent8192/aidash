@@ -999,6 +999,19 @@ async fn conductor_model(
 	Ok(model)
 }
 
+/// The model Script Runner is staffed with, which it never calls: a document has
+/// to name one for an Agent that names none.
+async fn script_model(
+	access: &mut Access,
+	selection: Option<&aidash_domain::TaskModel>,
+) -> Result<Option<aidash_domain::TaskModel>> {
+	match conductor_model(access, selection).await {
+		Ok(model) => Ok(Some(model)),
+		Err(Error::TaskModel(aidash_domain::TaskModelRefusal::TaskModelRequired)) => Ok(None),
+		Err(error) => Err(error),
+	}
+}
+
 /// Opens one conducted Thread for this invocation and returns its Root Task.
 async fn start(
 	f: &Federation,
@@ -1112,12 +1125,13 @@ pub(crate) async fn start_with(
 		_ if definition.conductor => {
 			// Such a Duty has no Agent of its own to run its scripts.
 			let agent = crate::apps::registry::services::script_calls::script_runner();
+			let model = script_model(access, definition.task_model.as_ref()).await?;
 			(
 				Some(
 					conductor::agent_document(
 						access,
 						&agent,
-						definition.task_model.as_ref(),
+						model.as_ref(),
 						"Run the Duty script locally for its Requester.",
 					)
 					.await?,
@@ -1157,12 +1171,13 @@ pub(crate) async fn start_with(
 					version: builtin_agents::VERSION.into(),
 				},
 			};
+			let model = script_model(access, definition.task_model.as_ref()).await?;
 			(
 				Some(
 					conductor::agent_document(
 						access,
 						&agent,
-						definition.task_model.as_ref(),
+						model.as_ref(),
 						"Run the Duty script locally for its Requester.",
 					)
 					.await?,
@@ -1714,26 +1729,27 @@ async fn settle(
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// The Duty's row comes before its tick and its events.
+			let duty = repository::load(tx, &ended.tenant, ended.duty, true).await?;
 			if !repository::settle_tick(tx, &ended.tenant, ended.tick, ended.status, now).await? {
 				return Ok(false);
 			}
 			if ended.status == TickStatus::Failed {
 				super::duty_events::mark_task_failed(tx, &ended.tenant, ended.task).await?;
 			}
+			if duty.is_some() {
+				crate::apps::workspaces::repositories::duty_events::requeue_unread(
+					tx,
+					&ended.tenant,
+					ended.task,
+				)
+				.await?;
+			}
 			super::duty_events::enqueue_completion(tx, ended, now).await?;
 			if ended.manual {
 				return Ok(true);
 			}
-			if ended.conductor {
-				// Before the Duty's row, in the order every event writer locks them.
-				crate::apps::workspaces::repositories::duty_events::lock_retained_quota_if_capped(
-					tx,
-					&ended.tenant,
-				)
-				.await?;
-			}
-			let Some(mut duty) = repository::load(tx, &ended.tenant, ended.duty, true).await?
-			else {
+			let Some(mut duty) = duty else {
 				return Ok(true);
 			};
 			if ended.conductor {
