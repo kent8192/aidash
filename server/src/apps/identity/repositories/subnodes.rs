@@ -890,13 +890,14 @@ async fn check_admission(
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(subnode.id)));
-		// Creating a Task in a Subnode names this row by its id too, so a caller
-		// that already holds it is recognized.
+		// The permission check of a person and the creation of a Task may hold
+		// this row already, under the same id. `Share` is covered by both, and
+		// still excludes the writers that remove a member or end the Subnode.
 		subnode = lock_order::queries::query_optional_model::<SubnodeRecord>(
 			&mut *tx,
 			LockResource::Subnodes,
 			vec![LockKey::Uuid(subnode.id)],
-			LockMode::Update,
+			LockMode::Share,
 			None,
 			subnode_query,
 		)
