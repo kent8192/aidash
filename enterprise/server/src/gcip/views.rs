@@ -65,13 +65,22 @@ pub async fn exchange(
 	request: Request,
 	Json(input): Json<Exchange>,
 ) -> ViewResult<Response> {
-	let result = async {
-		aidash_server::http::validate(&input)?;
-		provider(&runtime)?
-			.exchange(&runtime, request.headers, input.state, input.id_token)
-			.await
-	};
-	aidash_server::http::response(result.await)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		let result = async {
+			aidash_server::http::validate(&input)?;
+			provider(&runtime)?
+				.exchange(
+					outside,
+					&runtime,
+					request.headers,
+					input.state,
+					input.id_token,
+				)
+				.await
+		};
+		aidash_server::http::response(result.await)
+	}))
+	.await
 }
 
 pub fn routes() -> UnifiedRouter {
