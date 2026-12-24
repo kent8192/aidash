@@ -365,7 +365,7 @@ impl Billing {
 		}
 		let mut most_nodes = 0;
 		for tenant in tenants {
-			most_nodes = most_nodes.max(self.nodes.nodes(tenant).await?);
+			most_nodes = most_nodes.max(self.nodes.nodes(outside, tenant).await?);
 		}
 		match rules::tier_change_refusal(target, count(tenants.len()), most_nodes) {
 			Some(refusal) => Err(refused(refusal)),
