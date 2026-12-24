@@ -67,6 +67,16 @@ pub type Within<'a, 'o> = PhantomData<&'a &'o ()>;
 ///     OutsideTx::with_root(|_| {}, async |token| token).await
 /// }
 /// ```
+pub struct OutsideTx {
+	marker: PhantomData<Cell<()>>,
+	owner: tracking::Owner,
+	check: fn(&'static str),
+	poisoned: Option<&'static str>,
+	/// An operation that may have been dropped with its cleanup under way.
+	unsettled: Option<&'static str>,
+	stage: Arc<Stage>,
+}
+
 /// An open scope and the loan of the token that opened it: while it lives, its
 /// task can neither open another transaction nor call out (ADR 0234).
 ///
@@ -108,16 +118,6 @@ impl<T> std::ops::DerefMut for Held<'_, T> {
 	fn deref_mut(&mut self) -> &mut T {
 		&mut self.scope
 	}
-}
-
-pub struct OutsideTx {
-	marker: PhantomData<Cell<()>>,
-	owner: tracking::Owner,
-	check: fn(&'static str),
-	poisoned: Option<&'static str>,
-	/// An operation that may have been dropped with its cleanup under way.
-	unsettled: Option<&'static str>,
-	stage: Arc<Stage>,
 }
 
 /// What the loan of one token is used for right now, shared with the
