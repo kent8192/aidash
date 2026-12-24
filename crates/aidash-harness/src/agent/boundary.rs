@@ -574,8 +574,7 @@ mod tests {
 	use serde_json::json;
 
 	fn stored(receipt: Value) -> Value {
-		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true)
-			.expect("a journal result");
+		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true);
 		sealed(result, false, Duration::ZERO).unwrap()
 	}
 

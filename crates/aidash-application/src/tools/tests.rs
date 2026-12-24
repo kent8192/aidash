@@ -213,6 +213,7 @@ impl ToolOperations for Operations {
 	}
 	async fn authorize_delegation(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::provider::ToolCall,
 		_: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {

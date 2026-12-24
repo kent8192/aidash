@@ -6,6 +6,7 @@ use aidash_domain::run_state::{ConnectionCallState, ConnectionWait};
 /// A call refused for want of a connection. It offers `connection_request` when the Run has it
 /// and has a person to ask; without one that call cannot succeed (ADR 0258).
 pub(super) async fn refused(
+	outside: &mut aidash_application::OutsideTx,
 	run: &Run,
 	tools: &Tools,
 	guard: Option<&dyn ExecutionAuthority>,
@@ -14,7 +15,7 @@ pub(super) async fn refused(
 	let mut request = boundary::means(run, tools, BuiltinTool::ConnectionRequest);
 	if request.is_some() {
 		let person = match guard {
-			Some(guard) => guard.connection_mode(run).await?.is_some(),
+			Some(guard) => guard.connection_mode(outside, run).await?.is_some(),
 			None => false,
 		};
 		request = request.filter(|_| person);
@@ -26,6 +27,7 @@ pub(super) async fn refused(
 
 /// The refusal the journal row holds, read back from the checkpoint.
 pub(super) async fn checkpointed(
+	outside: &mut aidash_application::OutsideTx,
 	run: &Run,
 	tools: &Tools,
 	guard: Option<&dyn ExecutionAuthority>,
@@ -37,7 +39,7 @@ pub(super) async fn checkpointed(
 		.as_ref()
 		.and_then(|state| state.cause.as_ref())
 		.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
-	refused(run, tools, guard, cause).await
+	refused(outside, run, tools, guard, cause).await
 }
 
 pub(super) struct RefusedCall<'a> {
