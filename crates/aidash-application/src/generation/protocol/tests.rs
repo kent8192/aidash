@@ -842,7 +842,14 @@ async fn a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
 	let mut input = world.input();
 	input.boundary = json!("not a step boundary");
 	assert!(matches!(
-		reserve(&world, "aidash://executor", input).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://executor",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(world.0.lock().unwrap().charges, 0);
@@ -855,7 +862,16 @@ async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_refused(world
 	let mut input = world.input();
 	input.boundary = boundary;
 	assert!(matches!(
-		verify(&world, &world, &world, "aidash://home", input).await,
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 }

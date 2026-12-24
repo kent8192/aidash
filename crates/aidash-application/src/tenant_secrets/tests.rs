@@ -1917,14 +1917,18 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 async fn a_missing_fingerprint_key_is_a_server_fault() {
 	let (mut service, _, _) = service();
 	service.fingerprint_key = None;
-	let result = service
-		.put(
-			"alpha",
-			"search",
-			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
-			"actor",
-		)
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+	})
+	.await;
 	assert!(matches!(result, Err(Error::Internal(_))));
 }
 

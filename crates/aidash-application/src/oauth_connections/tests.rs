@@ -2030,7 +2030,7 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 async fn a_configured_client_refuses_another_resource_as_invalid() {
 	let mut f = Fixture::new();
 	let now = chrono::Utc::now();
-	f.service.policy = Arc::new(Policy {
+	Arc::get_mut(&mut f.service).unwrap().policy = Arc::new(Policy {
 		client: Some(domain::OAuthClient {
 			provider: Some(domain::OAuthProvider {
 				authorization_endpoint: "https://auth.example/authorize".into(),
@@ -2050,17 +2050,20 @@ async fn a_configured_client_refuses_another_resource_as_invalid() {
 			revision: 1,
 		}),
 	});
-	let result = f
-		.service
-		.begin_configured(
-			&f.owner,
-			"https://auth.example",
-			None,
-			"https://other.example/mcp",
-			&[],
-			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
-			"/settings",
-		)
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		f.service
+			.begin_configured(
+				outside,
+				&f.owner,
+				"https://auth.example",
+				None,
+				"https://other.example/mcp",
+				&[],
+				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+				"/settings",
+			)
+			.await
+	})
+	.await;
 	assert!(matches!(result, Err(Error::Invalid(_))));
 }

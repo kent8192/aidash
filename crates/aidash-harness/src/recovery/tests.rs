@@ -2274,9 +2274,16 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 	let mut at = now;
 	for seconds in [2, 4, 8, 16, 32] {
 		assert!(
-			recover(&repository, repository.token, failure(), at)
-				.await
-				.unwrap()
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				failure(),
+				at
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 		let stored = {
 			let mut run = repository.run.lock().unwrap();
@@ -2293,9 +2300,16 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 	}
 	assert_eq!(at - now, chrono::Duration::seconds(62));
 	assert!(
-		!recover(&repository, repository.token, failure(), at)
-			.await
-			.unwrap()
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure(),
+			at
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	let writes = repository.writes.lock().unwrap();
 	assert_eq!(writes.len(), 6);
