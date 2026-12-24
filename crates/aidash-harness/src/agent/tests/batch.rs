@@ -246,6 +246,13 @@ impl ExecutionTool for Probe {
 		self.execute("dispatch", admitted, key).await
 	}
 }
+/// The contract a Run's Binding of a core operation dispatches with.
+fn bound_contract(operation: &str) -> ToolContract {
+	core_descriptor(NODE, operation)
+		.unwrap()
+		.declared_contract(reference(operation))
+		.unwrap()
+}
 fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 	let working_area = || ConcurrentCall {
 		claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
@@ -266,7 +273,9 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 				.expect("pre-concurrency pin is accepted");
 			(pinned, Some(working_area()))
 		}
-		"shell" | "workspace_read" | "journal_query" => (builtin_contract(name).unwrap(), None),
+		"shell" | "workspace_read" => (builtin_contract(name).unwrap(), None),
+		// As a Binding resolves it: the contract names the descriptor.
+		"journal_query" => (bound_contract(name), None),
 		"unsafe_test" => (builtin_contract("live_preview_start").unwrap(), None),
 		// An Authority Change, such as `node_create` (#1012), without its
 		// Tool call approval so the fixture reaches the call at once.
@@ -329,6 +338,8 @@ struct Desk {
 	/// Whether this test expects lease suspension and resumption. Only tests
 	/// exercising those boundaries opt in and check the ordered `lease:` events.
 	releases: std::sync::atomic::AtomicBool,
+	/// Whether the Run's authority is withdrawn while its lease is given up.
+	withdrawn: std::sync::atomic::AtomicBool,
 	/// Expected Visibility Epoch supplied through `ExecutionVisibility::expected_epoch`.
 	expected_epoch: Mutex<Option<aidash_application::task_group::ExpectedVisibilityEpoch>>,
 }
@@ -528,6 +539,7 @@ fn bench(
 		saves: Mutex::new(vec![]),
 		reports: Mutex::new(vec![]),
 		releases: std::sync::atomic::AtomicBool::new(false),
+		withdrawn: std::sync::atomic::AtomicBool::new(false),
 		expected_epoch: Mutex::new(None),
 	};
 	(Bench(Arc::new(desk)), run)
@@ -1237,7 +1249,13 @@ impl ExecutionAuthority for Bench {
 		unexpected("ExecutionAuthority.recheck_inference")
 	}
 	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
-		self.lease("authority.resume")
+		self.lease("authority.resume")?;
+		if self.0.withdrawn.load(SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		Ok(())
 	}
 }
 
@@ -2049,6 +2067,7 @@ async fn a_journal_query_runs_with_the_runs_authority_released(#[case] failed: b
 		.boxed()
 	});
 	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
+	deferred(&mut run, &["journal_query"], &["journal_query"]);
 	bench.0.releases.store(true, SeqCst);
 
 	advance(&bench, &mut run).await.unwrap();
@@ -2065,6 +2084,118 @@ async fn a_journal_query_runs_with_the_runs_authority_released(#[case] failed: b
 		]
 	);
 	assert_eq!(adopted(&run).len(), 1);
+}
+
+/// The Run's authority can be withdrawn while a call has given the lease up.
+/// The call was sent, so its record must not say that nothing ran, and its
+/// answer is not adopted.
+#[tokio::test]
+async fn a_withdrawal_during_a_released_call_leaves_the_invocation_started() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
+	bench.0.releases.store(true, SeqCst);
+	bench.0.withdrawn.store(true, SeqCst);
+
+	let error = advance(&bench, &mut run).await.unwrap_err();
+
+	assert!(matches!(error, Error::ForbiddenBecause(_)), "{error:?}");
+	assert_eq!(lab.attempts(&key(&run, 0)), 1);
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+	assert!(adopted(&run).is_empty());
+}
+
+/// Which calls the step runs with its authority lease given up. A bound tool is
+/// recognised by its Binding, whatever name its contract carries.
+#[test]
+fn a_call_that_waits_outside_runs_without_the_lease() {
+	use aidash_domain::{
+		browser::{FORWARDED_TOOLS, HANDOVER_TOOL},
+		registry::EntityRef,
+		tool::{
+			AgentPluginTool, ToolConfig, ToolIdentity,
+			providers::{PAGE_READING_IDENTITY, research_contract},
+		},
+	};
+	let lab = Lab::echo();
+	let released: Vec<&str> = FORWARDED_TOOLS
+		.iter()
+		.copied()
+		.chain([HANDOVER_TOOL, "journal_query"])
+		.collect();
+	// These give the lease up themselves, are sent by a worker later, or only
+	// read and write the database.
+	let kept = [
+		"file_read",
+		"apply_patch",
+		"attachment_copy",
+		"drive_copy",
+		"outbound_get",
+		aidash_domain::external_agent::TOOL,
+		"shell",
+		"journal_read",
+		"journal_search",
+		"thread_search",
+		"task_delegate",
+		"human_request",
+	];
+	let (_, mut run) = bench(&lab, &["shell"], 1, None);
+	let every: Vec<&str> = released.iter().copied().chain(kept).collect();
+	deferred(&mut run, &every, &[]);
+	for operation in &every {
+		assert_eq!(
+			dispatches_without_lease(&run, &bound_contract(operation)),
+			released.contains(operation),
+			"{operation}"
+		);
+	}
+
+	let entry = || EntityRef {
+		id: "service".into(),
+		version: "1.0.0".into(),
+	};
+	let config = |value: Value| serde_json::from_value::<ToolConfig>(value).unwrap();
+	let http = config(json!({
+		"transport": "http",
+		"endpoint": "https://example.invalid",
+		"replay": "unsafe",
+	}));
+	let native = |operation: &str| ToolConfig::Native {
+		operation: operation.into(),
+		allowed_hosts: vec![],
+	};
+	let agent = ToolConfig::Agent {
+		node_id: "node".into(),
+		agent: entry(),
+	};
+	for (config, expected) in [
+		(&http, true),
+		(&native("http_get"), true),
+		(&native("echo"), false),
+		(&agent, false),
+	] {
+		let mut contract = ToolContract::registry(entry(), config);
+		assert_eq!(dispatches_without_lease(&run, &contract), expected);
+		contract.identity = ToolIdentity::Descriptor(reference("service"));
+		assert_eq!(dispatches_without_lease(&run, &contract), expected);
+	}
+
+	let page = research_contract(aidash_domain::research::Operation::Fetch);
+	assert_eq!(
+		page.identity,
+		ToolIdentity::Builtin(PAGE_READING_IDENTITY.into())
+	);
+	assert!(dispatches_without_lease(&run, &page));
+
+	let plugin = AgentPluginTool {
+		plugin: "acme".to_owned().try_into().unwrap(),
+		digest: "a".repeat(64),
+		server: "local".to_owned().try_into().unwrap(),
+		tool: "search".into(),
+	};
+	assert!(dispatches_without_lease(
+		&run,
+		&ToolContract::agent_plugin_stdio(plugin)
+	));
 }
 
 #[tokio::test]
