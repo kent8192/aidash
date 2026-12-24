@@ -3107,7 +3107,12 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		.await;
 	assert_eq!(status, 201, "{created}");
 	let node = created["name"].as_str().unwrap();
-	assert_eq!(counts.nodes(&tenant).await.unwrap(), 2);
+	assert_eq!(
+		test_root(async |outside| counts.nodes(outside, &tenant).await)
+			.await
+			.unwrap(),
+		2
+	);
 	{
 		let delete_path = format!("{path}/{node}/deletion");
 		let wait_for_capacity_contenders = async || {
@@ -3153,7 +3158,12 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 				.await
 				.unwrap();
 		}
-		assert_eq!(counts.nodes(&tenant).await.unwrap(), 1);
+		assert_eq!(
+			test_root(async |outside| counts.nodes(outside, &tenant).await)
+				.await
+				.unwrap(),
+			1
+		);
 		let restore_path = format!("{path}/{node}/restore");
 		let (status, body) = d
 			.call(&alice, "POST", &restore_path, Some(&context), Value::Null)
@@ -3209,7 +3219,9 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		}
 		held.commit().await.unwrap();
 		let (restored, downgraded) = operations.await;
-		let live = counts.nodes(&tenant).await.unwrap();
+		let live = test_root(async |outside| counts.nodes(outside, &tenant).await)
+			.await
+			.unwrap();
 		let tier = payments.subscription(smaller).await.unwrap().unwrap().tier;
 		match restored.0 {
 			200 => {
