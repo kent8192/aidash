@@ -100,6 +100,7 @@ pub(crate) async fn invoke(
 			Ok(Invocation::Outside(Outside::Page(scope.draw.ok_or(
 				crate::Error::Internal("a page draw has no drawing port".into()),
 			)?)))
+		}
 		Ok(application::Invocation::Read(query)) => {
 			Ok(Invocation::Outside(Outside::Stored { tenant, query }))
 		}

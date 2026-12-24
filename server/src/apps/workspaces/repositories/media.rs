@@ -976,11 +976,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				"OBJECT_INTEGRITY".into(),
 			));
 		}
-		let media_type = metadata["attachment"]["media_type"]
-			.as_str()
-			.ok_or(aidash_application::Error::Internal(
-				"the stored attachment has no media type".into(),
-			))?;
+		let media_type = metadata["attachment"]["media_type"].as_str().ok_or(
+			aidash_application::Error::Internal("the stored attachment has no media type".into()),
+		)?;
 		let model = crate::apps::execution::repositories::tools::run_model(self.run)?;
 		let fallback =
 			aidash_application::execution::media::thread_attachment_wav(&model, media_type)?;

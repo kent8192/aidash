@@ -760,11 +760,9 @@ impl HarnessManagement {
 									return Ok(());
 								}
 								let tenant = f_ref.store.run_tenant(run_ref.id).await?;
-								let snapshot = run_ref
-									.context
-									.binding_snapshot
-									.as_ref()
-									.ok_or(Error::Internal("a Run has no Binding snapshot".into()))?;
+								let snapshot = run_ref.context.binding_snapshot.as_ref().ok_or(
+									Error::Internal("a Run has no Binding snapshot".into()),
+								)?;
 								let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
 								let reference = agent.required_model()?;
 								let model = f_ref

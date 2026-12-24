@@ -1239,12 +1239,9 @@ pub(super) async fn reembed(
 							.await?;
 						(call, digest)
 					} else {
-						let text = session
-							.source(thread, &input)
-							.await?
-							.ok_or(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::NotVisible,
-							))?;
+						let text = session.source(thread, &input).await?.ok_or(
+							Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+						)?;
 						aidash_domain::semantic::indexing::validate_text(
 							&text,
 							spec.max_input_bytes,

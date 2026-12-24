@@ -62,11 +62,7 @@ pub async fn process(
 			.await
 			{
 				Ok(outcome) => outcome,
-				Err(
-					Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::NotFound(_),
-				) => {
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 					repository.revoke(outside, thread, id, authority).await?;
 					return Ok(true);
 				}
@@ -211,11 +207,9 @@ async fn prepare_index(
 				};
 				match image {
 					Ok(image) => image.map(IndexContent::Image),
-					Err(
-						Error::ForbiddenBecause(_)
-						| Error::Unauthorized
-						| Error::NotFound(_),
-					) => None,
+					Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
+						None
+					}
 					Err(_) => {
 						let (attempts, delay) = indexing::retry(entry.attempts);
 						scope.failed(id, attempts, delay).await?;

@@ -622,11 +622,9 @@ fn instructions<'a>(bodies: &'a BTreeMap<Uuid, Vec<u8>>, skill: &Pinned) -> Resu
 /// Every byte of one pinned file, or the query that asks for it.
 fn one(scope: &mut dyn SkillScope, file: &FileEntry) -> Result<Attempt<Vec<u8>>> {
 	Ok(match stored::whole(scope, vec![file.clone()])? {
-		Attempt::Done(mut files) => Attempt::Done(
-			files
-				.remove(&file.file_id)
-				.ok_or(PodFault::FileChanged)?,
-		),
+		Attempt::Done(mut files) => {
+			Attempt::Done(files.remove(&file.file_id).ok_or(PodFault::FileChanged)?)
+		}
 		Attempt::Read(query) => Attempt::Read(query),
 	})
 }
