@@ -26,8 +26,8 @@ fn with_reading_tool(fixture: &mut Fixture) {
 }
 
 /// The call `call-0` of `name`, whose worker stopped before it recorded an outcome.
-fn left_unknown(fixture: &mut Fixture, name: &str) -> String {
-	respond(&mut fixture.run, vec![call("call-0", name, json!({}))]);
+fn left_unknown(fixture: &mut Fixture, name: &str, arguments: Value) -> String {
+	respond(&mut fixture.run, vec![call("call-0", name, arguments)]);
 	let key = format!("{}:0:0", fixture.run.id);
 	fixture
 		.backend
@@ -64,7 +64,7 @@ async fn the_agent_checks_with_the_reading_tool_it_holds(mut fixture: Fixture) {
 	let tool = scripted(&mut fixture, "record_write");
 	with_reading_tool(&mut fixture);
 	Arc::get_mut(&mut fixture.backend.0).unwrap().denied_action = Some("human.request");
-	let key = left_unknown(&mut fixture, "record_write");
+	let key = left_unknown(&mut fixture, "record_write", json!({}));
 
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
@@ -84,7 +84,7 @@ async fn the_agent_checks_with_the_reading_tool_it_holds(mut fixture: Fixture) {
 #[tokio::test]
 async fn a_person_checks_when_the_reading_tool_is_absent(mut fixture: Fixture) {
 	let tool = scripted(&mut fixture, "record_write");
-	let key = left_unknown(&mut fixture, "record_write");
+	let key = left_unknown(&mut fixture, "record_write", json!({}));
 
 	advance_sources(&mut fixture).await.unwrap();
 
@@ -105,10 +105,15 @@ async fn aidash_s_record_is_read_first(
 	#[case] asked: usize,
 	#[case] code: Option<&str>,
 ) {
+	// `goal_propose` is the Conductor's alone, and its contract asks for approval.
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
 	let tool = scripted(&mut fixture, "goal_propose");
+	*fixture.backend.0.tool_call_approvals.lock().unwrap() =
+		[ToolCallApproval::Approved { approval_id: None }].into();
 	*tool.record.lock().unwrap() = record;
 	*tool.outputs.lock().unwrap() = [json!({"goal":"Ship"})].into();
-	let key = left_unknown(&mut fixture, "goal_propose");
+	// A call with arguments the tool refuses is answered before the record is read.
+	let key = left_unknown(&mut fixture, "goal_propose", json!({"goal":"Ship"}));
 
 	advance_sources(&mut fixture).await.unwrap();
 
@@ -129,7 +134,7 @@ async fn a_restart_keeps_the_recorded_unknown_outcome(mut fixture: Fixture) {
 	// Arrange: the worker records the result and stops before it saves the Run.
 	let tool = scripted(&mut fixture, "record_write");
 	with_reading_tool(&mut fixture);
-	let key = left_unknown(&mut fixture, "record_write");
+	let key = left_unknown(&mut fixture, "record_write", json!({}));
 	let before = fixture.run.clone();
 	advance_sources(&mut fixture).await.unwrap();
 	let recorded = journalled(&fixture, &key);
