@@ -2611,18 +2611,6 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("enterprise/marketplace/src/apps/distribution/server_fn/catalog.rs", "marketplace_catalog"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/catalog.rs", "marketplace_detail"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/catalog.rs", "marketplace_session"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/connections.rs", "marketplace_connections"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/library.rs", "marketplace_acquire"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/library.rs", "marketplace_library"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/library.rs", "marketplace_logout"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/publishers.rs", "marketplace_create_plugin"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/publishers.rs", "marketplace_create_publisher"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/publishers.rs", "marketplace_publish"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/publishers.rs", "marketplace_publisher_plugins"): 1,
-    ("enterprise/marketplace/src/apps/distribution/server_fn/publishers.rs", "marketplace_publishers"): 1,
     ("enterprise/server/src/billing/service.rs", "change_tier"): 1,
     ("enterprise/server/src/billing/service.rs", "consent"): 1,
     ("enterprise/server/src/billing/views.rs", "account_usage"): 1,
