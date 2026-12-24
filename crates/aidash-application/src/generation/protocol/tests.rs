@@ -406,34 +406,34 @@ impl GenerationProtocolAuthority for World {
 	fn node_id(&self) -> &str {
 		"aidash://executor"
 	}
-	async fn leaf(
-		&self,
-		_outside: &mut crate::OutsideTx,
+	async fn leaf<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		_: &str,
 		_: Uuid,
 		_: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>> {
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>> {
 		self.point("leaf").await?;
 		Ok(self.lease())
 	}
-	async fn grant(
-		&self,
-		_outside: &mut crate::OutsideTx,
+	async fn grant<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		_: &str,
 		_: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>> {
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>> {
 		self.point("grant").await?;
 		Ok(self.lease())
 	}
-	async fn worker(
-		&self,
-		_outside: &mut crate::OutsideTx,
+	async fn worker<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		run: &Run,
-	) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
+	) -> Result<Option<Box<dyn GenerationProtocolReservation + 'o>>> {
 		assert_eq!(run.id, self.0.lock().unwrap().run.id);
 		self.point("worker").await?;
 		let available = self.0.lock().unwrap().worker_available;
-		Ok(available.then(|| self.lease() as Box<dyn GenerationProtocolReservation>))
+		Ok(available.then(|| self.lease() as Box<dyn GenerationProtocolReservation + 'o>))
 	}
 	async fn operation_evidence(
 		&self,

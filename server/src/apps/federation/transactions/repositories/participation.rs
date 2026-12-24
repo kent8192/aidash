@@ -8,6 +8,7 @@ use crate::apps::{
 		services::{authority, fault},
 	},
 };
+use crate::database::native::{self as native_db, Open};
 use crate::{Error, authorization::access::Access, federation::Federation};
 use aidash_application::{
 	Result,
@@ -93,14 +94,14 @@ pub(crate) async fn require_live_participant(
 }
 
 enum Transaction<'a> {
-	Standalone(Box<dyn TransactionExecutor>),
+	Standalone(Open<'a, native_db::Transaction>),
 	Admitted(&'a mut Access),
 }
 
 impl Transaction<'_> {
 	fn executor(&mut self) -> &mut dyn TransactionExecutor {
 		match self {
-			Self::Standalone(tx) => tx.as_mut(),
+			Self::Standalone(tx) => (**tx).as_mut(),
 			Self::Admitted(access) => access.tx.native_mut(),
 		}
 	}
@@ -255,7 +256,7 @@ impl ParticipantOps for Scope<'_> {
 }
 
 #[async_trait]
-impl ParticipantScope for Scope<'static> {
+impl ParticipantScope for Scope<'_> {
 	async fn finish(self: Box<Self>, result: Result<LocalStatus>) -> Result<LocalStatus> {
 		let Scope {
 			transaction,
@@ -265,7 +266,7 @@ impl ParticipantScope for Scope<'static> {
 		let row = match transaction {
 			Transaction::Standalone(tx) => {
 				let row = result?;
-				tx.commit().await.map_err(Error::from)?;
+				tx.commit().await?;
 				row
 			}
 			Transaction::Admitted(_) => unreachable!("admitted scope is closure-scoped"),
@@ -275,9 +276,7 @@ impl ParticipantScope for Scope<'static> {
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
 		match self.transaction {
-			Transaction::Standalone(tx) => {
-				tx.rollback().await.map_err(Error::from).map_err(Into::into)
-			}
+			Transaction::Standalone(tx) => tx.rollback().await.map_err(Into::into),
 			Transaction::Admitted(_) => unreachable!("admitted scope is closure-scoped"),
 		}
 	}
@@ -308,10 +307,10 @@ impl ParticipantRepository for Repository {
 	fn receiver(&self) -> Option<&str> {
 		self.receiver.as_deref()
 	}
-	async fn begin(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-	) -> Result<Box<dyn ParticipantScope>> {
+	async fn begin<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn ParticipantScope + 'o>> {
 		let tx = AtomicParticipant::begin(outside, &self.runtime.store.control_pool).await?;
 		Ok(Box::new(Scope {
 			transaction: Transaction::Standalone(tx),

@@ -258,7 +258,10 @@ impl ParticipantRepository for Adapter {
 	fn receiver(&self) -> Option<&str> {
 		self.1
 	}
-	async fn begin(&self, _outside: &mut crate::OutsideTx) -> Result<Box<dyn ParticipantScope>> {
+	async fn begin<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+	) -> Result<Box<dyn ParticipantScope + 'o>> {
 		self.event("begin")?;
 		Ok(self.scope(false))
 	}
