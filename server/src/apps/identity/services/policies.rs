@@ -1,5 +1,6 @@
 use crate::apps::identity::models::{
-	AdministrationActor, AdministrationEvent, AuthorizationCatalog, database_time,
+	AdministrationActor, AdministrationEvent, AuthorizationBundle, AuthorizationCatalog,
+	database_time,
 };
 use crate::apps::identity::oidc::BrowserOrigin;
 use crate::apps::identity::repositories::catalog_approvals::TenantCatalog;
@@ -2487,7 +2488,16 @@ impl PolicyAdministration {
 				.store
 				.control_pool
 				.scoped_with(outside, &scope, async |tx| {
+					let refusal = crate::apps::identity::repositories::lock_replaced_policy(
+						tx.as_mut(),
+						&tenant,
+						expected_revision,
+					)
+					.await?;
 					origin.require_deployment_administrator(tx, true).await?;
+					if let Some(refusal) = refusal {
+						return Err(refusal);
+					}
 					crate::apps::identity::repositories::replace_policy_in(
 						tx.as_mut(),
 						&tenant,
@@ -2548,6 +2558,8 @@ impl PolicyAdministration {
 		f.store
 			.control_pool
 			.scoped_with(outside, &scope, async |tx| {
+				// The policy before the administrator's identity (ADR 0256).
+				AuthorizationBundle::lock_snapshot(tx.as_mut(), &tenant, false).await?;
 				origin.require_deployment_administrator(tx, true).await?;
 				let mut policy_scope =
 					crate::apps::identity::repositories::NativePolicyScope(tx.as_mut());
