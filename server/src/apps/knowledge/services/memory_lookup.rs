@@ -17,6 +17,7 @@ use aidash_domain::{
 	},
 	nodes::{NodeAddress, NodeName},
 	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
+	tool::KnowledgeRefusal,
 	tool::preinstalled::MemoryGroup,
 };
 use chrono::{DateTime, Utc};
@@ -373,9 +374,12 @@ pub(crate) async fn execute(
 		]))
 	};
 	let (generation, after) = if let Some(encoded) = cursor {
-		let (time, id, tag): (DateTime<Utc>, Uuid, String) = serde_json::from_str(&encoded)?;
+		let (time, id, tag): (DateTime<Utc>, Uuid, String) = serde_json::from_str(&encoded)
+			.map_err(|_| Error::ToolRefused(KnowledgeRefusal::MemoryCursorInvalid.boxed()))?;
 		if fingerprint(time, id) != tag || time > Utc::now() {
-			return Err(Error::Invalid("invalid memory cursor".into()));
+			return Err(Error::ToolRefused(
+				KnowledgeRefusal::MemoryCursorInvalid.boxed(),
+			));
 		}
 		(time, Some(id))
 	} else {
@@ -435,7 +439,7 @@ pub(crate) async fn execute(
 			Lookup::Read(p) => {
 				let body = db::body(&mut **access.tx, &tenant, doc, revision).await?;
 				let range = p.range(&body, revision).ok_or_else(|| {
-					Error::Invalid("memory read range is outside the document".into())
+					Error::ToolRefused(KnowledgeRefusal::MemoryReadRangeOutside.boxed())
 				})?;
 				db::record(
 					&mut **access.tx,

@@ -279,11 +279,18 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_lookup(
 		&self,
-		_request: aidash_domain::memory::lookup::Lookup,
+		request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
 		self.record("lookup");
-		Err(Error::Invalid("private backend content".into()))
+		match request {
+			aidash_domain::memory::lookup::Lookup::List(page) if page.cursor.is_some() => {
+				Err(Error::ToolRefused(
+					aidash_domain::tool::KnowledgeRefusal::MemoryCursorInvalid.boxed(),
+				))
+			}
+			_ => Err(Error::Invalid("private backend content".into())),
+		}
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
@@ -3023,6 +3030,23 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		));
 	}
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_typed_memory_refusal_keeps_its_reason(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let result = invoke_builtin(
+		&builtins()["memory_list"],
+		&ctx,
+		json!({"scope":"tenant","cursor":"stale"}),
+		"stale-cursor",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::ToolRefused(_))), "{result:?}");
 }
 
 #[rstest]

@@ -1124,7 +1124,10 @@ impl Builtin {
 					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
 				match ctx.operations.memory_lookup(request, ere).await {
 					Ok(data) => Ok(serde_json::to_value(Output { data })?),
-					Err(Error::MemoryClosed) => Err(Error::MemoryClosed),
+					// A typed refusal names what the Agent can correct. Any other error
+					// is told without its content, so a missing document and a hidden
+					// one stay one answer.
+					Err(error @ (Error::MemoryClosed | Error::ToolRefused(_))) => Err(error),
 					Err(error) => Ok(memory_unavailable(&error)),
 				}
 			}

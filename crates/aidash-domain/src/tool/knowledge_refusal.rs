@@ -107,6 +107,8 @@ pub enum KnowledgeRefusal {
 	JournalSessionReset,
 
 	MemoryUnavailable,
+	MemoryCursorInvalid,
+	MemoryReadRangeOutside,
 	MemoryRevisionConflict {
 		current_revision: i64,
 	},
@@ -380,6 +382,20 @@ impl Explain for KnowledgeRefusal {
 				agent_code!("memory_unavailable"),
 				statement!("The memory operation failed."),
 				Unknown,
+			),
+			Self::MemoryCursorInvalid => new(
+				agent_code!("memory_cursor_invalid"),
+				statement!(
+					"The cursor does not belong to this call. Send back the cursor that the same arguments returned, or no cursor."
+				),
+				FailsAgain,
+			),
+			Self::MemoryReadRangeOutside => new(
+				agent_code!("memory_read_range_invalid"),
+				statement!(
+					"The read range is outside the document. Lines start at 1 and char_offset stays within the first line read."
+				),
+				FailsAgain,
 			),
 			Self::MemoryRevisionConflict { current_revision } => new(
 				agent_code!("revision_conflict"),
