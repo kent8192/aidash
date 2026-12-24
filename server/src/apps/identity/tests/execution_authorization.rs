@@ -10199,7 +10199,7 @@ async fn tool_call_approval_after_the_subnode_ended_is_refused(
 	late_subnode::stage(&f, run.id, "plugin_0", json!({"call":1}), "late-call").await;
 	let worker = late_subnode::start_worker(&f);
 	let waiting = end.until_a_call_waits(&f, &worker).await;
-	end.commit().await;
+	end.commit(&f).await;
 	worker.await.unwrap();
 	let cards = approval_cards(app, &token, "").await;
 	assert!(
