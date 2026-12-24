@@ -23,6 +23,110 @@ WHERE source->>'kind' = 'unit';
 UPDATE public.semantic_remote_receipts SET receipt = receipt - 'memory' WHERE receipt ? 'memory';
 UPDATE public.semantic_remote_operations SET receipt = receipt - 'memory' WHERE receipt ? 'memory';
 
+-- Backfill restricted_threads on pre-retirement document-engine Personal sources
+-- so live thread.read revocation applies to already-learned episodes and edits
+-- (ADR 0242). Rows whose required Threads cannot be recovered stay unset and
+-- fail closed at read time.
+UPDATE public.memory_sources
+SET metadata = metadata || '{"restricted_threads": null}'::jsonb
+WHERE scope_kind = 'personal'
+  AND jsonb_typeof(metadata) = 'object'
+  AND NOT (metadata ? 'restricted_threads')
+  AND (
+    (source_kind = 'memory_edit' AND metadata->>'publishable' = 'true')
+    OR (
+      metadata ? 'origin'
+      AND (
+        COALESCE(metadata #>> '{origin,third_party_restricted}', metadata->>'third_party_restricted') = 'false'
+        OR metadata #> '{origin,scope,personal,subject}' IS NULL
+        OR (source_kind = 'drive' AND COALESCE(metadata #>> '{origin,origin_run_id}', '') = '')
+      )
+    )
+  );
+
+UPDATE public.memory_sources AS src
+SET metadata = src.metadata || jsonb_build_object('restricted_threads', derived.threads)
+FROM (
+  SELECT
+    s.id,
+    (
+      SELECT jsonb_agg(to_jsonb(t) ORDER BY t)
+      FROM (
+        SELECT DISTINCT tid::text AS t
+        FROM (
+          SELECT (s.metadata->>'thread_id')::uuid AS tid
+          WHERE COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          UNION
+          SELECT (elem #>> '{}')::uuid AS tid
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(s.metadata->'read_threads') = 'array' THEN s.metadata->'read_threads' ELSE '[]'::jsonb END
+          ) AS elem
+          WHERE COALESCE(elem #>> '{}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        ) AS raw_threads
+      ) AS distinct_threads
+    ) AS threads
+  FROM public.memory_sources AS s
+  WHERE s.scope_kind = 'personal'
+    AND s.source_kind = 'memory_edit'
+    AND jsonb_typeof(s.metadata) = 'object'
+    AND NOT (s.metadata ? 'restricted_threads')
+    AND s.metadata->>'publishable' IS DISTINCT FROM 'true'
+) AS derived
+WHERE src.id = derived.id
+  AND derived.threads IS NOT NULL
+  AND jsonb_array_length(derived.threads) > 0;
+
+UPDATE public.memory_sources AS src
+SET metadata = src.metadata || jsonb_build_object('restricted_threads', derived.threads)
+FROM (
+  SELECT
+    s.id,
+    (
+      SELECT jsonb_agg(to_jsonb(t) ORDER BY t)
+      FROM (
+        SELECT DISTINCT tid::text AS t
+        FROM (
+          SELECT (s.metadata->>'thread_id')::uuid AS tid
+          WHERE COALESCE(s.metadata->>'thread_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          UNION
+          SELECT te.thread_id AS tid
+          FROM public.task_executions AS te
+          WHERE COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND te.tenant = s.tenant
+            AND te.id = (s.metadata #>> '{origin,origin_run_id}')::uuid
+          UNION
+          SELECT arr.thread_id AS tid
+          FROM public.authorization_run_reads AS arr
+          WHERE COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND arr.tenant = s.tenant
+            AND arr.run_id = (s.metadata #>> '{origin,origin_run_id}')::uuid
+        ) AS raw_threads
+      ) AS distinct_threads
+    ) AS threads
+  FROM public.memory_sources AS s
+  WHERE s.scope_kind = 'personal'
+    AND jsonb_typeof(s.metadata) = 'object'
+    AND NOT (s.metadata ? 'restricted_threads')
+    AND s.metadata ? 'origin'
+    AND s.metadata #> '{origin,scope,personal,subject}' IS NOT NULL
+    AND COALESCE(s.metadata #>> '{origin,third_party_restricted}', s.metadata->>'third_party_restricted') IS DISTINCT FROM 'false'
+    AND NOT (s.source_kind = 'drive' AND COALESCE(s.metadata #>> '{origin,origin_run_id}', '') = '')
+    AND (
+      COALESCE(s.metadata #>> '{origin,origin_run_id}', '') = ''
+      OR (
+        COALESCE(s.metadata #>> '{origin,origin_run_id}', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        AND EXISTS (
+          SELECT 1 FROM public.task_executions AS te
+          WHERE te.tenant = s.tenant
+            AND te.id = (s.metadata #>> '{origin,origin_run_id}')::uuid
+        )
+      )
+    )
+) AS derived
+WHERE src.id = derived.id
+  AND derived.threads IS NOT NULL
+  AND jsonb_array_length(derived.threads) > 0;
+
 -- Drop obsolete gateway row-lock functions before their tables.
 DROP FUNCTION public.aidash_lock_run_reads(uuid, bigint);
 DROP FUNCTION public.aidash_lock_publication(uuid);

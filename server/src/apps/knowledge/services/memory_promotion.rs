@@ -218,6 +218,17 @@ async fn collect_all_blocks(
 	}
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
+	// Check live Thread access for restricted Personal sources (rank 1560)
+	// before inspect_run_dependencies locks memory_documents / memory_sources.
+	let source_ids = {
+		let tx = access.tx.native_mut();
+		repo::collect_run_source_ids(tx, &tenant, ctx.run.id, ctx.canonical_source_id).await?
+	};
+	let mut live = super::memory_lookup::live::LiveSources::default();
+	live.check_ids(access, source_ids).await?;
+	if live.lost().contains(&ctx.canonical_source_id) {
+		blocks.insert(PromotionBlockReason::SourceRevokedOrRestricted);
+	}
 	let tx = access.tx.native_mut();
 	let dep = repo::inspect_run_dependencies(
 		tx,
@@ -226,6 +237,7 @@ async fn collect_all_blocks(
 		ctx.thread_id,
 		ctx.run.id,
 		target_scope,
+		live.lost(),
 	)
 	.await?;
 	blocks.extend(dep.blocked_reasons);

@@ -534,3 +534,184 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 	f.lookup("memory_read", read).await.unwrap();
 	f.recheck().await.unwrap();
 }
+
+/// Pre-retirement document-engine Personal sources had no `restricted_threads`
+/// field (only `origin.third_party_restricted` / `thread_id`, or `memory_edit`
+/// `publishable: false` + `read_threads`). Reading must derive those Threads
+/// live, fail closed when provenance cannot be recovered, and honor revocation
+/// and restoration of `thread.read` without any recorded withdrawal (#1981).
+#[rstest]
+#[tokio::test]
+async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_and_fail_closed(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let restricted = private_fixture_thread(&f).await;
+	let missing_run = Uuid::new_v4();
+	for (n, path, kind, metadata) in [
+		(
+			1,
+			"topics/legacy-episode.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": true,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": true,
+				"thread_id": restricted
+			}),
+		),
+		(
+			2,
+			"topics/legacy-edit.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"read_threads": [restricted]
+			}),
+		),
+		(
+			3,
+			"topics/legacy-unrecoverable.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": missing_run,
+					"third_party_restricted": true,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": true,
+				"thread_id": restricted
+			}),
+		),
+		(
+			4,
+			"topics/legacy-open.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": false,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": false,
+				"thread_id": restricted
+			}),
+		),
+	] {
+		let document = f.document(n, path, "text").await;
+		sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
+			.bind(document)
+			.execute(f.driver())
+			.await
+			.unwrap();
+		let source = Uuid::new_v4();
+		sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme',$2,$3,1,'personal','complete',false,0,$4)")
+			.bind(source)
+			.bind(kind)
+			.bind(source.to_string())
+			.bind(metadata)
+			.execute(f.driver())
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+			.bind(Uuid::new_v4())
+			.bind(document)
+			.bind(source)
+			.execute(f.driver())
+			.await
+			.unwrap();
+	}
+
+	// Unrecoverable provenance fails closed even while thread.read is granted.
+	assert!(matches!(
+		f.lookup(
+			"memory_read",
+			json!({"scope":"personal","path":"topics/legacy-unrecoverable.md"})
+		)
+		.await,
+		Err(Error::Forbidden)
+	));
+	// Recoverable legacy episode and edit are readable while thread.read holds.
+	for path in [
+		"topics/legacy-episode.md",
+		"topics/legacy-edit.md",
+		"topics/legacy-open.md",
+	] {
+		assert_eq!(
+			f.lookup("memory_read", json!({"scope":"personal","path":path}))
+				.await
+				.unwrap()["text"],
+			"text",
+			"{path}"
+		);
+	}
+	f.recheck().await.unwrap();
+
+	// Revoke thread.read without recording any withdrawal fence.
+	let policy = async || -> (i64, Value) {
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(f.driver())
+			.await
+			.unwrap()
+	};
+	let (revision, allowed) = policy().await;
+	let mut denied = allowed.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "left-legacy-thread",
+		"effect": "deny",
+		"subjects": {"ids": ["reader"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [restricted]},
+	}));
+	f.replace_policy(revision, denied).await;
+
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::Forbidden)
+			),
+			"{path} must fail closed after thread.read revocation"
+		);
+	}
+	let list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let paths: Vec<_> = list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["topics/legacy-open.md"]);
+	assert!(f.recheck().await.is_err());
+
+	// Restoring thread.read restores recoverable sources while keeping unrecoverable closed.
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed).await;
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		f.lookup("memory_read", json!({"scope":"personal","path":path}))
+			.await
+			.unwrap();
+	}
+	assert!(matches!(
+		f.lookup(
+			"memory_read",
+			json!({"scope":"personal","path":"topics/legacy-unrecoverable.md"})
+		)
+		.await,
+		Err(Error::Forbidden)
+	));
+	f.recheck().await.unwrap();
+}

@@ -10965,23 +10965,172 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 			("note".to_owned(), false, "keep".to_owned(), false),
 		]
 	);
-	let config: Value =
-		sqlx::query_scalar("SELECT metadata->'config' FROM registry WHERE id = 'agent'")
-			.fetch_one(&pool)
-			.await
-			.unwrap();
+	let agent_meta: Value = sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'agent'")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(agent_meta.get("binding_normalization").is_none());
 	assert_eq!(
-		config["remove_default"],
+		agent_meta["config"]["remove_default"],
 		json!(["memory_lookup", "task_create", "memory_edit"])
 	);
-	assert_eq!(config["bindings"], json!([]));
-	let installed: Value = sqlx::query_scalar(
-		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'mkt-agent'",
+	assert_eq!(
+		agent_meta["config"]["bindings"],
+		json!([{"kind": "source", "target": {"registry_deployment": "aidash://fixture", "id": "native-skill-source", "version": "1.0.0"}}])
+	);
+	let auto_ctx_bindings: Value = sqlx::query_scalar(
+		"SELECT metadata #> '{config,bindings}' FROM registry WHERE id = 'agent-auto-ctx'",
 	)
 	.fetch_one(&pool)
 	.await
 	.unwrap();
-	assert_eq!(installed, json!(["memory_edit"]));
+	assert_eq!(
+		auto_ctx_bindings,
+		json!([{"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "native-conv-source", "version": "1.0.0"}}])
+	);
+	let mkt_meta: Value =
+		sqlx::query_scalar("SELECT metadata FROM registry WHERE id = 'mkt-agent'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(mkt_meta["config"]["remove_default"], json!(["memory_edit"]));
+	assert_eq!(mkt_meta["config"]["bindings"], json!([]));
+
+	// Verify real Agent admission succeeds on migrated regular + Marketplace Agents.
+	{
+		use aidash_application::ports::bindings::{BindingCatalog, ProviderCatalog};
+		use aidash_domain::registry::{Entry, Projection, QualifiedRef, bindings::memory_defaults};
+		use aidash_domain::tool::{ToolContract, ToolDescriptor, providers::core_descriptor};
+
+		struct MigratedCatalog {
+			entries: BTreeMap<QualifiedRef, Entry>,
+		}
+		#[async_trait::async_trait]
+		impl BindingCatalog for MigratedCatalog {
+			async fn definition(
+				&mut self,
+				reference: &QualifiedRef,
+			) -> aidash_application::Result<Entry> {
+				self.entries
+					.get(reference)
+					.cloned()
+					.ok_or_else(|| aidash_application::Error::NotFound(reference.id.clone()))
+			}
+			async fn installation(&mut self, _: &Projection) -> aidash_application::Result<()> {
+				Ok(())
+			}
+			async fn source(&mut self, _: &Entry) -> aidash_application::Result<()> {
+				Ok(())
+			}
+		}
+		struct StaticProviders;
+		impl ProviderCatalog for StaticProviders {
+			fn contract(
+				&self,
+				descriptor: &ToolDescriptor,
+				identity: &QualifiedRef,
+			) -> aidash_application::Result<ToolContract> {
+				Ok(descriptor.declared_contract(identity.clone())?)
+			}
+			fn implementation(
+				&self,
+				descriptor: &ToolDescriptor,
+			) -> aidash_application::Result<String> {
+				Ok(format!("test/{}", descriptor.operation))
+			}
+		}
+		let node = "aidash://fixture";
+		let mut entries = BTreeMap::new();
+		let mut insert = |entry: Entry| {
+			entries.insert(
+				QualifiedRef {
+					registry_deployment: node.into(),
+					id: entry.id.clone(),
+					version: entry.version.clone(),
+				},
+				entry,
+			);
+		};
+		for raw in sqlx::query_scalar::<_, Value>("SELECT metadata FROM registry")
+			.fetch_all(&pool)
+			.await
+			.unwrap()
+		{
+			insert(serde_json::from_value(raw).unwrap());
+		}
+		insert(
+			aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap(),
+		);
+		for def in memory_defaults::definitions().unwrap() {
+			insert(def);
+		}
+		for op in aidash_application::registry::system::operations() {
+			let desc = core_descriptor(node, op).unwrap();
+			let qref = QualifiedRef::builtin(node, op);
+			let def = Entry {
+				binding_normalization: None,
+				installation: None,
+				id: qref.id.clone(),
+				version: qref.version.clone(),
+				kind: "tool".into(),
+				name: BTreeMap::from([("en".into(), op.into())]),
+				description: BTreeMap::from([("en".into(), op.into())]),
+				capabilities: vec![],
+				tags: vec![],
+				languages: vec![],
+				schema: json!({"type": "object"}),
+				config: serde_json::to_value(desc).unwrap(),
+			};
+			if op == "workspace_read" {
+				let mut current = def.clone();
+				current.version = "1.0.1".into();
+				insert(current);
+			}
+			if op == "apply_patch" {
+				let mut current = def.clone();
+				current.version = "1.1.0".into();
+				insert(current);
+			}
+			if matches!(op, "file_read" | "file_search" | "attachment_copy") {
+				let mut previous = def.clone();
+				previous.version = "1.0.0".into();
+				insert(previous);
+			}
+			insert(def);
+		}
+		let mut catalog = MigratedCatalog { entries };
+		for (id, raw) in [("agent", &agent_meta), ("mkt-agent", &mkt_meta)] {
+			let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+			let qref = QualifiedRef {
+				registry_deployment: node.into(),
+				id: id.into(),
+				version: "1.0.0".into(),
+			};
+			let snapshot = aidash_application::registry::bindings::resolve(
+				&mut catalog,
+				&StaticProviders,
+				qref,
+				&entry,
+				false,
+			)
+			.await
+			.unwrap_or_else(|e| panic!("migrated {id} failed admission: {e}"));
+			assert!(
+				snapshot
+					.bindings
+					.iter()
+					.any(|b| b.identity.id == memory_defaults::MEMORY_ID),
+				"{id} must receive built-in memory"
+			);
+			assert!(
+				snapshot
+					.bindings
+					.iter()
+					.all(|b| b.identity.id != "custom-memory-provider"),
+				"{id} must not retain retired custom memory provider"
+			);
+		}
+	}
 	// The Conductor gave up only the retired tools. It still looks up documents.
 	let conductor: Value = sqlx::query_scalar(
 		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'aidash.conductor' AND version = '0.1.0'",
@@ -10990,6 +11139,48 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 	.await
 	.unwrap();
 	assert_eq!(conductor, json!(["task_create"]));
+	// Pre-retirement Personal sources get restricted_threads backfilled (or stay unset to fail closed).
+	let ep_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000201'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		ep_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000103",
+			"00000000-0000-0000-0000-000000000104",
+			"00000000-0000-0000-0000-000000000105"
+		])
+	);
+	let open_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000202'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(open_threads, Value::Null);
+	let edit_threads: Value = sqlx::query_scalar(
+		"SELECT metadata->'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000203'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		edit_threads,
+		json!([
+			"00000000-0000-0000-0000-000000000105",
+			"00000000-0000-0000-0000-000000000106"
+		])
+	);
+	let unrecoverable_has_key: bool = sqlx::query_scalar(
+		"SELECT metadata ? 'restricted_threads' FROM memory_sources WHERE id = '00000000-0000-0000-0000-000000000204'::uuid",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert!(!unrecoverable_has_key);
 	let units: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_units')::text")
 		.fetch_one(&pool)
 		.await

@@ -885,6 +885,7 @@ async fn enqueue_source(
 			let _ = authorize(access).await?;
 			let mut lease = Lease::Inherited(access);
 			repository::lock_thread(&mut lease, thread, true).await?;
+			repository::bank_id(&mut lease, &bank, true).await?;
 			crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 			let source = Evidence::DriveFile {
 				file: proof.clone(),
@@ -990,6 +991,7 @@ async fn enqueue_source(
 			true,
 		)
 		.await?;
+		repository::bank_id(&mut lease, &bank, true).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;

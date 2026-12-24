@@ -418,6 +418,9 @@ impl Authority {
 		refs: &[ProvenanceRef],
 		hold: Hold,
 	) -> Result<Self> {
+		if let Some(recovery) = tx.pool().memory_recovery() {
+			recovery.require_serving()?;
+		}
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
 		let grants: BTreeSet<Uuid> = refs.iter().filter_map(|r| r.grant_id).collect();
@@ -729,32 +732,159 @@ pub(crate) async fn index_at_revision(
 /// One provenance row of a document, with the index entry it belongs to.
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
+/// Live thread-read requirement for a restricted Personal source (ADR 0242).
+pub(crate) enum Restriction {
+	/// Reader must currently be able to open every Thread in this non-empty set.
+	Threads(BTreeSet<Uuid>),
+	/// Source is restricted, but its required Thread provenance cannot be
+	/// recovered. Readers fail closed.
+	Unrecoverable,
+}
+
+fn parse_uuid(value: Option<&Value>) -> Option<Uuid> {
+	value.and_then(Value::as_str).and_then(|s| s.parse().ok())
+}
+
+fn parse_uuid_array(value: Option<&Value>) -> BTreeSet<Uuid> {
+	value
+		.and_then(Value::as_array)
+		.into_iter()
+		.flatten()
+		.filter_map(|item| parse_uuid(Some(item)))
+		.collect()
+}
+
+async fn run_thread_optional(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
 /// The sources among these that a person may use only while they can open
-/// certain Threads, with those Threads. Each writer of a source decides that.
+/// certain Threads, with those Threads. Each writer of a source decides that;
+/// pre-retirement Personal rows without `restricted_threads` derive their
+/// required Threads from persisted provenance and fail closed when incomplete.
 pub(crate) async fn restricted_threads(
 	tx: &mut native::Transaction,
 	tenant: &str,
 	ids: BTreeSet<Uuid>,
-) -> Result<Vec<(Uuid, BTreeSet<Uuid>)>> {
+) -> Result<Vec<(Uuid, Restriction)>> {
 	if ids.is_empty() {
 		return Ok(vec![]);
 	}
-	MemorySource::objects()
+	let sources = MemorySource::objects()
 		.filter(MemorySource::field_tenant().eq(tenant))
 		.filter(MemorySource::field_id().is_in(ids.into_iter().collect::<Vec<_>>()))
 		.all_with_executor(&mut **tx)
 		.await
-		.map_err(FrameworkError::from)?
-		.into_iter()
-		.filter_map(|source| {
-			let threads = source.metadata.0.get("restricted_threads")?.clone();
-			let threads: Option<BTreeSet<Uuid>> = match serde_json::from_value(threads) {
-				Ok(threads) => threads,
-				Err(error) => return Some(Err(error.into())),
+		.map_err(FrameworkError::from)?;
+	let mut restricted = Vec::new();
+	for source in sources {
+		let meta = &source.metadata.0;
+		if let Some(value) = meta.get("restricted_threads") {
+			let threads: Option<BTreeSet<Uuid>> = serde_json::from_value(value.clone())?;
+			if let Some(threads) = threads {
+				let restriction = if threads.is_empty() {
+					Restriction::Unrecoverable
+				} else {
+					Restriction::Threads(threads)
+				};
+				restricted.push((source.id, restriction));
+			}
+			continue;
+		}
+		if source.scope_kind != "personal" {
+			continue;
+		}
+		if source.source_kind == "memory_edit" {
+			if meta.get("publishable") == Some(&Value::Bool(true)) {
+				continue;
+			}
+			let mut threads = parse_uuid_array(meta.get("read_threads"));
+			if let Some(thread) = parse_uuid(meta.get("thread_id")) {
+				threads.insert(thread);
+			}
+			restricted.push((
+				source.id,
+				if threads.is_empty() {
+					Restriction::Unrecoverable
+				} else {
+					Restriction::Threads(threads)
+				},
+			));
+			continue;
+		}
+		if let Some(origin) = meta.get("origin") {
+			let third_party = origin
+				.get("third_party_restricted")
+				.and_then(Value::as_bool)
+				.or_else(|| meta.get("third_party_restricted").and_then(Value::as_bool));
+			if third_party == Some(false) {
+				continue;
+			}
+			let subject_owned = origin
+				.get("scope")
+				.and_then(|s| serde_json::from_value::<MemoryScope>(s.clone()).ok())
+				.is_some_and(|scope| {
+					matches!(scope, MemoryScope::Personal(PersonalOwner::Subject(_)))
+				});
+			if !subject_owned {
+				continue;
+			}
+			let origin_run = origin.get("origin_run_id");
+			let has_origin_run = origin_run.is_some_and(|v| !v.is_null());
+			if source.source_kind == "drive" && !has_origin_run {
+				continue;
+			}
+			let mut threads = BTreeSet::new();
+			if let Some(thread) = parse_uuid(meta.get("thread_id")) {
+				threads.insert(thread);
+			}
+			let mut missing_run = false;
+			if has_origin_run {
+				if let Some(run_id) = parse_uuid(origin_run) {
+					if let Some(run_thread_id) =
+						run_thread_optional(&mut **tx, tenant, run_id).await?
+					{
+						threads.insert(run_thread_id);
+						let reads = crate::apps::identity::models::AuthorizationRunRead::for_run(
+							&mut **tx, run_id,
+						)
+						.await?;
+						threads.extend(reads.into_iter().map(|(thread, ..)| thread));
+					} else {
+						missing_run = true;
+					}
+				} else {
+					missing_run = true;
+				}
+			}
+			restricted.push((
+				source.id,
+				if missing_run || threads.is_empty() {
+					Restriction::Unrecoverable
+				} else {
+					Restriction::Threads(threads)
+				},
+			));
+			continue;
+		}
+		if meta.get("third_party_restricted") == Some(&Value::Bool(true)) {
+			let restriction = match parse_uuid(meta.get("thread_id")) {
+				Some(thread) => Restriction::Threads(BTreeSet::from([thread])),
+				None => Restriction::Unrecoverable,
 			};
-			Some(Ok((source.id, threads?)))
-		})
-		.collect()
+			restricted.push((source.id, restriction));
+		}
+	}
+	Ok(restricted)
 }
 
 /// The provenance rows of several exact revisions, read in one query.
