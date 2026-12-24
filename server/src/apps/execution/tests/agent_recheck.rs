@@ -256,6 +256,14 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			response_epoch: 1,
 			included_input_seq: run.observed_input_seq,
 			request_window: 1_000_000,
+			response: aidash_domain::provider::ModelResponse {
+				tool_calls: vec![aidash_domain::provider::ToolCall {
+					id: "call-0".into(),
+					name: "file_read".into(),
+					arguments: serde_json::json!({}),
+				}],
+				..Default::default()
+			},
 			..Default::default()
 		}));
 	// The worker opens a Stint with the Run's lease released (ADR 0255 §4):

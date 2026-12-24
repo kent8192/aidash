@@ -154,10 +154,11 @@ parent can release.
   of each inner transaction keeps the lease, so the step cannot end it before
   the last physical rollback, and a cancelled step leaves it to that rollback.
   Only a step that calls tools, or takes up a call that waited for its
-  operation, keeps this lease. Every other step commits its admission and works
-  in phases, each with the full recheck. A call that has to read stored bytes,
-  embed a query or have a Pod placed gives the lease up for it and takes it back
-  with that recheck. A withdrawal can land meanwhile; the call is then refused.
+  operation, keeps this lease. Every other step, the one that ends the Run with
+  an answer included, commits its admission and works in phases, each with the
+  full recheck. A call that has to read stored bytes, embed a query, have a Pod
+  placed or wait for the Runner of a Journal Query gives the lease up for it and
+  takes it back with that recheck. A withdrawal can land meanwhile; the call is then refused.
   An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
   still stops new work at entry and withdrawal waits for admitted calls.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
