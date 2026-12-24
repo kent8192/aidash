@@ -279,6 +279,12 @@ pub(crate) async fn insert_trigger(
 				"a Watcher is part of its Duty, not a trigger row".into(),
 			));
 		}
+		TriggerKind::ConductorResult => {
+			return Err(Error::Invalid(
+				"the Conductor's results reach the Duty that asked for them without a trigger"
+					.into(),
+			));
+		}
 	};
 	let row = DutyTriggerRecord::build()
 		.id(trigger.id)
@@ -2071,7 +2077,9 @@ pub(crate) async fn find(
 	else {
 		return Ok(None);
 	};
-	let kind = if row.trigger_id == row.duty_id {
+	let kind = if row.source == EventSource::ConductorResult.as_str() {
+		TriggerKind::ConductorResult
+	} else if row.trigger_id == row.duty_id {
 		TriggerKind::Watcher
 	} else {
 		DutyTriggerRecord::objects()

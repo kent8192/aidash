@@ -112,10 +112,19 @@ async fn read_wait_events(
 			});
 			// What the Duty's Router handed this Task, data like the
 			// event itself (#1011 D3).
-			if let Some(aidash_domain::duties::scripts::RouterAction::Deliver { input, .. }) =
-				&event.router
-			{
-				duty_event["input"] = serde_json::json!(input);
+			use aidash_domain::duties::scripts::RouterAction;
+			match &event.router {
+				Some(RouterAction::Deliver { input, .. }) => {
+					duty_event["input"] = serde_json::json!(input);
+				}
+				// An event under the key this Task was started with (#1659).
+				Some(RouterAction::Task {
+					title, description, ..
+				}) => {
+					duty_event["router"] =
+						serde_json::json!({"title": title, "description": description});
+				}
+				Some(RouterAction::Drop {} | RouterAction::Act {}) | None => {}
 			}
 			events.push(ThreadEvent {
 				generation,

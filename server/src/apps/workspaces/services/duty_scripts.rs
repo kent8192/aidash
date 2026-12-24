@@ -8,7 +8,7 @@
 //! end: a Router's action for its event, a Watcher's events delivered like a
 //! webhook's.
 use super::access::Lease;
-use super::duties::{requester_refused, start_with};
+use super::duties::{Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{
 	duties as duty_repository, duty_events as event_repository, duty_scripts as repository,
 };
@@ -60,7 +60,7 @@ async fn start_script(
 		duty,
 		(Utc::now(), ""),
 		(title, description.to_owned()),
-		Some(role),
+		Work::Script(role),
 	)
 	.await?;
 	let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
@@ -570,14 +570,37 @@ async fn decide(
 	let (outcome, reason, task, run) = match &action {
 		RouterAction::Drop {} => (EventOutcome::Dropped, None, None, None),
 		RouterAction::Act {} => (EventOutcome::Acted, None, None, None),
-		RouterAction::Task { .. } if duty.halt.is_some() => (
-			EventOutcome::Skipped,
-			Some(format!("the Duty is {}", duty.status())),
-			None,
-			None,
-		),
-		RouterAction::Task { title, description } => {
-			if let Some(reason) = super::duties::budget_skip(lease, &tenant, duty, now).await? {
+		RouterAction::Task {
+			title,
+			description,
+			key,
+			conductor,
+		} => {
+			let open = match key {
+				Some(key) => repository::open_work(lease.tx(), &tenant, duty.id, key).await?,
+				None => None,
+			};
+			if let Some(open) = open {
+				// One piece of work per key: the event goes to the open Task, and
+				// one that says nothing new costs no model call (#1659).
+				if open.payload == event.payload {
+					let reason = aidash_domain::duties::skip::UNCHANGED.to_owned();
+					(EventOutcome::Skipped, Some(reason), None, None)
+				} else if let Some(run) = repository::active_run(lease.tx(), open.task).await? {
+					(EventOutcome::Delivered, None, Some(open.task), Some(run))
+				} else {
+					let reason = format!(
+						"Router: Task {} is open under this key but no Run works on it",
+						open.task
+					);
+					(EventOutcome::Failed, Some(reason), None, None)
+				}
+			} else if duty.halt.is_some() {
+				let reason = format!("the Duty is {}", duty.status());
+				(EventOutcome::Skipped, Some(reason), None, None)
+			} else if let Some(reason) =
+				super::duties::budget_skip(lease, &tenant, duty, now).await?
+			{
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else {
 				let description = events::event_task_description(
@@ -592,13 +615,16 @@ async fn decide(
 				// fence. Its title and description stay inside it (ADR 0142).
 				// Several decisions may start Tasks in one pass; each start
 				// keys on its own time.
+				let work = conductor
+					.as_ref()
+					.map_or(Work::Target, |work| Work::Conductor(&work.goal));
 				let task = start_with(
 					f,
 					lease,
 					duty,
 					(Utc::now(), ""),
 					(duty.definition.title.clone(), description),
-					None,
+					work,
 				)
 				.await?;
 				duty_repository::insert_tick(
@@ -614,6 +640,7 @@ async fn decide(
 						reason: Some(format!("event: {} (router)", kind.as_str())),
 						task_id: Some(task),
 						started_by: None,
+						conductor: conductor.is_some() || duty.definition.conductor,
 					},
 				)
 				.await?;

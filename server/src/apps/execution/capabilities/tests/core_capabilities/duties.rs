@@ -2058,6 +2058,281 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 	c.close().await;
 }
 
+/// A Duty for the Conductor with `goal`, on the model the test Agent uses.
+async fn conductor_duty(c: &CoreFixture, title: &str, goal: &str) -> Value {
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent =
+		c.f.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	json!({
+		"title": title,
+		"mission": "Keep every shelf stocked.",
+		"goal": goal,
+		"conductor": true,
+		"task_model": {"model": agent.config["model"]},
+	})
+}
+
+/// The one Run of a Task, by the Agent that does it.
+async fn run_of(c: &CoreFixture, task: Uuid) -> aidash_domain::Run {
+	c.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap()
+}
+
+/// How often an event woke the Run of `task`.
+async fn duty_event_wakes(c: &CoreFixture, task: Uuid) -> i64 {
+	sqlx::query_scalar(
+		"SELECT count(*) FROM run_activations a JOIN task_executions r ON r.id = a.run_id WHERE r.task_id = $1 AND a.reason LIKE 'duty_event:%'",
+	)
+	.bind(task)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// A Duty hands work to the Conductor without anyone approving its Goal. One key
+/// is one piece of work: an equal observation wakes nobody and a changed one
+/// reaches the open Thread. What the Conductor reached comes back to the Router,
+/// and the key is free again (#1659 decisions 1, 2, 4 and 15).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let goal = "Every shelf is full, confirmed by a new count.";
+	let mut body = conductor_duty(&c, "Shelf check", goal).await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	assert_eq!(duty["conductor"], true, "{duty}");
+	assert!(duty["agent"].is_null(), "{duty}");
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (url, secret) = (
+		trigger["url"].as_str().unwrap().to_owned(),
+		trigger["secret"].as_str().unwrap().to_owned(),
+	);
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	// Sends one observation and settles the Router with `decision`.
+	let observe = async |body: Value, delivery: &str| {
+		let (status, receipt) = send_delivery(
+			&c,
+			&url,
+			Some(&secret),
+			body.to_string().as_bytes(),
+			Some(delivery),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing", "{receipt}");
+		let (router, _) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		(event, router)
+	};
+
+	// The first observation starts the work.
+	let (started, router) = observe(json!({"shelf": 7, "count": 0}), "first").await;
+	assert_eq!(started["outcome"], "started", "{started}");
+	assert_eq!(
+		entry_run(&c, router).await.agent_id,
+		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+		"a Duty without an Agent runs its scripts in Script Runner"
+	);
+	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	assert_eq!(root.goal.as_deref(), Some(goal));
+	assert!(
+		root.description.contains("Shelf 7 is empty."),
+		"{}",
+		root.description
+	);
+	let run = run_of(&c, task).await;
+	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
+	assert!(
+		run.recovery.team_tasks.is_empty(),
+		"the Conductor chooses the team"
+	);
+	let ready: i64 = sqlx::query_scalar("SELECT count(*) FROM run_activations WHERE run_id = $1")
+		.bind(run.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(ready > 0, "nobody has to approve the start");
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE task_id = $1")
+		.bind(task)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(asked, 0);
+
+	// The same observation again costs nothing.
+	let (same, _) = observe(json!({"count": 0, "shelf": 7}), "second").await;
+	assert_eq!(same["outcome"], "skipped", "{same}");
+	assert_eq!(same["reason"], aidash_domain::duties::skip::UNCHANGED);
+	assert_eq!(duty_event_wakes(&c, task).await, 0);
+
+	// A changed one reaches the same Thread.
+	let (changed, _) = observe(json!({"shelf": 7, "count": 2}), "third").await;
+	assert_eq!(changed["outcome"], "delivered", "{changed}");
+	assert_eq!(changed["task_id"], json!(task));
+	assert_eq!(duty_event_wakes(&c, task).await, 1);
+	assert_eq!(ticks(&c, id).await.len(), 1, "one piece of work");
+
+	// Its result comes back to the Router, with the key.
+	finish_task(&c, task).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
+	assert_eq!(stdin["event"]["task_id"], json!(task));
+	assert_eq!(stdin["event"]["key"], "shelf-7");
+	assert_eq!(stdin["event"]["goal"], goal);
+	assert_eq!(stdin["event"]["status"], "completed");
+	assert_eq!(stdin["open_tasks"], json!([]));
+
+	// The key is free, so the Router may start again; the chain goes on.
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let result = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["source"] == "conductor_result")
+		.unwrap();
+	assert_eq!(result["outcome"], "started", "{result}");
+	assert_ne!(result["task_id"], json!(task));
+	assert!(result["chain_depth"].as_i64().unwrap() > 0, "{result}");
+	c.close().await;
+}
+
+/// The Router of a Duty that names an Agent hands one case to the Conductor with
+/// its own Goal; the Duty's other work keeps its Agent (#1659 decision 1).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_hands_one_case_to_the_conductor(#[future] capability_fixture: CoreFixture) {
+	let c = capability_fixture.await;
+	let mut body = router_duty("Mixed work");
+	body["task_model"] = conductor_duty(&c, "", "").await["task_model"].clone();
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	for (nth, conductor) in [Some("The unknown failure is explained."), None]
+		.into_iter()
+		.enumerate()
+	{
+		let (status, receipt) = send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			json!({"run": nth}).to_string().as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		let (router, _) = script_task(&c, id, "router").await;
+		let mut decision = json!({"action": "task", "title": "Look into it"});
+		if let Some(goal) = conductor {
+			decision["conductor"] = json!({"goal": goal});
+		}
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let started = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		assert_eq!(started["outcome"], "started", "{started}");
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		let team = run_of(&c, task).await.recovery.team_tasks;
+		match conductor {
+			Some(goal) => {
+				assert!(team.is_empty(), "the Conductor chooses the team");
+				let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+				assert_eq!(root.goal.as_deref(), Some(goal));
+			}
+			None => assert_eq!(entry_run(&c, task).await.agent_id, "research"),
+		}
+	}
+	c.close().await;
+}
+
+/// Without a Router the Conductor's result is recorded and starts nothing, or the
+/// Duty would work on its own results without end; "Run now" reports none
+/// (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let home = thread(&c).await;
+	let complete = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	for missing in ["goal", "task_model"] {
+		let mut body = complete.clone();
+		body.as_object_mut().unwrap().remove(missing);
+		let (status, refusal) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/threads/{home}/duties"),
+			body,
+		)
+		.await;
+		assert_eq!(status, 422, "without {missing}: {refusal}");
+	}
+	let mut body = complete;
+	body["trigger"] = json!({"kind": "interval", "every_seconds": 3600});
+	let duty = register(&c, home, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+
+	let (status, manual) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{manual}");
+	finish_task(
+		&c,
+		serde_json::from_value(manual["task_id"].clone()).unwrap(),
+	)
+	.await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	assert!(events_of(&c, id).await.is_empty(), "a person started it");
+
+	make_due(&c, id).await;
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().started.len(), 1);
+	let task = ticks(&c, id).await[1].2.unwrap();
+	finish_task(&c, task).await;
+	for _ in 0..3 {
+		pass(&c.f, Utc::now()).await.unwrap();
+	}
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert_eq!(events[0]["source"], "conductor_result");
+	assert_eq!(events[0]["outcome"], "skipped", "{events:?}");
+	assert_eq!(
+		events[0]["reason"],
+		aidash_domain::duties::skip::RESULT_WITHOUT_ROUTER
+	);
+	assert_eq!(ticks(&c, id).await.len(), 2, "the result starts nothing");
+	c.close().await;
+}
+
 /// A Watcher runs on its own interval without a time trigger, and the events
 /// it prints go the way a webhook's go: here, without a Router, the first
 /// starts a Task and the second finds it open, even when delivery is

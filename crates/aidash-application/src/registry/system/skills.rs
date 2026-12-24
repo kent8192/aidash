@@ -89,10 +89,10 @@ pub fn definitions() -> Result<Vec<Entry>> {
 /// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
 /// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
 #[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.1.0";
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.2.0";
 #[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"adf9c5042d3d366e97433c602e16a567fcfca44945a2f337549bfb44a1e52959";
+	"e080f70dfd87b3bf77c1a6456841f6d8bf48d73ae6d048fd6814e33b9becdda1";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -109,6 +109,7 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	file!("apps.md");
 	file!("duties-and-events.md");
 	file!("examples.md");
+	file!("keeping-a-condition-true.md");
 	file!("script-tools.md");
 	file!("sdk-python.md");
 	file!("sdk-shell.md");

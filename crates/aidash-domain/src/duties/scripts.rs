@@ -404,6 +404,15 @@ pub fn router_input(event: &Value, trigger: (Uuid, &str), open_tasks: &[OpenTask
 	})
 }
 
+/// Work a Router hands to the Conductor instead of the Duty's own target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConductorWork {
+	/// What the Conductor has to reach. It is an instruction, so what the event
+	/// says belongs in the Task's description, which the Conductor reads as data.
+	pub goal: String,
+}
+
 /// What a Router decided about one event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -420,6 +429,14 @@ pub enum RouterAction {
 		title: String,
 		#[serde(default)]
 		description: String,
+		/// What the Task is about, at most 256 bytes. While a Task started under
+		/// a key is open, an event with that key goes to it and starts no second
+		/// one, and an unchanged event does not wake it (#1659).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		key: Option<String>,
+		/// Hand this Task to the Conductor, whatever carries the Duty out.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		conductor: Option<ConductorWork>,
 	},
 	/// Hand the input to an open Task of the Duty and wake it.
 	Deliver { task_id: Uuid, input: String },
@@ -452,15 +469,32 @@ pub fn parse_router(stdout: &str) -> std::result::Result<RouterAction, String> {
 	if text.is_empty() {
 		return Err("the Router printed nothing; it must print one JSON object".into());
 	}
-	let action: RouterAction = serde_json::from_str(text).map_err(|error| {
+	let mut action: RouterAction = serde_json::from_str(text).map_err(|error| {
 		format!(
 			"the Router's output is not a valid action: {}",
 			short(&error.to_string(), 200)
 		)
 	})?;
-	match &action {
+	match &mut action {
 		RouterAction::Drop {} | RouterAction::Act {} => {}
-		RouterAction::Task { title, description } => {
+		RouterAction::Task {
+			title,
+			description,
+			key,
+			conductor,
+		} => {
+			*key = super::events::normalize_event_key(key.as_deref())
+				.map_err(|error| error.to_string())?;
+			if let Some(work) = conductor {
+				if work.goal.trim().is_empty()
+					|| work.goal.chars().count() > MAX_ROUTED_TEXT
+					|| work.goal.contains('\0')
+				{
+					return Err(format!(
+						"a Router hands work to the Conductor with a Goal of 1 to {MAX_ROUTED_TEXT} characters without NUL"
+					));
+				}
+			}
 			let title = title.trim();
 			if title.is_empty()
 				|| title.chars().count() > TITLE_MAX

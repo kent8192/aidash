@@ -191,6 +191,10 @@ pub struct Definition {
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<EntityRef>,
+	/// Hand each piece of work to the Conductor, which chooses the team, in
+	/// place of an Agent or a Playbook. `goal` says what it has to reach (#1659).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub conductor: bool,
 	/// When the Duty wakes by the clock, if it does.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<Trigger>,
@@ -290,17 +294,7 @@ impl Definition {
 				"pause_after_failures must be from 0 (never) to {MAX_PAUSE_AFTER_FAILURES}"
 			)));
 		}
-		if self.agent.is_some() == self.playbook.is_some()
-			|| self
-				.agent
-				.as_ref()
-				.or(self.playbook.as_ref())
-				.is_none_or(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
-		{
-			return Err(Error::Invalid(
-				"a Duty names one version of an Agent or a Playbook".into(),
-			));
-		}
+		self.validate_target()?;
 		if !MAX_LATENESS_SECONDS.contains(&self.max_lateness_seconds) {
 			return Err(Error::Invalid(
 				"a Duty's maximum lateness must be between one minute and seven days".into(),
@@ -311,6 +305,26 @@ impl Definition {
 			Some(trigger) => trigger.validate(now),
 			None => Ok(()),
 		}
+	}
+
+	/// Exactly one of an Agent, a Playbook and the Conductor carries it out.
+	fn validate_target(&self) -> Result<()> {
+		let named: Vec<&EntityRef> = self.agent.iter().chain(&self.playbook).collect();
+		if named.len() + usize::from(self.conductor) != 1
+			|| named
+				.iter()
+				.any(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
+		{
+			return Err(Error::Invalid(
+				"a Duty names one version of an Agent or a Playbook, or the Conductor".into(),
+			));
+		}
+		if self.conductor && self.goal.is_none() {
+			return Err(Error::Invalid(
+				"a Duty that hands its work to the Conductor needs a Goal".into(),
+			));
+		}
+		Ok(())
 	}
 
 	fn validate_scripts(&self) -> Result<()> {
@@ -540,6 +554,10 @@ pub struct Patch {
 	/// Move to another version of the same Agent, or another Agent.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<EntityRef>,
+	/// `true` hands the work to the Conductor instead of an Agent or a
+	/// Playbook; the Duty then needs a Goal (#1659).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<TriggerChoice>,
 	/// `"default"` returns to the Requester's own default mode.
@@ -652,9 +670,10 @@ impl Patch {
 		if let Some(model) = &self.task_model {
 			next.task_model = Some(model.clone());
 		}
-		if self.agent.is_some() || self.playbook.is_some() {
+		if self.agent.is_some() || self.playbook.is_some() || self.conductor.is_some() {
 			next.agent = self.agent.clone();
 			next.playbook = self.playbook.clone();
+			next.conductor = self.conductor == Some(true);
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),
@@ -749,6 +768,10 @@ pub struct Tick {
 	pub task_id: Option<Uuid>,
 	/// The person who clicked "Run now"; None for a scheduled tick.
 	pub started_by: Option<String>,
+	/// Its work was handed to the Conductor, whose result comes back to the
+	/// Duty as an event (#1659).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub conductor: bool,
 }
 
 /// What the scheduler does with a Duty whose next tick is due.
@@ -1068,6 +1091,13 @@ pub mod skip {
 	/// A Task of the receiving Duty caused the event and its trigger does not
 	/// take its own events (#1656 decision 9).
 	pub const OWN_EVENT: &str = "caused by the Duty's own Task";
+	/// What the Conductor reached came back, and only a Router decides what
+	/// follows: starting the Duty's work for it would never end (#1659).
+	pub const RESULT_WITHOUT_ROUTER: &str =
+		"the Conductor's result is recorded; the Duty has no Router to act on it";
+	/// The Thread opened under the Router's key already has this observation
+	/// (#1659 decision 15).
+	pub const UNCHANGED: &str = "the open Thread with this key already has the same event";
 }
 
 /// Consecutive failures after one more settled tick, and whether the Duty

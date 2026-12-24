@@ -695,6 +695,7 @@ mod duty_templates {
 			mission: "Fix failing CI runs.".into(),
 			procedure: "1. Read the failed job.".into(),
 			goal: None,
+			conductor: false,
 			agent: Some(EntityRef {
 				id: "ci-fixer".into(),
 				version: "1.0.0".into(),

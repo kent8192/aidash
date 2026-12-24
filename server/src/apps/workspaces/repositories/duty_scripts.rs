@@ -500,6 +500,95 @@ pub(crate) async fn open_tasks(
 		.collect())
 }
 
+/// An open Task a Router started under a key, and what its Run last read.
+pub(crate) struct OpenWork {
+	pub task: Uuid,
+	/// The payload of the event that started it or was last delivered to it.
+	pub payload: Value,
+}
+
+/// The open Task of the Duty its Router started under `key`, if there is one
+/// (#1659). The caller holds the Duty's row, so no second one starts beside it.
+pub(crate) async fn open_work(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	key: &str,
+) -> Result<Option<OpenWork>> {
+	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty)
+		.await?
+		.into_iter()
+		.map(|task| task.task_id)
+		.collect();
+	if open.is_empty() {
+		return Ok(None);
+	}
+	let events = |column: &str| {
+		// orm-query-exception: filters on a key inside the router JSON document
+		Query::select()
+			.column(Alias::new(column))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("outcome").is_in(["started", "delivered"]))
+			.order_by(Alias::new("seq"), Order::Desc)
+			.limit(1)
+			.to_owned()
+	};
+	let task: Option<Uuid> = native::query_scalar(
+		&events("task_id")
+			.and_where(
+				Expr::col("task_id").is_in(open.into_iter().map(Expr::value).collect::<Vec<_>>()),
+			)
+			.and_where(router_key().eq(key.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(task) = task else {
+		return Ok(None);
+	};
+	// Whatever reached the Task last, under this key or not.
+	let payload: Option<Value> = native::query_scalar(
+		&events("payload")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(Some(OpenWork {
+		task,
+		payload: payload.unwrap_or_default(),
+	}))
+}
+
+/// The key the Router started `task` under, if it gave one.
+pub(crate) async fn work_key(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<String>> {
+	native::query_scalar(
+		// orm-query-exception: selects a key inside the router JSON document
+		&Query::select()
+			.expr_as(router_key(), Alias::new("work_key"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.and_where(router_key().is_not_null())
+			.order_by(Alias::new("seq"), Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await
+}
+
+/// The key in the decision a Router's event records.
+fn router_key() -> reinhardt::query::SimpleExpr {
+	Expr::cust("router->>'key'")
+}
+
 /// The Run working on `task` now, if it has not ended.
 pub(crate) async fn active_run(
 	tx: &mut dyn TransactionExecutor,

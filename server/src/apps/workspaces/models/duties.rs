@@ -113,6 +113,9 @@ pub struct DutyRecord {
 	/// The exact Script tool versions an inline Router or Watcher may call.
 	#[field]
 	pub allowed_script_tools: Json<Value>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
 }
 
 #[model(app_label = "workspaces", table_name = "duty_ticks")]
@@ -155,6 +158,9 @@ pub struct DutyTickRecord {
 	pub started_by: Option<String>,
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+	/// Its Task was handed to the Conductor (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
 }
 
 /// A Duty Trigger other than the clock (#1011): a webhook, another Duty's

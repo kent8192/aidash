@@ -23,6 +23,7 @@ fn definition(trigger: Trigger) -> Definition {
 		mission: "Summarize yesterday's merged pull requests.".into(),
 		procedure: String::new(),
 		goal: None,
+		conductor: false,
 		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
@@ -787,4 +788,45 @@ fn the_procedure_supplies_a_unicode_bounded_duty_goal() {
 	assert!(goal.starts_with("調調"));
 	assert_eq!(goal.chars().count(), DUTY_INVOCATION_GOAL_CHARACTERS);
 	crate::goal::validate_goal(Some(&goal)).unwrap();
+}
+
+/// The Conductor is a third target, on its own and with a Goal (#1659).
+#[rstest]
+fn a_duty_hands_its_work_to_the_conductor_with_a_goal() {
+	// Arrange
+	let now = at("2026-12-25T00:00:00Z");
+	let base = definition(cron("0 9 * * *", "UTC"));
+	assert!(
+		serde_json::to_value(&base)
+			.unwrap()
+			.get("conductor")
+			.is_none()
+	);
+	// Act: naming the Conductor takes the Agent's place.
+	let (handed, retimed) =
+		patch(serde_json::json!({"conductor": true, "goal": "Every invoice matches."}))
+			.apply(&base);
+	// Assert
+	assert!(!retimed);
+	assert!(handed.conductor);
+	assert_eq!(handed.agent, None);
+	assert!(handed.validate(now).is_ok());
+	let mut aimless = handed.clone();
+	aimless.goal = None;
+	assert!(
+		aimless
+			.validate(now)
+			.unwrap_err()
+			.to_string()
+			.contains("Goal")
+	);
+	let mut both = handed.clone();
+	both.agent = base.agent.clone();
+	assert!(both.validate(now).is_err());
+	let (nobody, _) = patch(serde_json::json!({"conductor": false})).apply(&handed);
+	assert!(nobody.validate(now).is_err());
+	let (staffed, _) =
+		patch(serde_json::json!({"agent": {"id": "reporter", "version": "1.0.0"}})).apply(&handed);
+	assert!(!staffed.conductor);
+	assert!(staffed.validate(now).is_ok());
 }

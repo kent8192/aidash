@@ -1919,7 +1919,6 @@
   "playbookImported": "エディターに読み込みました。",
   "playbookMissingAgents": "不足している推奨エージェント",
   "playbookRead": "このプレイブックを読む",
-  "playbookDutyNone": "なし（Conductor が仕事を設計）",
   "playbookDutyHelp": "職務はプレイブックを書かれたとおりに実行します。オープンシートのあるプレイブックは選べません。",
   "dutyPlaybook": "プレイブック",
   "playbookNewTaskId": "新しい Task ID",

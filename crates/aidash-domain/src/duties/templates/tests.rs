@@ -25,6 +25,7 @@ fn definition() -> Definition {
 		mission: "Fix failing CI runs on main.\nKeep the build green.".into(),
 		procedure: "1. Read the failed job.\n2. Open a pull request.".into(),
 		goal: None,
+		conductor: false,
 		agent: Some(EntityRef {
 			id: "ci-fixer".into(),
 			version: "1.2.0".into(),
@@ -239,7 +240,7 @@ fn an_installed_template_is_a_duty_with_its_time_trigger_and_the_chosen_agent() 
 		version: "3.0.0".into(),
 	};
 	// Act
-	let duty = template.definition(agent.clone(), None);
+	let duty = template.definition(Some(agent.clone()), None);
 	// Assert: the work and the time trigger as given, the defaults of a new Duty.
 	assert!(duty.validate(now()).is_ok());
 	assert_eq!(duty.title, "GitHub CI duty");
@@ -355,10 +356,10 @@ fn an_update_changes_the_work_and_keeps_the_requesters_choices() {
 	next.mission = "Fix CI and report it.".into();
 	next.watcher = None;
 	let installed = template().definition(
-		EntityRef {
+		Some(EntityRef {
 			id: "local-fixer".into(),
 			version: "3.0.0".into(),
-		},
+		}),
 		None,
 	);
 	// Act
@@ -382,7 +383,7 @@ fn a_template_carries_the_script_tools_a_duty_names() {
 	duty.router_tool = Some("route-ci@1.2.0".into());
 	duty.allowed_script_tools = vec!["normalize-run@1.0.0".into()];
 	let template = Template::from_duty(&duty, &[TriggerKind::Webhook], &notes(), true).unwrap();
-	let installed = template.definition(duty.agent.clone().unwrap(), None);
+	let installed = template.definition(duty.agent.clone(), None);
 	assert_eq!(installed.router_tool, duty.router_tool);
 	assert_eq!(installed.allowed_script_tools, duty.allowed_script_tools);
 	let mut next = template.clone();
@@ -430,4 +431,33 @@ fn a_later_version_of_the_same_template_supersedes_it(
 	let source = Source::of(&version("github-ci-duty", "1.0.0"), Some(Uuid::nil()));
 	assert_eq!(source.superseded_by(&candidate), newer);
 	assert_eq!(source.shown().install_key, None);
+}
+
+/// A Duty the Conductor carries out installs without an Agent; an Agent the
+/// person chooses takes its place (#1659).
+#[rstest]
+fn a_template_says_the_conductor_carries_the_duty_out() {
+	// Arrange
+	let mut duty = definition();
+	duty.agent = None;
+	duty.conductor = true;
+	duty.goal = Some("The build on main is green.".into());
+	// Act
+	let template = Template::from_duty(&duty, &[TriggerKind::Webhook], &notes(), true).unwrap();
+	// Assert
+	assert!(template.validate(now()).is_ok());
+	let installed = template.definition(None, None);
+	assert!(installed.conductor);
+	assert_eq!(installed.agent, None);
+	assert!(installed.validate(now()).is_ok());
+	let chosen = definition().agent;
+	let staffed = template.definition(chosen.clone(), None);
+	assert!(!staffed.conductor);
+	assert_eq!(staffed.agent, chosen);
+	let mut both = template;
+	both.agent = Some(SuggestedAgent {
+		id: "ci-fixer".into(),
+		version: "1.2.0".into(),
+	});
+	assert!(both.validate(now()).is_err());
 }

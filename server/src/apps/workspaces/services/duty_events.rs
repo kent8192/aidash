@@ -3,7 +3,7 @@
 //! requester: each starts or wakes a Task that acts for the Duty's requester,
 //! and its content reaches the Agent as data.
 use super::access::Lease;
-use super::duties::{Adapter, requester_refused, start_with};
+use super::duties::{Adapter, Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{duties as duty_repository, duty_events as repository};
 use crate::{
 	Error, Result,
@@ -1296,6 +1296,46 @@ pub(super) async fn enqueue_completion(
 	Ok(())
 }
 
+/// Reports to the Duty what the Conductor reached with work it handed over, for
+/// its Router to decide what follows (#1659 decision 1). The caller holds the
+/// Duty's row.
+pub(super) async fn enqueue_conductor_result(
+	tx: &mut dyn TransactionExecutor,
+	ended: &duty_repository::Ended,
+	duty: &Duty,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::{duty_scripts, goals};
+	let tenant = &ended.tenant;
+	let cause = repository::resolve_cause(&mut *tx, tenant, ended.task).await?;
+	let task = goals::task(&mut *tx, ended.task, false).await?;
+	let key = duty_scripts::work_key(&mut *tx, tenant, ended.task).await?;
+	let (result, error) = duty_scripts::outcome(&mut *tx, tenant, ended.task).await?;
+	let payload = events::ConductorResult {
+		task_id: ended.task,
+		thread_id: task.thread_id,
+		key: key.as_deref(),
+		goal: task.goal.as_deref(),
+		status: ended.status,
+		result: result.as_deref(),
+		error: error.as_deref(),
+	}
+	.payload();
+	repository::enqueue(
+		tx,
+		tenant,
+		duty.thread_id,
+		duty.id,
+		None,
+		EventSource::ConductorResult,
+		None,
+		now,
+		payload,
+		Some(&cause),
+	)
+	.await
+}
+
 /// Marks the `duty_events` row whose started Task ended `Failed` as `failed`
 /// (#1656 Section G).
 pub(super) async fn mark_task_failed(
@@ -1733,6 +1773,10 @@ async fn resolve_trigger(
 	duty: &Duty,
 	event: &DutyEvent,
 ) -> Result<Option<(TriggerKind, WhileBusy)>> {
+	// What the Conductor reached waits for a paused Duty rather than get lost.
+	if event.source == EventSource::ConductorResult {
+		return Ok(Some((TriggerKind::ConductorResult, WhileBusy::All)));
+	}
 	if event.source == EventSource::Watcher || event.trigger_id == duty.id {
 		let while_busy = duty
 			.definition
@@ -2027,8 +2071,15 @@ async fn advance_head_event(
 		}
 		let mut next_step = HeadStep::ProcessedContinue;
 		if run.is_none() {
+			// Only a Router acts on the Conductor's result: the Duty's own work
+			// started for it would report again, without end (#1659).
+			if event.source == EventSource::ConductorResult
+				&& duty.definition.router_program().is_none()
+			{
+				event.outcome = EventOutcome::Skipped;
+				event.reason = Some(aidash_domain::duties::skip::RESULT_WITHOUT_ROUTER.into());
 			// Section D (1): halted
-			if duty.halt.is_some() {
+			} else if duty.halt.is_some() {
 				if while_busy != WhileBusy::Skip {
 					return Ok(HeadStep::Hold);
 				}
@@ -2100,8 +2151,15 @@ async fn advance_head_event(
 				let description =
 					events::event_task_description(&duty.definition.mission, &event, &kind, None);
 				let title = duty.definition.title.clone();
-				let task =
-					start_with(f, lease, &duty, (now, ""), (title, description), None).await?;
+				let task = start_with(
+					f,
+					lease,
+					&duty,
+					(now, ""),
+					(title, description),
+					Work::Target,
+				)
+				.await?;
 				event.outcome = EventOutcome::Started;
 				event.task_id = Some(task);
 				duty_repository::insert_tick(
@@ -2117,6 +2175,7 @@ async fn advance_head_event(
 						reason: Some(format!("event: {}", kind.as_str())),
 						task_id: Some(task),
 						started_by: None,
+						conductor: duty.definition.conductor,
 					},
 				)
 				.await?;

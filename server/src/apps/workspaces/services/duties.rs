@@ -291,6 +291,13 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(())
 	}
+	async fn require_conductor(
+		&mut self,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> aidash_application::Result<()> {
+		conductor_model(self.access, selection).await?;
+		Ok(())
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -963,6 +970,34 @@ fn tick_key(duty: Uuid, scheduled_at: DateTime<Utc>, part: &str) -> Uuid {
 	uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
+/// What a Task a Duty starts works on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Work<'a> {
+	/// The Duty's own work, done by the Agent, Playbook or Conductor it names.
+	Target,
+	/// Work its Router hands to the Conductor with this Goal (#1659).
+	Conductor(&'a str),
+	/// One of its scripts, which no model runs.
+	Script(aidash_domain::duties::scripts::Role),
+}
+
+/// The model the Conductor of a Duty's Thread runs on: the Tenant's choice, else
+/// the Duty's.
+async fn conductor_model(
+	access: &mut Access,
+	selection: Option<&aidash_domain::TaskModel>,
+) -> Result<aidash_domain::TaskModel> {
+	let mut model = crate::apps::identity::repositories::conductor_model::read(
+		&mut **access.tx,
+		&access.identity.tenant,
+	)
+	.await?
+	.or_else(|| selection.cloned())
+	.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?;
+	crate::authorization::catalog::pin_task_model(access, &mut model).await?;
+	Ok(model)
+}
+
 /// Opens one conducted Thread for this invocation and returns its Root Task.
 async fn start(
 	f: &Federation,
@@ -972,7 +1007,7 @@ async fn start(
 ) -> Result<Uuid> {
 	let description = duty.definition.mission.clone();
 	let title = duty.definition.title.clone();
-	start_with(f, lease, duty, key, (title, description), None).await
+	start_with(f, lease, duty, key, (title, description), Work::Target).await
 }
 
 /// [`start`] with the Task title and description an event, a Router or a
@@ -983,13 +1018,10 @@ pub(crate) async fn start_with(
 	duty: &Duty,
 	key: (DateTime<Utc>, &str),
 	(title, description): (String, String),
-	script: Option<aidash_domain::duties::scripts::Role>,
+	work: Work<'_>,
 ) -> Result<Uuid> {
-	use crate::authorization::{
-		catalog,
-		execution::{self, conductor},
-	};
-	use aidash_application::threads::mutations::{self, ConductedAdmission};
+	use crate::authorization::{catalog, execution::conductor};
+	use aidash_application::threads::mutations;
 	use aidash_domain::run_state::WaitingState;
 	let duty_tenant = lease.access_mut().identity.tenant.clone();
 	if crate::apps::knowledge::repositories::memory_enrollment::managed_duty(
@@ -1061,7 +1093,43 @@ pub(crate) async fn start_with(
 		.await?;
 	}
 	let access = lease.access_mut();
+	let script = match work {
+		Work::Script(role) => Some(role),
+		Work::Target | Work::Conductor(_) => None,
+	};
+	let goal = match work {
+		Work::Conductor(goal) => Some(goal.to_owned()),
+		Work::Target if definition.conductor => definition.goal.clone(),
+		Work::Target | Work::Script(_) => None,
+	};
+	if let Some(goal) = goal {
+		return hand_to_conductor(
+			f,
+			access,
+			duty,
+			&card,
+			(title, description, goal),
+			scheduled,
+		)
+		.await;
+	}
 	let (document, seat_instructions) = match &definition.playbook {
+		_ if definition.conductor => {
+			// Such a Duty has no Agent of its own to run its scripts.
+			let agent = crate::apps::registry::services::script_calls::script_runner();
+			(
+				Some(
+					conductor::agent_document(
+						access,
+						&agent,
+						definition.task_model.as_ref(),
+						"Run the Duty script locally for its Requester.",
+					)
+					.await?,
+				),
+				Default::default(),
+			)
+		}
 		Some(reference) if script.is_some() => {
 			use aidash_domain::{
 				duties::scripts::{Program, Role},
@@ -1132,68 +1200,39 @@ pub(crate) async fn start_with(
 			Default::default(),
 		),
 	};
-	let model = crate::apps::identity::repositories::conductor_model::read(
-		&mut **access.tx,
-		&access.identity.tenant,
-	)
-	.await?
-	.or_else(|| definition.task_model.clone());
-	let mut model = if let Some(model) = model {
-		model
-	} else {
-		let agent = catalog::entry(
-			access,
-			definition
-				.agent
-				.as_ref()
-				.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
-			"agent.execute",
-		)
-		.await?;
-		let model = serde_json::from_value::<Option<EntityRef>>(agent.config["model"].clone())?
-			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?;
-		aidash_domain::TaskModel {
-			model,
-			reasoning_effort: None,
+	let model = match conductor_model(access, definition.task_model.as_ref()).await {
+		Err(Error::TaskModel(aidash_domain::TaskModelRefusal::TaskModelRequired)) => {
+			let agent = catalog::entry(
+				access,
+				definition
+					.agent
+					.as_ref()
+					.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
+				"agent.execute",
+			)
+			.await?;
+			let model = serde_json::from_value::<Option<EntityRef>>(agent.config["model"].clone())?
+				.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?;
+			let mut model = aidash_domain::TaskModel {
+				model,
+				reasoning_effort: None,
+			};
+			catalog::pin_task_model(access, &mut model).await?;
+			model
 		}
+		model => model?,
 	};
-	catalog::pin_task_model(access, &mut model).await?;
 	let goal = definition.invocation_goal();
-	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
-	access.require_thread(thread, "task.create").await?;
-	let creator = access.identity.subject.clone();
-	let task = f
-		.store
-		.create_task_with_duty_in(
-			&mut access.tx,
-			thread,
-			&aidash_domain::NewTask {
-				task_model: Some(model),
-				title,
-				description: task_request,
-				goal: Some(goal.clone()),
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			&creator,
-			None,
-			Some(if scheduled {
-				DutyTaskStart::Automatic(duty.id)
-			} else {
-				DutyTaskStart::Manual(duty.id)
-			}),
-		)
-		.await?;
-	// Webhook text is event data. Only a person can ask for @Card references.
-	crate::bootstrap::thread_mutations(access, &f.store)
-		.seal_root(&card, "")
-		.await?;
-	let agent = EntityRef {
-		id: aidash_domain::tool::conductor::ID.into(),
-		version: aidash_domain::tool::conductor::VERSION.into(),
-	};
-	execution::delegate_in(f, access, task.id, &agent).await?;
+	let task = open_root(
+		f,
+		access,
+		duty,
+		&card,
+		(title, description, goal.clone()),
+		model,
+		scheduled,
+	)
+	.await?;
 	let mut run =
 		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
 			.await?;
@@ -1284,6 +1323,72 @@ pub(crate) async fn start_with(
 	Ok(task.id)
 }
 
+/// Creates the Root Task of a Card a Duty opened and delegates it to the Card's
+/// Conductor.
+async fn open_root(
+	f: &Federation,
+	access: &mut Access,
+	duty: &Duty,
+	card: &aidash_domain::Thread,
+	(title, description, goal): (String, String, String),
+	model: aidash_domain::TaskModel,
+	scheduled: bool,
+) -> Result<aidash_domain::Task> {
+	use aidash_application::threads::mutations::ConductedAdmission;
+	access.require_thread(card.id, "task.create").await?;
+	let creator = access.identity.subject.clone();
+	let task = f
+		.store
+		.create_task_with_duty_in(
+			&mut access.tx,
+			card.id,
+			&aidash_domain::NewTask {
+				task_model: Some(model),
+				title,
+				description: format!("{description}\n\nProcedure: {}", duty.definition.procedure),
+				goal: Some(goal),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			&creator,
+			None,
+			Some(if scheduled {
+				DutyTaskStart::Automatic(duty.id)
+			} else {
+				DutyTaskStart::Manual(duty.id)
+			}),
+		)
+		.await?;
+	// Webhook text is event data. Only a person can ask for @Card references.
+	crate::bootstrap::thread_mutations(access, &f.store)
+		.seal_root(card, "")
+		.await?;
+	let agent = EntityRef {
+		id: aidash_domain::tool::conductor::ID.into(),
+		version: aidash_domain::tool::conductor::VERSION.into(),
+	};
+	crate::authorization::execution::delegate_in(f, access, task.id, &agent).await?;
+	Ok(task)
+}
+
+/// Hands work to the Conductor with a Goal nobody has to approve (#1659 decision
+/// 1). Its Run starts at once and chooses the team, as in a Thread whose person
+/// approved the Goal.
+async fn hand_to_conductor(
+	f: &Federation,
+	access: &mut Access,
+	duty: &Duty,
+	card: &aidash_domain::Thread,
+	request: (String, String, String),
+	scheduled: bool,
+) -> Result<Uuid> {
+	let model = conductor_model(access, duty.definition.task_model.as_ref()).await?;
+	Ok(open_root(f, access, duty, card, request, model, scheduled)
+		.await?
+		.id)
+}
+
 /// "Run now": an ordinary Run of the Duty as the person who clicked it,
 /// recorded in its history (#557 decision 24).
 async fn run_now(
@@ -1363,6 +1468,7 @@ async fn run_now(
 				reason: None,
 				task_id: Some(task),
 				started_by: Some(identity.subject.clone()),
+				conductor: duty.definition.conductor,
 			},
 		)
 		.await?;
@@ -1615,10 +1721,21 @@ async fn settle(
 			if ended.manual {
 				return Ok(true);
 			}
+			if ended.conductor {
+				// Before the Duty's row, in the order every event writer locks them.
+				crate::apps::workspaces::repositories::duty_events::lock_retained_quota_if_capped(
+					tx,
+					&ended.tenant,
+				)
+				.await?;
+			}
 			let Some(mut duty) = repository::load(tx, &ended.tenant, ended.duty, true).await?
 			else {
 				return Ok(true);
 			};
+			if ended.conductor {
+				super::duty_events::enqueue_conductor_result(tx, ended, &duty, now).await?;
+			}
 			let (failures, pause) = duties::after_settled(
 				duty.consecutive_failures,
 				ended.status,
@@ -1819,9 +1936,11 @@ async fn fire(
 			}
 			Err(error) => return Err(error),
 		}
-		let (target, action, kind) = match (&duty.definition.playbook, &duty.definition.agent) {
-			(Some(reference), _) => (reference, "registry.read", "Playbook"),
-			(_, Some(agent)) => (agent, "agent.execute", "Agent"),
+		let target = match (&duty.definition.playbook, &duty.definition.agent) {
+			(Some(reference), _) => Some((reference, "registry.read", "Playbook")),
+			(_, Some(agent)) => Some((agent, "agent.execute", "Agent")),
+			// The Conductor is built in; no Tenant withdraws it.
+			_ if duty.definition.conductor => None,
 			_ => return Err(Error::Invalid("Duty has no team".into())),
 		};
 		// A recalled Playbook version starts no Duty Task. The tick stops the
@@ -1850,20 +1969,24 @@ async fn fire(
 				Err(error) => return Err(error),
 			}
 		}
-		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
-			Ok(_) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
-				stopping = Some((
-					Halt::AgentVersionUnusable,
-					format!(
-						"{kind} {}@{} can no longer be started",
-						target.id, target.version
-					),
-					TickStatus::Failed,
-				));
-				return Err(error);
+		if let Some((target, action, kind)) = target {
+			match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
+				Ok(_) => {}
+				Err(
+					error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)),
+				) => {
+					stopping = Some((
+						Halt::AgentVersionUnusable,
+						format!(
+							"{kind} {}@{} can no longer be started",
+							target.id, target.version
+						),
+						TickStatus::Failed,
+					));
+					return Err(error);
+				}
+				Err(error) => return Err(error),
 			}
-			Err(error) => return Err(error),
 		}
 		// Its named Scratch Space must still be one its Requester may use:
 		// deleting the space stops the Duty, but a tick that held it then,
@@ -1923,6 +2046,7 @@ async fn fire(
 				reason: None,
 				task_id: Some(task),
 				started_by: None,
+				conductor: duty.definition.conductor,
 			},
 		)
 		.await?;
@@ -2020,6 +2144,7 @@ async fn skipped_tick(
 			reason: Some(reason.to_owned()),
 			task_id: None,
 			started_by: None,
+			conductor: false,
 		},
 	)
 	.await
@@ -2100,6 +2225,7 @@ async fn record_miss(
 						reason: Some(reason),
 						task_id: None,
 						started_by: None,
+						conductor: false,
 					},
 				)
 				.await?;
@@ -2254,6 +2380,7 @@ pub async fn agent_tool(
 				"thread_id": duty.thread_id,
 				"agent": duty.definition.agent,
 				"playbook": duty.definition.playbook,
+				"conductor": duty.definition.conductor,
 				"acts_as_you": duty.requester == requester,
 			})
 		};
@@ -2289,6 +2416,9 @@ pub async fn agent_tool(
 				};
 				let definition = Definition {
 					playbook: input.playbook,
+					// The dashboard and the API hand a Duty's work to the
+					// Conductor; these tools name an Agent or a Playbook.
+					conductor: false,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
@@ -2337,6 +2467,7 @@ pub async fn agent_tool(
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
 					playbook: input.playbook,
+					conductor: None,
 					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,

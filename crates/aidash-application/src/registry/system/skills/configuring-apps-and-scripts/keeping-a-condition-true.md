@@ -1,0 +1,138 @@
+# Keeping a condition true
+
+A Task meets its Goal once. When a team needs something to **stay** true ("every invoice has arrived", "the newest revision passes"), compose a Duty. There is no special object for this: you build it from the parts below.
+
+## Parts
+
+| Need                             | Use                                                                                                                               |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| How often to look                | A Watcher (`every_seconds`, or `cron`), or the event of the source itself (webhook, topic)                                        |
+| The check                        | A Script tool that compares by rule, without a model                                                                              |
+| What to check, and what was seen | A Collection with one Record per item: what is expected, the state, the number of tries, when it was last seen, and the evidence  |
+| Look again later                 | A Delayed Event (`aidash.events.send_later`)                                                                                      |
+| One outstanding item, one work   | A `unique` Collection Rule on the item, and the Router's `key`                                                                    |
+| Corrective work                  | The Router's `task` action: the Duty's own Agent or Playbook for a known procedure, the Conductor for a case nobody has described |
+| What is outstanding, for people  | A Tenant App or the built-in Collection view on that Collection                                                                   |
+
+## The check has three answers
+
+- **mismatch**: the source was read and differs. Emit one event per item.
+- **fine**: the source was read and agrees. Set the Record to fine and its tries to 0.
+- **unavailable**: the source could not be read, or what it returned is too old. This is an error, never "fine". Leave the state and the tries as they are, write the error on the Record, and exit with an error if nothing could be read.
+
+Compare the exact thing that is expected. A result for an older revision, or an invoice with the same number from another supplier, does not clear an item.
+
+Work that ended well proves nothing about the condition. Only the next check clears an item, so an item that breaks again later is found without anyone asking.
+
+## Hand the work over once
+
+A Router answers `{"action": "task", "title": "...", "description": "...", "key": "<item>"}`:
+
+- While work started under that `key` is open, an event with the same `key` goes to it and starts nothing.
+- If the event says the same as the last one that work received, it is recorded and wakes no model. So put **no observation time, counter or request id** in the event: keep those on the Record.
+- Add `"conductor": {"goal": "..."}` to give this work to the Conductor, which chooses the team. Nobody is asked to approve the start, and the cost counts against the Duty's Budget. Set a Budget on the Duty.
+- Write the Goal as fixed text in the Router. Text that came from the event belongs in `description`, which the Conductor reads as data.
+
+A Duty whose own target is the Conductor (`"conductor": true` with a `goal`, on `POST /api/threads/{thread}/duties` or `PATCH /api/duties/{id}`) sends all its work there. It has no Agent, so its scripts run in Script Runner. It needs a model for the Conductor: the Tenant's choice, or the Duty's `task_model`.
+
+An app or a Script tool cannot call the Conductor. It sends an event, and a Duty hands the work over.
+
+## The result comes back
+
+When work the Conductor did for the Duty ends, the Duty's Router gets an event with trigger kind `conductor_result`:
+
+```json
+{
+  "task_id": "...",
+  "thread_id": "...",
+  "key": "INV-42",
+  "goal": "...",
+  "status": "completed",
+  "result": "...",
+  "error": null,
+  "truncated": false
+}
+```
+
+`status` is `completed`, `failed` or `cancelled`. You need no trigger for it. Without a Router the event is only recorded. "Run now" sends none.
+
+## Stop after three tries
+
+Work can end well every time and leave the item broken, and then every check would start it again. Aidash cannot see that, so the Router must count:
+
+1. On `conductor_result`, add 1 to `tries` on the item's Record, unless the item is fine. Do not start work from this event; the next check decides.
+2. On a mismatch with `tries` of 3 or more, start nothing. Tell a person once with `aidash.notify`, and mark the Record so that you do not tell them at every check.
+3. The check sets `tries` back to 0 when the item is fine.
+
+If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own try to the Record as its first step.
+
+## A Router that does all of this
+
+Register it as a Script tool with the effects `records:read`, `records:write` and `notify`, `replay: "idempotent"`, and name it in the Duty's `router_tool`. An inline Router can only read Records, so it cannot count.
+
+```python
+import json
+import sys
+
+import aidash
+
+COLLECTION = "expected-items"
+GOAL = "The item named in the request matches what is expected, confirmed by reading its source again."
+MAX_TRIES = 3
+
+
+def find(item: str) -> dict:
+    page = aidash.data.records.query(
+        COLLECTION,
+        filter={"condition": {"field": "item", "value_type": "text", "op": "exact", "value": item}},
+        limit=1,
+    )
+    if not page["records"]:
+        raise ValueError(f"no Record for {item}")
+    return page["records"][0]
+
+
+def decide(event: dict, kind: str) -> dict:
+    if kind == "conductor_result":
+        if not event["key"]:
+            return {"action": "drop"}
+        record = find(event["key"])
+        if record["data"]["state"] != "fine":
+            aidash.data.records.update(
+                COLLECTION,
+                record["id"],
+                record["version"],
+                {"tries": record["data"].get("tries", 0) + 1},
+                idempotency_key=f"try:{event['task_id']}",
+            )
+        return {"action": "act"}
+    record = find(event["item"])
+    data = record["data"]
+    if data.get("tries", 0) >= MAX_TRIES:
+        if not data.get("told"):
+            aidash.notify(f"{event['item']} is still wrong", f"{MAX_TRIES} tries did not correct it.")
+            aidash.data.records.update(COLLECTION, record["id"], record["version"], {"told": True})
+        return {"action": "act"}
+    return {
+        "action": "task",
+        "title": f"Correct {event['item']}",
+        "description": json.dumps(event),
+        "key": event["item"],
+        "conductor": {"goal": GOAL},
+    }
+
+
+def main() -> None:
+    payload = json.load(sys.stdin)
+    print(json.dumps(decide(payload["event"], payload["trigger"]["kind"])))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+The check sets `state`, `tries` and `told` back when the item is fine.
+
+## Before you report it ready
+
+Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, and the same item broken again.
