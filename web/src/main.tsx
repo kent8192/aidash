@@ -136,6 +136,7 @@ import {
   buildOpenTargetRoute,
   isPlacementAccessibleInNode,
   normalizeAppSubPath,
+  withAppQuery,
   type AppPlacement,
 } from "./tenant-apps/model";
 import { AuthCard } from "./shell/auth-card";
@@ -1659,9 +1660,10 @@ function Dashboard({
                       </div>
                     );
                   }
-                  const querySubPath = location.searchStr
-                    ? `${targetApp.subPath}${location.searchStr}`
-                    : targetApp.subPath;
+                  const querySubPath = withAppQuery(
+                    targetApp.subPath,
+                    location.searchStr,
+                  );
                   return (
                     <TenantAppHost
                       placement={placement}
@@ -1672,7 +1674,6 @@ function Dashboard({
                       onNavigate={(subPath) => {
                         const normalized = normalizeAppSubPath(subPath);
                         if (!normalized) return;
-                        // The path keeps the app's own query as it wrote it.
                         router.history.push(
                           buildAppPath(
                             targetApp.node,

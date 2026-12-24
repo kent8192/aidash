@@ -427,7 +427,7 @@ test("deep-link reload restores the same app placement and sub-path", async ({
 test("an in-app navigation keeps its query in the dashboard address", async ({
   page,
 }) => {
-  await mockTenantAppsDashboard(page);
+  const { ticketRequests } = await mockTenantAppsDashboard(page);
   await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
   const frame = page.frameLocator('iframe[title="Invoices Queue"]');
   await expect(frame.locator("body")).toBeVisible();
@@ -436,19 +436,22 @@ test("an in-app navigation keeps its query in the dashboard address", async ({
     .locator("body")
     .evaluate(() =>
       window.parent.postMessage(
-        { type: "aidash:navigate", path: "/board/q4?status=open&offset=50" },
+        { type: "aidash:navigate", path: "/board/q4?tenant=open&offset=50" },
         "*",
       ),
     );
 
-  await expect
-    .poll(() => {
-      const url = new URL(page.url());
-      return `${url.pathname}${url.search}`;
-    })
-    .toBe(
-      `/nodes/${defaultNode.name}/apps/plc-invoice/board/q4?status=open&offset=50`,
-    );
+  await expect(page).toHaveURL(/\/apps\/plc-invoice\/board\/q4\?/);
+  expect([...new URL(page.url()).searchParams]).toEqual([
+    ["app_query", "?tenant=open&offset=50"],
+  ]);
+
+  ticketRequests.length = 0;
+  await page.reload();
+  await expect.poll(() => ticketRequests.length).toBeGreaterThan(0);
+  expect(ticketRequests[0]).toEqual({
+    path: "/board/q4?tenant=open&offset=50",
+  });
 });
 
 test("cookie-drop fallback displays warning and offers Open in new tab", async ({

@@ -394,7 +394,9 @@ pub async fn handle_app_events(
 		return Ok(None);
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
-	let effects = &ctx.resolved_version.effective_effects;
+	// The page on screen comes from the version that answers, as in `handle_app`.
+	let version = ctx.predecessor.unwrap_or(ctx.resolved_version);
+	let effects = &version.effective_effects;
 	let records = effects
 		.iter()
 		.any(|effect| matches!(effect, DeclaredEffect::RecordsRead));
@@ -402,7 +404,7 @@ pub async fn handle_app_events(
 	Ok(Some(AppEventStream {
 		preview_id: ctx.preview_id,
 		placement_id: ctx.placement_id,
-		app_version_id: ctx.resolved_version.version_id,
+		app_version_id: version.version_id,
 		tenant: ctx.tenant,
 		session: ctx.session_id,
 		frame_ancestor: ctx.frame_ancestor,
