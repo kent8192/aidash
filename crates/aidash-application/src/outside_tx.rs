@@ -214,23 +214,38 @@ impl Drop for OwnerScope {
 /// One database transaction the current owner holds, whichever way its caller
 /// opened it. A credential source or a Secret Store opens its own transaction
 /// inside an exchange, where the loan does not know of it; a [`Deadline`] waits
-/// for this one too. The database adapter holds it from `BEGIN` until the
-/// transaction ended or its cleanup was handed over.
+/// for this one too, also when a child task of its work opened it. The database
+/// adapter holds it from `BEGIN` until the transaction ended or its cleanup was
+/// handed over.
 pub struct OpenTransaction {
-	owner: tracking::Owner,
+	owners: Vec<tracking::Owner>,
 }
 
 impl OpenTransaction {
 	pub fn enter() -> Self {
-		let owner = tracking::current();
-		tracking::open_transaction(owner);
-		Self { owner }
+		Self {
+			owners: tracking::open_transaction(tracking::current()),
+		}
 	}
 }
 
 impl Drop for OpenTransaction {
 	fn drop(&mut self) {
-		tracking::close_transaction(self.owner);
+		tracking::close_transaction(&self.owners);
+	}
+}
+
+/// The tasks whose [`Deadline`] covers a child about to be spawned. Read on the
+/// caller's task, and entered on the child's.
+pub(crate) struct CallerDeadlines(Vec<tracking::Owner>);
+
+impl CallerDeadlines {
+	pub(crate) fn current() -> Self {
+		Self(tracking::limited(tracking::current()))
+	}
+
+	pub(crate) fn enter(self) -> impl Drop + Send {
+		tracking::Child::enter(self.0)
 	}
 }
 
@@ -597,6 +612,44 @@ mod tracking {
 		poisoned: HashMap<Owner, PoisonEntry>,
 		transactions: HashMap<Owner, usize>,
 		limits: HashMap<Owner, Vec<Limited>>,
+		/// The callers whose deadline covers a child task.
+		callers: HashMap<Owner, Vec<Owner>>,
+	}
+
+	impl State {
+		/// `owner` and the callers whose deadline covers it.
+		fn covering(&self, owner: Owner) -> Vec<Owner> {
+			let callers = self.callers.get(&owner).into_iter().flatten().copied();
+			std::iter::once(owner).chain(callers).collect()
+		}
+	}
+
+	/// Keeps the callers of a child task known while it runs.
+	pub(super) struct Child(Option<Owner>);
+	impl Child {
+		pub(super) fn enter(callers: Vec<Owner>) -> Self {
+			if callers.is_empty() {
+				return Self(None);
+			}
+			let owner = current();
+			lock().callers.insert(owner, callers);
+			Self(Some(owner))
+		}
+	}
+	impl Drop for Child {
+		fn drop(&mut self) {
+			if let Some(owner) = self.0 {
+				lock().callers.remove(&owner);
+			}
+		}
+	}
+
+	/// Those of `owner` and its callers that work under a deadline now.
+	pub(super) fn limited(owner: Owner) -> Vec<Owner> {
+		let state = lock();
+		let mut owners = state.covering(owner);
+		owners.retain(|owner| state.limits.contains_key(owner));
+		owners
 	}
 
 	/// A deadline over the work of one owner.
@@ -641,16 +694,18 @@ mod tracking {
 		})
 	}
 
-	/// Whether an exchange of `owner` runs past its deadline and holds no
-	/// transaction that the deadline would wait for.
+	/// Whether an exchange of `owner`, or of a caller it works for, runs past its
+	/// deadline and holds no transaction that the deadline would wait for.
 	pub(super) fn exchange_expired(owner: Owner) -> bool {
 		let state = lock();
-		let open = state.transactions.get(&owner).copied().unwrap_or(0);
-		state.limits.get(&owner).is_some_and(|limits| {
-			let now = tokio::time::Instant::now();
-			limits
-				.iter()
-				.any(|limit| limit.until <= now && open <= limit.held && limit.stage.exchanging())
+		let now = tokio::time::Instant::now();
+		state.covering(owner).iter().any(|owner| {
+			let open = state.transactions.get(owner).copied().unwrap_or(0);
+			state.limits.get(owner).is_some_and(|limits| {
+				limits.iter().any(|limit| {
+					limit.until <= now && open <= limit.held && limit.stage.exchanging()
+				})
+			})
 		})
 	}
 
@@ -666,16 +721,25 @@ mod tracking {
 		lock().transactions.get(&owner).copied().unwrap_or(0)
 	}
 
-	pub(super) fn open_transaction(owner: Owner) {
-		*lock().transactions.entry(owner).or_default() += 1;
+	/// Count one transaction for `owner` and the callers it works for, and
+	/// return all of them for [`close_transaction`].
+	pub(super) fn open_transaction(owner: Owner) -> Vec<Owner> {
+		let mut state = lock();
+		let owners = state.covering(owner);
+		for owner in &owners {
+			*state.transactions.entry(*owner).or_default() += 1;
+		}
+		owners
 	}
 
-	pub(super) fn close_transaction(owner: Owner) {
+	pub(super) fn close_transaction(owners: &[Owner]) {
 		let mut state = lock();
-		if let Some(count) = state.transactions.get_mut(&owner) {
-			*count -= 1;
-			if *count == 0 {
-				state.transactions.remove(&owner);
+		for owner in owners {
+			if let Some(count) = state.transactions.get_mut(owner) {
+				*count -= 1;
+				if *count == 0 {
+					state.transactions.remove(owner);
+				}
 			}
 		}
 	}
@@ -1102,6 +1166,36 @@ mod tests {
 						.await;
 					assert_eq!(dropped, Err(DeadlineElapsed));
 					assert!(ended.load(Ordering::SeqCst));
+					assert!(token.is_usable());
+
+					// A child task that does part of the exchange opens its own
+					// transaction. The deadline waits for it, and nothing follows it.
+					let ended = Arc::new(AtomicBool::new(false));
+					let sent = Arc::new(AtomicBool::new(false));
+					let dropped = token
+						.deadline(LIMIT)
+						.run(token.exclusive(async || {
+							let (ended, sent) = (ended.clone(), sent.clone());
+							crate::task_group::try_spawn_independent(
+								crate::task_group::CleanupOwner::None,
+								None,
+								async move {
+									let open = OpenTransaction::enter();
+									tokio::time::sleep(LIMIT * 2).await;
+									ended.store(true, Ordering::SeqCst);
+									drop(open);
+									exchange_may_continue().await;
+									sent.store(true, Ordering::SeqCst);
+								},
+							)
+							.unwrap()
+							.join()
+							.await;
+						}))
+						.await;
+					assert_eq!(dropped, Err(DeadlineElapsed));
+					assert!(ended.load(Ordering::SeqCst));
+					assert!(!sent.load(Ordering::SeqCst));
 					assert!(token.is_usable());
 				},
 			)
