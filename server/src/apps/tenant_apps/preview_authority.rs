@@ -130,13 +130,16 @@ async fn resolve_serving_version(
 	let Some(version) = serving.version else {
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	};
-	let stored = repository::get_app_version(tx, tenant, app_id, &version)
-		.await?
-		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))?;
-	if stored.withdrawn || !stored.approved {
-		return Err(Error::Conflict("APP_WITHDRAWN".into()));
-	}
-	resolve_stored_version(stored, false)
+	let stored = repository::get_app_version(tx, tenant, app_id, &version).await?;
+	usable(stored)?.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))
+}
+
+/// A stored version that people may open: approved and not withdrawn.
+fn usable(stored: Option<StoredAppVersion>) -> Result<Option<ResolvedAppVersion>> {
+	stored
+		.filter(|stored| stored.approved && !stored.withdrawn)
+		.map(|stored| resolve_stored_version(stored, false))
+		.transpose()
 }
 
 fn resolve_stored_version(stored: StoredAppVersion, trial: bool) -> Result<ResolvedAppVersion> {
@@ -174,6 +177,8 @@ struct VerifiedViewerContext {
 	subject: String,
 	placement_spec: aidash_domain::apps::PlacementSpec,
 	resolved_version: ResolvedAppVersion,
+	/// The version it replaces, which answers until this one has run once.
+	predecessor: Option<ResolvedAppVersion>,
 	always_on: bool,
 	readable_allowed_nodes: Vec<NodeName>,
 }
@@ -246,13 +251,28 @@ async fn authorize_session_and_placement(
 				.await?
 			}
 		};
-		let always_on = repository::get_serving_version(
+		let serving = repository::get_serving_version(
 			&mut **access.tx,
 			&preview.tenant,
 			&placement.spec.app_id,
 		)
-		.await?
-		.is_some_and(|row| row.always_on);
+		.await?;
+		let always_on = serving.as_ref().is_some_and(|row| row.always_on);
+		// A trial shows its own version, never the one in service before it.
+		let chosen =
+			serving.filter(|_| resolved_version.builtin_index.is_none() && !resolved_version.trial);
+		let predecessor = match chosen.as_ref().and_then(|row| row.answering_meanwhile()) {
+			Some(version) => usable(
+				repository::get_app_version(
+					access.tx.native_mut(),
+					&preview.tenant,
+					&placement.spec.app_id,
+					version,
+				)
+				.await?,
+			)?,
+			None => None,
+		};
 		let scope = placement.spec.to_placement_scope()?;
 		let readable_allowed_nodes = scope.narrow_nodes(&readable_list);
 		Ok(VerifiedViewerContext {
@@ -264,6 +284,7 @@ async fn authorize_session_and_placement(
 			subject: session.subject,
 			placement_spec: placement.spec,
 			resolved_version,
+			predecessor,
 			always_on,
 			readable_allowed_nodes,
 		})
@@ -297,6 +318,23 @@ pub async fn handle_app(
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
 	let read_only = is_read_only_method(method);
 	let mut version = ctx.resolved_version;
+	if let Some(predecessor) = ctx.predecessor
+		&& let Some(stored) = version.stored_marketplace.clone()
+	{
+		// The new Pod starts first; until it runs, the version before it answers
+		// with its own files (#1658 d12).
+		let package = AppPackage::stored(&ctx.tenant, stored)?;
+		match pod_runtime::ensure(outside, store, &package, ctx.always_on).await {
+			Ok(AppPodState::Ready { .. }) => {
+				pod_runtime::settle(outside, store, &package).await?;
+			}
+			Ok(_) => version = predecessor,
+			Err(error) => {
+				tracing::warn!(app = ctx.placement_spec.app_id, %error, "a new app version cannot start yet");
+				version = predecessor;
+			}
+		}
+	}
 	let version_id = version.version_id;
 	let target = |upstream| AppProxyTarget {
 		preview_id: ctx.preview_id,
@@ -387,7 +425,9 @@ pub async fn handle_app_events(
 		return Ok(None);
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
-	let effects = &ctx.resolved_version.effective_effects;
+	// The page on screen comes from the version that answers, as in `handle_app`.
+	let version = ctx.predecessor.unwrap_or(ctx.resolved_version);
+	let effects = &version.effective_effects;
 	let records = effects
 		.iter()
 		.any(|effect| matches!(effect, DeclaredEffect::RecordsRead));
@@ -395,7 +435,7 @@ pub async fn handle_app_events(
 	Ok(Some(AppEventStream {
 		preview_id: ctx.preview_id,
 		placement_id: ctx.placement_id,
-		app_version_id: ctx.resolved_version.version_id,
+		app_version_id: version.version_id,
 		tenant: ctx.tenant,
 		session: ctx.session_id,
 		frame_ancestor: ctx.frame_ancestor,
