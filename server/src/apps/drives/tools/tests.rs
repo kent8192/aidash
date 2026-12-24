@@ -12,6 +12,14 @@ use rstest::rstest;
 	"drive_access_refused"
 )]
 #[case::scratch(Error::ScratchAccessDenied("revoked"), "scratch_access_denied")]
+#[case::remote(
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::LocalRunOnly),
+	"local_run_only"
+)]
+#[case::revoked_publisher(
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
+	"authority_changed"
+)]
 #[case::raised(
 	because(aidash_domain::drive::refusal::DriveReason::CursorStale),
 	"stale_cursor"

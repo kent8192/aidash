@@ -215,8 +215,13 @@ impl PublicationFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveRefusal {
-	/// This Node's authority refused the call.
+	/// No Drive Read Grant of this Agent covers what the call names.
 	Access,
+	/// This Node's authority refused the call on a resource the Agent can see, for a reason
+	/// other than a missing Drive Read Grant. Built by [`DriveRefusal::authority`].
+	Forbidden {
+		reason: ForbiddenReason,
+	},
 	/// What the call names is missing or hidden.
 	NotFound,
 	/// The Scratch Space the call reads or writes refused it.
@@ -267,6 +272,21 @@ pub enum DriveRefusal {
 	},
 }
 
+impl DriveRefusal {
+	/// The refusal of an authority check that answered `reason`. What is hidden from the
+	/// Agent reads as what is not there, and only a missing Drive Read Grant is
+	/// [`Self::Access`].
+	pub fn authority(reason: ForbiddenReason) -> Self {
+		if reason == ForbiddenReason::DriveAccessDenied {
+			Self::Access
+		} else if reason.explain() == crate::forbidden::not_found() {
+			Self::NotFound
+		} else {
+			Self::Forbidden { reason }
+		}
+	}
+}
+
 impl Explain for DriveRefusal {
 	fn explain(&self) -> Explanation {
 		use SameCall::{FailsAgain, Unknown};
@@ -275,6 +295,7 @@ impl Explain for DriveRefusal {
 		};
 		match self {
 			Self::Access => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Forbidden { reason } => reason.explain(),
 			Self::NotFound => crate::forbidden::not_found(),
 			Self::ScratchAccess => Explanation::new(
 				agent_code!("scratch_access_denied"),
@@ -471,6 +492,7 @@ impl DataRefusal {
 				DriveRefusal::PublicationFailed { .. } => "failed",
 				DriveRefusal::PublicationConflict { .. } => "conflict",
 				DriveRefusal::Access
+				| DriveRefusal::Forbidden { .. }
 				| DriveRefusal::NotFound
 				| DriveRefusal::ScratchAccess
 				| DriveRefusal::PatternInvalid { .. }
