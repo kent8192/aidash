@@ -142,6 +142,7 @@ pub(super) fn is_journal_query(stored: &Value) -> bool {
 	Recorded::read(stored)
 		.and_then(Recorded::data)
 		.is_some_and(|data| data["contract"] == "aidash.journal.query/1")
+		|| aidash_domain::tool::is_failed_cell(stored)
 }
 
 /// The stored and model-facing form of `result`. A tool result is display text: a NUL in
@@ -515,5 +516,31 @@ impl Explain for CallError {
 				FailsAgain,
 			),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::tool::{KnowledgeRefusal, Settlement};
+	use rstest::rstest;
+	use serde_json::json;
+
+	fn stored(receipt: Value) -> Value {
+		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true)
+			.expect("a journal result");
+		sealed(result, false, Duration::ZERO).unwrap()
+	}
+
+	#[rstest]
+	#[case::completed(json!({"contract":"aidash.journal.query/1","stdout":"found"}), true)]
+	#[case::failed_cell(
+		KnowledgeRefusal::JournalCellFailed { error: "boom".into(), stdout: String::new() }
+			.receipt(Settlement::Failed),
+		true
+	)]
+	#[case::never_sent(KnowledgeRefusal::JournalSessionBusy.receipt(Settlement::Rejected), false)]
+	fn a_cell_that_ran_is_acknowledged(#[case] receipt: Value, #[case] expected: bool) {
+		assert_eq!(is_journal_query(&stored(receipt)), expected);
 	}
 }

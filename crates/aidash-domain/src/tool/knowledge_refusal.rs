@@ -4,7 +4,9 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use super::ReceiptRefusal;
-use crate::agent_result::{Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall};
+use crate::agent_result::{
+	Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, Recorded, SameCall,
+};
 use crate::forbidden::not_found;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,22 @@ pub fn is_knowledge_tool(name: &str) -> bool {
 		|| ["memory_", "journal_", "playbook_", "skill_", "capability_"]
 			.iter()
 			.any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether `result`, as stored or as the Agent received it, is a Journal Query cell that
+/// failed. The cell ran, so the Runner still holds its receipt.
+pub fn is_failed_cell(result: &Value) -> bool {
+	Recorded::read(result).and_then(Recorded::code) == Some("journal_cell_failed")
+}
+
+/// Whether `result`, as the Agent received it, is a Journal Query cell that failed after it
+/// printed. What it printed reached the Agent, so it counts as a read of the Journal.
+pub fn failed_cell_printed(result: &Value) -> bool {
+	// The second quote of `JournalCellFailed` is the cell's output.
+	is_failed_cell(result)
+		&& result["error"]["quotes"][1]["text"]
+			.as_str()
+			.is_some_and(|printed| !printed.is_empty())
 }
 
 /// What a receipt that names a refusal says about the call's effect.

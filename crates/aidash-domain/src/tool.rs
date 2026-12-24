@@ -18,7 +18,9 @@ pub mod providers;
 pub mod receipts;
 pub mod refusal;
 pub mod thread_tools;
-pub use knowledge_refusal::{KnowledgeRefusal, Settlement, is_knowledge_tool};
+pub use knowledge_refusal::{
+	KnowledgeRefusal, Settlement, failed_cell_printed, is_failed_cell, is_knowledge_tool,
+};
 pub use refusal::{
 	AdmissionPause, AuthorityRefusal, ReceiptRefusal, RefusalCheck, RefusalKind, RefusedCall,
 	RefusedToolCall,

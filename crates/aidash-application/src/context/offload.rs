@@ -92,10 +92,8 @@ pub fn note_journal_result(
 	};
 	let range = match operation.as_deref() {
 		Some("journal_query")
-			if result["contract"] == "aidash.journal.query/1"
-				&& result["stdout"].is_string()
-				&& (result.get("error").is_none()
-					|| result["stdout"].as_str().is_some_and(|s| !s.is_empty())) =>
+			if (result["contract"] == "aidash.journal.query/1" && result["stdout"].is_string())
+				|| aidash_domain::tool::failed_cell_printed(result) =>
 		{
 			input.get("journal_range").unwrap_or(&Value::Null)
 		}
@@ -1010,6 +1008,43 @@ mod tests {
 			),
 			(1, i64::MAX as u64)
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::printed("partial", 1)]
+	#[case::silent("", 0)]
+	fn a_failed_cell_counts_as_a_read_only_when_it_printed(
+		#[case] stdout: &str,
+		#[case] reads: usize,
+	) {
+		use aidash_domain::tool::{KnowledgeRefusal, Settlement, builtin_result};
+		let mut context = Context::default();
+		let policy = aidash_domain::context::policy::Effective::of(None);
+		let contract = aidash_domain::tool::builtin_contract("journal_query").unwrap();
+		let receipt = KnowledgeRefusal::JournalCellFailed {
+			error: "ZeroDivisionError".into(),
+			stdout: stdout.into(),
+		}
+		.receipt(Settlement::Failed);
+		let result = serde_json::to_value(builtin_result(
+			"journal_query",
+			receipt,
+			contract.replay_safe(),
+		))
+		.unwrap();
+
+		note_journal_result(
+			&mut context,
+			uuid::Uuid::nil(),
+			&contract,
+			&json!({"code":"print(journal()); 1/0"}),
+			&result,
+			1,
+			0,
+			&policy,
+		);
+
+		assert_eq!(context.offload_reads.ranges.len(), reads);
 	}
 
 	#[test]
