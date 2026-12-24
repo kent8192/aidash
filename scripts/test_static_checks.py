@@ -121,6 +121,48 @@ class EventWriterTests(unittest.TestCase):
         self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
 
 
+class OneRootPerTaskTests(unittest.TestCase):
+    def check(self, source):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/peer.rs", textwrap.dedent(source)).commit()
+        return static_checks.check_one_root_per_task(tree.root)
+
+    def test_a_root_below_the_callers_root_is_refused(self):
+        direct = self.check("""
+            async fn delegate(outside: &mut OutsideTx, f: &F) -> Result<()> {
+                run_owner(run_root(async |outside| write(outside, f).await)).await
+            }
+        """)
+        self.assertEqual(len(direct), 1)
+        self.assertIn("peer.rs:2: delegate takes the token and opens another root (run_root)", direct[0])
+        helper = self.check("""
+            async fn authorize(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+                admit(self).await
+            }
+            async fn admit(b: &Boundary) -> Result<()> {
+                run_owner(run_root(async |outside| accept(outside, b).await)).await
+            }
+        """)
+        self.assertEqual(len(helper), 1)
+        self.assertIn("authorize takes the token and opens another root (admit)", helper[0])
+
+    def test_a_task_of_its_own_and_a_view_pass(self):
+        self.assertEqual([], self.check("""
+            async fn view(f: &F) -> Result<()> {
+                run_owner(run_root(async |outside| delegate(outside, f).await)).await
+            }
+            async fn delegate(outside: &mut OutsideTx, f: &F) -> Result<()> {
+                let f = f.clone();
+                tokio::spawn(async move { run_root(async |outside| write(outside, &f).await).await });
+                Ok(())
+            }
+            async fn rooted<T>(work: impl AsyncFnOnce(&mut OutsideTx) -> T) -> T {
+                run_owner(run_root(work)).await
+            }
+        """))
+
+
 class TransactionOwnershipTests(unittest.TestCase):
     def check(self, source, path="execution/repositories/queue.rs"):
         tree = Tree()

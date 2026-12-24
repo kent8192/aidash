@@ -2022,6 +2022,64 @@ def check_runner_outside_locks(
     return errors
 
 
+ROOT_CALL = re.compile(r"(?<!\w)(?:run_root|test_root)\s*\(")
+LENT_TOKEN = re.compile(r":\s*&\s*(?:'\w+\s+)?mut\s+(?:\w+::)*OutsideTx\b")
+OWN_TASK_CALL = re.compile(r"\b(?:try_)?(?:isolated_\w+|spawn\w*)\s*\(")
+# Functions that lend their root to no one while they open another: each hands
+# the futures it builds to tasks of their own.
+ROOTS_ON_OTHER_TASKS = {
+    ("server/src/apps/identity/services/plan_connections.rs", "start"),
+    ("server/src/apps/identity/services/credential_cells.rs", "authenticate"),
+    ("server/src/apps/identity/services/credential_cells.rs", "open_revocation"),
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"),
+    ("server/src/database/cells.rs", "refresh"),
+}
+
+
+def _without_own_tasks(body):
+    """Blank what the function gives to a task of its own."""
+    for call in OWN_TASK_CALL.finditer(body):
+        depth, end = 0, call.end() - 1
+        while end < len(body):
+            depth += {"(": 1, ")": -1}.get(body[end], 0)
+            end += 1
+            if depth == 0:
+                break
+        body = body[:call.end()] + " " * (end - call.end()) + body[end:]
+    return body
+
+
+def check_one_root_per_task(root, other_tasks=frozenset(ROOTS_ON_OTHER_TASKS)):
+    """ADR 0234: a task has one `OutsideTx` root, so a function that takes the
+    token opens no other one, itself or through a helper of its file. The second
+    root panics when the function runs; the compiler does not see it.
+    """
+    errors = []
+    for base in ("server/src", "enterprise/server/src"):
+        for path in sorted((root / base).rglob("*.rs")):
+            rel = path.relative_to(root)
+            raw = path.read_text()
+            if is_test_rs(rel.as_posix()) or "OutsideTx" not in raw or not ROOT_CALL.search(raw):
+                continue
+            functions = [
+                (name, line, bool(LENT_TOKEN.search(signature.partition("->")[0])), _without_own_tasks(body))
+                for name, line, signature, _, body in _iter_rust_functions(*_strip_test_items(*_scan_rust_lex(raw)))
+            ]
+            taken = {name for name, _, lent, _ in functions if lent}
+            helpers = {name for name, _, lent, body in functions if not lent and ROOT_CALL.search(body)} - taken
+            call = re.compile(
+                r"(?<!\w)(?:run_root|test_root)\s*\("
+                + (r"|(?<![\w:.])(?:self\s*\.\s*)?(?:" + "|".join(sorted(helpers)) + r")\s*\(" if helpers else "")
+            )
+            for name, line, lent, body in functions:
+                if lent and (rel.as_posix(), name) not in other_tasks and (found := call.search(body)):
+                    errors.append(
+                        f"{rel.as_posix()}:{line}: {name} takes the token and opens another root "
+                        f"({found[0].rstrip('( ')}); pass the token on, or give the work a task of its own (ADR 0234)"
+                    )
+    return errors
+
+
 def _away_at(body, position):
     """Whether `position` lies after a leave with no return to the database since."""
     left = max((m.start() for m in PROVIDER_LEAVE.finditer(body, 0, position)), default=-1)
@@ -6905,6 +6963,7 @@ CHECKS = {
     "lock-waits": check_lock_waits,
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
+    "one-root-per-task": check_one_root_per_task,
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
