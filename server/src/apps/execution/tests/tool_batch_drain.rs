@@ -115,7 +115,7 @@ impl ExecutionTool for DelayedReadTool {
 
 	async fn dispatch(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_admitted: Value,
 		_key: &str,
@@ -163,7 +163,7 @@ struct DelayedBatchEnv<'env, 'inner> {
 impl BindingResolver for DelayedBatchEnv<'_, '_> {
 	async fn tools(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Tools> {
 		Ok(BTreeMap::from([(

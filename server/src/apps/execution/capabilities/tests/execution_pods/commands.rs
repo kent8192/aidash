@@ -1339,7 +1339,11 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 	let driven = tokio::time::timeout(Duration::from_secs(150), async {
 		loop {
 			let worked = worker.worker_once().await.unwrap();
-			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+			})
+			.await
+			.unwrap();
 			if current.control == aidash_domain::RunControl::Paused || current.phase().is_terminal()
 			{
 				break current;
@@ -1351,7 +1355,11 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 	})
 	.await;
 	let Ok(current) = driven else {
-		let stuck = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let stuck = aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		panic!(
 			"the Run did not pause: {:?} {:?}",
 			stuck.phase(),
