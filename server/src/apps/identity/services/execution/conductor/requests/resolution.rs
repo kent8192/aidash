@@ -677,9 +677,21 @@ mod tests {
 			(second, Disposition::MigrateItem),
 		]);
 		let refused = group(&ledger, &resolves, &contradictory).unwrap_err();
-		assert!(
-			matches!(&refused, Error::ToolRefused(refusal) if format!("{refusal:?}").contains("pages/page-1 (attempt 1) has contradictory dispositions")),
-			"{refused:?}"
+		let Error::ToolRefused(refusal) = &refused else {
+			panic!("{refused:?}");
+		};
+		assert_eq!(
+			**refusal,
+			aidash_domain::tool::ReceiptRefusal::Coordination(
+				aidash_domain::coordination::Refusal::Request(
+					RequestRefusal::ContradictoryDispositions {
+						words: format!(
+							"Work Queue item pages/page-1 (attempt 1): {first} is continue_item \
+							 but {second} is migrate_item"
+						),
+					}
+				)
+			)
 		);
 		// An unnamed request of a migrating attempt continues by default, so it
 		// contradicts the explicit migrate_item too.
