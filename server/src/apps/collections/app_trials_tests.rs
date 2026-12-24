@@ -5,6 +5,7 @@
 use super::app_agents_tests::{APP, TENANT, call, package};
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
+use crate::apps::execution::serializers::preview::{DEFAULT_POD_PORT, PreviewConfig};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::tenant_apps::{repository, trials};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
@@ -17,6 +18,19 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Gives apps origins of their own.
+fn preview() -> PreviewConfig {
+	PreviewConfig {
+		domain: "preview.test".into(),
+		listen: "127.0.0.1:0".parse().unwrap(),
+		in_process: false,
+		public_port: None,
+		pod_port: DEFAULT_POD_PORT,
+		handover_port: 6080,
+		federation_hold_days: 1,
+	}
+}
 
 /// Whether `identity` can use trial `id` now.
 async fn usable(env: &TestEnv, identity: &SubjectIdentity, id: Uuid) -> bool {
@@ -296,7 +310,7 @@ async fn a_trial_opened_while_its_version_goes_into_service_does_not_outlive_it(
 	#[from(database)] database: DatabaseFuture,
 	#[case] trial_first: bool,
 ) {
-	let env = TestEnv::new(database.await).await;
+	let env = TestEnv::with_preview(database.await, Some(preview())).await;
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;

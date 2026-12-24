@@ -128,7 +128,8 @@ impl Pages {
 				format!("http://{}{}{query}", self.address, url.path()),
 			)
 			.header("host", url.host_str().unwrap())
-			.header("origin", format!("https://{}", url.host_str().unwrap()));
+			.header("origin", format!("https://{}", url.host_str().unwrap()))
+			.header("sec-fetch-site", "same-origin");
 		if let Some(cookie) = cookie {
 			request = request.header("cookie", cookie);
 		}

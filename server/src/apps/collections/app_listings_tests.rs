@@ -450,7 +450,7 @@ async fn define(env: &TestEnv, id: &str, kind: &str) {
 			},
 		}),
 		_ => json!({
-			"schema_version": 1, "model": { "id": "mine-model", "version": "1.0.0" },
+			"model": { "id": "mine-model", "version": "1.0.0" },
 			"instructions": "Wait", "bindings": [], "remove_default": [],
 		}),
 	};
@@ -510,11 +510,15 @@ async fn an_app_never_replaces_another_kind_of_definition(
 	.unwrap();
 	let tool = format!("{APP}.count");
 	define(&env, &tool, kind).await;
-	sqlx::query("UPDATE registry SET version = '1.1.0' WHERE tenant = 'globex' AND id = $1")
-		.bind(&tool)
-		.execute(env.driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE registry SET version = '1.1.0', \
+		 metadata = jsonb_set(metadata, '{version}', '\"1.1.0\"') \
+		 WHERE tenant = 'globex' AND id = $1",
+	)
+	.bind(&tool)
+	.execute(env.driver())
+	.await
+	.unwrap();
 	let definition = async || -> (String, String) {
 		sqlx::query_as(
 			"SELECT kind, metadata::text FROM registry WHERE tenant = 'globex' AND id = $1",
