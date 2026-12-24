@@ -623,13 +623,21 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 		root_subject: String,
 	}
 	let tenant = access.identity.tenant.clone();
+	let Some(subnode) = crate::apps::execution::repositories::subnodes::of_thread(
+		access.tx.as_mut(),
+		run.thread_id,
+	)
+	.await?
+	else {
+		return Ok(run.node.clone());
+	};
 	let query = db::select("subnodes", &tenant)
-		.and_where(db::col("thread_id").eq(Expr::value(run.thread_id)))
+		.and_where(db::col("id").eq(Expr::value(subnode)))
 		.to_owned();
 	let Some(row) = crate::database::lock_order::queries::query_optional_model::<Subnode>(
 		access.tx.as_mut(),
 		crate::database::lock_order::LockResource::Subnodes,
-		vec![crate::database::lock_order::LockKey::Uuid(run.thread_id)],
+		vec![crate::database::lock_order::LockKey::Uuid(subnode)],
 		crate::database::lock_order::LockMode::Share,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		query,

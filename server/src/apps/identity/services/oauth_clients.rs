@@ -1,7 +1,7 @@
 //! HTTP authorization and composition for registered clients and scope ceilings.
 use super::{
 	super::{
-		repositories::oauth_clients::{NativeRepository, ScopeWork, run_scope},
+		repositories::oauth_clients::{NativeRepository, ScopeWork, hold_tenant, run_scope},
 		serializers::oauth_clients::{CeilingWrite, Write},
 	},
 	secret_authority::{Check, still_allowed},
@@ -73,6 +73,9 @@ impl Repository for AuthorizedRepository {
 				false,
 				move |access, _within| {
 					Box::pin(async move {
+						hold_tenant(access.tx.as_mut(), tenant)
+							.await
+							.map_err(Error::from)?;
 						(self.check)(access).await?;
 						run_scope(access.tx.as_mut(), tenant, work)
 							.await

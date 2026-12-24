@@ -377,12 +377,20 @@ impl GrantScope for Scope {
 		.map_err(Into::into)
 	}
 	async fn current_grant(&mut self, id: Uuid) -> Result<Grant> {
+		// A repeated preparation finds the grant after its Task (ADR 0256).
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+			&keys,
+		)
+		.await?;
 		let row: GrantRow = crate::database::lock_order::queries::query_one_as(
 			&mut **self.access.tx,
 			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			keys,
 			crate::database::lock_order::LockMode::Share,
-			None,
+			behavior,
 			Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new("authorization_remote_grants"))
@@ -392,12 +400,16 @@ impl GrantScope for Scope {
 		.await?;
 		Ok(row.into())
 	}
-	async fn locked_task(&mut self, id: Uuid) -> Result<Task> {
+	async fn locked_task(&mut self, id: Uuid, exclusive: bool) -> Result<Task> {
 		crate::database::lock_order::queries::query_one_record(
 			&mut **self.access.tx,
 			crate::database::lock_order::LockResource::Tasks,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			crate::database::lock_order::LockMode::Share,
+			if exclusive {
+				crate::database::lock_order::LockMode::Update
+			} else {
+				crate::database::lock_order::LockMode::Share
+			},
 			None,
 			Query::select()
 				.column(ColumnRef::Asterisk)
@@ -437,26 +449,29 @@ impl GrantScope for Scope {
 				let query_bind_9 = &access.subjects;
 				let query_bind_10 = metadata;
 				let query_bind_11 = input.ttl_seconds as f64;
-				crate::database::native::query(&format!(
-					"{} ON CONFLICT DO NOTHING",
-					reinhardt::query::Query::insert()
-						.into_table(reinhardt::query::Alias::new("authorization_remote_grants"))
-						.columns([
-							reinhardt::query::Alias::new("id"),
-							reinhardt::query::Alias::new("task_id"),
-							reinhardt::query::Alias::new("task_revision"),
-							reinhardt::query::Alias::new("thread_id"),
-							reinhardt::query::Alias::new("node_id"),
-							reinhardt::query::Alias::new("tenant"),
-							reinhardt::query::Alias::new("credential_id"),
-							reinhardt::query::Alias::new("root_subject"),
-							reinhardt::query::Alias::new("subject_chain"),
-							reinhardt::query::Alias::new("inspection"),
-							reinhardt::query::Alias::new("expires_at"),
-							reinhardt::query::Alias::new("node")
-						])
-						.from_subquery(
-							reinhardt::query::Query::select()
+				crate::database::lock_order::execute_fresh_row(
+					&mut **access.tx,
+					crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+					crate::database::lock_order::LockKey::Uuid(input.id),
+					None,
+					|insert| {
+						insert
+							.columns([
+								reinhardt::query::Alias::new("id"),
+								reinhardt::query::Alias::new("task_id"),
+								reinhardt::query::Alias::new("task_revision"),
+								reinhardt::query::Alias::new("thread_id"),
+								reinhardt::query::Alias::new("node_id"),
+								reinhardt::query::Alias::new("tenant"),
+								reinhardt::query::Alias::new("credential_id"),
+								reinhardt::query::Alias::new("root_subject"),
+								reinhardt::query::Alias::new("subject_chain"),
+								reinhardt::query::Alias::new("inspection"),
+								reinhardt::query::Alias::new("expires_at"),
+								reinhardt::query::Alias::new("node"),
+							])
+							.from_subquery(
+								reinhardt::query::Query::select()
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
 									vec![Expr::value(query_bind_1.to_owned()).into()]
@@ -503,15 +518,13 @@ impl GrantScope for Scope {
 								))
 								// The Home Node issuing the grant is its Thread's.
 								.expr(crate::database::scope::thread_node(query_bind_4))
-								.to_owned()
-						)
-						.to_owned()
-						.to_string(reinhardt::query::PostgresQueryBuilder)
-				))
-				.execute(&mut **access.tx)
+								.to_owned(),
+							)
+							.on_conflict(OnConflict::new().do_nothing());
+					},
+				)
 				.await?
-			}
-			.rows_affected();
+			};
 			if inserted == 1
 				&& let Some(handoff) = handoff
 			{

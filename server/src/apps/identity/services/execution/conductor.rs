@@ -855,7 +855,6 @@ pub(crate) async fn set_participant_mode(
 	}
 
 	let identity = &access.identity;
-	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
 	for thread in threads {
 		approval_preferences::set_thread_mode(
 			&mut *access.tx,

@@ -439,6 +439,10 @@ impl HomeScope for Scope {
 			.is_none_or(|root| root == "requester")
 			.then(|| grant(state.semantic)))
 	}
+	async fn binding_for_update(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
+		self.repository.call("binding_for_update");
+		self.binding(grant).await
+	}
 	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		let changed = self.repository.state.lock().unwrap().binding_changed;
 		let unactivated = self.repository.state.lock().unwrap().unactivated;

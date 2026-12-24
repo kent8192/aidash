@@ -154,7 +154,7 @@ impl SubnodeRig {
 		)
 	}
 
-	async fn run_of_task(&self, task: Uuid) -> Uuid {
+	pub(super) async fn run_of_task(&self, task: Uuid) -> Uuid {
 		self.f
 			.store
 			.runs(&TEST_FIXTURE)

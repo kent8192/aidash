@@ -42,15 +42,21 @@ async fn handed_grant(
 			aidash_domain::ForbiddenReason::WrongScope,
 		));
 	}
+	let Some(id) =
+		super::subnodes::of_thread(access.tx.native_mut().as_mut(), reader.thread_id).await?
+	else {
+		return Ok(None);
+	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut subnode_query = Query::select();
 	subnode_query
 		.columns(["id", "creator_run_id", "state"].map(Alias::new))
 		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(reader.thread_id)));
+		.and_where(Expr::col("id").eq(Expr::value(id)));
 	let row = crate::database::lock_order::query_optional(
 		access.tx.native_mut().as_mut(),
 		crate::database::lock_order::LockResource::Subnodes,
-		vec![crate::database::lock_order::LockKey::Uuid(reader.thread_id)],
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Share,
 		None,
 		subnode_query,

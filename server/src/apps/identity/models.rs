@@ -84,7 +84,7 @@ mod dashboard_administration;
 mod tenant_administration;
 pub(crate) use dashboard_administration::database_time;
 pub(crate) use tenant_administration::{
-	AdministrationActor, AdministrationEvent, TenantAdministrator,
+	AdministrationActor, AdministrationEvent, TenantAdministrator, deferred,
 };
 mod dashboard_authentication;
 pub mod states;

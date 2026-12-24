@@ -18,6 +18,13 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 	async fn task(&mut self, id: Uuid) -> Result<Option<Task>>;
 	/// Verify Subnode membership and task origin under the membership lock.
 	async fn subnode_admission(&mut self, task: &Task, agent: &EntityRef) -> Result<()>;
+	/// `require` for a write on the Task that [`Self::claim`] or
+	/// [`Self::claim_external`] follows with. The claim itself locks the Task's
+	/// Subnode and checks it again, so this check may read the Subnode without
+	/// holding it. Nothing else may use it.
+	async fn require_before_claim(&mut self, resource: &Resource, action: &str) -> Result<()> {
+		self.require(resource, action).await
+	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn require_live_agent(&mut self, task: Uuid, agent: &EntityRef) -> Result<()>;
 	async fn executable_entry(&mut self, agent: &EntityRef) -> Result<Entry>;

@@ -193,6 +193,7 @@ pub async fn recompact_in(
 /// subject the Run acts for, and what the Run read and uses. A manual resume and the automatic
 /// resume after a lifted suspension (#876 decision 16) both ask it.
 pub async fn authorize_resume(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
+	scope.hold_own_grant(id).await?;
 	let run = in_thread(scope, id).await?;
 	let invalidated = invalidated(&run);
 	let block = if invalidated {
@@ -248,6 +249,7 @@ pub async fn decline_call_in(
 	if call.is_empty() || call.len() > CALL_KEY_LIMIT {
 		return Err(Error::Invalid("call key is empty or too long".into()));
 	}
+	scope.hold_own_grant(id).await?;
 	let run = in_thread(scope, id).await?;
 	// A Run another Node executes is declined from its Home, never by this Node's people.
 	if !run.is_local(scope.node_id()) {

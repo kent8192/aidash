@@ -496,22 +496,17 @@ impl ApprovalPreferences {
 			.atomic(&administrator.scope()?, async |tx| {
 				let snapshot = &administrator.lock(tx, false).await?;
 				let node = selected_node(tx, &tenant, node.as_ref()).await?;
-				administrator
-					.require(
-						tx,
-						snapshot,
-						NODE_USE,
-						node.name.as_str(),
-						json!({"label": &node.label, "default": node.default}),
-					)
-					.await?;
+				let mut audits = vec![administrator.authorize(
+					snapshot,
+					NODE_USE,
+					node.name.as_str(),
+					json!({"label": &node.label, "default": node.default}),
+				)?];
 				let subject = &administrator.identity.subject;
 				repository::lock_owner(tx, &tenant, subject).await?;
 				// A mode the policy does not name is refused, and the refusal recorded.
 				if let Some((action, id)) = input.default_mode.policy_requirement() {
-					administrator
-						.require(tx, snapshot, action, id, json!({}))
-						.await?;
+					audits.push(administrator.authorize(snapshot, action, id, json!({}))?);
 				}
 				let row = repository::save_preference(
 					tx,
@@ -526,6 +521,7 @@ impl ApprovalPreferences {
 				)
 				.await?;
 				let auto = auto_availability(tx, &tenant, &node.name).await?;
+				administrator.append(tx, audits).await?;
 				view_preferences(&snapshot.bundle, subject, Some(&row), auto)
 			})
 			.await;
@@ -783,7 +779,6 @@ impl ApprovalPreferences {
 				access.identity.tenant.clone(),
 				access.identity.subject.clone(),
 			);
-			repository::lock_owner(&mut *access.tx, &tenant, &subject).await?;
 			let row = repository::preference(&mut *access.tx, &tenant, &subject).await?;
 			let configurator =
 				repository::configurator_thread(&mut *access.tx, &tenant, &subject, thread).await?

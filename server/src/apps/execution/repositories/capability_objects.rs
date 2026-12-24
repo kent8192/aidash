@@ -1722,7 +1722,11 @@ impl Runtime {
 		self.prepare_storage().await?;
 		// Ownership survives a database rollback or process crash. The advisory
 		// lock keeps a collector from mistaking an uncommitted object for an orphan.
-		lock_object(tx.as_mut(), id).await?;
+		// Nobody else knows this new id, so the lock never waits, and its place
+		// among the caller's locks does not matter (ADR 0256).
+		if !try_lock_object(tx.as_mut(), id).await? {
+			return Err(Error::Conflict("OBJECT_INTENT_EXISTS".into()));
+		}
 		// Refuse before anything is written for this object. Moving bytes a
 		// Tenant already has into the store is never refused.
 		if !grandfather_existing {

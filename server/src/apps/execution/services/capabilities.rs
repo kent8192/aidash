@@ -139,7 +139,9 @@ impl Tool for Builtin {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		outside.assert_current_task("Builtin::invoke");
+		// A call outside a batch runs under its step's authority lease (ADR 0010),
+		// so this does not ask for a task without a transaction. Whatever does
+		// external I/O asks for itself.
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		let name = self.0.name;
 		let result = self

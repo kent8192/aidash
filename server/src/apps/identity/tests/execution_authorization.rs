@@ -13,6 +13,8 @@ mod common;
 mod issue_781_measure;
 #[path = "../../execution/tests/support/late_subnode.rs"]
 mod late_subnode;
+#[path = "execution_authorization/subnode_claims.rs"]
+mod subnode_claims;
 #[path = "execution_authorization/subnode_read_boundary.rs"]
 mod subnode_read_boundary;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
@@ -7554,7 +7556,7 @@ impl SubnodeRig {
 				};
 				for name in narrow
 					.iter()
-					.chain(["memory_list", "memory_grep", "memory_read", "memory_amend"])
+					.chain(&["memory_list", "memory_grep", "memory_read", "memory_amend"])
 					.chain(aidash_domain::registry::bindings::SCHEDULE_TOOLS)
 				{
 					if !defaults.contains(&json!(name)) {

@@ -52,8 +52,8 @@ pub(crate) async fn lock(
 		)
 		.await?;
 	} else {
-		// A reader often learns the entry it needs from a Thread or Task whose lock
-		// ranks after this one. It then asks without waiting (ADR 0256 section 1.8).
+		// A Catalog read after a higher-ranked lock is refused instead of
+		// waiting. Work that is known to read the Catalog calls this first.
 		crate::database::lock_order::queries::advisory_xact_shared_late(
 			&mut **tx,
 			crate::database::lock_order::LockResource::AdvisoryDistribution,

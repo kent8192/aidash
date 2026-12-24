@@ -14,7 +14,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr, TableRef,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
 };
 use serde_json::{Value, json};
 
@@ -440,17 +440,6 @@ pub(crate) async fn load(
 	id: &str,
 	exclusive: bool,
 ) -> Result<Policy> {
-	let mut query = Query::select();
-	query
-		.expr(SimpleExpr::from(Expr::col(Alias::new("revision"))))
-		.expr(SimpleExpr::from(Expr::col(Alias::new("spec"))))
-		.expr(SimpleExpr::from(Expr::col(Alias::new("generated_count"))))
-		.expr(SimpleExpr::from(Expr::col(Alias::new(
-			"allocated_embedding_calls",
-		))))
-		.from(Alias::new("generation_policies"))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col("id").eq(Expr::value(id.to_owned())));
 	let row = crate::database::lock_order::query_optional(
 		tx.as_mut(),
 		crate::database::lock_order::LockResource::GenerationPolicies,
@@ -463,11 +452,42 @@ pub(crate) async fn load(
 			crate::database::lock_order::LockMode::Share
 		},
 		None,
-		query,
+		row_of(tenant, id),
 		None,
 	)
-	.await?
-	.ok_or_else(|| Error::NotFound("generation policy".into()))?;
+	.await?;
+	decode(tenant, id, row)
+}
+
+/// [`load`] without holding the row.
+pub(crate) async fn read(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	id: &str,
+) -> Result<Policy> {
+	let row = crate::database::native::query(&row_of(tenant, id).to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **tx)
+		.await?;
+	decode(tenant, id, row)
+}
+
+fn row_of(tenant: &str, id: &str) -> SelectStatement {
+	let mut query = Query::select();
+	query
+		.expr(SimpleExpr::from(Expr::col(Alias::new("revision"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new("spec"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new("generated_count"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new(
+			"allocated_embedding_calls",
+		))))
+		.from(Alias::new("generation_policies"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col("id").eq(Expr::value(id.to_owned())));
+	query
+}
+
+fn decode(tenant: &str, id: &str, row: Option<crate::database::native::Row>) -> Result<Policy> {
+	let row = row.ok_or_else(|| Error::NotFound("generation policy".into()))?;
 	let revision: i64 = row.try_get("revision")?;
 	let spec: Value = row.try_get("spec")?;
 	let generated_count: i64 = row.try_get("generated_count")?;

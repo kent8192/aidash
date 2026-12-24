@@ -308,14 +308,23 @@ impl PostgresStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<Option<Resource>> {
+		// A Duty's secret is written once the Duty itself is locked.
+		let keys = vec![crate::database::lock_order::LockKey::Text(
+			resource.to_owned(),
+		)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut *tx,
+			crate::database::lock_order::LockResource::CredentialStoreResources,
+			&keys,
+		)
+		.await
+		.map_err(native_db_error)?;
 		let row = crate::database::lock_order::queries::query_optional_model::<Resource>(
 			tx,
 			crate::database::lock_order::LockResource::CredentialStoreResources,
-			vec![crate::database::lock_order::LockKey::Text(
-				resource.to_owned(),
-			)],
+			keys,
 			crate::database::lock_order::LockMode::Update,
-			None,
+			behavior,
 			Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new(Resource::table_name()))

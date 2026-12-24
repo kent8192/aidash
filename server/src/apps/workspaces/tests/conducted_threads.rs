@@ -1114,6 +1114,7 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let mut tx = app
 		.runtime
 		.store

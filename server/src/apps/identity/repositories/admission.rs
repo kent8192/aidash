@@ -123,6 +123,12 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn require_before_claim(&mut self, resource: &Resource, action: &str) -> Result<()> {
+		self.access
+			.require_before_claim(resource, action)
+			.await
+			.map_err(Into::into)
+	}
 	fn node_id(&self) -> &str {
 		self.f.config.deployment.as_str()
 	}

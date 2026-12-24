@@ -248,6 +248,10 @@ impl RunControlScope for Scope {
 		state.record("use")?;
 		Ok(state.use_block.clone())
 	}
+	async fn hold_own_grant(&mut self, key: Uuid) -> Result<()> {
+		assert_eq!(key, id(1));
+		self.state.lock().unwrap().record("own_grant")
+	}
 	async fn lock_execution_grant(&mut self, key: Uuid) -> Result<Option<ExecutionGrant>> {
 		assert_eq!(key, id(1));
 		let mut state = self.state.lock().unwrap();
@@ -308,6 +312,7 @@ impl RunControlScope for Scope {
 fn expected() -> Vec<&'static str> {
 	vec![
 		"begin",
+		"own_grant",
 		"run",
 		"thread",
 		"thread.read",
@@ -535,6 +540,7 @@ async fn revocation_prevents_control_before_the_resume_grant_lock(
 }
 #[rstest]
 #[case::begin("begin")]
+#[case::own_grant("own_grant")]
 #[case::run("run")]
 #[case::thread("thread")]
 #[case::thread_authority("thread.read")]
@@ -616,6 +622,7 @@ fn call() -> &'static str {
 fn expected_decline() -> Vec<&'static str> {
 	vec![
 		"begin",
+		"own_grant",
 		"run",
 		"thread",
 		"thread.read",
@@ -856,6 +863,7 @@ async fn an_authorized_human_recompact_runs_resume_checks_and_commits_before_not
 		state.calls,
 		vec![
 			"begin",
+			"own_grant",
 			"run",
 			"thread",
 			"thread.read",

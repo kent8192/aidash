@@ -1,5 +1,6 @@
 //! Session queries retain row locks, advisory locks and one caller transaction.
 use crate::apps::execution::capabilities::{
+	models::CoreExecutionScopes,
 	serializers::contracts::Area as NativeArea,
 	services::{references, skills, thread_lifecycle},
 };
@@ -17,6 +18,7 @@ use aidash_domain::{
 	registry::{AgentConfig, EntityRef},
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -47,12 +49,14 @@ pub(crate) async fn locked_area(
 	keys: Vec<LockKey>,
 	mode: LockMode,
 ) -> NativeResult<Option<NativeArea>> {
+	// One transaction may hand out several Tasks, each with its own area.
+	let behavior = lock_order::late_in(&mut *tx, LockResource::CoreExecutionScopes, &keys).await?;
 	let _ = lock_order::query_optional(
 		&mut *tx,
 		LockResource::CoreExecutionScopes,
 		keys,
 		mode,
-		None,
+		behavior,
 		query.clone(),
 		None,
 	)
@@ -162,25 +166,31 @@ async fn ensure_area_row(
 	.execute(&mut **access.tx)
 	.await?;
 
+	// The row is locked by its ID, as everywhere else, so that a later lock of the same
+	// Area in this transaction is recognized as one it already holds (ADR 0256).
+	let unavailable = || crate::Error::NotFound("area unavailable".into());
+	let id = CoreExecutionScopes::objects()
+		.filter(CoreExecutionScopes::field_tenant().eq(access.identity.tenant.as_str()))
+		.filter(CoreExecutionScopes::field_thread_id().eq(thread))
+		.filter(CoreExecutionScopes::field_agent_id().eq(agent_id))
+		.filter(CoreExecutionScopes::field_home_node().eq(home))
+		.filter(CoreExecutionScopes::field_owner().eq(owner))
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or_else(unavailable)?
+		.id;
 	locked_area(
 		&mut **access.tx,
 		&select("core_execution_scopes")
-			.and_where(
-				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.clone())),
-			)
-			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-			.and_where(Expr::col(Alias::new("agent_id")).eq(Expr::value(agent_id.to_owned())))
-			.and_where(Expr::col(Alias::new("home_node")).eq(Expr::value(home.to_owned())))
-			.and_where(Expr::col(Alias::new("owner")).eq(Expr::value(owner.to_owned())))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 			.to_owned(),
-		vec![LockKey::Text(format!(
-			"{}:{thread}:{agent_id}:{home}:{owner}",
-			access.identity.tenant
-		))],
+		vec![LockKey::Uuid(id)],
 		LockMode::Update,
 	)
 	.await?
-	.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))
+	.ok_or_else(unavailable)
 }
 fn area_runs(area: &Area) -> reinhardt::query::SelectStatement {
 	Query::select()

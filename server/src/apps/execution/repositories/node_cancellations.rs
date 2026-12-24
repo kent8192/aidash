@@ -93,6 +93,41 @@ pub(in crate::apps::execution) async fn record(
 		return Ok(());
 	}
 
+	// Remote grants and admissions rank before Runs (ADR 0256). Only their locks
+	// come first: stopping them below also writes events, which rank last.
+	for (kind, table, resource) in [
+		(
+			"grant",
+			"authorization_remote_grants",
+			LockResource::AuthorizationRemoteGrants,
+		),
+		(
+			"admission",
+			"authorization_remote_admissions",
+			LockResource::AuthorizationRemoteAdmissions,
+		),
+	] {
+		let ids = cancelled_work(tx, deletion, kind).await?;
+		if ids.is_empty() {
+			continue;
+		}
+		lock_order::late::query_all(
+			&mut *tx,
+			resource,
+			ids.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::Update,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(table))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_owned(),
+			None,
+		)
+		.await?;
+	}
+
 	// Run control is irrevocable and the old worker token cannot survive restore.
 	let runs: Vec<RawRun> = lock_order::queries::query_all_record(
 		&mut *tx,
@@ -144,17 +179,7 @@ pub(in crate::apps::execution) async fn record(
 		}
 	}
 	for kind in ["grant", "intent", "admission"] {
-		let ids: Vec<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("work_id"))
-				.from(Alias::new("node_cancellation_jobs"))
-				.and_where(Expr::col("deletion_id").eq(Expr::value(deletion)))
-				.and_where(Expr::col("kind").eq(Expr::value(kind)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut *tx)
-		.await?;
-		for id in ids {
+		for id in cancelled_work(tx, deletion, kind).await? {
 			if kind == "grant" {
 				crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
 					&f.store,
@@ -175,6 +200,22 @@ pub(in crate::apps::execution) async fn record(
 		}
 	}
 	Ok(())
+}
+
+/// The work of one kind that a deletion's snapshot names, in ID order.
+async fn cancelled_work(
+	tx: &mut dyn TransactionExecutor,
+	deletion: Uuid,
+	kind: &str,
+) -> Result<Vec<Uuid>> {
+	let jobs = NodeCancellationJob::objects()
+		.filter(NodeCancellationJob::field_deletion_id().eq(deletion))
+		.filter(NodeCancellationJob::field_kind().eq(kind.to_owned()))
+		.order_by(&["work_id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(jobs.into_iter().map(|job| job.work_id).collect())
 }
 
 /// Assignment admission retains this fence even after Node restoration. Reads

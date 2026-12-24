@@ -142,8 +142,9 @@ pub async fn assign_in_drafted(
 	let resource = scope.resource("generation_policy", policy_id, json!({}));
 	require(scope, &resource, "generation.request").await?;
 	require(scope, &resource, "generation.read").await?;
-	// The exclusive policy lock serializes quota reservations and task retries.
-	let policy = scope.policy(policy_id).await?;
+	// The policy must exist even when no Agent is generated. The Task's lock
+	// serializes retries; the exclusive policy lock waits until one is.
+	scope.read_policy(policy_id).await?;
 	if let Some(existing) = scope.existing(task_id).await? {
 		if existing.tenant != scope.tenant()
 			|| existing.root_subject != scope.subject()
@@ -214,9 +215,8 @@ pub async fn assign_in_drafted(
 		// It is never handed a Task by its own chain: an agent asking for a
 		// specialist does not get itself or a generated ancestor back, so a
 		// nested request still generates one level deeper (`max_depth`).
-		if scope.generated(&entry).await?
-			&& (!scope.reusable(&entry).await? || scope.subjects().contains(&subject))
-		{
+		let generated = scope.generated(&entry).await?;
+		if generated && (!scope.reusable(&entry).await? || scope.subjects().contains(&subject)) {
 			continue;
 		}
 		if scope
@@ -232,11 +232,16 @@ pub async fn assign_in_drafted(
 				.delegate(
 					task_id,
 					&EntityRef {
-						id: entry.id,
-						version: entry.version,
+						id: entry.id.clone(),
+						version: entry.version.clone(),
 					},
 				)
 				.await?;
+			if generated && !scope.hold_reusable(&entry).await? {
+				return Err(Error::Conflict(
+					"the generated agent was retired; assign the task again".into(),
+				));
+			}
 			return Ok(Assignment::Existing { delegation });
 		}
 	}
@@ -248,6 +253,8 @@ pub async fn assign_in_drafted(
 			aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused(),
 		));
 	}
+	// The exclusive policy lock serializes quota reservations.
+	let policy = scope.policy(policy_id).await?;
 	create_in_drafted(scope, &task, policy, reason, None, validation, draft).await
 }
 /// A `task_assign` that a Run started by a Remote Grant forwards to its Home (ADR 0139).

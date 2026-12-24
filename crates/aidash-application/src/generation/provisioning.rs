@@ -113,12 +113,7 @@ pub async fn activate_in(
 	publication::publish(scope, &job, &spec).await?;
 	let entry: Entry = serde_json::from_value(job.definition.clone())?;
 	scope
-		.transition(
-			&job,
-			"ACTIVE",
-			"generation-service",
-			"registered approved definition",
-		)
+		.activate(&job, "generation-service", "registered approved definition")
 		.await?;
 	scope
 		.delegate(
@@ -128,7 +123,8 @@ pub async fn activate_in(
 				version: entry.version,
 			},
 		)
-		.await
+		.await?;
+	scope.announce_active(&job).await
 }
 
 pub async fn terminal(

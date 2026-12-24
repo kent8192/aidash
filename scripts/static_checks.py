@@ -2745,6 +2745,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "delegate_external"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,

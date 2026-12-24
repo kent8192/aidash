@@ -543,29 +543,48 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		load(self.transaction, tenant, id).await.map_err(Into::into)
 	}
 }
+/// The request, which nobody else changes until this transaction ends.
+///
+/// Whoever changes the status of a request holds the authorization policy of
+/// its Tenant. A caller that holds the policy exclusively therefore has the
+/// request to itself, and goes on to the Task and its Runs, which precede the
+/// request (ADR 0256). Any other caller locks the row.
 pub(crate) async fn load(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Request> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held};
 	let mut query = Query::select();
 	query
 		.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
 		.from(Alias::new("generation_requests"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	let row = crate::database::lock_order::query_optional(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::GenerationRequests,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		query,
-		None,
-	)
-	.await?
-	.ok_or(Error::ForbiddenBecause(
+	let request = if is_held(
+		tx,
+		LockResource::AuthorizationBundles,
+		&LockKey::Text(tenant.to_owned()),
+		LockMode::Update,
+	) {
+		crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	} else {
+		crate::database::lock_order::query_optional(
+			tx.as_mut(),
+			LockResource::GenerationRequests,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(|row| crate::database::Record::decode(&row))
+		.transpose()?
+	};
+	request.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotVisible,
-	))?;
-	crate::database::Record::decode(&row)
+	))
 }

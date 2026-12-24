@@ -8,7 +8,7 @@ use super::super::{
 		database_time,
 		tenant_secrets::{TenantSecret as Record, TenantSecretClaim as ClaimRecord},
 	},
-	services::secret_authority::Authority,
+	services::secret_authority::{Authority, Hold},
 };
 use aidash_application::{
 	Error, Result,
@@ -84,6 +84,41 @@ async fn lock_claim(
 			.to_owned(),
 	)
 	.await
+}
+/// The Tenant Secret `id`, locked for a change.
+async fn lock_secret(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> crate::Result<Option<Record>> {
+	crate::database::lock_order::queries::query_optional_model::<Record>(
+		tx,
+		crate::database::lock_order::LockResource::TenantSecrets,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Record::table_name())
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
+}
+/// Takes the claim, and the Tenant Secret that is changed, before the authority reads the Run
+/// and Thread of a Setting Request, which rank after them (ADR 0256).
+fn hold_change(tenant: &str, secret: Option<Uuid>) -> Hold {
+	let tenant = tenant.to_owned();
+	Box::new(move |tx| {
+		Box::pin(async move {
+			lock_claim(tx.as_mut(), &tenant).await?;
+			if let Some(id) = secret {
+				lock_secret(tx.as_mut(), &tenant, id).await?;
+			}
+			Ok(())
+		})
+	})
 }
 async fn require_claim(
 	tx: &mut dyn TransactionExecutor,
@@ -212,10 +247,12 @@ impl NativeRepository {
 		let value = value.clone();
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
-				// Check authority before taking claim/row locks so lock order
-				// matches DashboardIdentities -> tenant_secret_claims -> TenantSecrets.
+				// Lock order: DashboardIdentities -> tenant_secret_claims -> TenantSecrets ->
+				// what the check reads.
 				if let Some(authority) = &authority {
-					authority.require(tx).await?;
+					authority
+						.require_with(tx, Some(hold_change(&tenant, None)))
+						.await?;
 				}
 				require_claim(tx.as_mut(), &tenant, claim).await?;
 				let count = Record::objects()
@@ -265,23 +302,12 @@ impl NativeRepository {
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
 				if let Some(authority) = &authority {
-					authority.require(tx).await?;
+					authority
+						.require_with(tx, Some(hold_change(&tenant, Some(value.id))))
+						.await?;
 				}
 				require_claim(tx.as_mut(), &tenant, claim).await?;
-				let existing =
-					crate::database::lock_order::queries::query_optional_model::<Record>(
-						tx.as_mut(),
-						crate::database::lock_order::LockResource::TenantSecrets,
-						vec![crate::database::lock_order::LockKey::Uuid(value.id)],
-						crate::database::lock_order::LockMode::Update,
-						None,
-						Query::select()
-							.column(ColumnRef::Asterisk)
-							.from(Record::table_name())
-							.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
-							.and_where(Expr::col("id").eq(Expr::value(value.id)))
-							.to_owned(),
-					)
+				let existing = lock_secret(tx.as_mut(), &tenant, value.id)
 					.await?
 					.ok_or_else(|| crate::Error::NotFound("Tenant Secret".into()))?;
 				if existing.revision != expected_revision {

@@ -305,7 +305,7 @@ pub async fn prepare<R: GrantRepository>(
   super::authorize(&mut scope,&task,&input.node_id,&inspection).await?;
   let metadata=serde_json::to_value(&inspection)?;
   // Keep the original task revision through persistence, after authorizing its read.
-  let current=scope.locked_task(task_id).await?;
+  let current=scope.locked_task(task_id, true).await?;
   if current.revision!=task.revision || current.task_model!=task.task_model || current.status!=TaskStatus::Open {return Err(Error::Conflict("task changed during grant preparation".into()));}
   let inserted=scope.insert_grant(&input,&task,&metadata).await?;
   if inserted==1 {scope.persist_semantic(input.id,&semantic).await?;}
@@ -328,12 +328,12 @@ pub async fn revoke<R: GrantRepository>(
 	let mut scope = repository.source_begin().await?;
 	let result = async {
 		let task = scope.task_read(task_id).await?;
+		// The grant ranks before the Thread, which the check locks (ADR 0256).
+		// Only the caller's own grant is locked, so nobody else's work waits.
+		let grant = scope.revocation_grant(task_id, id).await?;
 		let resource = scope.task_resource(&task).await?;
 		scope.require(&resource, "task.delegate").await?;
-		let mut grant = scope
-			.revocation_grant(task_id, id)
-			.await?
-			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+		let mut grant = grant.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		if !grant.revoked {
 			scope.revoke_locked(id).await?;
 			scope
@@ -531,7 +531,8 @@ async fn description_pass<R: GrantRepository>(
 		dependencies = Some(checks);
 		let task = scope.task_read(current.task_id).await?;
 		if projected.revision != task.revision
-			|| (fresh.is_some() && scope.locked_task(task.id).await?.revision != task.revision)
+			|| (fresh.is_some()
+				&& scope.locked_task(task.id, command).await?.revision != task.revision)
 		{
 			*revision_race = true;
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
@@ -540,7 +541,13 @@ async fn description_pass<R: GrantRepository>(
 			*revision_race = true;
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
-		let binding = scope.binding(current.id).await?;
+		// A command goes on to change the Task and its binding. Sharing them first
+		// would leave it waiting for another reader that wants the same.
+		let binding = if command {
+			scope.binding_for_update(current.id).await?
+		} else {
+			scope.binding(current.id).await?
+		};
 		if task.task_model != inspection.task_model {
 			return Err(Error::Conflict(
 				"Task Model changed after the Remote Grant was prepared".into(),

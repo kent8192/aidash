@@ -187,6 +187,25 @@ pub async fn start_conducted_handoff(
 	})
 }
 
+/// Hand `task` to an External Agent seat as a person's own request. Only a
+/// Topology hands one out in production, from inside its own transaction, so no
+/// route reaches this admission with an existing Subnode (#2243).
+#[doc(hidden)]
+pub async fn delegate_external(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	task: Uuid,
+	seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+) -> Result<aidash_domain::federation::Delegation> {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &f.store, identity, async |access| {
+			super::delegate_external_in(f, access, task, seat).await
+		})
+		.await
+	}))
+	.await
+}
+
 impl super::StepAuthority {
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.

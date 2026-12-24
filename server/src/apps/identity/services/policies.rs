@@ -300,7 +300,8 @@ async fn approve_scoped(
 		.iter()
 		.any(|item| item.scope == ApprovalScope::Deployment);
 	let nodes = if all_nodes {
-		crate::apps::identity::repositories::nodes::lock_tenant(&mut **access.tx, &tenant).await?;
+		crate::apps::identity::repositories::nodes::lock_tenant_late(&mut **access.tx, &tenant)
+			.await?;
 		crate::apps::identity::repositories::nodes::list_live(&mut **access.tx, &tenant)
 			.await?
 			.into_iter()

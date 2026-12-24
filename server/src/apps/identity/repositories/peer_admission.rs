@@ -810,23 +810,34 @@ impl PeerAdmissionScope for Owned {
 	async fn admitted(&mut self, source: &str, grant: Uuid) -> Result<Option<State>> {
 		let result: NativeResult<Option<State>> = async {
 			let access = &mut *self.access;
-			let input =
-				crate::apps::identity::serializers::peer_admission::Input { grant_id: grant };
-			let query_bind_1 = source;
-			let query_bind_2 = input.grant_id;
-			let query_bind_3 = self.receiver.as_str();
+			// orm-query-exception: the same predicate finds the row and then locks it.
+			let mut query = Query::select();
+			query
+				.from(Alias::new("authorization_remote_admissions"))
+				.and_where(Expr::col("source_node").eq(Expr::value(source)))
+				.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+				.and_where(Expr::col("node").eq(Expr::value(self.receiver.as_str())));
+			// Every other lock of this row names it by its id.
+			let id: Option<Uuid> = crate::database::native::query_scalar(
+				&query
+					.clone()
+					.column(Alias::new("id"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			let Some(id) = id else {
+				return Ok(None);
+			};
 			let row: Option<Record> = crate::database::lock_order::queries::query_optional_as(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
-				vec![crate::database::lock_order::LockKey::Uuid(query_bind_2)],
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
 				crate::database::lock_order::LockMode::Share,
 				None,
-				Query::select()
-					.expr(SimpleExpr::from(Expr::col(Asterisk)))
-					.from(Alias::new("authorization_remote_admissions"))
-					.and_where(Expr::col("source_node").eq(Expr::value(query_bind_1)))
-					.and_where(Expr::col("grant_id").eq(Expr::value(query_bind_2)))
-					.and_where(Expr::col("node").eq(Expr::value(query_bind_3)))
+				query
+					.column(Asterisk)
+					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_owned(),
 			)
 			.await?;

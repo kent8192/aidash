@@ -669,7 +669,9 @@ pub async fn follow(store: crate::store::Store) -> Result<()> {
 
 impl Placement {
 	/// Serialize admission with retirement, including a return to home. Only
-	/// the original home placement can legitimately have no receipt.
+	/// the original home placement can legitimately have no receipt. A caller
+	/// that already locked its credential is refused instead of waiting for a
+	/// retirement (ADR 0256).
 	pub(crate) async fn lock_serving(
 		&self,
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -682,14 +684,12 @@ impl Placement {
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("node").eq(node))
 			.to_owned();
-		let active = match super::lock_order::query_optional(
+		let active = match super::lock_order::late::query_optional(
 			tx,
 			super::lock_order::LockResource::CellNodeCopies,
 			vec![super::lock_order::LockKey::Text(format!("{tenant}:{node}"))],
 			super::lock_order::LockMode::Share,
-			None,
 			query,
-			None,
 		)
 		.await?
 		{

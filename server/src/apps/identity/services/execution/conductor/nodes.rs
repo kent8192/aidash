@@ -349,7 +349,7 @@ pub(super) async fn reply(
 	let task = id("task")?;
 	let grant = id("grant")?;
 	let request = id("request")?;
-	let binding = home_execution::binding(access, grant)
+	let binding = home_execution::binding_for_update(access, grant)
 		.await?
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
