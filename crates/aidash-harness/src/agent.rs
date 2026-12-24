@@ -6885,7 +6885,8 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 }
 
 /// A bound Authority Change needs the Run's lease to validate and narrow
-/// the call. Dispatch then needs that lease released to change policy.
+/// the call. Dispatch then needs that lease released to change policy. A
+/// Journal Query needs it released to wait for the Runner.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_sequential(
 	outside: &mut aidash_application::OutsideTx,
@@ -6909,7 +6910,7 @@ async fn invoke_sequential(
 	let Some(guard) = guard else {
 		return Ok(invoke().await);
 	};
-	let outcome = if contract.behavior.authority_change {
+	let outcome = if contract.dispatches_without_lease() {
 		let (admitted, note) =
 			refusal_note::scoped(tool.admit(outside, run, call.arguments.clone())).await;
 		let admitted = match admitted {

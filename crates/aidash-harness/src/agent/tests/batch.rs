@@ -266,7 +266,7 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 				.expect("pre-concurrency pin is accepted");
 			(pinned, Some(working_area()))
 		}
-		"shell" | "workspace_read" => (builtin_contract(name).unwrap(), None),
+		"shell" | "workspace_read" | "journal_query" => (builtin_contract(name).unwrap(), None),
 		"unsafe_test" => (builtin_contract("live_preview_start").unwrap(), None),
 		// An Authority Change, such as `node_create` (#1012), without its
 		// Tool call approval so the fixture reaches the call at once.
@@ -1958,6 +1958,42 @@ async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refus
 	advance(&bench, &mut run).await.unwrap();
 	// The Binding is checked while authority is held. Even a refused
 	// dispatch takes both leases again before the worker adopts its result.
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"admit:p0".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("dispatch:{}", key(&run, 0)),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+		]
+	);
+	assert_eq!(adopted(&run).len(), 1);
+}
+
+/// A Journal Query waits for the Runner, so the Run's authority lease must not
+/// stay open around it, whether its cell answers or fails (ADR 0234).
+#[rstest::rstest]
+#[case::answered(false)]
+#[case::failed(true)]
+#[tokio::test]
+async fn a_journal_query_runs_with_the_runs_authority_released(#[case] failed: bool) {
+	let lab = Lab::new(move |_, call| {
+		async move {
+			if failed {
+				Err(Error::Invalid("the cell failed".into()))
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
+	bench.0.releases.store(true, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
 	assert_eq!(
 		lab.events.lock().unwrap().as_slice(),
 		[

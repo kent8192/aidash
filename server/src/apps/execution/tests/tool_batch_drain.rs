@@ -735,11 +735,13 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 /// gives the lease up. In every other step the withdrawal lands at once. Either
 /// way the step's next use of its authority is refused (ADR 0010, ADR 0234).
 #[rstest::rstest]
-#[case::thinking(false)]
-#[case::calling_tools(true)]
+#[case::thinking(false, false)]
+#[case::last_answer(true, false)]
+#[case::calling_tools(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_after_it(
 	#[future] database: DatabaseFixture,
+	#[case] answered: bool,
 	#[case] calls: bool,
 ) {
 	let database = database.await;
@@ -750,8 +752,12 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 		_context,
 		..
 	} = leased_run(&database).await;
-	if calls {
+	if answered {
 		leased.state = two_reads(&leased);
+	}
+	if !calls && let RunState::ToolCall(answer) = &mut leased.state {
+		answer.response.tool_calls.clear();
+		answer.batch_end = None;
 	}
 	let pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
 	let policy = crate::authorization::Authorization { pool: pool.clone() };
