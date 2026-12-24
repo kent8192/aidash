@@ -382,6 +382,15 @@ impl Error {
 		}
 	}
 
+	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
+	/// the quotes of a typed refusal.
+	pub fn words(&self) -> String {
+		match self {
+			Self::ToolRefused(refusal) => refusal.words(),
+			_ => self.to_string(),
+		}
+	}
+
 	/// Whether a repository refused a change with this error. It then decided so
 	/// before it asked for a commit, so nothing was stored. After any other
 	/// error the commit may have taken effect.

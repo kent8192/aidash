@@ -1394,7 +1394,7 @@ fn after_kept_step(
 			| Error::NotFound(_)
 			| Error::Json(_)
 			| Error::Domain(aidash_domain::Error::Invalid(_))),
-		) => Ok(refusal(error.to_string()).after_kept_part()),
+		) => Ok(refusal(error.words()).after_kept_part()),
 		other => other,
 	}
 }

@@ -723,7 +723,7 @@ pub async fn patch(
 		// say that nothing ran.
 		Err(error @ Error::ToolRefused(_)) if sent_before => {
 			Ok(PatchOutcome::Unsettled(PodEnd::ResultWithheld {
-				words: error.to_string(),
+				words: error.words(),
 			}))
 		}
 		answered => answered,

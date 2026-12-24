@@ -1114,6 +1114,15 @@ impl Error {
 		}
 	}
 
+	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
+	/// the quotes of a typed refusal.
+	pub(crate) fn words(&self) -> String {
+		match self {
+			Self::ToolRefused(refusal) => refusal.words(),
+			_ => self.to_string(),
+		}
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that callers retrying outside failures treat the same way (ADR 0196).
 	pub(crate) fn is_external(&self) -> bool {

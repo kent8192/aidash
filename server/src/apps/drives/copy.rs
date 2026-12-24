@@ -176,7 +176,7 @@ async fn three_phases<P: CopyPhases>(
 					None => match error {
 						// Another family's refusal says that nothing ran, which is not so.
 						Error::ToolRefused(refusal) => DriveRefusal::Conflict {
-							detail: refusal.message(),
+							detail: refusal.words(),
 						},
 						error => return Err(error),
 					},

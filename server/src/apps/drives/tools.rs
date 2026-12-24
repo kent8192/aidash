@@ -78,7 +78,7 @@ pub(crate) fn refused(key: &str, error: &Error) -> Option<Value> {
 pub(super) fn unread(job: Uuid, error: &Error) -> Value {
 	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
 		job,
-		detail: error.to_string(),
+		detail: error.words(),
 	})
 	.receipt();
 	receipt["job_id"] = json!(job);

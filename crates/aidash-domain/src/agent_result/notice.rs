@@ -106,9 +106,17 @@ impl AgentNotice {
 		}
 		for quote in &self.quotes {
 			text.push('\n');
-			text.push_str(&quoted(&author(quote.author()), quote.text()));
+			text.push_str(&quote.marked());
 		}
 		text
+	}
+}
+
+impl Quote {
+	/// The words under their author's name, with every line marked, so that no line of them
+	/// can read as Aidash's.
+	pub fn marked(&self) -> String {
+		quoted(&author(self.author()), self.text())
 	}
 }
 

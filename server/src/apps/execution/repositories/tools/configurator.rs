@@ -194,7 +194,7 @@ impl Api<'_> {
 			out[name] = match self.call("GET", &path, Value::Null).await {
 				Ok(v) => v,
 				Err(e) => json!({"error":
-					Refusal::ConfigurationUnread { words: e.to_string() }.explain()
+					Refusal::ConfigurationUnread { words: e.words() }.explain()
 				}),
 			};
 		}
@@ -670,7 +670,7 @@ fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Valu
 			| Error::Internal(_)
 			| Error::ToolRefused(_)),
 		) => {
-			let words = error.to_string();
+			let words = error.words();
 			if unanswered {
 				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
 			} else if applied {

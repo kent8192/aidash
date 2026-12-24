@@ -743,7 +743,7 @@ impl CompletedPodFile {
 		match self.disclose(scope, run, name, key).await {
 			Err(error) if acted && error.is_refusal() => {
 				let end = PodEnd::ResultWithheld {
-					words: error.to_string(),
+					words: error.words(),
 				};
 				envelope(scope, &admitted, key, end.receipt(key))
 			}

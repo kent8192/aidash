@@ -263,7 +263,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 			| Error::NotFound(_)
 			| Error::Json(_)),
 		) if committed => Ok(aidash_domain::coordination::Refusal::FollowUpRefused {
-			words: error.to_string(),
+			words: error.words(),
 		}
 		.after_kept_part()),
 		result => result,
