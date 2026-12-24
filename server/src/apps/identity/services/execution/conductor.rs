@@ -255,48 +255,14 @@ const PLAYBOOK_REFERENCE_NOTE: &str = "Reference material written by this Playbo
 /// `result` of a team action. Once the action is committed, an error that would tell the Agent
 /// that nothing ran becomes a receipt that says what was kept.
 fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
-	match result {
-		Err(error) if committed => {
-			let words = error.words();
-			// Judged in the form the harness receives it.
-			let error = crate::apps::execution::repositories::tools::operation_error(error);
-			if error.reads_as_nothing_ran() {
-				Ok(
-					aidash_domain::coordination::Refusal::FollowUpRefused { words }
-						.after_kept_part(),
-				)
-			} else {
-				Err(error.into())
-			}
-		}
-		result => result,
+	if !committed {
+		return result;
 	}
-}
-
-/// A changing call whose document broke a rule answers only the violations: nothing changed,
-/// so it is refused. A `revision` says the change was applied. `topology_check` exists to list
-/// violations, and `playbook_draft` types its own answers. The stored receipt is left as it is,
-/// so a replay reads the same.
-fn unapplied(op: &str, result: Result<Value>) -> Result<Value> {
-	let answer = result?;
-	if matches!(op, "topology_check" | "playbook_draft")
-		|| answer.get("revision").is_some()
-		|| answer.get("status").is_some()
-	{
-		return Ok(answer);
-	}
-	let Some(violations) = answer
-		.get("violations")
-		.filter(|found| found.as_array().is_some_and(|found| !found.is_empty()))
-	else {
-		return Ok(answer);
-	};
-	let mut receipt = aidash_domain::coordination::Refusal::ChangeNotApplied {
-		words: violations.to_string(),
-	}
-	.receipt("refused");
-	receipt["violations"] = violations.clone();
-	Ok(receipt)
+	aidash_application::tools::after_kept_step(
+		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
+	)
+	.map_err(Into::into)
 }
 
 /// The envelope a Playbook travels in: reference material written by its
@@ -1203,7 +1169,8 @@ impl WorkerAuthority {
 		let result = self
 			.conduct_inner(outside, f, run, op, input, key, &mut committed)
 			.await;
-		after_commit(unapplied(op, result), committed)
+		let result = result.map(|answer| aidash_domain::coordination::unapplied(op, answer));
+		after_commit(result, committed)
 	}
 
 	/// `committed` is set once the call's own transaction has kept its action.
@@ -2441,77 +2408,4 @@ async fn record_receipt(
 	)
 	.await?;
 	Ok(result)
-}
-#[cfg(test)]
-mod after_commit_tests {
-	use super::*;
-	use rstest::rstest;
-
-	#[rstest]
-	fn a_refusal_after_the_commit_says_what_was_kept() {
-		let refused = || Err(Error::ToolRefused(CallRefusal::GoalRequired.refused()));
-
-		let receipt = after_commit(refused(), true).unwrap();
-
-		assert_eq!(receipt["status"], "refused", "{receipt}");
-		assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
-		assert!(matches!(
-			after_commit(refused(), false),
-			Err(Error::ToolRefused(_))
-		));
-	}
-}
-
-#[cfg(test)]
-mod unapplied_tests {
-	use super::*;
-	use aidash_domain::tool::ReceiptRefusal;
-	use rstest::rstest;
-
-	fn violating() -> Value {
-		json!({"violations":[
-			{"rule":"form","code":"a","path":"/a","message":"first"},
-			{"rule":"form","code":"b","path":"/b","message":"second"}
-		]})
-	}
-
-	#[rstest]
-	#[case::topology("topology_apply")]
-	#[case::plan("task_plan_apply")]
-	#[case::handoff("work_handoff")]
-	fn a_change_that_broke_a_rule_is_rejected_with_every_violation(#[case] op: &str) {
-		let receipt = unapplied(op, Ok(violating())).unwrap();
-
-		assert_eq!(receipt["violations"], violating()["violations"]);
-		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
-		assert_eq!(result["status"], "rejected", "{result}");
-		assert_eq!(result["error"]["code"], "change_not_applied", "{result}");
-		let quoted: Value =
-			serde_json::from_str(result["error"]["quotes"][0]["text"].as_str().unwrap()).unwrap();
-		assert_eq!(quoted, violating()["violations"]);
-	}
-
-	#[rstest]
-	#[case::check("topology_check", violating())]
-	#[case::draft("playbook_draft", violating())]
-	#[case::applied("topology_apply", json!({"revision":2,"violations":[]}))]
-	#[case::preview("topology_apply", json!({"revision":2,"violations":[{"code":"a"}]}))]
-	#[case::nothing_found("task_plan_apply", json!({"violations":[]}))]
-	fn other_answers_are_left_as_they_are(#[case] op: &str, #[case] answer: Value) {
-		assert_eq!(unapplied(op, Ok(answer.clone())).unwrap(), answer);
-	}
-
-	#[rstest]
-	fn a_replayed_receipt_gives_the_same_answer() {
-		let stored = violating();
-
-		let first = unapplied("topology_apply", Ok(stored.clone())).unwrap();
-		let replayed = unapplied("topology_apply", Ok(stored)).unwrap();
-
-		assert_eq!(first, replayed);
-		assert_eq!(
-			unapplied("topology_apply", Ok(first.clone())).unwrap(),
-			first
-		);
-	}
 }

@@ -231,3 +231,51 @@ fn a_subnode_refusal_quotes_only_the_item(
 	assert_eq!(explanation.code().as_str(), code);
 	assert_eq!(explanation.quotes().first().map(|quote| quote.text()), item);
 }
+
+#[rstest]
+#[case::replay_safe("file_read", "failed")]
+#[case::unsafe_tool("live_preview_start", "uncertain")]
+fn an_error_after_work_does_not_claim_that_nothing_ran(#[case] tool: &str, #[case] status: &str) {
+	assert_eq!(status_after_work(tool), status);
+}
+
+fn violating() -> Value {
+	json!({"violations":[
+		{"rule":"form","code":"a","path":"/a","message":"first"},
+		{"rule":"form","code":"b","path":"/b","message":"second"}
+	]})
+}
+
+#[rstest]
+#[case::topology("topology_apply")]
+#[case::plan("task_plan_apply")]
+#[case::handoff("work_handoff")]
+fn a_change_that_broke_a_rule_is_rejected_with_every_violation(#[case] op: &str) {
+	let receipt = unapplied(op, violating());
+
+	assert_eq!(receipt["violations"], violating()["violations"]);
+	let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "change_not_applied", "{result}");
+	let quoted: Value =
+		serde_json::from_str(result["error"]["quotes"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(quoted, violating()["violations"]);
+}
+
+#[rstest]
+#[case::check("topology_check", violating())]
+#[case::draft("playbook_draft", violating())]
+#[case::applied("topology_apply", json!({"revision":2,"violations":[]}))]
+#[case::preview("topology_apply", json!({"revision":2,"violations":[{"code":"a"}]}))]
+#[case::nothing_found("task_plan_apply", json!({"violations":[]}))]
+fn other_answers_are_left_as_they_are(#[case] op: &str, #[case] answer: Value) {
+	assert_eq!(unapplied(op, answer.clone()), answer);
+}
+
+#[rstest]
+fn a_replayed_receipt_gives_the_same_answer() {
+	let first = unapplied("topology_apply", violating());
+
+	assert_eq!(unapplied("topology_apply", violating()), first);
+	assert_eq!(unapplied("topology_apply", first.clone()), first);
+}

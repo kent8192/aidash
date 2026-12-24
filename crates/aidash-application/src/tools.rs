@@ -1381,7 +1381,7 @@ impl Builtin {
 }
 /// `result` of the last step of a call whose earlier step is already kept. An error that would
 /// tell the Agent that nothing ran becomes a receipt that says what was kept.
-fn after_kept_step(
+pub fn after_kept_step(
 	result: Result<Value>,
 	refusal: impl FnOnce(String) -> coordination::Refusal,
 ) -> Result<Value> {

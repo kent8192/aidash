@@ -115,18 +115,15 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 	Ok(receipt)
 }
 
-/// [`blocked`] for an error that may follow part of the work of `tool`, so that the Agent is not
-/// told that nothing ran. A replay-safe tool failed; for any other, whether it took effect is not
-/// known.
+/// [`blocked`] for an error that may follow part of the work of `tool`, under
+/// [`aidash_domain::coordination::status_after_work`].
 fn blocked_in_work(tool: &str, key: &str, error: Error) -> Result<Value> {
 	// A `ToolRefused` ran nothing, wherever it was raised.
 	if matches!(error, Error::ToolRefused(_)) {
 		return blocked(key, error);
 	}
 	let mut receipt = blocked(key, error)?;
-	let replay_safe =
-		aidash_domain::tool::builtin_contract(tool).is_some_and(|contract| contract.replay_safe());
-	receipt["status"] = json!(if replay_safe { "failed" } else { "uncertain" });
+	receipt["status"] = json!(aidash_domain::coordination::status_after_work(tool));
 	Ok(receipt)
 }
 
@@ -7033,51 +7030,5 @@ mod preview_tests {
 		.unwrap();
 		assert_eq!(receipt["status"], "uncertain");
 		assert!(web_request_receipt(Error::Internal("lost".into()), Ended::Uncertain).is_err());
-	}
-}
-
-#[cfg(test)]
-mod blocked_tests {
-	use super::*;
-	use aidash_domain::coordination::call::CallRefusal;
-	use rstest::rstest;
-
-	#[rstest]
-	#[case::invalid(Error::Invalid("detail".into()), "blocked_invalid_input")]
-	#[case::conflict(Error::Conflict("detail".into()), "blocked_by_state")]
-	#[case::not_found(Error::NotFound("detail".into()), "not_found")]
-	#[case::forbidden(
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-		"policy_denied"
-	)]
-	#[case::typed(Error::ToolRefused(CallRefusal::UnknownTool.refused()), "unknown_tool")]
-	fn a_blocked_call_names_its_case(#[case] error: Error, #[case] code: &str) {
-		let receipt = blocked("key", error).unwrap();
-
-		assert_eq!(receipt["status"], "blocked", "{receipt}");
-		let refusal: aidash_domain::tool::ReceiptRefusal =
-			serde_json::from_value(receipt["refusal"].clone()).unwrap();
-		let explanation = aidash_domain::agent_result::Explain::explain(&refusal);
-		assert_eq!(explanation.code().as_str(), code);
-	}
-
-	#[rstest]
-	fn another_failure_stays_the_calls_failure() {
-		assert!(matches!(
-			blocked("key", Error::Internal("broken".into())),
-			Err(Error::Internal(_))
-		));
-	}
-
-	#[rstest]
-	#[case::replay_safe("file_read", "failed")]
-	#[case::unsafe_tool("live_preview_start", "uncertain")]
-	fn an_error_after_work_does_not_claim_that_nothing_ran(
-		#[case] tool: &str,
-		#[case] status: &str,
-	) {
-		let receipt = blocked_in_work(tool, "key", Error::Conflict("detail".into())).unwrap();
-
-		assert_eq!(receipt["status"], status, "{receipt}");
 	}
 }

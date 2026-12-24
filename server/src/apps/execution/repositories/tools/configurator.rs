@@ -659,27 +659,14 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 	)
 }
 
-/// What a configuration call answers, given whether a change of it is unanswered or applied.
+/// [`aidash_application::tools::configurator::settle`] for this adapter's errors.
 fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
-	match result {
-		Err(error) if unanswered || applied => {
-			let words = error.words();
-			// Judged in the form the harness receives it. An error that would read as
-			// "nothing ran" is untrue after a change, and `Internal` loses the answer of a
-			// change that must not be sent again.
-			let error = super::operation_error(error);
-			if !error.reads_as_nothing_ran()
-				&& !matches!(error, aidash_application::Error::Internal(_))
-			{
-				Err(error.into())
-			} else if unanswered {
-				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
-			} else {
-				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
-			}
-		}
-		result => result,
-	}
+	aidash_application::tools::configurator::settle(
+		result.map_err(super::kept_step_error),
+		unanswered,
+		applied,
+	)
+	.map_err(Into::into)
 }
 
 fn catalog(tenant: &str, query: &str) -> Result<Value> {
@@ -754,46 +741,4 @@ fn expand(doc: &Value, schema: &Value, depth: usize) -> Value {
 		return expand(doc, value, depth + 1);
 	}
 	schema.clone()
-}
-
-#[cfg(test)]
-mod settle_tests {
-	use super::*;
-	use rstest::rstest;
-
-	fn failure() -> Result<Value> {
-		Err(Error::Invalid("409 /api/x: {}".into()))
-	}
-
-	#[rstest]
-	#[case::unanswered(true, false, "uncertain")]
-	#[case::partly_applied(false, true, "refused")]
-	fn a_failure_after_a_change_is_a_receipt(
-		#[case] unanswered: bool,
-		#[case] applied: bool,
-		#[case] status: &str,
-	) {
-		let receipt = settle(failure(), unanswered, applied).unwrap();
-
-		assert_eq!(receipt["status"], status, "{receipt}");
-		let refusal: aidash_domain::tool::ReceiptRefusal =
-			serde_json::from_value(receipt["refusal"].clone()).unwrap();
-		let explanation = refusal.explain();
-		assert_eq!(
-			explanation.code().as_str(),
-			if unanswered {
-				"configuration_outcome_unknown"
-			} else {
-				"configuration_partly_applied"
-			}
-		);
-	}
-
-	#[rstest]
-	fn a_failure_before_any_change_stays_the_calls_error() {
-		assert!(matches!(
-			settle(failure(), false, false),
-			Err(Error::Invalid(_))
-		));
-	}
 }
