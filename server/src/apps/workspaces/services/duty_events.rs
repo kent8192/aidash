@@ -2160,6 +2160,7 @@ async fn advance_head_event(
 		}
 		let mut next_step = HeadStep::ProcessedContinue;
 		if run.is_none() {
+			repository::lock_open_waits(lease.tx(), tenant, duty.id).await?;
 			// Only a Router acts on the Conductor's result: the Duty's own work
 			// started for it would report again, without end (#1659).
 			if event.source == EventSource::ConductorResult

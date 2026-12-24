@@ -2559,6 +2559,36 @@ pub(crate) async fn drop_bookings(
 	Ok(())
 }
 
+/// Locks the waits that an event of `duty` may resolve, before the event starts
+/// work: starting work takes locks that come after them.
+pub(crate) async fn lock_open_waits(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<()> {
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("event_id").is_null())
+		.and_where(Expr::col("released_at").is_null())
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	crate::database::lock_order::query_all(
+		tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+		None,
+	)
+	.await?;
+	Ok(())
+}
+
 /// Independent of the work-delivery booking. One matching event can resolve
 /// several Root Tasks' observations in the same transaction.
 pub(crate) async fn fanout_observation(

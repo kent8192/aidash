@@ -1708,6 +1708,14 @@ async fn settle(
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// The storage quota and the Duty's row come first, in the order every
+			// event writer locks them.
+			crate::apps::workspaces::repositories::duty_events::lock_retained_quota_if_capped(
+				tx,
+				&ended.tenant,
+			)
+			.await?;
+			let duty = repository::load(tx, &ended.tenant, ended.duty, true).await?;
 			if !repository::settle_tick(tx, &ended.tenant, ended.tick, ended.status, now).await? {
 				return Ok(false);
 			}
@@ -1718,16 +1726,7 @@ async fn settle(
 			if ended.manual {
 				return Ok(true);
 			}
-			if ended.conductor {
-				// Before the Duty's row, in the order every event writer locks them.
-				crate::apps::workspaces::repositories::duty_events::lock_retained_quota_if_capped(
-					tx,
-					&ended.tenant,
-				)
-				.await?;
-			}
-			let Some(mut duty) = repository::load(tx, &ended.tenant, ended.duty, true).await?
-			else {
+			let Some(mut duty) = duty else {
 				return Ok(true);
 			};
 			if ended.conductor {
