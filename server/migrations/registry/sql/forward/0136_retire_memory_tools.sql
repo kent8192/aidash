@@ -43,3 +43,6 @@ WHERE request->>'kind' = 'agent' AND jsonb_typeof(request->'config') = 'object'
 UPDATE public.agent_drafts SET entry = pg_temp.aidash_retire_memory_tools(entry)
 WHERE jsonb_typeof(entry->'config') = 'object'
  AND entry IS DISTINCT FROM pg_temp.aidash_retire_memory_tools(entry);
+
+-- A temporary function lives as long as the session, which may apply this again.
+DROP FUNCTION pg_temp.aidash_retire_memory_tools(jsonb);
