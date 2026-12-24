@@ -1124,7 +1124,7 @@ impl<'a> Executor<'a> {
 				run.id,
 				&contract,
 				&call.arguments,
-				outcome.data().unwrap_or(&output),
+				&output,
 				result_seq,
 				u32::try_from(run.step).unwrap_or_default(),
 				policy,
@@ -5733,6 +5733,7 @@ impl<'a> Executor<'a> {
 					unreachable!("tool_event builds a Tool event");
 				};
 				let repeat_observation = observed.observation;
+				let recorded = output.clone();
 				let receipt = outcome.data().unwrap_or(output).clone();
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
@@ -5742,7 +5743,7 @@ impl<'a> Executor<'a> {
 				context.push(event);
 				let result_seq = context.journal.head;
 				aidash_application::context::offload::note_journal_result(
-					&mut context, run.id, &contract, &call.arguments, &receipt, result_seq,
+					&mut context, run.id, &contract, &call.arguments, &recorded, result_seq,
 					u32::try_from(run.step).unwrap_or_default(),
 					&context::policy::Effective::of(agent.context_policy.as_ref()),
 				);

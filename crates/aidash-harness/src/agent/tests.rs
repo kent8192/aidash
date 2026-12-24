@@ -7484,6 +7484,58 @@ fn team_wait_never_infers_acceptance(
 	);
 }
 
+/// A cell that printed and then failed delivered Journal text, so it counts as a read both
+/// when the tool answers and when the step runs again from the journaled result.
+#[rstest]
+#[tokio::test]
+async fn a_failed_journal_cell_that_printed_is_recorded_as_a_read(mut fixture: Fixture) {
+	use aidash_domain::tool::{KnowledgeRefusal, Settlement};
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "journal_query".into(),
+			description: "Query the Journal".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"journal_query",
+	);
+	*tool.outputs.lock().unwrap() = [KnowledgeRefusal::JournalCellFailed {
+		error: "ZeroDivisionError".into(),
+		stdout: "partial".into(),
+	}
+	.receipt(Settlement::Failed)]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("journal_query".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"journal_query",
+			json!({"code":"print(journal()); 1/0","journal_range":{"from_seq":3,"through_seq":5}}),
+		)],
+	);
+	let before = fixture.run.clone();
+	let reads = |run: &Run| {
+		run.context
+			.offload_reads
+			.ranges
+			.iter()
+			.map(|read| (read.from_seq, read.through_seq))
+			.collect::<Vec<_>>()
+	};
+
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(reads(&fixture.run), [(3, 5)], "live");
+
+	// The worker stopped before it saved the Run, so the step runs again.
+	fixture.run = before;
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(reads(&fixture.run), [(3, 5)], "replay");
+}
+
 /// ADR 0240 defect #7: a `work_return` that answers one request while the
 /// Participant still holds more goes on at once. Neither the typed receipt nor
 /// the legacy `team_wait: false` + `wait_seconds: 3600` override parks it in a
