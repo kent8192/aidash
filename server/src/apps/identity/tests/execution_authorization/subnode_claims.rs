@@ -41,9 +41,18 @@ async fn open_task(
 	let rig = SubnodeRig::new(f, app, &MEMBERS, true).await;
 	let mut tools = SUBNODE_TOOLS.to_vec();
 	tools.push("task_create");
-	let (subnode, thread, _, leader) = rig.subnode_with_tools(&tools).await;
+	let (subnode, thread, parent, leader) = rig.subnode_with_tools(&tools).await;
 	let subnode: Uuid = subnode.as_str().unwrap().parse().unwrap();
-	let task = rig.create_task(leader, "Open work", &[]).await;
+	// A child also locks its parent Task while the leader holds the Subnode.
+	let created = rig
+		.call(
+			leader,
+			"task_create",
+			json!({"title":"Open work","description":"Nobody took it yet","parent_id":parent}),
+			"create-open-work",
+		)
+		.await;
+	let task: Uuid = created["id"].as_str().unwrap().parse().unwrap();
 	if handover == Handover::ExternalSeat {
 		let entry = json!({
 			"id": EXTERNAL, "version": "1.0.0", "kind": "external_agent",

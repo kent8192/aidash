@@ -1616,7 +1616,9 @@ pub(crate) async fn execute_checked_insert_for(
 }
 
 /// [`execute_checked_insert_for`] for a row that only another child of `parent`
-/// could conflict with, see [`FreshInsert::CheckedChildOf`].
+/// could conflict with. It is never late when this transaction created the
+/// parent: nobody else can name an uncommitted parent, so no conflicting child
+/// is in progress and the insert has nothing to wait for.
 pub(crate) async fn execute_checked_child_insert_for(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1624,7 +1626,7 @@ pub(crate) async fn execute_checked_child_insert_for(
 	parent: (LockResource, LockKey),
 	build: impl FnOnce(&mut InsertStatement),
 ) -> Result<u64> {
-	let fresh = FreshInsert::CheckedChildOf(parent.0, parent.1);
+	let fresh = FreshInsert::ChildOf(parent.0, parent.1);
 	execute_checked_insert_as(tx, resource, key, fresh, build).await
 }
 

@@ -454,11 +454,6 @@ pub(crate) enum FreshInsert {
 	Root,
 	ChildOf(LockResource, LockKey),
 	Checked,
-	/// [`Self::Checked`], but never late while this transaction created the
-	/// parent or holds it `FOR UPDATE`. Use it only where every transaction that
-	/// could insert a conflicting child holds that parent too: then none is in
-	/// progress, and the insert has nothing to wait for.
-	CheckedChildOf(LockResource, LockKey),
 }
 
 struct Receipt {
@@ -655,13 +650,6 @@ impl Tracker {
 			Some(FreshInsert::Root) => true,
 			Some(FreshInsert::ChildOf(parent_res, parent_key)) => {
 				created.contains(&(*parent_res, parent_key.clone()))
-			}
-			Some(FreshInsert::CheckedChildOf(parent_res, parent_key)) => {
-				let parent = (*parent_res, parent_key.clone());
-				created.contains(&parent)
-					|| held
-						.get(&parent)
-						.is_some_and(|mode| mode.covers(LockMode::Update))
 			}
 			Some(FreshInsert::Checked) | None => false,
 		};
