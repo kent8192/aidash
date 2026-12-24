@@ -42,9 +42,9 @@ impl Executor<'_> {
 		let text = run.state.tool()?.response.text.clone();
 		record_model_turn(run, &text, &[])?;
 		run.context.push(ContextEvent::GoalFeedback {
-			instruction: format!(
-				"The Task did not accept your final answer: {reason}. Answer again with only the corrected final answer."
-			),
+			notice: GoalNotice::AnswerFormRefused {
+				reason: reason.to_owned(),
+			},
 		});
 		self.restart_after_goal_edit(run, token).await
 	}

@@ -109,6 +109,7 @@ fn a_stored_notice_renders_as_it_did_before_storage(#[case] text: NoticeText) {
 }
 
 #[rstest]
+#[case::form(GoalNotice::AnswerFormRefused { reason: "\"total\" is a required property".into() }, 0)]
 #[case::holding(GoalNotice::HoldingWork { tools: vec!["pass".into()] }, 1)]
 #[case::nothing(GoalNotice::NothingAwaited, 0)]
 fn a_goal_notice_offers_only_the_tools_it_names(
