@@ -140,11 +140,7 @@ fn service_auth(request: &Request, secret: &str) -> Result<()> {
 }
 
 impl Marketplace {
-	pub(crate) async fn dispatch(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		request: Request,
-	) -> Result<Response> {
+	pub(crate) async fn dispatch(&self, request: Request) -> Result<Response> {
 		let path = request.uri.path().trim_end_matches('/');
 		let path = if path.is_empty() { "/" } else { path };
 		let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
@@ -153,8 +149,8 @@ impl Marketplace {
 			("GET", "/") => return self.assets("index.html"),
 			("GET", path) if path.starts_with("/assets/") => return self.assets(&path[1..]),
 			("GET", "/healthz") => return json(value!({"service":"marketplace","status":"ok"})),
-			("GET", "/auth/login") => return self.login(outside).await,
-			("GET", "/auth/callback") => return self.callback(outside, &request).await,
+			("GET", "/auth/login") => return self.login().await,
+			("GET", "/auth/callback") => return self.callback(&request).await,
 			("GET", "/auth/account") => {
 				return Ok(Response::new(http::StatusCode::FOUND)
 					.with_header(
@@ -166,14 +162,14 @@ impl Marketplace {
 					)
 					.with_header("cache-control", "no-store"));
 			}
-			("POST", "/auth/logout") => return self.logout(outside, &request).await,
-			("GET", "/api/marketplace/session") => return self.session(outside, &request).await,
+			("POST", "/auth/logout") => return self.logout(&request).await,
+			("GET", "/api/marketplace/session") => return self.session(&request).await,
 			("GET", "/api/marketplace/catalog") => return self.catalog().await,
-			("POST", "/internal/billing/events") => return self.billing(outside, &request).await,
-			("POST", "/internal/enrollments") => return self.enroll(outside, &request).await,
-			("POST", "/internal/recalls") => return self.recall(outside, &request).await,
+			("POST", "/internal/billing/events") => return self.billing(&request).await,
+			("POST", "/internal/enrollments") => return self.enroll(&request).await,
+			("POST", "/internal/recalls") => return self.recall(&request).await,
 			("POST", "/api/marketplace/downloads") => {
-				return self.download_connection(outside, &request).await;
+				return self.download_connection(&request).await;
 			}
 			("GET", "/api/marketplace/recalls") => {
 				self.connection(&request).await?;
@@ -187,7 +183,7 @@ impl Marketplace {
 				.map_err(|_| Error::NotFound)?;
 			return self.detail(&slug).await;
 		}
-		let session = self.authenticate(outside, &request).await?;
+		let session = self.authenticate(&request).await?;
 		if method != "GET" {
 			self.csrf(&request, &session)?;
 		}
@@ -198,14 +194,14 @@ impl Marketplace {
 				);
 			}
 			("POST", "/api/marketplace/publishers") => {
-				return self.create_publisher(outside, &request, &session).await;
+				return self.create_publisher(&request, &session).await;
 			}
 			("POST", "/api/marketplace/plugins") => {
-				return self.create_plugin(outside, &request, &session).await;
+				return self.create_plugin(&request, &session).await;
 			}
 			("GET", "/api/marketplace/library") => return self.library(&session).await,
 			("POST", "/api/marketplace/connections") => {
-				return self.create_connection(outside, &request, &session).await;
+				return self.create_connection(&request, &session).await;
 			}
 			("GET", "/api/marketplace/connections") => {
 				return json(
@@ -227,10 +223,10 @@ impl Marketplace {
 				json(value!({"plugins":plugins}))
 			}
 			("POST", ["api", "marketplace", "plugins", id, "versions"]) => {
-				self.publish(outside, &request, &session, uuid(id)?).await
+				self.publish(&request, &session, uuid(id)?).await
 			}
 			("POST", ["api", "marketplace", "plugins", id, "acquire"]) => {
-				self.acquire(outside, &session, uuid(id)?).await
+				self.acquire(&session, uuid(id)?).await
 			}
 			(
 				"GET",
@@ -247,11 +243,10 @@ impl Marketplace {
 				let version = percent_encoding::percent_decode_str(version)
 					.decode_utf8()
 					.map_err(|_| Error::NotFound)?;
-				self.download_personal(outside, &session, uuid(id)?, &version)
-					.await
+				self.download_personal(&session, uuid(id)?, &version).await
 			}
 			("POST", ["api", "marketplace", "connections", id, "revoke"]) => {
-				self.revoke_connection(outside, &session, uuid(id)?).await
+				self.revoke_connection(&session, uuid(id)?).await
 			}
 			_ => Err(Error::NotFound),
 		}
@@ -317,12 +312,7 @@ impl Marketplace {
 		self.publisher(p.publisher_id, account).await?;
 		Ok(p)
 	}
-	async fn create_publisher(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-		s: &Session,
-	) -> Result<Response> {
+	async fn create_publisher(&self, r: &Request, s: &Session) -> Result<Response> {
 		let input: CreatePublisher = input(r)?;
 		if input.name.trim().is_empty() || input.name.len() > 200 {
 			return Err(Error::Invalid("invalid Publisher name"));
@@ -334,7 +324,7 @@ impl Marketplace {
 		};
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::put(
 					tx,
 					&format!("publisher:{}", publisher.id),
@@ -346,12 +336,7 @@ impl Marketplace {
 			.await?;
 		json(value!({"publisher":publisher}))
 	}
-	async fn create_plugin(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-		s: &Session,
-	) -> Result<Response> {
+	async fn create_plugin(&self, r: &Request, s: &Session) -> Result<Response> {
 		let i: CreatePlugin = input(r)?;
 		let publisher = self.publisher(i.publisher_id, s.account_id).await?;
 		let plugin = Plugin {
@@ -371,7 +356,7 @@ impl Marketplace {
 		plugin.validate().map_err(Error::Invalid)?;
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				if store::all::<Plugin>(tx, "plugin")
 					.await?
@@ -385,13 +370,7 @@ impl Marketplace {
 			.await?;
 		json(value!({"plugin":plugin}))
 	}
-	async fn publish(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-		s: &Session,
-		id: Uuid,
-	) -> Result<Response> {
+	async fn publish(&self, r: &Request, s: &Session, id: Uuid) -> Result<Response> {
 		let mut plugin = self.owned_plugin(id, s.account_id).await?;
 		let i: Publish = input(r)?;
 		let decoded = i
@@ -423,7 +402,7 @@ impl Marketplace {
 		let size = artifact.validate().map_err(Error::Invalid)?;
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let key = format!("artifact:{id}:{}", artifact.version);
 				if store::get::<Artifact>(tx, &key).await?.is_some() {
@@ -455,12 +434,7 @@ impl Marketplace {
 			value!({"version":PublishedVersion{version:artifact.version,digest:artifact.digest,size_bytes:size,recalled:false,recall_reason:None,origin:plugin.origin}}),
 		)
 	}
-	async fn acquire(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		s: &Session,
-		id: Uuid,
-	) -> Result<Response> {
+	async fn acquire(&self, s: &Session, id: Uuid) -> Result<Response> {
 		let plugin: Plugin = self
 			.store
 			.get(&format!("plugin:{id}"))
@@ -480,7 +454,7 @@ impl Marketplace {
 		};
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::put(
 					tx,
 					&entitlement_key(&entitlement.owner, id),
@@ -508,14 +482,13 @@ impl Marketplace {
 	}
 	async fn authorized_artifact(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		owner: &LibraryOwner,
 		id: Uuid,
 		version: &str,
 	) -> Result<Artifact> {
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let e: Entitlement = store::get(tx, &entitlement_key(owner, id))
 					.await?
@@ -538,15 +511,9 @@ impl Marketplace {
 			})
 			.await
 	}
-	async fn download_personal(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		s: &Session,
-		id: Uuid,
-		version: &str,
-	) -> Result<Response> {
+	async fn download_personal(&self, s: &Session, id: Uuid, version: &str) -> Result<Response> {
 		let artifact = self
-			.authorized_artifact(outside, &LibraryOwner::Account(s.account_id), id, version)
+			.authorized_artifact(&LibraryOwner::Account(s.account_id), id, version)
 			.await?;
 		let filename = format!("attachment; filename=\"{id}-{}.json\"", artifact.version);
 		Ok(json(artifact)?.with_header("content-disposition", &filename))
@@ -584,11 +551,7 @@ impl Marketplace {
 		}
 		Ok(connection)
 	}
-	async fn download_connection(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-	) -> Result<Response> {
+	async fn download_connection(&self, r: &Request) -> Result<Response> {
 		let i: Download = input(r)?;
 		let c = self.connection(r).await?;
 		if c.id != i.connection_id || c.account_id != i.owner_account_id {
@@ -607,16 +570,11 @@ impl Marketplace {
 			None => LibraryOwner::Account(c.account_id),
 		};
 		json(
-			self.authorized_artifact(outside, &owner, i.plugin_id, &i.version)
+			self.authorized_artifact(&owner, i.plugin_id, &i.version)
 				.await?,
 		)
 	}
-	async fn create_connection(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-		s: &Session,
-	) -> Result<Response> {
+	async fn create_connection(&self, r: &Request, s: &Session) -> Result<Response> {
 		let i: CreateConnection = input(r)?;
 		if i.deployment_id.is_empty() || i.deployment_id.len() > 200 {
 			return Err(Error::Invalid("invalid Deployment ID"));
@@ -625,7 +583,7 @@ impl Marketplace {
 		let connection = self
 			.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let key = format!("enrollment:{}", auth::hash(&i.enrollment_token));
 				let enrollment: Enrollment = store::get(tx, &key).await?.ok_or(Error::Forbidden)?;
@@ -657,15 +615,10 @@ impl Marketplace {
 			value!({"connection":{"id":connection.id,"deployment_id":connection.deployment_id,"tenant_id":connection.tenant_id},"credential":credential}),
 		)
 	}
-	async fn revoke_connection(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		s: &Session,
-		id: Uuid,
-	) -> Result<Response> {
+	async fn revoke_connection(&self, s: &Session, id: Uuid) -> Result<Response> {
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let key = format!("connection:{id}");
 				let mut c: Connection = store::get(tx, &key).await?.ok_or(Error::NotFound)?;
@@ -678,11 +631,7 @@ impl Marketplace {
 			.await?;
 		json(value!({"revoked":true}))
 	}
-	async fn enroll(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-	) -> Result<Response> {
+	async fn enroll(&self, r: &Request) -> Result<Response> {
 		service_auth(r, &self.config.enrollment_secret)?;
 		let mut enrollment: Enrollment = input(r)?;
 		enrollment.expires_at = enrollment_expiry();
@@ -698,7 +647,7 @@ impl Marketplace {
 		let token = auth::secret();
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::put(
 					tx,
 					&format!("enrollment:{}", auth::hash(&token)),
@@ -710,11 +659,7 @@ impl Marketplace {
 			.await?;
 		json(value!({"enrollment_token":token}))
 	}
-	async fn billing(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-	) -> Result<Response> {
+	async fn billing(&self, r: &Request) -> Result<Response> {
 		service_auth(r, &self.config.billing_secret)?;
 		let i: BillingEvent = input(r)?;
 		if i.event_id.is_empty() || i.event_id.len() > 200 {
@@ -725,7 +670,7 @@ impl Marketplace {
 			auth::hash(std::str::from_utf8(r.body()).map_err(|_| Error::Invalid("invalid event"))?);
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				if let Some(receipt) = store::get::<BillingReceipt>(tx, &receipt_key).await? {
 					if receipt.fingerprint != fingerprint {
@@ -767,11 +712,7 @@ impl Marketplace {
 			.await?;
 		json(value!({"accepted":true}))
 	}
-	async fn recall(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		r: &Request,
-	) -> Result<Response> {
+	async fn recall(&self, r: &Request) -> Result<Response> {
 		service_auth(r, &self.config.recall_secret)?;
 		let i: CreateRecall = input(r)?;
 		let id = i.plugin_id;
@@ -793,7 +734,7 @@ impl Marketplace {
 		};
 		self.store
 			.connection
-			.atomic_with(outside, async |tx| {
+			.atomic(async |tx| {
 				store::lock(tx).await?;
 				let key = format!("recall:{id}:{version}");
 				if store::get::<Recall>(tx, &key).await?.is_none() {
