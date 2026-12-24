@@ -3671,7 +3671,7 @@ TASK_TX_OWNER_RE = re.compile(
     # Leave to open, made up instead of taken from the token.
     r"|\bOpening\s*::\s*(?:lent|fixture)\s*\("
     # The transaction outlives the loan of the token that opened it.
-    r"|\.\s*detach\s*\(\s*\)|\bOpen\s*::\s*detach\b"
+    r"|\.\s*(?:detach|into_unheld)\s*\(\s*\)|\b(?:Open\s*::\s*detach|Held\s*::\s*into_unheld)\b"
 )
 # A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
 # `Pool` parameter or field.

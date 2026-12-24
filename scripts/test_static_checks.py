@@ -3442,6 +3442,7 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
             "  let _ = pool.open_unlent(&scope, false, site).await;\n"
             "  let _ = Access::open(&Opening::lent(), store, &identity).await;\n"
             "  let _ = access.detach();\n"
+            "  let _ = lease.into_unheld();\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -3455,6 +3456,7 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
         self.assertIn("owners.rs:10: forbidden tx-owner (pool.open_unlent()", joined)
         self.assertIn("owners.rs:11: forbidden tx-owner (Opening::lent()", joined)
         self.assertIn("owners.rs:12: forbidden tx-owner (.detach())", joined)
+        self.assertIn("owners.rs:13: forbidden tx-owner (.into_unheld())", joined)
 
     def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
         tree = Tree()

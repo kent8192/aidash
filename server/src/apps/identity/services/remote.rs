@@ -41,7 +41,7 @@ pub(crate) async fn description_lease(
 		id,
 	)
 	.await
-	.map(|(scope, description)| (scope.into_access(), description))
+	.map(|(scope, description)| (scope.into_unheld().into_access(), description))
 	.map_err(Into::into)
 }
 /// The Home's lease for one request of a delivery from a Run executing for another Home (ADR
@@ -73,7 +73,7 @@ async fn description_lease_mode(
 		command,
 	)
 	.await
-	.map(|(scope, description)| (scope.into_access(), description))
+	.map(|(scope, description)| (scope.into_unheld().into_access(), description))
 	.map_err(Into::into)
 }
 

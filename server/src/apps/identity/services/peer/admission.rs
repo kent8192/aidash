@@ -196,7 +196,7 @@ pub(crate) async fn worker_lease<'o>(
 			run,
 		)
 		.await
-		.map(|lease| lease.map(|(scope, agent)| (*scope.access, agent)))
+		.map(|lease| lease.map(|(scope, agent)| (*scope.into_unheld().access, agent)))
 		.map_err(crate::Error::from)
 	})
 	.await?;
@@ -233,7 +233,7 @@ pub(crate) async fn leaf_lease<'o>(
 			admission,
 		)
 		.await
-		.map(|(scope, description)| (*scope.access, description))
+		.map(|(scope, description)| (*scope.into_unheld().access, description))
 		.map_err(crate::Error::from)
 	})
 	.await?

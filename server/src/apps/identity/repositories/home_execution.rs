@@ -3,6 +3,7 @@ use super::remote_grants::{Grant as GrantRow, HomeBinding as BindingRow};
 use crate::{
 	Error as NativeError, Result as NativeResult,
 	authorization::{access::Access, identity::Actor},
+	database::native::Open,
 	federation::Federation,
 };
 use aidash_application::{
@@ -75,6 +76,23 @@ impl Repository {
 			})
 			.await?;
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
+	}
+}
+/// Authority a scope can end: its own, or with the loan of the token that opened it.
+#[async_trait]
+pub(crate) trait EndAccess: std::ops::DerefMut<Target = Access> + Send {
+	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()>;
+}
+#[async_trait]
+impl EndAccess for Box<Access> {
+	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()> {
+		(*self).finish(result).await
+	}
+}
+#[async_trait]
+impl EndAccess for Open<'_, Access> {
+	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()> {
+		self.finish(result).await
 	}
 }
 pub(crate) struct Scope<A = Box<Access>> {

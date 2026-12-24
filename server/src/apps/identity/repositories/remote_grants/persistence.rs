@@ -1,6 +1,6 @@
 //! Original Source statements preserve advisory locks, row leases, database TTL and audit writes.
 use super::Grant as GrantRow;
-use crate::apps::identity::repositories::home_execution::{Repository, Scope};
+use crate::apps::identity::repositories::home_execution::{EndAccess, Repository, Scope};
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -119,7 +119,7 @@ pub(crate) async fn subject_chain(access: &mut Access, id: Uuid) -> NativeResult
 	.await
 }
 #[async_trait]
-impl SourceAuthorityScope for Scope {
+impl<A: std::ops::DerefMut<Target = Access> + Send + Sync> SourceAuthorityScope for Scope<A> {
 	fn source_subjects(&self) -> &[String] {
 		&self.access.subjects
 	}
@@ -169,7 +169,7 @@ async fn handoff(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<Option<
 	Ok(value.flatten().map(serde_json::from_value).transpose()?)
 }
 #[async_trait]
-impl GrantScope for Scope {
+impl<A: EndAccess + Sync> GrantScope for Scope<A> {
 	async fn node_handoff(&mut self, task: Uuid) -> Result<Option<NodeHandoff>> {
 		handoff(self.access.tx.as_mut(), task).await
 	}
@@ -599,8 +599,8 @@ impl GrantScope for Scope {
 			.map_err(Into::into)
 	}
 	async fn finish(self, result: Result<()>) -> Result<()> {
-		(*self.access)
-			.finish(result.map_err(Into::into))
+		self.access
+			.end_access(result.map_err(Into::into))
 			.await
 			.map_err(Into::into)
 	}
@@ -608,6 +608,7 @@ impl GrantScope for Scope {
 #[async_trait]
 impl GrantRepository for Repository {
 	type Scope = Scope;
+	type SourceScope<'o> = Scope<crate::database::native::Open<'o, Access>>;
 	fn peer_cache(
 		&self,
 	) -> std::sync::Arc<aidash_application::authorization::source::grants::GrantPeerCache> {
@@ -679,7 +680,10 @@ impl GrantRepository for Repository {
 		};
 		parent.finish(held).await.map_err(Into::into)
 	}
-	async fn source_begin(&self, outside: &mut aidash_application::OutsideTx) -> Result<Scope> {
+	async fn source_begin<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+	) -> Result<Self::SourceScope<'o>> {
 		let Some(crate::authorization::identity::Actor::Subject(identity)) = &self.actor else {
 			return Err(crate::Error::ForbiddenBecause(
 				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
@@ -723,7 +727,7 @@ impl GrantRepository for Repository {
 		};
 		Ok(Scope {
 			runtime: self.runtime.clone(),
-			access: Box::new(access.detach()),
+			access,
 			chain: self.chain.clone(),
 		})
 	}
@@ -786,7 +790,9 @@ impl GrantRepository for Repository {
 }
 
 #[async_trait]
-impl aidash_application::ports::authorization::source::SourcePeerScope for Scope {
+impl<A: std::ops::DerefMut<Target = Access> + Send>
+	aidash_application::ports::authorization::source::SourcePeerScope for Scope<A>
+{
 	async fn route(
 		&mut self,
 		node: &str,

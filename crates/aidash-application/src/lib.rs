@@ -25,7 +25,7 @@ pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
 pub mod outside_tx;
-pub use outside_tx::OutsideTx;
+pub use outside_tx::{Held, OutsideTx};
 pub mod task_group;
 pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;

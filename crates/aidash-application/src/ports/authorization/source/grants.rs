@@ -102,6 +102,10 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized
 #[async_trait]
 pub trait GrantRepository: Send + Sync {
 	type Scope: GrantScope;
+	/// The scope of an actor's own request, which keeps the token until it ends.
+	type SourceScope<'o>: GrantScope
+	where
+		Self: 'o;
 	fn peer_cache(&self) -> Arc<GrantPeerCache>;
 	async fn check_dependency(
 		&self,
@@ -123,14 +127,19 @@ pub trait GrantRepository: Send + Sync {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn source_begin(&self, outside: &mut crate::OutsideTx) -> Result<Self::Scope>;
+	async fn source_begin<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+	) -> Result<Self::SourceScope<'o>>;
 	async fn source_grant(
 		&self,
 		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		node: &str,
 	) -> Result<Option<Grant>>;
-	/// Saved authority deliberately reconstructs no browser session.
+	/// Saved authority deliberately reconstructs no browser session. The scope
+	/// goes to the native adapter, which takes the token again for as long as it
+	/// keeps the scope.
 	async fn begin_grant(
 		&self,
 		outside: &mut crate::OutsideTx,

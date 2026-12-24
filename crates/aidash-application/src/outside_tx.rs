@@ -67,6 +67,35 @@ pub type Within<'a, 'o> = PhantomData<&'a &'o ()>;
 ///     OutsideTx::with_root(|_| {}, async |token| token).await
 /// }
 /// ```
+/// An open scope and the loan of the token that opened it: while it lives, its
+/// task can neither open another transaction nor call out (ADR 0234).
+pub struct Held<'o, T> {
+	_outside: &'o mut OutsideTx,
+	scope: T,
+}
+
+impl<T> Held<'_, T> {
+	/// Give the token back while the scope is still open: to end the scope, or
+	/// for an owner that holds the token for it again. `task-isolation` in
+	/// `scripts/static_checks.py` lists every caller.
+	pub fn into_unheld(self) -> T {
+		self.scope
+	}
+}
+
+impl<T> std::ops::Deref for Held<'_, T> {
+	type Target = T;
+	fn deref(&self) -> &T {
+		&self.scope
+	}
+}
+
+impl<T> std::ops::DerefMut for Held<'_, T> {
+	fn deref_mut(&mut self) -> &mut T {
+		&mut self.scope
+	}
+}
+
 pub struct OutsideTx {
 	marker: PhantomData<Cell<()>>,
 	owner: tracking::Owner,
@@ -496,6 +525,16 @@ impl OutsideTx {
 	/// the call that opened it; [`Self::exclusive_checked`] does this by itself.
 	pub fn poison(&mut self, operation: &'static str) {
 		self.poisoned = Some(operation);
+	}
+
+	/// Keep the token out of use while `scope` has its transaction open. For a
+	/// scope that a port opened without a lifetime for the token.
+	pub fn holding<T>(&mut self, scope: T) -> Held<'_, T> {
+		self.may_leave("a held scope");
+		Held {
+			_outside: self,
+			scope,
+		}
 	}
 
 	/// Say that `operation` lends the token to a guard, which may be dropped

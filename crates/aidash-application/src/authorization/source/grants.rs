@@ -107,9 +107,9 @@ fn inspection_unavailable(error: &Error) -> bool {
 		|| matches!(error, Error::NodeUnreachable { .. })
 }
 
-async fn inspect_new_grant<R: GrantRepository>(
+async fn inspect_new_grant<R: GrantRepository, S: GrantScope>(
 	repository: &R,
-	scope: &mut R::Scope,
+	scope: &mut S,
 	node: &str,
 	mut input: InspectInput,
 ) -> Result<Inspection> {
@@ -358,22 +358,23 @@ pub async fn revoke<R: GrantRepository>(
 	finish(scope, result).await
 }
 /// Revalidate local authority under the grant lease after collecting peer evidence.
-pub async fn description<R: GrantRepository>(
-	outside: &mut crate::OutsideTx,
+/// The scope keeps `outside` until it is released.
+pub async fn description<'o, R: GrantRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	id: Uuid,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	description_mode(outside, repository, node, id, false).await
 }
 
-pub async fn description_mode<R: GrantRepository>(
-	outside: &mut crate::OutsideTx,
+pub async fn description_mode<'o, R: GrantRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	id: Uuid,
 	command: bool,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	let cache = repository.peer_cache();
 	let deadline = Instant::now() + Duration::from_secs(20);
 	for attempt in 0..3 {
@@ -395,7 +396,9 @@ pub async fn description_mode<R: GrantRepository>(
 			)
 			.await
 			{
-				Ok(Pass::Ready(scope, description)) => return Ok((scope, *description)),
+				Ok(Pass::Ready(scope, description)) => {
+					return Ok((outside.holding(scope), *description));
+				}
 				Ok(Pass::Inspect(request)) => {
 					let InspectionRequest {
 						revision,
@@ -488,7 +491,7 @@ async fn description_pass<R: GrantRepository>(
 			.require_onward_parent(outside, &grant.tenant, grant.task_id)
 			.await?;
 	}
-	let mut scope = repository
+	let scope = repository
 		.begin_grant(outside, grant)
 		.await
 		.map_err(|error| {
@@ -498,6 +501,9 @@ async fn description_pass<R: GrantRepository>(
 				error
 			}
 		})?;
+	// Given back only to a caller that holds it again: its loop cannot take a
+	// lease that borrows from one of its passes.
+	let mut scope = outside.holding(scope);
 	let mut dependencies = None;
 	let result = async {
 		// Serialize journals before task row locks so simultaneous shared leases cannot upgrade together.
@@ -580,13 +586,13 @@ async fn description_pass<R: GrantRepository>(
 			// `authorize` validates the complete chain and strips the executor itself.
 			scope.append_subject(executor.clone());
 		}
-		super::authorize(&mut scope, &task, node, &inspection).await?;
+		super::authorize(&mut *scope, &task, node, &inspection).await?;
 		scope.replace_subjects(sending.clone());
 		scope.remote_semantic_sources(current.id).await?;
 		if !scope.grant_reads_visible(current.id).await? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed));
 		}
-		inspection_route(&mut scope, node).await?;
+		inspection_route(&mut *scope, node).await?;
 		let Some((_, fresh)) = fresh else {
 			let agent = EntityRef {
 				id: inspection.agent.id.clone(),
@@ -676,21 +682,21 @@ async fn description_pass<R: GrantRepository>(
 	if let Some(checks) = dependencies
 		&& let Some((route, input)) = checks.take_missing()
 	{
-		scope.release_probe().await?;
+		scope.into_unheld().release_probe().await?;
 		return Ok(Pass::Dependency(checks, Box::new(route), input));
 	}
 	match result {
 		Ok(Pass::Ready((), description)) => {
 			scope.set_dependency_checks(None);
-			Ok(Pass::Ready(scope, description))
+			Ok(Pass::Ready(scope.into_unheld(), description))
 		}
 		Ok(Pass::Inspect(request)) => {
-			scope.release_probe().await?;
+			scope.into_unheld().release_probe().await?;
 			Ok(Pass::Inspect(request))
 		}
 		Ok(Pass::Dependency(checks, route, input)) => Ok(Pass::Dependency(checks, route, input)),
 		Err(error) => {
-			scope.finish(Err(error)).await?;
+			scope.into_unheld().finish(Err(error)).await?;
 			Err(Error::Internal(
 				"source scope accepted a rejected description".into(),
 			))

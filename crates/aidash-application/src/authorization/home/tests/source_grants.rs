@@ -88,6 +88,7 @@ impl SourceRepository {
 #[async_trait]
 impl GrantRepository for SourceRepository {
 	type Scope = SourceSession;
+	type SourceScope<'o> = SourceSession;
 	fn peer_cache(&self) -> Arc<use_case::GrantPeerCache> {
 		self.cache.clone()
 	}
@@ -112,7 +113,10 @@ impl GrantRepository for SourceRepository {
 		);
 		crate::marketplace::installations::tests::validation()
 	}
-	async fn source_begin(&self, _outside: &mut crate::OutsideTx) -> Result<SourceSession> {
+	async fn source_begin<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+	) -> Result<SourceSession> {
 		self.repository.call("source_begin");
 		Ok(self.scope())
 	}
@@ -657,7 +661,8 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 			&receiver(),
 			Uuid::from_u128(4)
 		)
-		.await)
+		.await
+		.map(|(_, description)| description))
 		.await,
 		Err(Error::ForbiddenBecause(
 			ForbiddenReason::CrossNodeGrantRevoked
@@ -691,7 +696,8 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 			Uuid::from_u128(4),
 			command
 		)
-		.await)
+		.await
+		.map(|(_, description)| description))
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
@@ -719,7 +725,8 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 			&receiver(),
 			Uuid::from_u128(4)
 		)
-		.await)
+		.await
+		.map(|(_, description)| description))
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
@@ -740,7 +747,8 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 			&receiver(),
 			Uuid::from_u128(4)
 		)
-		.await)
+		.await
+		.map(|(_, description)| description))
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed))
 	));
@@ -827,14 +835,29 @@ async fn a_continuing_grant_keeps_its_builtin_memory_after_the_inspection_expire
 	repository.current.as_mut().unwrap().inspection = json!(saved);
 	repository.inspected = Some(saved.clone());
 	crate::OutsideTx::test_root(async |outside| {
-		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4)).await
+		// The server runs the lease on a `Send` future.
+		fn send<F: Future + Send>(future: F) -> F {
+			future
+		}
+		let node = receiver();
+		send(async {
+			let (scope, description) =
+				use_case::description(&mut *outside, &repository, &node, Uuid::from_u128(4))
+					.await?;
+			tokio::task::yield_now().await;
+			drop(scope);
+			Ok::<_, Error>(description)
+		})
+		.await
 	})
 	.await
 	.unwrap();
 	repository.inspected = Some(served);
 	tokio::time::advance(std::time::Duration::from_secs(31)).await;
-	let (_scope, description) = crate::OutsideTx::test_root(async |outside| {
-		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4)).await
+	let description = crate::OutsideTx::test_root(async |outside| {
+		use_case::description(outside, &repository, &receiver(), Uuid::from_u128(4))
+			.await
+			.map(|(_, description)| description)
 	})
 	.await
 	.unwrap();
@@ -868,7 +891,8 @@ async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
 			&receiver(),
 			Uuid::from_u128(4)
 		)
-		.await)
+		.await
+		.map(|(_, description)| description))
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));

@@ -3,6 +3,14 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
+      "path": "crates/aidash-application/src/authorization/source/grants.rs",
+      "site": "description_pass",
+      "kind": "tx-owner",
+      "count": 4,
+      "stage": "permanent",
+      "reason": "Ends the lease, or hands it to a caller that holds the token for it again at once (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-application/src/memory/dreaming.rs",
       "site": "impl Drop for Batch::drop",
       "kind": "raw-spawn",
@@ -451,30 +459,6 @@
       "reason": "Pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
-      "path": "server/src/apps/execution/generation/repositories/protocol.rs",
-      "site": "impl GenerationProtocolAuthority for NativeProtocolAuthority::grant",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
-      "path": "server/src/apps/execution/generation/repositories/protocol.rs",
-      "site": "impl GenerationProtocolAuthority for NativeProtocolAuthority::leaf",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
-      "path": "server/src/apps/execution/generation/repositories/protocol.rs",
-      "site": "impl GenerationProtocolAuthority for NativeProtocolAuthority::worker",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
       "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
       "site": "impl Runtime::reap_transfers",
       "kind": "mux",
@@ -531,14 +515,6 @@
       "reason": "Database work on a task of its own with its own root; the caller lends it no transaction (ADR 0224, ADR 0234)."
     },
     {
-      "path": "server/src/apps/execution/repositories/transfer.rs",
-      "site": "impl ReceiverRepository for Repository::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
       "path": "server/src/apps/execution/services/lifecycle.rs",
       "site": "impl ProbeServer::start",
       "kind": "raw-spawn",
@@ -551,24 +527,8 @@
       "site": "recovery_lease",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
-      "path": "server/src/apps/federation/transactions/models/participant_records.rs",
-      "site": "impl AtomicParticipant::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
-      "path": "server/src/apps/federation/transactions/repositories/admission.rs",
-      "site": "impl AdmissionRepository for Repository::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "Owns the recovery lease beside the peer calls of the recovery it serializes (ADR 0227, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/models/tenant_administration.rs",
@@ -583,24 +543,16 @@
       "site": "impl PeerAdmissionRepository for Repository::mapped",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "The scope leaves through a port whose caller, `receiver_lease`, holds the token for it at once (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/remote_grants/persistence.rs",
       "site": "impl GrantRepository for Repository::begin_grant",
       "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/remote_grants/persistence.rs",
-      "site": "impl GrantRepository for Repository::source_begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "The scope leaves through a port whose caller, `description_pass`, holds the token for it at once (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
