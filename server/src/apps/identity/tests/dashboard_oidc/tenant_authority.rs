@@ -2392,20 +2392,17 @@ async fn budgets_are_set_by_their_people_in_a_browser(
 
 /// The words that a configurator tool's refusal quotes. The refusal's own text
 /// says only that they are quoted (#2199).
-fn refusal_words(error: &aidash_application::Error) -> String {
+fn refusal_words(error: &aidash_server::Error) -> String {
 	use aidash_domain::coordination::{Refusal, configuration::ConfiguratorRefusal};
-	match error {
-		aidash_application::Error::ToolRefused(refusal)
-		| aidash_application::Error::Domain(aidash_domain::Error::ToolRefused(refusal)) => {
-			match refusal.as_ref() {
-				aidash_domain::tool::ReceiptRefusal::Coordination(Refusal::Configurator(
-					ConfiguratorRefusal::ApiRefused { words }
-					| ConfiguratorRefusal::LevelBelowFloor { words },
-				)) => words.clone(),
-				other => panic!("not a refusal of the API or of a level: {other:?}"),
-			}
-		}
-		other => panic!("not a tool refusal: {other:?}"),
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	match refusal.as_ref() {
+		aidash_domain::tool::ReceiptRefusal::Coordination(Refusal::Configurator(
+			ConfiguratorRefusal::ApiRefused { words }
+			| ConfiguratorRefusal::LevelBelowFloor { words },
+		)) => words.clone(),
+		other => panic!("not a refusal of the API or of a level: {other:?}"),
 	}
 }
 
