@@ -10,6 +10,7 @@ use aidash_server::{
 	database::native,
 	tool::ToolContext,
 };
+use reinhardt::db::orm::Model;
 use serde_json::Value;
 
 #[rstest]
