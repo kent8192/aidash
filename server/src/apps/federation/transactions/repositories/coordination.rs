@@ -213,7 +213,6 @@ impl ParticipantTransport for Transport {
 		share: &Share,
 	) -> ApplicationResult<Decision> {
 		transport::remote::<native::Decision>(
-			outside,
 			&self.runtime,
 			transport::as_node(outside, &self.runtime, &share.part.node_id).await?,
 			&share.coordinator,
@@ -256,7 +255,6 @@ impl ParticipantTransport for Transport {
 				.map_err(Into::into)
 			} else {
 				transport::remote(
-					outside,
 					&self.runtime,
 					transport::as_node(outside, &self.runtime, &share.coordinator).await?,
 					node,

@@ -21,7 +21,6 @@ pub(crate) async fn as_node(
 }
 
 pub(crate) async fn remote<T: DeserializeOwned>(
-	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	sender: Sender,
 	node: &str,
@@ -40,7 +39,6 @@ pub(crate) async fn remote<T: DeserializeOwned>(
 	};
 	crate::bootstrap::peer_transport(runtime)
 		.transaction(
-			outside,
 			async {
 				runtime
 					.route_delivery(&sender, node, &request)

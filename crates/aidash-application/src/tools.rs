@@ -1197,7 +1197,7 @@ impl Builtin {
 				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
-				ctx.operations.configure(outside, op, input).await
+				ctx.operations.configure(op, input).await
 			}
 			"node_create" | "node_delete" => {
 				ctx.operations.node(outside, key, self.name, input).await

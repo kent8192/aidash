@@ -73,7 +73,6 @@ pub async fn preflight(
 }
 
 pub async fn submit(
-	outside: &mut crate::OutsideTx,
 	repository: Arc<dyn AuthorityRepository>,
 	identity: &ExecutionPrincipal,
 	manifest: &Manifest,
@@ -180,7 +179,7 @@ pub async fn submit(
 							let repo = repo_for_work.as_ref();
 							async move {
 								let input = sealed_request(manifest, seed, origin, &node.node_id)?;
-								repo.remote_preflight(outside, &node.node_id, &input).await
+								repo.remote_preflight(&node.node_id, &input).await
 							}
 						})
 						.await?;
@@ -325,7 +324,6 @@ pub async fn prepare_admission(
 }
 
 pub async fn check_admission(
-	outside: &mut crate::OutsideTx,
 	scope: &mut dyn TransactionAuthorityScope,
 	repository: &dyn AuthorityRepository,
 	bound: &Binding,
@@ -342,9 +340,7 @@ pub async fn check_admission(
 		return Err(Error::Forbidden);
 	}
 	if !aidash_domain::nodes::same_deployment(caller, repository.node_id())
-		&& repository
-			.remote_ticket(outside, caller, bound.request.id)
-			.await? != bound.request
+		&& repository.remote_ticket(caller, bound.request.id).await? != bound.request
 	{
 		return Err(Error::Forbidden);
 	}
@@ -416,9 +412,7 @@ pub async fn manage(
 						{
 							let input =
 								sealed_request(&manifest, &state_seed, &origin, &node.node_id)?;
-							repo_for_work
-								.remote_access(outside, &node.node_id, &input)
-								.await?;
+							repo_for_work.remote_access(&node.node_id, &input).await?;
 						}
 					}
 					let sub = scope.submission()?;

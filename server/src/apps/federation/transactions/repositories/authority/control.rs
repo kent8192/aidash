@@ -129,14 +129,8 @@ impl AuthorityRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn remote_preflight(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		input: &Preflight,
-	) -> Result<()> {
+	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()> {
 		let _: Value = transport::remote(
-			outside,
 			&self.runtime,
 			Self::source_sender(input)?,
 			node,
@@ -147,14 +141,8 @@ impl AuthorityRepository for Repository {
 		.await?;
 		Ok(())
 	}
-	async fn remote_access(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		input: &Preflight,
-	) -> Result<()> {
+	async fn remote_access(&self, node: &str, input: &Preflight) -> Result<()> {
 		let _: Value = transport::remote(
-			outside,
 			&self.runtime,
 			Self::source_sender(input)?,
 			node,
@@ -165,18 +153,12 @@ impl AuthorityRepository for Repository {
 		.await?;
 		Ok(())
 	}
-	async fn remote_ticket(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-		id: Uuid,
-	) -> Result<Preflight> {
+	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight> {
 		let admitted = self
 			.admitted
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let input: dto::Preflight = transport::remote(
-			outside,
 			&self.runtime,
 			aidash_domain::federation::route::Sender {
 				tenant: admitted.tenant.clone(),

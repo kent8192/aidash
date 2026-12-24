@@ -152,7 +152,6 @@ macro_rules! id {
 /// Answer `method path` at the Node `route.target` for the sender `route`
 /// names. A refusal is the same status the wire would answer.
 pub(crate) async fn call(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -161,11 +160,13 @@ pub(crate) async fn call(
 ) -> Result<Outcome> {
 	let (f, route, body) = (f.clone(), route.clone(), body.cloned());
 	let (method, path) = (method.to_owned(), path.to_owned());
-	let answer: Pin<Box<dyn Future<Output = Result<Outcome>> + Send>> =
-		Box::pin(async move { answer(outside, &f, &route, &method, &path, body.as_ref()).await });
-	let answered = crate::database::provider_io::try_isolated_task_scoped(answer)
-		.await
-		.map_err(|error| Error::Conflict(error.to_string()))?;
+	// The answer runs on a task of its own, with its own token: the caller may
+	// hold a transaction, as over the wire.
+	let answered = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move { answer(outside, &f, &route, &method, &path, body.as_ref()).await })
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
 	answered.apply_refusal_note();
 	answered.value
 }
@@ -213,7 +214,7 @@ async fn answer(
 		}
 	};
 	let dispatch_path = path.split_once('?').map_or(path, |(path, _)| path);
-	Ok(dispatch(f, admitted, method, dispatch_path, body, &request).await)
+	Ok(dispatch(outside, f, admitted, method, dispatch_path, body, &request).await)
 }
 
 /// Build a route's future on this function's frame and move it to the heap.
@@ -229,6 +230,7 @@ fn boxed<'a, F: Future + Send + 'a>(
 
 /// One arm per peer route, calling what the route's view calls.
 async fn dispatch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Admitted,
 	method: &str,

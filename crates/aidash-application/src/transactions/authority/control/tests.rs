@@ -508,12 +508,7 @@ impl AuthorityRepository for Repository {
 		let result = work(&mut scope).await;
 		scope.settle(result)
 	}
-	async fn remote_preflight(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		node: &str,
-		input: &Preflight,
-	) -> Result<()> {
+	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()> {
 		self.event(format!("preflight:{node}"))?;
 		self.state
 			.lock()
@@ -532,20 +527,10 @@ impl AuthorityRepository for Repository {
 		}
 		Ok(())
 	}
-	async fn remote_access(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		node: &str,
-		_: &Preflight,
-	) -> Result<()> {
+	async fn remote_access(&self, node: &str, _: &Preflight) -> Result<()> {
 		self.event(format!("access:{node}"))
 	}
-	async fn remote_ticket(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_: &str,
-		_: Uuid,
-	) -> Result<Preflight> {
+	async fn remote_ticket(&self, _: &str, _: Uuid) -> Result<Preflight> {
 		self.event("remote-ticket")?;
 		let state = self.state.lock().unwrap();
 		Ok(state

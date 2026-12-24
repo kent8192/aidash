@@ -210,12 +210,7 @@ struct Transport {
 type VerificationCall = (String, String, String, Vec<Reference>);
 #[async_trait]
 impl RegistryTransport for Transport {
-	async fn verify(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		route: &Route,
-		references: &[Reference],
-	) -> Verification {
+	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
 		let mut calls = self.calls.lock().unwrap();
 		let response = self
 			.replies

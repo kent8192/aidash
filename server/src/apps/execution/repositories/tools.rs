@@ -278,21 +278,10 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn configure(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		operation: &str,
-		input: Value,
-	) -> Result<Value> {
-		configurator::execute(
-			outside,
-			&self.0.home.federation,
-			&self.0.run,
-			operation,
-			input,
-		)
-		.await
-		.map_err(operation_error)
+	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
+		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
+			.await
+			.map_err(operation_error)
 	}
 	async fn node(
 		&self,

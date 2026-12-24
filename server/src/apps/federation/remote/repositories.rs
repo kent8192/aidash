@@ -12,11 +12,7 @@ pub(crate) struct Repository {
 
 #[async_trait]
 impl FederationRepository for Repository {
-	async fn route(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		node: &str,
-	) -> Result<Route> {
+	async fn route(&self, node: &str) -> Result<Route> {
 		self.federation
 			.route(&self.sender, node)
 			.await
@@ -34,7 +30,6 @@ impl FederationRepository for Repository {
 impl aidash_application::ports::federation::authority::Peers for Repository {
 	async fn route(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		node: &str,
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,
 	) -> Result<Route> {
