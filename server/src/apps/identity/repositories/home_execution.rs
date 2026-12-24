@@ -3,7 +3,7 @@ use super::remote_grants::{Grant as GrantRow, HomeBinding as BindingRow};
 use crate::{
 	Error as NativeError, Result as NativeResult,
 	authorization::{access::Access, identity::Actor},
-	database::native::Open,
+	database::native::{Open, ended},
 	federation::Federation,
 };
 use aidash_application::{
@@ -82,17 +82,27 @@ impl Repository {
 #[async_trait]
 pub(crate) trait EndAccess: std::ops::DerefMut<Target = Access> + Send {
 	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()>;
+	/// Roll back what only looked, without recording its decisions.
+	async fn release_access(self) -> crate::Result<()>;
 }
 #[async_trait]
 impl EndAccess for Box<Access> {
 	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()> {
 		(*self).finish(result).await
 	}
+	async fn release_access(self) -> crate::Result<()> {
+		(*self).into_native()?.rollback().await
+	}
 }
 #[async_trait]
 impl EndAccess for Open<'_, Access> {
 	async fn end_access(self, result: crate::Result<()>) -> crate::Result<()> {
 		self.finish(result).await
+	}
+	async fn release_access(self) -> crate::Result<()> {
+		self.end(async |access| ended(async { access.into_native()?.rollback().await }.await))
+			.await
+			.0
 	}
 }
 pub(crate) struct Scope<A = Box<Access>> {

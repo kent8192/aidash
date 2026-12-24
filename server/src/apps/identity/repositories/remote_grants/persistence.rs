@@ -216,9 +216,10 @@ impl<A: EndAccess> GrantScope for Scope<A> {
 		) else {
 			return Ok(None);
 		};
+		let access = &mut *self.access;
 		crate::apps::identity::repositories::node_registrations::get(
-			self.access.tx.as_mut(),
-			&self.access.identity.tenant,
+			access.tx.as_mut(),
+			&access.identity.tenant,
 			home.node.as_str(),
 			&receiver,
 		)
@@ -307,11 +308,7 @@ impl<A: EndAccess> GrantScope for Scope<A> {
 		self.access.grant_dependency_checks = checks;
 	}
 	async fn release_probe(self) -> Result<()> {
-		(*self.access)
-			.into_native()?
-			.rollback()
-			.await
-			.map_err(Into::into)
+		self.access.release_access().await.map_err(Into::into)
 	}
 	async fn grant_reads_visible(&mut self, id: Uuid) -> Result<bool> {
 		self.access
@@ -594,7 +591,8 @@ impl<A: EndAccess> GrantScope for Scope<A> {
 		result.map(|r| r.map(Into::into)).map_err(Into::into)
 	}
 	async fn revoke_locked(&mut self, id: Uuid) -> Result<()> {
-		revoke_in(&mut **self.access.tx, &self.access.identity.tenant, id)
+		let access = &mut *self.access;
+		revoke_in(&mut **access.tx, &access.identity.tenant, id)
 			.await
 			.map_err(Into::into)
 	}
