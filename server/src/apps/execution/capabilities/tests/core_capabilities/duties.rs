@@ -2618,12 +2618,18 @@ async fn approved_script_tool(c: &CoreFixture, id: &str) {
 	let entry = serde_json::from_value(json!({
 		"id": id, "version": "1.0.0", "kind": "tool",
 		"name": {"en": id}, "description": {"en": "Routes an event"},
+		"schema": {"type": "object"},
 		"config": {
-			"transport": "script", "language": "python",
-			"source": "import json\nprint(json.dumps({'action': 'drop'}))",
-			"declared_effects": [], "replay": "read_only",
-			"input_schema": {"type": "object"}, "output_schema": {},
-			"examples": [{"name": "drops", "input": {}, "expected_output": {"action": "drop"}}],
+			"registry_deployment": c.f.config.deployment,
+			"provider": "integration.script@1", "operation": "invoke",
+			"default_alias": id.replace('-', "_"), "tier": "integration",
+			"transport": {
+				"transport": "script", "language": "python",
+				"source": "import json\nprint(json.dumps({'action': 'drop'}))",
+				"declared_effects": [], "replay": "read_only",
+				"input_schema": {"type": "object"}, "output_schema": {},
+				"examples": [{"name": "drops", "input": {}, "expected_output": {"action": "drop"}}],
+			},
 		},
 	}))
 	.unwrap();
