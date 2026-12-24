@@ -197,6 +197,18 @@ impl RunInput {
 		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
 	}
 
+	/// [`Self::locked_run`] for a Run that may precede what the caller holds.
+	/// Only such a Run is refused instead of waited for (ADR 0256).
+	pub(crate) async fn late_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		let keys = [LockKey::Uuid(run)];
+		let late = lock_order::late_in(&mut *tx, LockResource::TaskExecutions, &keys).await?;
+		let nowait = late.is_some() || crate::database::sweep::active();
+		Self::locked_run_with(tx, run, nowait).await
+	}
+
 	/// A Work Queue may already hold another Run or the global event lock.
 	/// Preserve the database error so the transaction owner can retry the
 	/// whole operation. A contended receiver is never absent (ADR 0215).

@@ -423,7 +423,22 @@ async fn a_drive_search_drops_what_the_run_may_no_longer_read(
 		panic!("a text search needs bytes")
 	};
 	let fetched = f.fetch(fetch).await.unwrap();
-	// The Drive is withdrawn from this person while its text is read.
+	// The Drive is closed and withdrawn from this person while its text is read.
+	// An open Drive would stay readable to the whole Tenant.
+	let mut tx = f.database.begin_fixture().await;
+	let drive = db::by_node(tx.as_mut(), "acme", &f.node, true)
+		.await
+		.unwrap();
+	db::update(
+		tx.as_mut(),
+		"drives",
+		"acme",
+		drive.id,
+		[("closed", Expr::value(true).into())],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let policy = json!({
 		"tenant":"acme",
 		"subjects":{"alice":{"kind":"user"}},
@@ -673,7 +688,6 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.await,
 	);
 	let reader = f.run().await;
-	let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
 	// Use an unrelated row as a transaction marker. Reacquiring the same
 	// policy after an early commit would not recover this lock.
 	let marker = Query::select()
@@ -682,29 +696,31 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.and_where(Expr::col("tenant").eq("acme"))
 		.and_where(Expr::col("digest").eq("b".repeat(64)))
 		.to_owned();
-	let size: i64 = crate::database::lock_order::scalar_one(
-		lease.tx.as_mut(),
-		crate::database::lock_order::LockResource::CoreBlobs,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"acme:{}",
-			"b".repeat(64)
-		))],
-		crate::database::lock_order::LockMode::Update,
-		Some(crate::database::lock_order::NonBlocking::Nowait),
-		marker.clone(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(size, 1);
-	let worker = WorkerAuthority::new(
-		f.store.clone(),
-		reader.metadata(),
-		None,
-		ToolBatchLease::of_calls(lease),
-	);
-	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			worker
+	// A worker opens its step lease inside its root, never around it.
+	let (worker, result) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
+			let size: i64 = crate::database::lock_order::scalar_one(
+				lease.tx.as_mut(),
+				crate::database::lock_order::LockResource::CoreBlobs,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"acme:{}",
+					"b".repeat(64)
+				))],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				marker.clone(),
+			)
+			.await
+			.unwrap();
+			assert_eq!(size, 1);
+			let worker = WorkerAuthority::new(
+				f.store.clone(),
+				reader.metadata(),
+				None,
+				ToolBatchLease::of_calls(lease),
+			);
+			let result = worker
 				.drive_tool(
 					outside,
 					&f.store,
@@ -713,9 +729,10 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 					json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
 					"absent-page",
 				)
-				.await
-		},
-	))
+				.await;
+			(worker, result)
+		}),
+	)
 	.await;
 	let mut observer = f.database.begin_fixture().await;
 	let held: Result<i64> = crate::database::lock_order::scalar_one(

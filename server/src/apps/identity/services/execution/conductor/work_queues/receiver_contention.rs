@@ -384,8 +384,9 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 		node: format!("{}/{}", store.deployment, root.node),
 		creator_run_id: creator,
 		creator_task_id: run.task_id,
+		// Only a Conductor's Subnode may have no leader.
 		creator_agent: EntityRef {
-			id: "leader".into(),
+			id: aidash_domain::tool::conductor::ID.into(),
 			version: "1".into(),
 		},
 		leader: None,
@@ -402,6 +403,31 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 	SubnodeRecord::insert_active(&mut *seed, &subnode, "queue-lock", "queue-lock")
 		.await
 		.unwrap();
+	// A handoff creates the Subnode, claims a seat's Task under `Share`, then
+	// dispatches a queue, all in one transaction.
+	{
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, scalar_one};
+		scalar_one::<Uuid>(
+			&mut *seed,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(subnode.id.0)],
+			LockMode::Share,
+			None,
+			Query::select()
+				.column("id")
+				.from("subnodes")
+				.and_where(Expr::col("id").eq(Expr::value(subnode.id.0)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+	}
+	let created = lock_for_queue(&mut *seed, "acme", subnode.id)
+		.await
+		.unwrap();
+	assert_eq!(created.title, None);
+	assert_eq!(created.leader, None);
+	assert_eq!(created.state, State::Active);
 	seed.commit().await.unwrap();
 
 	let mut holder = store.pool.begin(&scope).await.unwrap();
