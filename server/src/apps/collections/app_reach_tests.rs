@@ -112,6 +112,8 @@ impl Pages {
 			address,
 			http: reqwest::Client::builder()
 				.redirect(reqwest::redirect::Policy::none())
+				// The gateway keeps one connection to one app's origin.
+				.pool_max_idle_per_host(0)
 				.build()
 				.unwrap(),
 			_stop: stop,

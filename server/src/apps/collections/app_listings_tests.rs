@@ -449,6 +449,11 @@ async fn define(env: &TestEnv, id: &str, kind: &str) {
 				"replay": "read_only",
 			},
 		}),
+		"model" => json!({
+			"provider": "openai_compatible", "model_id": "fixture",
+			"endpoint": "http://127.0.0.1:9/v1", "context_window": 128000,
+			"provider_max_output_tokens": 4096, "modalities": ["text"], "cost": {},
+		}),
 		_ => json!({
 			"model": { "id": "mine-model", "version": "1.0.0" },
 			"instructions": "Wait", "bindings": [], "remove_default": [],
@@ -483,6 +488,9 @@ async fn an_app_never_replaces_another_kind_of_definition(
 		.seed_tenant_with_policy("globex", full_policy("globex", &["gina"]))
 		.await;
 	let gina = env.browser_person(&globex, "globex", "gina").await;
+	if kind == "agent" {
+		define(&env, "mine-model", "model").await;
+	}
 	define(&env, APP, kind).await;
 	let before = stored(&env).await;
 	let bundle = app(APP, "1.0.0", "app");

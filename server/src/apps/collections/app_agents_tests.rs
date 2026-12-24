@@ -216,7 +216,8 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		deployment: env.federation.config.deployment.clone(),
 		node: NodeName::parse(&node).unwrap(),
 	};
-	policy["subjects"][qualified_agent(&address, "checker", "1.0.0")] = json!({ "kind": "agent" });
+	policy["subjects"][qualified_agent(&address, "checker", "1.0.0")] =
+		json!({ "kind": "agent", "node": node });
 	env.replace_policy(&auth, TENANT, policy).await;
 	for (kind, entry) in [
 		(
