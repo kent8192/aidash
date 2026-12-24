@@ -798,20 +798,23 @@ impl Dispatch {
 			.await;
 		assert_eq!(status, 200);
 		let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-		let bundles: Vec<_> = f
-			.registry
-			.list(
-				&name,
-				&aidash_server::registry::Search {
-					kind: Some("bundle".into()),
-					..Default::default()
-				},
-			)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|entry| entry.tags.iter().any(|tag| tag == "sandboxed"))
-			.collect();
+		let bundles: Vec<_> = test_root(async |outside| {
+			f.registry
+				.list(
+					outside,
+					&name,
+					&aidash_server::registry::Search {
+						kind: Some("bundle".into()),
+						..Default::default()
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|entry| entry.tags.iter().any(|tag| tag == "sandboxed"))
+		.collect();
 		assert!(!bundles.is_empty());
 		let bindings: Vec<_> = bundles.iter().map(|entry| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":entry.id,"version":entry.version},"narrow":{}})).collect();
 		// The model is admitted but never invoked by this capability-only worker.
@@ -831,13 +834,18 @@ impl Dispatch {
 				json!({"model":{"id":"allocation-model","version":"1.0.0"},"instructions":"Model-neutral capability acceptance","bindings":bindings,"remove_default":[]}),
 			),
 		] {
-			f.registry.register(&name, serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Acceptance"},"schema":{},"config":config})).unwrap()).await.unwrap();
+			let entry = serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Acceptance"},"schema":{},"config":config})).unwrap();
+			test_root(async |outside| f.registry.register(outside, &name, entry).await)
+				.await
+				.unwrap();
 		}
-		let registered = f
-			.registry
-			.get(&name, "allocation-agent", "1.0.0")
-			.await
-			.unwrap();
+		let registered = test_root(async |outside| {
+			f.registry
+				.get(outside, &name, "allocation-agent", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		common::approve_agent_on(f, &tenant, &registered, &node).await;
 		// A separate work credential shares the actual area-owning Subject with
 		// the browser; revoking it must leave the browser's own credential live.

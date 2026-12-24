@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database/network boundaries directly.
 
 use aidash_application::{
-	Error,
+	Error, OutsideTx,
 	ports::tools::ToolTransport,
 	provider_access::KeylessAccess,
 	provider_credentials::Store as SecretStore,
@@ -131,7 +131,7 @@ impl SecretStore for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("projects/1234/secrets/aidash-test-cred-{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<(), Error> {
+	async fn create(&self, _: &mut OutsideTx, _: &str, id: Uuid) -> Result<(), Error> {
 		self.versions
 			.lock()
 			.unwrap()
@@ -140,6 +140,7 @@ impl SecretStore for FakeStore {
 	}
 	async fn add_version(
 		&self,
+		_: &mut OutsideTx,
 		_: &str,
 		resource: &str,
 		key: &SecretString,
@@ -157,7 +158,12 @@ impl SecretStore for FakeStore {
 		);
 		Ok(version)
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>, Error> {
+	async fn versions(
+		&self,
+		_: &mut OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>, Error> {
 		Ok(self
 			.versions
 			.lock()
@@ -166,7 +172,7 @@ impl SecretStore for FakeStore {
 			.map(|versions| versions.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _: &str, version: &str) -> Result<(), Error> {
+	async fn disable(&self, _: &mut OutsideTx, _: &str, version: &str) -> Result<(), Error> {
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.enabled = false;
@@ -174,7 +180,7 @@ impl SecretStore for FakeStore {
 		}
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<(), Error> {
+	async fn destroy(&self, _: &mut OutsideTx, _: &str, version: &str) -> Result<(), Error> {
 		for versions in self.versions.lock().unwrap().values_mut() {
 			if let Some(entry) = versions.get_mut(version) {
 				entry.payload.clear();
@@ -183,11 +189,11 @@ impl SecretStore for FakeStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<(), Error> {
+	async fn delete(&self, _: &mut OutsideTx, _: &str, resource: &str) -> Result<(), Error> {
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
-	async fn create_secret(&self, _: &str, id: Uuid) -> Result<(), Error> {
+	async fn create_secret(&self, _: &mut OutsideTx, _: &str, id: Uuid) -> Result<(), Error> {
 		self.versions
 			.lock()
 			.unwrap()
@@ -202,6 +208,7 @@ impl SecretStore for FakeStore {
 	}
 	async fn add_secret_version(
 		&self,
+		_: &mut OutsideTx,
 		_: &str,
 		resource: &str,
 		hosts: &[String],
@@ -1339,20 +1346,23 @@ async fn sealed_hosts_and_the_sealing_store_refuse_a_hosts_change_without_the_va
 
 	// ADR 0096: a sealing Store cannot attach new hosts to a value the
 	// application host cannot read.
-	let error = h
-		.service
-		.put(
-			"tenant-a",
-			"search",
-			Put {
-				expected_revision: metadata.revision,
-				value: None,
-				hosts: Some(vec!["new.example.test".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap_err();
+	let error = test_root(async |outside| {
+		h.service
+			.put(
+				outside,
+				"tenant-a",
+				"search",
+				Put {
+					expected_revision: metadata.revision,
+					value: None,
+					hosts: Some(vec!["new.example.test".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		error
 			.to_string()
