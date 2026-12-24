@@ -383,11 +383,99 @@ impl Error {
 	}
 
 	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
-	/// the quotes of a typed refusal.
+	/// the quotes of a typed refusal and the reason of an authority one.
 	pub fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
+				.message()
+				.to_string(),
 			_ => self.to_string(),
+		}
+	}
+
+	/// Whether a tool call that ends with this error can be recorded as `rejected`, which tells
+	/// the Agent that nothing ran. The harness records no other error that way. A call that has
+	/// already kept a part of its work answers with a receipt for these instead.
+	#[deny(clippy::wildcard_enum_match_arm)]
+	pub fn reads_as_nothing_ran(&self) -> bool {
+		match self {
+			Self::Invalid(_)
+			| Self::Refused(_)
+			| Self::ToolRefused(_)
+			| Self::Json(_)
+			| Self::NotFound(_)
+			| Self::ForbiddenBecause(_)
+			| Self::Unauthorized
+			| Self::AuthorityRefused(_)
+			| Self::Connection(_)
+			| Self::StaleTaskPodRead
+			| Self::RecipientInputLimit(_)
+			| Self::TaskModel(_) => true,
+			Self::Domain(error) => match error {
+				aidash_domain::Error::Invalid(_)
+				| aidash_domain::Error::ForbiddenBecause(_)
+				| aidash_domain::Error::ToolRefused(_) => true,
+				aidash_domain::Error::ScratchSettings(_)
+				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::UnsupportedState(_) => false,
+			},
+			Self::InvalidDocument(_)
+			| Self::Conflict(_)
+			| Self::QueueLimit
+			| Self::TaskPodCapacityPending(_)
+			| Self::Settling
+			| Self::ApprovalDecided { .. }
+			| Self::Unprocessable(_)
+			| Self::FederationDisabled
+			| Self::ConductorWaitDenied(_)
+			| Self::ScratchAccessDenied(_)
+			| Self::ResumeBlocked(_)
+			| Self::RunHidden(_)
+			| Self::RemoteExecutionRefused(_)
+			| Self::Upstream(_)
+			| Self::Internal(_)
+			| Self::Unavailable(_)
+			| Self::Runner(_)
+			| Self::OAuthClientSecretsUnavailable
+			| Self::ConnectionStoreUnavailable
+			| Self::ToolNotDelivered { .. }
+			| Self::NodeUnreachable { .. }
+			| Self::ToolServiceStatus { .. }
+			| Self::ToolRetry { .. }
+			| Self::ProviderRouteUnavailable { .. }
+			| Self::DataProtectionRoute { .. }
+			| Self::MediaRouteUnavailable { .. }
+			| Self::OrchestrationUnavailable
+			| Self::ProviderRejected { .. }
+			| Self::InferenceStalled
+			| Self::SemanticUnavailable
+			| Self::ProviderUnbound { .. }
+			| Self::MemoryClosed
+			| Self::JournalExpired
+			| Self::BudgetExhausted { .. }
+			| Self::IdentityStatusUnavailable
+			| Self::IdentityDisabled
+			| Self::AccountSuspended { .. }
+			| Self::RemoteSemantic(_)
+			| Self::Context(_)
+			| Self::SummaryExhausted(_)
+			| Self::DeciderOutage
+			| Self::TerminalResponse(..)
+			| Self::Plan(_)
+			| Self::ContextOverflow
+			| Self::BrokerRequestBodyTooLarge
+			| Self::ProviderInputTooLarge { .. }
+			| Self::ProjectionRetired(_)
+			| Self::TransactionPending
+			| Self::VisibilityChanged
+			| Self::PolicyBusy { .. }
+			| Self::RunLockContended
+			| Self::ActivationObligationBusy
+			| Self::BrokerUnavailable { .. }
+			| Self::BrokerRejected { .. }
+			| Self::Port(_)
+			| Self::TemporaryDatabase(_) => false,
 		}
 	}
 

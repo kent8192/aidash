@@ -721,7 +721,7 @@ pub async fn patch(
 	match answered {
 		// An earlier dispatch may have applied the patch, so a refusal of this one does not
 		// say that nothing ran.
-		Err(error @ Error::ToolRefused(_)) if sent_before => {
+		Err(error) if sent_before && error.reads_as_nothing_ran() => {
 			Ok(PatchOutcome::Unsettled(PodEnd::ResultWithheld {
 				words: error.words(),
 			}))

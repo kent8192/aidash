@@ -308,6 +308,9 @@ impl<'a> Executor<'a> {
 		};
 		let mut refusal = match result {
 			Ok(value) => return Ok(Ok(value)),
+			// No arm below may record an error that the application does not call "nothing
+			// ran": partial effects are reported against that same answer (#2199).
+			Err(error) if !error.reads_as_nothing_ran() => return Err(error),
 			// An `Invalid`, `Refused` or `Json` from dispatch reads as `rejected`. A tool must
 			// not return one after an effect; each family's own typing checks that (#2199).
 			Err(

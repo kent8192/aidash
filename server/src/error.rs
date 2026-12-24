@@ -1115,10 +1115,13 @@ impl Error {
 	}
 
 	/// What this error says, for a receipt or record that carries it. `to_string` leaves out
-	/// the quotes of a typed refusal.
+	/// the quotes of a typed refusal and the reason of an authority one.
 	pub(crate) fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
+				.message()
+				.to_string(),
 			_ => self.to_string(),
 		}
 	}

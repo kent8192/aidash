@@ -622,7 +622,8 @@ pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value)
 		perform(&f, &run, &name, input).await
 	})
 	.await
-	.map_err(|error| Error::Conflict(error.to_string()))?;
+	// The task may have applied a change before it was lost, so its outcome is unknown.
+	.map_err(|error| Error::Internal(error.to_string()))?;
 	done.apply_refusal_note();
 	done.value
 }
@@ -661,22 +662,20 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 /// What a configuration call answers, given whether a change of it is unanswered or applied.
 fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
 	match result {
-		// An error here would read as "nothing ran", which is untrue after a change.
-		Err(
-			error @ (Error::Invalid(_)
-			| Error::Json(_)
-			| Error::NotFound(_)
-			| Error::Conflict(_)
-			| Error::Internal(_)
-			| Error::ToolRefused(_)),
-		) => {
+		Err(error) if unanswered || applied => {
 			let words = error.words();
-			if unanswered {
+			// Judged in the form the harness receives it. An error that would read as
+			// "nothing ran" is untrue after a change, and `Internal` loses the answer of a
+			// change that must not be sent again.
+			let error = super::operation_error(error);
+			if !error.reads_as_nothing_ran()
+				&& !matches!(error, aidash_application::Error::Internal(_))
+			{
+				Err(error.into())
+			} else if unanswered {
 				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
-			} else if applied {
-				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
 			} else {
-				Err(error)
+				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
 			}
 		}
 		result => result,
