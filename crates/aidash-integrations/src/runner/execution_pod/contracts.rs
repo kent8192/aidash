@@ -374,7 +374,7 @@ async fn server_requests() {
 		"job": {
 			"harness": aidash_domain::external_agent::Harness::Codex,
 			"timeout_seconds": 5,
-			"request": {"operation": "prompt", "text": "Read README"}
+			"request": {"operation": "prompt", "text": "Read README", "model": null}
 		}
 	});
 	expect(&["external_agent_job"]);
