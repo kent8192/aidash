@@ -240,17 +240,27 @@ async fn thread_boundary(
 	})
 }
 
-/// Whether a Run called an external service or read app data. No one recorded
-/// who may see such content, so it never leaves the reader's own memory. The
-/// same rule blocks Episode Promotion.
+/// Whether a Run called an external service, read app data, or recorded Drive
+/// prefix/snapshot dependencies. No one recorded who may see such content, so
+/// it never leaves the reader's own memory. The same rule blocks Episode
+/// Promotion.
 async fn read_outside(tx: &mut native::Transaction, tenant: &str, run: Uuid) -> Result<bool> {
 	let Some(record) = load_run(tx, tenant, run).await? else {
 		return Ok(true);
 	};
+	let has_drive_prefix_dep = !crate::apps::drives::models::DriveReadDependenciesRow::objects()
+		.filter(crate::apps::drives::models::DriveReadDependenciesRow::field_tenant().eq(tenant))
+		.filter(crate::apps::drives::models::DriveReadDependenciesRow::field_run_id().eq(run))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.is_empty();
 	Ok(
 		external_memory::RunSources::load_with_tx(&mut **tx, &record)
 			.await?
 			.has_external_invocation
+			|| has_drive_prefix_dep
 			|| native::query(
 				&Query::select()
 					.column(Alias::new("id"))
