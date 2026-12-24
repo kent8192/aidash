@@ -265,12 +265,12 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 	async fn insert_origin(&mut self, task: Uuid, source: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
 			// Retain insertion-time source existence, not a perpetual Run lifetime.
-			let source_row = crate::database::lock_order::query_optional(
+			// The Task's creation already took the audience lock, which ranks later.
+			let source_row = crate::database::lock_order::late::query_optional(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::TaskExecutions,
 				vec![crate::database::lock_order::LockKey::Uuid(source)],
 				crate::database::lock_order::LockMode::KeyShare,
-				None,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
@@ -280,7 +280,6 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 							.eq(crate::database::scope::tenant_of("tasks", "id", task)),
 					)
 					.to_owned(),
-				None,
 			)
 			.await?;
 			if source_row.is_none() {

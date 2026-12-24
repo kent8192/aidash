@@ -36,10 +36,17 @@ impl AtomicGate {
 		// 0153). One of them can stay open through a slow tool call, and a
 		// statement limit bounds statements, not open transactions, so the wait
 		// keeps no limit (ADR 0113).
+		let pending = |error: Error| {
+			if error.has_database_code("55P03") {
+				Error::TransactionPending
+			} else {
+				error
+			}
+		};
 		let previous = crate::database::limits::lift(&mut *tx).await?;
 		crate::database::limits::unlimited(crate::database::visibility::exclude_in(&mut *tx))
 			.await
-			.map_err(Error::from)?;
+			.map_err(pending)?;
 		crate::database::limits::restore(&mut *tx, previous).await?;
 		let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 			&mut *tx,
@@ -56,13 +63,7 @@ impl AtomicGate {
 				.to_owned(),
 		)
 		.await
-		.map_err(|error| {
-			if error.has_database_code("55P03") {
-				Error::TransactionPending
-			} else {
-				error
-			}
-		})?
+		.map_err(pending)?
 		.ok_or_else(|| Error::NotFound("atomic visibility gate".into()))?;
 		Ok(row.transaction_id)
 	}

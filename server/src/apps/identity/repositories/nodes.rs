@@ -345,14 +345,13 @@ pub(crate) async fn require_live_locked(
 		.and_where(Expr::col("name").eq(Expr::value(name)))
 		.and_where(live_condition())
 		.to_owned();
-	crate::database::lock_order::query_optional(
+	// A participant holds the visibility gate already, which ranks later.
+	crate::database::lock_order::late::query_optional(
 		tx,
 		crate::database::lock_order::LockResource::Nodes,
 		vec![crate::database::lock_order::LockKey::Text(name.to_owned())],
 		crate::database::lock_order::LockMode::Share,
-		None,
 		query,
-		None,
 	)
 	.await?
 	.ok_or(Error::ForbiddenBecause(
