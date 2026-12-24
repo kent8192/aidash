@@ -330,25 +330,22 @@ impl Watch<Event> for Context {
 								.await
 								.map_err(|_| Closed::Authority)
 						} else {
-							Ok(
-								provider_io::run_owner(provider_io::run_root(async |outside| {
-									scope.can_emit_listing(outside, event).await
-								}))
+							Ok(scope
+								.can_emit_listing(outside, event)
 								.await
 								.map_err(|_| Closed::Authority)?
 								.then(|| {
 									event
 										.cloud_event(self.f.store.deployment.as_str())
 										.to_string()
-								}),
-							)
+								}))
 						}
 					}
 					.await;
 					// A commit during the frame may have refused one of its checks:
 					// decide again from fresh state instead of closing (ADR 0153).
 					if matches!(
-						visibility.resume(&self.f.store).await,
+						visibility.resume(outside, &self.f.store).await,
 						Err(Error::StaleInference)
 					) {
 						continue;
@@ -419,7 +416,7 @@ impl Service {
 			thread,
 			service: self.clone(),
 		};
-		context.authority(true).await?;
+		context.authority(outside, true).await?;
 		context.admitted();
 		if cursor < 0 {
 			let _visibility = VisibilityEpoch::begin_for(outside, &context.f.store, "sse").await?;
@@ -435,15 +432,12 @@ impl Service {
 		}
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
-		let reader = read(
-			outside,
+		stream(
 			context.clone(),
 			control.clone(),
-			observation,
-			cursor,
-			sender,
-		);
-		stream(context, control, reader, pages)
+			move |outside| Box::pin(read(outside, context, control, observation, cursor, sender)),
+			pages,
+		)
 	}
 }
 
@@ -454,7 +448,11 @@ impl Service {
 fn stream<T, C>(
 	context: C,
 	control: Arc<Control<T>>,
-	reader: impl Future<Output = Result<()>> + Send + 'static,
+	reader: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+	+ Send
+	+ 'static,
 	mut pages: mpsc::Receiver<()>,
 ) -> Result<EventStream<T>>
 where
@@ -472,7 +470,9 @@ where
 				let _ = closed.wait_for(|state| state.is_some()).await;
 				Ok(())
 			});
-			group.spawn(outside, reader);
+			group.spawn_root(outside, move |child| {
+				Box::pin(crate::database::disposal::run_owner(reader(child)))
+			});
 			if group.join_first().await.value.is_err() {
 				reader_control.close(Closed::Database);
 			}
@@ -514,12 +514,12 @@ where
 					let (answer, answered) = oneshot::channel();
 					let (check_context, check_control, check_event) =
 						(context.clone(), body_control.clone(), event.clone());
-					let checking = provider_io::spawn_detached_under(
+					let checking = provider_io::spawn_detached_root_under(
 						drains.clone(),
-						async move {
+						move |outside| Box::pin(async move {
 							let frame = check_context.frame(outside, &check_event, &check_control).await;
 							let _ = answer.send((frame, Instant::now()));
-						},
+						}),
 					);
 					let Ok(_checking) = checking.map(Stopped) else {
 						body_control.close(Closed::Shutdown);
@@ -610,15 +610,12 @@ async fn read(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&context.service, false);
-		let page = provider_io::run_owner(provider_io::run_root(async |outside| {
-			context
-				.scope
-				.stream_page(outside, cursor, context.thread, || {
-					context.service.record_read(reasons)
-				})
-				.await
-		}))
-		.await;
+		let page = context
+			.scope
+			.stream_page(outside, cursor, context.thread, || {
+				context.service.record_read(reasons)
+			})
+			.await;
 		drop(visibility);
 		let (events, scanned, more) = match page {
 			// A commit during the page: read it again from the same cursor (ADR 0153).
@@ -667,9 +664,11 @@ async fn monitor<T: Send + Sync + 'static, C: Watch<T>>(context: C, control: Arc
 				crate::lifecycle::stopped(&mut stopping).await;
 				shutdown_control.close(Closed::Shutdown);
 			});
-			group.spawn(child, async move {
-				let reason = authority_monitor(&auth_context).await;
-				auth_control.close(reason);
+			group.spawn_root(child, move |outside| {
+				Box::pin(crate::database::disposal::run_owner(async move {
+					let reason = authority_monitor(outside, &auth_context).await;
+					auth_control.close(reason);
+				}))
 			});
 			group.spawn(child, async move {
 				output_monitor(out_context.service(), &out_control).await;

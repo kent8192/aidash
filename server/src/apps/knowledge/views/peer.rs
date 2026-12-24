@@ -13,7 +13,12 @@ pub async fn query(
 	#[inject] peer: InboundCall,
 	Json(input): Json<Operation>,
 ) -> ViewResult<Response> {
-	crate::http::json(crate::authorization::remote::semantic::search(runtime, peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			crate::authorization::remote::semantic::search(outside, runtime, peer.0, input).await,
+		)
+	}))
+	.await
 }
 
 #[post(

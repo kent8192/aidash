@@ -63,28 +63,18 @@ impl RunContext {
 		}
 	}
 
-	async fn visible(&self) -> Result<bool> {
-		let probe = self.probe();
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| self.base.scope.can_emit(outside, &probe).await,
-		))
-		.await
+	async fn visible(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		self.base.scope.can_emit(outside, &self.probe()).await
 	}
 
 	/// The same decision when the stream is opened. A Node that did not answer
 	/// is `503 node_unreachable`, which the Web retries; a refusal stays `false`
 	/// and is answered `403` (#751).
-	async fn visible_on_open(&self) -> Result<bool> {
-		let probe = self.probe();
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				self.base
-					.scope
-					.can_emit_naming_silence(outside, &probe)
-					.await
-			},
-		))
-		.await
+	async fn visible_on_open(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		self.base
+			.scope
+			.can_emit_naming_silence(outside, &self.probe())
+			.await
 	}
 
 	fn render(&self, delivery: &Delivery) -> Frame {
@@ -163,7 +153,7 @@ impl Watch<Delivery> for RunContext {
 				Err(Error::TransactionPending) => return Ok(()),
 				Err(_) => return Err(Closed::Database),
 			};
-		let visible = self.visible().await;
+		let visible = self.visible(outside).await;
 		// A commit during the check skips this tick (ADR 0153).
 		if matches!(
 			visibility.resume(outside, &self.base.f.store).await,
@@ -198,7 +188,7 @@ impl Watch<Delivery> for RunContext {
 						{
 							return Err(Closed::Browser);
 						}
-						if !self.visible().await.map_err(|_| Closed::Authority)? {
+						if !self.visible(outside).await.map_err(|_| Closed::Authority)? {
 							return Err(Closed::Authority);
 						}
 						Ok(())
@@ -290,11 +280,11 @@ impl Service {
 			run: Arc::new(target),
 			tenancy: Arc::new(tenancy),
 		};
-		context.base.authority(true).await?;
+		context.base.authority(outside, true).await?;
 		let cursor = {
 			let _visibility =
 				VisibilityEpoch::begin_for(outside, &context.base.f.store, "sse").await?;
-			if !context.visible_on_open().await? {
+			if !context.visible_on_open(outside).await? {
 				return Err(Error::Forbidden);
 			}
 			match cursor {
@@ -312,15 +302,21 @@ impl Service {
 		context.base.admitted();
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
-		let reader = read_run(
-			outside,
+		stream(
 			context.clone(),
 			control.clone(),
-			observation,
-			cursor,
-			sender,
-		);
-		stream(context, control, reader, pages)
+			move |outside| {
+				Box::pin(read_run(
+					outside,
+					context,
+					control,
+					observation,
+					cursor,
+					sender,
+				))
+			},
+			pages,
+		)
 	}
 }
 

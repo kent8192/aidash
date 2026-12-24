@@ -49,6 +49,18 @@ pub struct GraphqlContext {
 	pub scope: AppCallerScope,
 	pub call_context: CallContext,
 	pub request_locale: Option<String>,
+	/// Resolvers of one request run side by side on one task, which has one
+	/// `OutsideTx` at a time.
+	turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl GraphqlContext {
+	/// Run `work` when no other resolver of this request uses the database.
+	/// A resolver must not resolve another one inside `work`.
+	async fn turn<T>(&self, work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> T) -> T {
+		let _turn = self.turn.lock().await;
+		crate::database::run_owner(crate::database::run_root(work)).await
+	}
 }
 
 fn map_app_error(err: Error) -> async_graphql::Error {
@@ -2615,6 +2627,7 @@ pub async fn graphql(
 		scope,
 		call_context,
 		request_locale,
+		turn: Default::default(),
 	};
 	let is_mutation =
 		graphql_operation_is_mutation(&gql_request.query, gql_request.operation_name.as_deref());

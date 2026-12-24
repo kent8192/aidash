@@ -41,11 +41,22 @@ pub async fn start(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Start>,
 ) -> ViewResult<Response> {
-	crate::http::response(
-		service
-			.start(actor, origin, request.headers, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			service
+				.start(
+					outside,
+					actor,
+					origin,
+					request.headers,
+					tenant,
+					provider,
+					input,
+				)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(

@@ -240,7 +240,10 @@ impl Middleware for AccessBoundary {
 			let runtime = Federation::inject(&context)
 				.await
 				.map_err(|error| Error::Unavailable(error.to_string()))?;
-			self.authorize(&runtime, &request).await?;
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				self.authorize(outside, &runtime, &request).await
+			}))
+			.await?;
 			let protection = reinhardt::Depends::<crate::http::Protection>::resolve_from_registry(
 				&context, true,
 			)
@@ -292,19 +295,28 @@ impl Middleware for AccessBoundary {
 				// Nobody decides their own registration. Every other write checks the
 				// Deployment Administrator's grant in the transaction that writes
 				// (ADR 0234), so no transaction of this boundary is open beside it.
-				let identity = runtime
-					.store
-					.pool
-					.atomic(&TenancyScope::NoTenant, async |tx| {
-						DashboardRegistrationRequest::identity_of(tx, registration).await
-					})
+				let identity =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						runtime
+							.store
+							.pool
+							.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+								DashboardRegistrationRequest::identity_of(tx, registration).await
+							})
+							.await
+					}))
 					.await?;
 				if identity == Some(origin.identity_id) {
 					return Err(Error::Forbidden);
 				}
 			}
 			let _visibility = if self.visibility {
-				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
+				Some(
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						VisibilityEpoch::begin_for(outside, &runtime.store, "http").await
+					}))
+					.await?,
+				)
 			} else {
 				None
 			};

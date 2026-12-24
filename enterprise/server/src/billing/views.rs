@@ -89,13 +89,16 @@ fn period(query: PeriodQuery) -> Result<(NaiveDate, NaiveDate)> {
 
 #[get("/api/billing/tiers", name = "billing-tiers", auth = "protected")]
 pub async fn tiers(#[inject] runtime: Federation, request: Request) -> ViewResult<Response> {
-	aidash_server::http::json(
-		async {
-			session_identity(&runtime, &request.headers, &request.method).await?;
-			Ok(super::billing(&runtime)?.tiers())
-		}
-		.await,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::json(
+			async {
+				session_identity(outside, &runtime, &request.headers, &request.method).await?;
+				Ok(super::billing(&runtime)?.tiers())
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -182,7 +185,12 @@ pub async fn change_tier(
 ) -> ViewResult<Response> {
 	aidash_server::http::json(
 		async {
-			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			let owner = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					session_identity(outside, &runtime, &request.headers, &request.method).await
+				},
+			))
+			.await?;
 			super::billing(&runtime)?
 				.change_tier(owner, account, &input.tier)
 				.await?;
@@ -207,7 +215,12 @@ pub async fn owner_consent(
 	aidash_server::http::json(
 		async {
 			aidash_domain::policy::identifier(&input.tenant)?;
-			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+			let owner = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					session_identity(outside, &runtime, &request.headers, &request.method).await
+				},
+			))
+			.await?;
 			let state = super::billing(&runtime)?
 				.consent(Party::AccountOwner, owner, &input.tenant, account)
 				.await?;

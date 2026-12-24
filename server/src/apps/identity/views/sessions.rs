@@ -324,5 +324,8 @@ pub async fn backchannel_logout(
 	#[inject] service: Depends<DashboardSessions>,
 	Form(body): Form<BackchannelLogout>,
 ) -> ViewResult<Response> {
-	crate::http::status(service.backchannel_logout(body).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(service.backchannel_logout(outside, body).await)
+	}))
+	.await
 }

@@ -42,14 +42,17 @@ pub async fn transaction(
 	request: Request,
 	Query(query): Query<TransactionQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::http::response(match provider(&runtime) {
-		Ok(provider) => {
-			provider
-				.transaction(&runtime, request.headers, query.state)
-				.await
-		}
-		Err(error) => Err(error),
-	})
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::response(match provider(&runtime) {
+			Ok(provider) => {
+				provider
+					.transaction(outside, &runtime, request.headers, query.state)
+					.await
+			}
+			Err(error) => Err(error),
+		})
+	}))
+	.await
 }
 
 #[post(
