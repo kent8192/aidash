@@ -219,6 +219,7 @@ fn access() -> Access {
 		recheck_threads: Default::default(),
 		plain_threads: Default::default(),
 		shown: false,
+		claiming: false,
 		// Same-credential publisher checks perform no database I/O.
 		tx: AccessTransaction::new(crate::database::native::Transaction::detached(pool.clone())),
 		identity,
