@@ -2196,7 +2196,7 @@ impl Store {
 					tx,
 					&tenant,
 					&claimed,
-					&EntityRef::from(agent),
+					&aidash_domain::registry::EntityRef::from(agent),
 				)
 				.await?;
 			}
@@ -2502,7 +2502,7 @@ impl Store {
 			tx,
 			&tenant,
 			&claimed,
-			&EntityRef::from(entry),
+			&aidash_domain::registry::EntityRef::from(entry),
 		)
 		.await?;
 		{

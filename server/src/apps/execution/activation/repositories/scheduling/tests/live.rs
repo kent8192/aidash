@@ -131,7 +131,6 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 	(thread, add_task(store, thread, "OPEN").await)
 }
 
-/// Any status but `OPEN` needs an owner.
 /// Name the Tasks this one waits for. Triggers keep `task_dependencies` in step.
 async fn set_dependencies(store: &Store, task: Uuid, dependencies: Vec<Uuid>) {
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -155,6 +154,7 @@ async fn set_dependencies(store: &Store, task: Uuid, dependencies: Vec<Uuid>) {
 	tx.commit().await.unwrap();
 }
 
+/// Any status but `OPEN` needs an owner.
 async fn add_task(store: &Store, thread: Uuid, status: &str) -> Uuid {
 	let task = Uuid::new_v4();
 	let owner = (status != "OPEN").then(|| "alice".to_owned());

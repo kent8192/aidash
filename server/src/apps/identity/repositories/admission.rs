@@ -549,13 +549,11 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		entry: &Entry,
 		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
 	) -> Result<Task> {
-		let claimed = self
-			.f
+		self.f
 			.store
 			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
 			.await
-			.map_err(aidash_application::Error::from)?;
-		Ok(claimed)
+			.map_err(Into::into)
 	}
 	async fn admit_thread(
 		&mut self,
