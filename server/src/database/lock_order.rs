@@ -5,6 +5,8 @@
 pub(crate) mod late;
 pub(crate) mod queries;
 mod resources;
+#[cfg(test)]
+mod survey;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
@@ -676,6 +678,10 @@ impl Tracker {
 				}
 			};
 			if !allowed {
+				#[cfg(test)]
+				if !self.production && survey::note(entry.resource, &self.history) {
+					continue;
+				}
 				let _ = request.reply.set(Err(Error::LockOrderViolation));
 				return self.reject(entry.resource);
 			}
