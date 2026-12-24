@@ -18,6 +18,15 @@ async fn approved_service(
 		pin,
 	)
 	.await?;
+	usable_service(tx, scope, pin).await
+}
+
+/// The approved definition, without a lock on its approval.
+async fn usable_service(
+	tx: &mut Transaction,
+	scope: &ScopeId,
+	pin: &EntityRef,
+) -> Result<Box<Entry>> {
 	match usable_version(tx, &scope.tenant, &scope.node, &pin.id, Some(&pin.version)).await? {
 		Usability::Usable(entry) => Ok(entry),
 		Usability::Refused(_) => Err(Error::ForbiddenBecause(
@@ -251,7 +260,19 @@ async fn authorize_prepare(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?,
 	};
-	let entry = approved_service(tx, scope_id, &pin).await?;
+	// Whether the service needs a person's connection decides whether the policy
+	// is locked, which comes before the approval (ADR 0256).
+	let entry = usable_service(tx, scope_id, &pin).await?;
+	let definition = aidash_domain::egress::definition(&entry)?;
+	let oauth_owner = match &definition.oauth_connection {
+		Some(_) => Some(connection_owner(store, home, scope_id, run, tx).await?),
+		None => None,
+	};
+	if approved_service(tx, scope_id, &pin).await? != entry {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
 	// A live lease can still predate a withdrawal. A different definition
 	// under the same pin must never redirect the already admitted request.
 	if let Some(authority) = home_tx
@@ -261,7 +282,6 @@ async fn authorize_prepare(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
 		));
 	}
-	let definition = aidash_domain::egress::definition(&entry)?;
 	check_service_limits(store, &definition)?;
 	if !definition.methods.iter().any(|allowed| allowed == method) {
 		return Err(Error::ForbiddenBecause(
@@ -276,10 +296,6 @@ async fn authorize_prepare(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		));
 	}
-	let oauth_owner = match &definition.oauth_connection {
-		Some(_) => Some(connection_owner(store, home, scope_id, run, tx).await?),
-		None => None,
-	};
 	Ok(PreparedAttachment {
 		pin,
 		entry,
@@ -332,6 +348,30 @@ async fn authorize_commit(
 ) -> Result<AuthorizedCall> {
 	use reinhardt::query::ExprTrait as _;
 
+	// The policy, the approval and the request row are locked in this order
+	// (ADR 0256).
+	//
+	// The token was read for this person. The Run must still act for them.
+	if let Some(owner) = &prepared.oauth_owner
+		&& connection_owner(store, home, scope_id, run, tx).await? != *owner
+	{
+		return Err(Error::Invalid(
+			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
+		));
+	}
+	let entry = approved_service(tx, scope_id, &prepared.pin).await?;
+	if entry != prepared.entry {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	if let Some(authority) = home_tx
+		&& approved_service(authority, scope_id, &prepared.pin).await? != entry
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
 	let mut req_query = reinhardt::query::Query::select();
 	req_query
 		.column(reinhardt::query::ColumnRef::Asterisk)
@@ -380,27 +420,6 @@ async fn authorize_commit(
 	{
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
-		));
-	}
-	let entry = approved_service(tx, scope_id, &prepared.pin).await?;
-	if entry != prepared.entry {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::AuthorityChanged,
-		));
-	}
-	if let Some(authority) = home_tx
-		&& approved_service(authority, scope_id, &prepared.pin).await? != entry
-	{
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::AuthorityChanged,
-		));
-	}
-	// The token was read for this person. The Run must still act for them.
-	if let Some(owner) = &prepared.oauth_owner
-		&& connection_owner(store, home, scope_id, run, tx).await? != *owner
-	{
-		return Err(Error::Invalid(
-			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
 		));
 	}
 	let definition = &prepared.definition;
