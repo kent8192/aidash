@@ -1648,10 +1648,13 @@ async fn hand_off_to_a_seat_and_a_queue(database: DatabaseFixture) {
 	let item = queue.executions["page-1"].participants["reader"]
 		.run
 		.expect("the item has a Run");
-	let (seat, item) = (
-		store.run(&scope, seat).await.unwrap(),
-		store.run(&scope, item).await.unwrap(),
-	);
+	let (seat, item) = crate::database::test_root(async |outside| {
+		(
+			store.run(outside, &scope, seat).await.unwrap(),
+			store.run(outside, &scope, item).await.unwrap(),
+		)
+	})
+	.await;
 	assert_eq!(seat.agent_id, "feeder");
 	assert_eq!(item.agent_id, "reader");
 	assert_ne!(seat.task_id, item.task_id);
