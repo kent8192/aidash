@@ -3,7 +3,7 @@
 //!
 //! Covers `script_tool_dependencies`, `script_tool_tests`,
 //! `script_tool_invocations` and `script_tool_agent_calls` created by
-//! `registry/0137_script_tools.rs`. A transaction advisory lock serializes
+//! `registry/0138_script_tools.rs`. A transaction advisory lock serializes
 //! idempotency checks per Node, caller, tool version and key, and ADR 0106
 //! decides what a retry may do.
 

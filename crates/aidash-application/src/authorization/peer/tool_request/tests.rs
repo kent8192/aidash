@@ -36,7 +36,7 @@ fn unavailable(result: Result<()>) -> bool {
 fn the_home_serves_a_tool_its_request_names() {
 	let request = asking(&["thread_search", "memory_*"]);
 	require_requested(Some(&request), "thread_search").unwrap();
-	require_requested(Some(&request), "memory_mutate").unwrap();
+	require_requested(Some(&request), "memory_amend").unwrap();
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn the_home_refuses_a_tool_its_request_does_not_name_whatever_the_receiver_sent(
 	for tool in [
 		"thread_search",
 		"task_assign",
-		"memory_mutate",
+		"memory_amend",
 		"connection_request",
 		"outbound_get",
 		"file_share",

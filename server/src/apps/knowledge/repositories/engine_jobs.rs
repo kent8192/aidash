@@ -1,16 +1,16 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
-use super::{
-	access::Lease, memory_documents::phase2, memory_lookup::Authority, native_memory as repository,
-	units,
-};
+use super::{access::Lease, memory_documents::phase2, native_memory as repository, units};
 use crate::database::leased_settlement::{
 	self, SettlementDeadline, SettlementError, SettlementPolicy,
 };
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{
 	Error, Result,
-	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
+	apps::knowledge::services::{
+		memory_learning::{self, DutyPin, LearningStage},
+		memory_lookup::live::LiveSources,
+	},
 	database::native,
 	store::Store,
 };
@@ -24,9 +24,6 @@ use reinhardt::query::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 pub(crate) mod closing;
-mod completion;
-mod consolidation;
-mod discovery;
 mod episodes;
 mod managed;
 pub(crate) mod offloads;
@@ -35,7 +32,6 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 #[cfg(test)]
 mod tests;
-pub(crate) use completion::completion_ready;
 pub(crate) use managed::{credential, queue_drive_revision};
 const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
@@ -101,20 +97,6 @@ pub(super) async fn lock_job_with_deadline(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Input {
-	Learn {
-		run: Uuid,
-		revision: i64,
-	},
-	OffloadedRange {
-		run: Uuid,
-		from: u64,
-		through: u64,
-		/// Which `learning::offload_parts` part of the range this job extracts.
-		#[serde(default, skip_serializing_if = "is_first_part")]
-		part: usize,
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		version: Option<OffloadVersion>,
-	},
 	VersionedSource {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		episode: Option<episodes::Source>,
@@ -126,10 +108,6 @@ pub(crate) enum Input {
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		priority: bool,
 	},
-	Observation {
-		source: Evidence,
-		origin_run: Option<Uuid>,
-	},
 	ClosingRun {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		episode: Option<episodes::Source>,
@@ -138,37 +116,12 @@ pub(crate) enum Input {
 		revision: i64,
 		ranges: Vec<aidash_domain::memory::closing::Citation>,
 	},
-	ManagedObservation {
-		source: Evidence,
-		duty: DutyPin,
-	},
-	MentalModel {
-		target: Uuid,
-		revision: i64,
-		sources: Vec<Evidence>,
-		origin_run: Option<Uuid>,
-	},
-}
-fn is_first_part(part: &usize) -> bool {
-	*part == 0
 }
 impl Input {
 	/// The rows behind the job's own input, to be taken before its bank. Only
 	/// their identities matter here; the job proves each source when it reads it.
 	fn sources(&self) -> Vec<Evidence> {
 		match self {
-			Self::Learn { run, revision } => vec![Evidence::Run {
-				id: *run,
-				revision: *revision,
-				digest: String::new(),
-			}],
-			Self::OffloadedRange {
-				run, from, through, ..
-			} => vec![Evidence::JournalRange {
-				run_id: *run,
-				from_seq: *from,
-				through_seq: *through,
-			}],
 			Self::ClosingRun { run, ranges, .. } => ranges
 				.iter()
 				.map(|range| Evidence::JournalRange {
@@ -177,10 +130,7 @@ impl Input {
 					through_seq: range.through_seq,
 				})
 				.collect(),
-			Self::VersionedSource { source, .. }
-			| Self::Observation { source, .. }
-			| Self::ManagedObservation { source, .. } => vec![source.clone()],
-			Self::MentalModel { sources, .. } => sources.clone(),
+			Self::VersionedSource { source, .. } => vec![source.clone()],
 		}
 	}
 	fn episode(&self) -> Option<&episodes::Source> {
@@ -188,7 +138,6 @@ impl Input {
 			Self::ClosingRun { episode, .. } | Self::VersionedSource { episode, .. } => {
 				episode.as_ref()
 			}
-			_ => None,
 		}
 	}
 	/// Recompute the publishable scope from live sources, including on reentry
@@ -216,52 +165,18 @@ impl Input {
 		}
 		Ok(Some(source))
 	}
-	fn origin_run(&self) -> Option<Uuid> {
-		match self {
-			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
-			Self::VersionedSource { .. }
-			| Self::ClosingRun { .. }
-			| Self::ManagedObservation { .. } => None,
-			Self::Observation { origin_run, .. } | Self::MentalModel { origin_run, .. } => {
-				*origin_run
-			}
-		}
-	}
 	/// The work part of `application_name` while the job runs (#1823).
 	fn work(&self) -> &'static str {
 		match self {
-			Self::Learn { .. } => "memory:learn",
-			Self::OffloadedRange { .. } => "memory:offload_extraction",
 			Self::VersionedSource { .. } => "memory:versioned_source",
 			Self::ClosingRun { .. } => "memory:closing_extraction",
-			Self::Observation { .. } | Self::ManagedObservation { .. } => "memory:observation",
-			Self::MentalModel { .. } => "memory:mental_model",
 		}
 	}
 	fn kind(&self) -> &'static str {
 		match self {
-			Self::Learn { .. }
-			| Self::OffloadedRange { .. }
-			| Self::VersionedSource { .. }
-			| Self::ClosingRun { .. } => "learn",
-			Self::Observation { .. } | Self::ManagedObservation { .. } => "observation",
-			Self::MentalModel { .. } => "mental_model",
+			Self::VersionedSource { .. } | Self::ClosingRun { .. } => "learn",
 		}
 	}
-}
-
-#[allow(clippy::too_many_arguments)] // Persist independent scope, policy, receipt, input and outcome fields.
-async fn enqueue(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	provider: &EntityRef,
-	policy: &Policy,
-	id: Uuid,
-	input: Input,
-	state: &str,
-	error: Option<&str>,
-) -> Result<()> {
-	enqueue_with_deadline(lease, bank, provider, policy, id, input, state, error, None).await
 }
 
 #[allow(clippy::too_many_arguments)] // Persist independent scope, policy, receipt, input and outcome fields.
@@ -271,7 +186,7 @@ async fn enqueue_with_deadline(
 	provider: &EntityRef,
 	policy: &Policy,
 	id: Uuid,
-	mut input: Input,
+	input: Input,
 	state: &str,
 	error: Option<&str>,
 	deadline: Option<&SettlementDeadline>,
@@ -314,23 +229,10 @@ async fn enqueue_with_deadline(
 			return Err(Error::Conflict("engine job scope changed".into()));
 		}
 		let previous: Input = serde_json::from_value(existing.try_get("input")?)?;
-		if let Input::OffloadedRange { version, .. } = &mut input {
-			if matches!(&previous, Input::OffloadedRange { version: None, .. }) {
-				// Versions were absent in legacy rows. Keep their operation digest
-				// stable so an existing charge/result can be reused on retry.
-				*version = None;
-			}
-			if previous != input {
-				return Err(Error::Conflict("offloaded range job changed".into()));
-			}
-		}
 		if matches!(input, Input::VersionedSource { .. }) && previous != input {
 			return Err(Error::Conflict("versioned source job changed".into()));
 		}
-		if matches!(
-			input,
-			Input::VersionedSource { .. } | Input::ClosingRun { .. }
-		) && previous == input
+		if previous == input
 			&& state == "pending"
 			&& existing.try_get::<String>("state")? == "blocked"
 		{
@@ -345,29 +247,6 @@ async fn enqueue_with_deadline(
 					.value(Alias::new("next_attempt"), Utc::now())
 					.value(Alias::new("last_error"), None::<String>)
 					.value(Alias::new("last_error_detail"), None::<String>)
-					.value(Alias::new("updated_at"), Utc::now())
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
-		}
-		if matches!(input, Input::MentalModel { .. })
-			&& previous != input
-			&& existing.try_get::<String>("state")? != "complete"
-		{
-			// Revoke any obsolete claim. A source revision changes the work identity
-			// even when the already-stale question's revision stays the same.
-			native::query(
-				&Query::update()
-					.table(Alias::new("memory_engine_jobs"))
-					.value(Alias::new("input"), serde_json::to_value(&input)?)
-					.value(Alias::new("authority"), lease.saved()?)
-					.value(Alias::new("state"), state)
-					.value(Alias::new("claim"), None::<Uuid>)
-					.value(Alias::new("attempts"), 0_i32)
-					.value(Alias::new("next_attempt"), Utc::now())
-					.value(Alias::new("last_error"), error)
 					.value(Alias::new("updated_at"), Utc::now())
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
@@ -440,285 +319,12 @@ async fn enqueue_with_deadline(
 	Ok(())
 }
 
-/// Admission/correction schedules only maintenance over already-admitted source units.
-/// Derived results may refresh dependent questions, but never propose new Run knowledge.
-pub(crate) async fn changed(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	provider: &EntityRef,
-	policy: &Policy,
-	changed: &[Unit],
-	origin_run: Option<Uuid>,
-	duty: Option<&DutyPin>,
-) -> Result<()> {
-	// Collect all pending jobs and enqueue in ascending job ID order so
-	// multiple `memory_engine_jobs` row locks never invert.
-	let mut pending_jobs = std::collections::BTreeMap::<Uuid, Input>::new();
-	for unit in changed {
-		if policy.maintain_observations
-			&& !unit.deleted
-			&& !unit.stale
-			&& !unit.content.kind.derived()
-		{
-			let id = crate::semantic::native_memory::request_id(
-				unit.id,
-				&format!("observation:{}", unit.revision),
-			)?;
-			pending_jobs.insert(
-				id,
-				if let Some(duty) = duty {
-					Input::ManagedObservation {
-						source: unit.evidence(),
-						duty: DutyPin {
-							stage: LearningStage::Consolidation,
-							..duty.clone()
-						},
-					}
-				} else {
-					Input::Observation {
-						source: unit.evidence(),
-						origin_run,
-					}
-				},
-			);
-		}
-	}
-	if duty.is_some() {
-		for (id, input) in pending_jobs {
-			enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
-		}
-		return Ok(());
-	}
-	consolidation::repairs(lease, bank, provider, policy, changed, origin_run).await?;
-	if !policy.refresh_mental_models {
-		for (id, input) in pending_jobs {
-			enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
-		}
-		return Ok(());
-	}
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let rows = native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_units"))
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
-			.and_where(Expr::col("kind").eq("mental_model"))
-			.and_where(Expr::col("deleted").eq(false))
-			.and_where(Expr::col("stale").eq(true))
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(policy.bounds.max_units as u64 + 1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut **lease.tx())
-	.await?;
-	if rows.len() > policy.bounds.max_units {
-		return Err(Error::Conflict(
-			"mental model queue exceeds bank capacity".into(),
-		));
-	}
-	// Discover all mental-model and source unit IDs unlocked, then load
-	// every needed unit in ascending ID order.
-	let mut model_ids = Vec::with_capacity(rows.len());
-	let mut to_lock = std::collections::BTreeSet::new();
-	for row in rows {
-		let model_id: Uuid = row.try_get("id")?;
-		model_ids.push(model_id);
-		to_lock.insert(model_id);
-	}
-	if !model_ids.is_empty() {
-		let evidence_rows = native::query(
-			&Query::select()
-				.column(Alias::new("evidence"))
-				.from(Alias::new("memory_units"))
-				.and_where(Expr::col("id").is_in(model_ids.iter().copied().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **lease.tx())
-		.await?;
-		for row in evidence_rows {
-			if let Ok(evidences) = row.try_get::<Vec<Evidence>>("evidence") {
-				for evidence in evidences {
-					if let Evidence::Unit { id, .. } = evidence {
-						to_lock.insert(id);
-					}
-				}
-			}
-		}
-	}
-	let mut loaded = std::collections::BTreeMap::new();
-	for unit_id in to_lock {
-		if let Some(unit) = units::load(lease, unit_id, false).await? {
-			loaded.insert(unit_id, unit);
-		}
-	}
-	for model_id in model_ids {
-		let model = loaded.get(&model_id).ok_or(Error::Forbidden)?;
-		if model
-			.content
-			.mental_model
-			.as_ref()
-			.is_none_or(|m| !m.automatic_refresh)
-		{
-			continue;
-		}
-		let mut sources = Vec::new();
-		let mut eligible = true;
-		for evidence in &model.content.evidence {
-			let Evidence::Unit { id, .. } = evidence else {
-				eligible = false;
-				break;
-			};
-			let Some(source) = loaded.get(id) else {
-				eligible = false;
-				break;
-			};
-			if source.bank != *bank || !source.visible() {
-				eligible = false;
-				break;
-			}
-			sources.push(source.evidence());
-		}
-		if eligible && !sources.is_empty() {
-			let id = crate::semantic::native_memory::request_id(
-				model.id,
-				&format!("mental-model:{}", model.revision),
-			)?;
-			pending_jobs.insert(
-				id,
-				Input::MentalModel {
-					target: model.id,
-					revision: model.revision,
-					sources,
-					origin_run,
-				},
-			);
-		}
-	}
-	for (id, input) in pending_jobs {
-		enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
-	}
-	Ok(())
-}
-
-async fn schedule_learning(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<()> {
-	let rows = discovery::page(outside, store).await?;
-	for run_id in rows {
-		schedule_run(outside, store, run_id).await?;
-	}
-	Ok(())
-}
-
-async fn schedule_run(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	id: Uuid,
-) -> Result<Option<Uuid>> {
-	let run: aidash_domain::Run = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(store.pool.in_scope(&store.run_tenancy(id).await?))
-	.await?;
-	if run.agent_id == aidash_domain::tool::conductor::ID {
-		return Ok(None);
-	}
-	leased_settlement::settle!("engine_job_schedule_run", SETTLE_POLICY, |deadline| {
-		schedule_run_once(outside, store, &run, deadline)
-	})
-	.map_err(SettlementError::into_error)
-}
-
-async fn schedule_run_once(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-	run: &aidash_domain::Run,
-	deadline: SettlementDeadline,
-) -> Result<Option<Uuid>> {
-	let work = async |lease: &mut Lease<'_>| -> Result<Option<Uuid>> {
-		lock_thread_with_deadline(
-			lease,
-			Some(&deadline),
-			"engine_job_schedule_run",
-			run.thread_id,
-			true,
-		)
-		.await?;
-		let binding = super::bindings::load(lease.tx(), &run.metadata())
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let policy =
-			crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
-				.await?;
-		let enabled = policy.learn_from_runs;
-		enqueue_with_deadline(
-			lease,
-			&binding.bank,
-			&binding.provider,
-			&policy,
-			run.id,
-			Input::Learn {
-				run: run.id,
-				revision: run.revision,
-			},
-			if enabled { "pending" } else { "blocked" },
-			(!enabled).then_some("learning_disabled_at_completion"),
-			Some(&deadline),
-		)
-		.await?;
-		if enabled {
-			repository::bank_id(lease, &binding.bank, false).await
-		} else {
-			Ok(None)
-		}
-	};
-	let metadata = run.metadata();
-	let scoped = crate::authorization::access::Access::scoped_with_setup(
-		outside,
-		async || crate::authorization::execution::access_for_run(store, &metadata, true).await,
-		async |access| {
-			let mut lease = Lease::Inherited(access);
-			work(&mut lease).await
-		},
-	)
-	.await;
-	let result = match scoped {
-		Ok(Some(bank)) => Ok(bank),
-		Ok(None) => {
-			let scope = store.thread_tenancy(run.thread_id).await?;
-			Lease::scoped_within(outside, store, &scope, async |lease| work(lease).await).await
-		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::CredentialForbidden(_)
-			| Error::Conflict(_),
-		) => {
-			return Ok(None);
-		}
-		Err(e) => return Err(e),
-	};
-	match result {
-		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
-		Err(e) => Err(e),
-	}
-}
-
 /// Safe to run from both the janitor and deterministic recovery tests.
 pub(crate) async fn sweep(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 ) -> Result<usize> {
 	use reinhardt::query::{BinOper, Func, types::PgBinOper};
-	schedule_learning(outside, store).await?;
 	managed::schedule(outside, store).await?;
 	super::closing_prefixes::prune(store).await?;
 	let rows = native::query(
@@ -1203,10 +809,6 @@ fn error_detail(error: &Error) -> String {
 fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static str>, bool) {
 	match outcome {
 		Ok(()) => ("complete", None, true),
-		// Waiting for human review does not consume a model failure attempt.
-		Err(Error::Conflict(message)) if message == super::candidates::QUEUE_FULL => {
-			("pending", Some("candidate_queue_full"), false)
-		}
 		// An earlier model attempt is still inside its call deadline. Waiting
 		// for it makes no provider call, so it does not consume one either.
 		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::Pending)) => {
@@ -1270,14 +872,12 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 pub(crate) const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// The outcome of an error met once `job` had reopened the database after a
-/// provider call. Waiting for review, for the pinned route or for the Duty's
+/// provider call. Waiting for the pinned route or for the Duty's
 /// authority keeps its own.
 fn changed_during_call(job: Uuid, error: Error) -> Error {
 	match error {
 		Error::Conflict(message)
-			if message != super::candidates::QUEUE_FULL
-				&& message != "dreaming_route_unavailable"
-				&& message != DUTY_AUTHORITY_UNAVAILABLE =>
+			if message != "dreaming_route_unavailable" && message != DUTY_AUTHORITY_UNAVAILABLE =>
 		{
 			tracing::info!(%job, %message, "memory job sources changed while it was away from the database");
 			Error::Conflict(CHANGED_DURING_CALL.into())
@@ -1300,10 +900,8 @@ struct Claimed<'a> {
 	id: Uuid,
 	claim: Uuid,
 	authority: &'a serde_json::Value,
-	/// The Run whose authority the job carries.
-	run: Option<Uuid>,
-	/// The Duty that pays for and authorizes a managed job.
-	duty: Option<&'a DutyPin>,
+	/// The Duty that pays for and authorizes the job.
+	duty: &'a DutyPin,
 	/// What the job reads beyond the sources of the bank's Units.
 	sources: Vec<Evidence>,
 	episode: Option<&'a episodes::Source>,
@@ -1333,22 +931,7 @@ impl Claimed<'_> {
 			return self.hold_bank(lease, &deadline, stage, false).await;
 		}
 		self.hold_bank(lease, &deadline, stage, true).await?;
-		self.require_claim(lease, false).await?;
-		if let Some(run) = self.run {
-			let record: aidash_domain::Run = crate::database::query_as(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **lease.tx())
-			.await?;
-			if let Some(access) = lease.access() {
-				crate::authorization::execution::inherit_run_authority(access, &record).await?;
-			}
-		}
-		Ok(())
+		self.require_claim(lease, false).await
 	}
 
 	async fn with_phase<T>(
@@ -1403,9 +986,9 @@ impl Claimed<'_> {
 		writes: bool,
 	) -> Result<()> {
 		let guard = deadline.begin_lock(stage, lease.tx().as_mut()).await?;
-		let held = repository::hold_bank(lease, self.bank, &self.sources, None, writes).await;
+		let held = repository::hold_bank(lease, self.bank, &self.sources, writes).await;
 		guard.settle(lease.tx().as_mut(), held).await?;
-		crate::semantic::native_memory::bank_provider(lease, self.bank, self.provider).await
+		crate::semantic::native_memory::require_builtin(self.provider)
 	}
 
 	async fn require_claim(&self, lease: &mut Lease<'_>, lock: bool) -> Result<()> {
@@ -1495,12 +1078,9 @@ impl Claimed<'_> {
 
 	/// What a transaction of this job must still hold when it commits: the
 	/// Duty's current authority, and the exact claim, locked until the commit so
-	/// an expired worker cannot publish (ADR 0224). A Run's authority is
-	/// inherited, and so checked, when each transaction opens.
+	/// an expired worker cannot publish (ADR 0224).
 	async fn confirm(&self, lease: &mut Lease<'_>) -> Result<()> {
-		if let Some(duty) = self.duty {
-			self.authorize_duty(lease, duty, false).await?;
-		}
+		self.authorize_duty(lease, self.duty, false).await?;
 		let deadline = SettlementDeadline::from_policy(SETTLE_POLICY);
 		self.require_claim_with_deadline(lease, true, Some(&deadline))
 			.await
@@ -1543,61 +1123,42 @@ impl super::memory_scope::PhaseLease for Claimed<'_> {
 	}
 }
 
-/// What the Observation of `sources` needs now: nothing when a job already
-/// consolidated this exact source group, otherwise the change that writes
-/// `content` at `target`.
-///
-/// The job built `sources` from a bank snapshot read before its model
-/// calls (ADR 0224). If another job has since published an Observation
-/// over some of them, the group is no longer complete: writing it would
-/// narrow or duplicate that Observation and drop support it keeps. The
-/// job then reads the bank again on its next attempt.
-async fn observation_change(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	bounds: &Bounds,
-	target: Uuid,
-	sources: &[Unit],
-	content: Content,
-) -> Result<Option<Change>> {
-	let group: std::collections::BTreeSet<_> = sources.iter().map(Unit::evidence).collect();
-	let snapshot = repository::list(lease, bank, bounds.max_units, bounds.max_graph_visits).await?;
-	let complete =
-		aidash_domain::memory::consolidation::preserve_observations(sources, &snapshot, bounds)?;
-	if complete
-		.iter()
-		.map(Unit::evidence)
-		.collect::<std::collections::BTreeSet<_>>()
-		!= group
-	{
-		return Err(Error::Conflict("observation group changed".into()));
+/// Authorizes the source of one learning call under the job's own claim.
+struct Sources<'a> {
+	claimed: &'a Claimed<'a>,
+	max_visits: usize,
+	/// Set once the model may have been called. A refusal after that means the
+	/// source or its authority changed during the call.
+	reopened: bool,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::memory::LearningSources for Sources<'_> {
+	async fn authorize(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		bank: &Bank,
+		provider: &EntityRef,
+		source: &Evidence,
+	) -> aidash_application::Result<()> {
+		let Self {
+			claimed,
+			max_visits,
+			..
+		} = *self;
+		super::memory_scope::with_phase(claimed, outside, false, move |lease, _within| {
+			Box::pin(async move {
+				crate::semantic::native_memory::scope(claimed.store, lease, bank, "memory.write")
+					.await?;
+				crate::semantic::native_memory::require_builtin(provider)?;
+				units::current(lease, bank.thread, std::slice::from_ref(source), max_visits)
+					.await?;
+				Ok(())
+			})
+		})
+		.await?;
+		Ok(())
 	}
-	let existing = units::load(lease, target, false).await?;
-	if existing.as_ref().is_some_and(|unit| {
-		unit.visible()
-			&& unit.content.kind == Kind::Observation
-			&& unit
-				.content
-				.evidence
-				.iter()
-				.cloned()
-				.collect::<std::collections::BTreeSet<_>>()
-				== group
-	}) {
-		return Ok(None);
-	}
-	Ok(Some(match existing {
-		Some(unit) if !unit.deleted && unit.content.kind == Kind::Observation => Change::Correct {
-			id: target,
-			expected_revision: unit.revision,
-			content,
-		},
-		None => Change::Add {
-			id: target,
-			content,
-		},
-		_ => return Err(Error::Conflict("observation was deleted".into())),
-	}))
 }
 
 /// Topic hints that the subjects of this job may still read. The models remember
@@ -1609,7 +1170,22 @@ async fn topic_hints(
 	target: &aidash_domain::memory::documents::MemoryScope,
 ) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
 	let subjects = lease.require_access()?.subjects.clone();
-	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
+	let mut live = LiveSources::default();
+	let mut hints =
+		phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects, live.lost()).await?;
+	live.check(lease.require_access()?, hints.sources.iter().copied())
+		.await?;
+	// Leaving a row out can let another one in, which has to be checked as well.
+	while hints
+		.sources
+		.iter()
+		.any(|source| live.lost().contains(&source.source_id))
+	{
+		hints =
+			phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects, live.lost()).await?;
+		live.check(lease.require_access()?, hints.sources.iter().copied())
+			.await?;
+	}
 	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
 	Ok(hints.topics)
 }
@@ -1625,7 +1201,9 @@ async fn require_hints(
 		return Ok(());
 	};
 	let seen: Vec<_> = seen.into_iter().collect();
-	let authority = Authority::load(lease.tx(), &models.bank.tenant, &seen, true).await?;
+	let authority = LiveSources::default()
+		.authority(lease.require_access()?, &seen)
+		.await?;
 	if audience.may_read(&authority, &seen) {
 		Ok(())
 	} else {
@@ -1644,23 +1222,15 @@ async fn execute(
 	input: &Input,
 	authority: serde_json::Value,
 ) -> Result<()> {
-	// Run learning and maintenance triggered by Run writes retain the origin's
-	// authority and model allowance in addition to the finite bank policy.
 	let duty = match input {
 		Input::VersionedSource { duty, .. } | Input::ClosingRun { duty, .. }
 			if duty.stage == LearningStage::Extraction =>
 		{
-			Some(duty)
+			duty
 		}
-		Input::ManagedObservation { duty, .. } if duty.stage == LearningStage::Consolidation => {
-			Some(duty)
-		}
-		Input::VersionedSource { .. }
-		| Input::ClosingRun { .. }
-		| Input::ManagedObservation { .. } => {
+		Input::VersionedSource { .. } | Input::ClosingRun { .. } => {
 			return Err(Error::Forbidden);
 		}
-		_ => None,
 	};
 	let claimed = Claimed {
 		store,
@@ -1669,7 +1239,6 @@ async fn execute(
 		id,
 		claim,
 		authority: &authority,
-		run: input.origin_run(),
 		duty,
 		sources: input.sources(),
 		episode: input.episode(),
@@ -1677,7 +1246,6 @@ async fn execute(
 	let mut prepared = None;
 	if let Input::VersionedSource {
 		source: Evidence::DriveFile { file },
-		duty,
 		..
 	} = input
 	{
@@ -1699,226 +1267,52 @@ async fn execute(
 			.await?,
 		);
 	}
-	let Some((policy, operation, models)) = claimed
+	let Some((policy, models)) = claimed
 		.with_read(outside, async |lease| {
-			let mut policy =
+			let policy =
 				crate::semantic::native_memory::policy(lease, &bank.tenant, provider).await?;
 			let digest =
 				aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
-			let operation = crate::semantic::native_memory::request_id(
-				id,
-				&if matches!(input, Input::MentalModel { .. }) {
-					format!("engine-operation:{digest}")
-				} else {
-					"engine-operation".into()
-				},
-			)?;
-			let run_id = input.origin_run();
-			if let Some(run) = run_id {
-				let record: aidash_domain::Run = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(run)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **lease.tx())
-				.await?;
-				if let Some(access) = lease.access() {
-					crate::authorization::execution::inherit_run_authority(access, &record).await?;
-				}
-			}
-			if matches!(input, Input::ManagedObservation { .. }) {
-				// The selected chat route is approved for fact consolidation.
-				// Keyword neighbors remain available without a second paid route.
-				policy.embedding = None;
-			}
+			let operation = crate::semantic::native_memory::request_id(id, "engine-operation")?;
 			// Another job has already published this source at this scope.
 			if let Some(source) = input.checked_episode(lease, bank).await?
 				&& source.open(lease).await?.is_none()
 			{
 				return Ok(None);
 			}
-			let models = if let Some(duty) = duty {
-				let duty = claimed.authorize_duty(lease, duty, true).await?;
-				crate::semantic::services::memory_models::Models::resolve_managed(
-					store,
-					lease,
-					provider.clone(),
-					bank.clone(),
-					policy.clone(),
-					operation,
-					digest,
-					duty,
-				)
-				.await?
-			} else if run_id.is_some() {
-				crate::semantic::services::memory_models::Models::resolve(
-					store,
-					lease,
-					provider.clone(),
-					bank.clone(),
-					policy.clone(),
-					operation,
-					digest,
-					run_id,
-				)
-				.await?
-			} else {
-				crate::semantic::services::memory_models::Models::resolve_index(
-					store,
-					lease,
-					provider.clone(),
-					bank.clone(),
-					policy.clone(),
-					operation,
-					digest,
-				)
-				.await?
-			};
-			Ok(Some((policy, operation, models)))
+			let duty = claimed.authorize_duty(lease, duty, true).await?;
+			let models = crate::semantic::services::memory_models::Models::resolve(
+				store,
+				lease,
+				provider.clone(),
+				bank.clone(),
+				policy.clone(),
+				operation,
+				digest,
+				duty,
+			)
+			.await?;
+			Ok(Some((policy, models)))
 		})
 		.await?
 	else {
 		return Ok(());
 	};
-	let mut models = models.resolve_origins(outside).await?;
-	if matches!(
-		input,
-		Input::Observation { .. } | Input::ManagedObservation { .. }
-	) {
-		models.allow_refreshed_observation_sources();
-	}
 	let engine = aidash_application::memory::Engine {
 		provider,
 		policy: &policy,
 		models: &models,
 	};
-	let mut delivered = Vec::new();
-	let mut phases = super::memory_scope::NativePhases {
-		store,
-		models: &models,
-		open: &claimed,
-		delivered: &mut delivered,
-		start_keyword_scores: None,
+	let mut sources = Sources {
+		claimed: &claimed,
+		max_visits: policy.bounds.max_graph_visits,
 		reopened: false,
 	};
 	let learned = async {
 		// Extracted facts the host could not admit.
 		let mut dropped = 0_usize;
 		match input {
-			Input::OffloadedRange {
-				run,
-				from,
-				through,
-				part,
-				version,
-			} => {
-				if provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-					|| provider.version
-						!= aidash_domain::registry::bindings::memory_defaults::VERSION
-					|| !policy.learn_from_runs
-				{
-					return Err(Error::Forbidden);
-				}
-				let proof = Evidence::JournalRange {
-					run_id: *run,
-					from_seq: *from,
-					through_seq: *through,
-				};
-				let text = claimed
-					.with_read(outside, async |lease| {
-						let record: aidash_domain::Run = crate::database::query_as(
-							&Query::select()
-								.column(ColumnRef::Asterisk)
-								.from(Alias::new("task_executions"))
-								.and_where(Expr::col("id").eq(Expr::value(*run)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_one(&mut **lease.tx())
-						.await?;
-						if offloads::eligible(lease, &record, *from, *through).await?
-							!= [*from..=*through]
-						{
-							return Err(Error::Forbidden);
-						}
-						let text =
-							super::learning::offloaded_range(lease, bank, &proof, &policy.bounds)
-								.await?;
-						let parts = match version {
-							Some(version) => version.parts(&text)?,
-							None => {
-								super::learning::offload_parts(&text, policy.bounds.max_input_bytes)
-							}
-						};
-						parts
-							.get(*part)
-							.map(|value| (*value).to_owned())
-							.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))
-					})
-					.await?;
-				dropped = engine
-					.learn(
-						outside,
-						&mut phases,
-						bank,
-						&proof,
-						&text,
-						std::slice::from_ref(&proof),
-					)
-					.await?
-					.dropped;
-			}
-			Input::Learn { run, revision } => {
-				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
-				}
-				let proof = claimed
-					.with_read(outside, async |lease| {
-						let mut learn_run = Query::select();
-						learn_run
-							.column(ColumnRef::Asterisk)
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(Expr::value(*run)));
-						let keys = vec![LockKey::Uuid(*run)];
-						let behavior =
-							lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
-						let record: aidash_domain::Run = lock_order::queries::query_one_record(
-							lease.tx().as_mut(),
-							LockResource::TaskExecutions,
-							keys,
-							LockMode::Share,
-							behavior,
-							learn_run,
-						)
-						.await?;
-						if !record.is_local(store.deployment.as_str())
-							|| record.thread_id != bank.thread
-							|| record.revision != *revision
-							|| !matches!(
-								record.state,
-								aidash_domain::run_state::RunState::Completed(_)
-							) || !super::units::clean_evidence(&record.causes)
-						{
-							return Err(Error::Conflict("Run is not eligible for learning".into()));
-						}
-						let proof = Evidence::Run {
-							id: *run,
-							revision: *revision,
-							digest: super::units::run_proof_digest(&record)?,
-						};
-						let (text, evidence) =
-							super::learning::input(lease, bank, &proof, &policy.bounds).await?;
-						Ok((proof, text, evidence))
-					})
-					.await?;
-				dropped = engine
-					.learn(outside, &mut phases, bank, &proof.0, &proof.1, &proof.2)
-					.await?
-					.dropped;
-			}
 			Input::ClosingRun {
-				duty,
 				run,
 				revision,
 				ranges,
@@ -1936,11 +1330,11 @@ async fn execute(
 					})
 					.await?;
 				let result = closing::learn(
-					outside, &claimed, &models, bank, duty, *run, *revision, ranges, &hints,
+					outside, &claimed, &models, bank, *run, *revision, ranges, &hints,
 				)
 				.await?;
 				dropped = usize::from(result.incomplete);
-				phases.reopened = true;
+				sources.reopened = true;
 				claimed
 					.with_write(outside, async |lease| {
 						if let Some(source) = input.checked_episode(lease, bank).await? {
@@ -2000,14 +1394,7 @@ async fn execute(
 							Error::Conflict("versioned memory source part changed".into())
 						})?;
 						let learned = engine
-							.learn_versioned_source_with_hints(
-								outside,
-								&mut phases,
-								bank,
-								source,
-								text,
-								&hints,
-							)
+							.learn(outside, &mut sources, bank, source, text, &hints)
 							.await?;
 						dropped = learned.dropped;
 						result.merge(learned.facts, dropped > 0);
@@ -2016,222 +1403,33 @@ async fn execute(
 					(None, None) if *part == 0 => {}
 					_ => return Err(Error::Conflict("versioned memory source changed".into())),
 				}
-				phases.reopened = true;
+				sources.reopened = true;
 				claimed
 					.with_write(outside, async |lease| {
-						let authorized = if let Some(episode) =
-							input.checked_episode(lease, bank).await?
-						{
-							units::current(
-								lease,
-								bank.thread,
-								std::slice::from_ref(source),
-								policy.bounds.max_graph_visits,
-							)
-							.await?;
-							episode
-								.publish(
-									lease,
-									&models,
-									result,
-									(
-										*part,
-										partition.as_ref().map_or(1, OffloadVersion::part_count),
-									),
-									&rationale,
-								)
-								.await?
-						} else {
-							std::collections::BTreeMap::from([(*part, result.facts)])
+						let Some(episode) = input.checked_episode(lease, bank).await? else {
+							return Err(Error::Forbidden);
 						};
-						for (part, facts) in authorized {
-							super::memory_scope::store_source_facts(
-								lease, &models, source, part, &facts,
-							)
-							.await?;
-						}
-						Ok(())
-					})
-					.await?;
-			}
-			Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
-				if !policy.maintain_observations {
-					return Err(Error::Forbidden);
-				}
-				let Evidence::Unit {
-					id: source_id,
-					revision,
-					..
-				} = source
-				else {
-					return Err(Error::Invalid("observation source".into()));
-				};
-				let (source_unit, snapshot) = claimed
-					.with_read(outside, async |lease| {
-						let source_unit = units::load(lease, *source_id, false)
-							.await?
-							.ok_or(Error::Forbidden)?;
-						if source_unit.bank != *bank
-							|| source_unit.revision != *revision
-							|| !source_unit.visible()
-							|| source_unit.content.kind.derived()
-						{
-							return Err(Error::Conflict("observation source changed".into()));
-						}
-						let snapshot = repository::list(
+						units::current(
 							lease,
-							bank,
-							policy.bounds.max_units,
+							bank.thread,
+							std::slice::from_ref(source),
 							policy.bounds.max_graph_visits,
 						)
 						.await?;
-						Ok((source_unit, snapshot))
-					})
-					.await?;
-				let consolidated = engine
-					.consolidate(outside, &mut phases, &source_unit, &snapshot)
-					.await?;
-				let sources = &consolidated.units;
-				let target =
-					crate::semantic::native_memory::request_id(sources[0].id, "observation-unit")?;
-				let mut placeholder = source_unit.content.clone();
-				placeholder.kind = Kind::Observation;
-				placeholder.verification = Verification::Unverified;
-				placeholder.evidence = sources.iter().map(Unit::evidence).collect();
-				placeholder.links.clear();
-				// Another bounded job already consolidated this exact source
-				// group. A crash/replay or duplicate trigger cannot synthesize
-				// it again, and a deleted Observation is not paid for.
-				let already_done = claimed
-					.with_write(outside, async |lease| {
-						if observation_change(
-							lease,
-							bank,
-							&policy.bounds,
-							target,
-							sources,
-							placeholder,
-						)
-						.await?
-						.is_none()
-						{
-							consolidation::retire(
-								lease, bank, provider, &policy, id, target, sources,
-							)
-							.await?;
-							Ok(true)
-						} else {
-							Ok(false)
-						}
-					})
-					.await?;
-				phases.reopened = true;
-				if already_done {
-					return Ok(dropped);
-				}
-				let content = engine
-					.derive_observation(outside, &mut phases, bank, &consolidated)
-					.await?;
-				// Decide again: another job may have written this Observation
-				// while this one waited for the model.
-				claimed
-					.with_write(outside, async |lease| {
-						if let Some(change) = observation_change(
-							lease,
-							bank,
-							&policy.bounds,
-							target,
-							sources,
-							content,
-						)
-						.await?
-						{
-							repository::mutate_origin(
+						episode
+							.publish(
 								lease,
-								&Mutation {
-									operation_id: operation,
-									provider: provider.clone(),
-									bank: bank.clone(),
-									changes: vec![change],
-								},
-								&policy.bounds,
-								models.run,
+								&models,
+								result,
+								(
+									*part,
+									partition.as_ref().map_or(1, OffloadVersion::part_count),
+								),
+								&rationale,
 							)
 							.await?;
-						}
-						consolidation::retire(lease, bank, provider, &policy, id, target, sources)
-							.await
+						Ok(())
 					})
-					.await?;
-			}
-			Input::MentalModel {
-				target,
-				revision,
-				sources,
-				..
-			} => {
-				if !policy.refresh_mental_models {
-					return Err(Error::Forbidden);
-				}
-				let (target_unit, current) = claimed
-					.with_read(outside, async |lease| {
-						let mut unit_ids = std::collections::BTreeSet::from([*target]);
-						for source in sources {
-							let Evidence::Unit { id, .. } = source else {
-								return Err(Error::Invalid("recurring question source".into()));
-							};
-							unit_ids.insert(*id);
-						}
-						let mut loaded_units = std::collections::BTreeMap::new();
-						for unit_id in unit_ids {
-							let unit = units::load(lease, unit_id, false)
-								.await?
-								.ok_or(Error::Forbidden)?;
-							loaded_units.insert(unit_id, unit);
-						}
-						let target_unit = loaded_units.remove(target).ok_or(Error::Forbidden)?;
-						if target_unit.bank != *bank
-							|| target_unit.revision != *revision
-							|| target_unit.deleted
-							|| target_unit
-								.content
-								.mental_model
-								.as_ref()
-								.is_none_or(|m| !m.automatic_refresh)
-						{
-							return Err(Error::Conflict("recurring question changed".into()));
-						}
-						let mut current = Vec::new();
-						for source in sources {
-							let Evidence::Unit { id, revision, .. } = source else {
-								return Err(Error::Invalid("recurring question source".into()));
-							};
-							let unit = loaded_units.get(id).ok_or(Error::Forbidden)?;
-							if unit.bank != *bank || unit.revision != *revision {
-								return Err(Error::Conflict("question source changed".into()));
-							}
-							current.push(unit.clone());
-						}
-						Ok((target_unit, current))
-					})
-					.await?;
-				engine
-					.maintain(
-						outside,
-						&mut phases,
-						&Mutation {
-							operation_id: operation,
-							provider: provider.clone(),
-							bank: bank.clone(),
-							changes: vec![Change::Correct {
-								id: *target,
-								expected_revision: *revision,
-								content: target_unit.content,
-							}],
-						},
-						Kind::MentalModel,
-						&current,
-					)
 					.await?;
 			}
 		}
@@ -2240,7 +1438,7 @@ async fn execute(
 	.await;
 	let dropped = match learned {
 		Ok(dropped) => dropped,
-		Err(error) if phases.reopened => return Err(changed_during_call(id, error)),
+		Err(error) if sources.reopened => return Err(changed_during_call(id, error)),
 		Err(error) => return Err(error),
 	};
 	// Claim outcome and publication commit together; a crash after commit is idempotent.

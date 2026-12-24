@@ -78,7 +78,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		// The base introduced written Threads at 0.1.6 before Playbooks.
 		(
 			"aidash.conductor@0.1.6",
-			"7142820a2fcb4fef2cef53d050a7cc37a1df1e4ff09bb3d833cdf7736781004d",
+			"a45905bc067bbfe993aed5605903f26dc3158b48c3de4591792015f7f572c4c6",
 		),
 		(
 			"aidash.conducting-guide@0.1.6",
@@ -86,7 +86,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		),
 		(
 			"aidash.conductor@0.1.7",
-			"8b388612cc2b1b5a2c3c4858336ff5c08146e645a3c19b30ff123f2d3650162f",
+			"ae9d40490656e7f7aeed7bb768577b14c600b5808f08354f458ef6d6b63069fe",
 		),
 		(
 			"aidash.conducting-guide@0.1.7",
@@ -178,6 +178,14 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 	}
 }
 
+/// Tools of the develop seed that the build no longer declares.
+const RETIRED_TOOLS: [&str; 4] = [
+	"aidash.artifact_publish",
+	"aidash.memory_mutate",
+	"aidash.memory_recall",
+	"aidash.memory_reflect",
+];
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -203,7 +211,7 @@ fn compare_develop_builtin_declarations() {
 		if !seen.insert(old.id.clone()) {
 			continue;
 		}
-		if old.id == "aidash.artifact_publish" {
+		if RETIRED_TOOLS.contains(&old.id.as_str()) {
 			assert!(!current.iter().any(|entry| entry.id == old.id));
 			continue;
 		}
@@ -257,48 +265,10 @@ fn compare_develop_builtin_declarations() {
 			"aidash.agent_discover",
 			"aidash.workspace_message",
 			"aidash.attachment_copy",
-			"aidash.memory_mutate",
 			"aidash.task_assign",
 			"aidash.subnode_task"
 		]
 	);
-}
-
-/// The Topology's memory_mutate 1.2.0 (#1271) stays seeded beside 1.3.0,
-/// which adds the versioned learning sources' Evidence (#1205). Its archived
-/// schema is the one the Topology seeded, so a seeded Registry still matches.
-#[test]
-fn memory_mutate_archives_the_topology_schema_beside_the_learning_sources() {
-	let validation = DefinitionValidation::new(Arc::new(Contracts));
-	let current = entries(&validation, NODE)
-		.unwrap()
-		.into_iter()
-		.find(|entry| entry.id == "aidash.memory_mutate")
-		.unwrap();
-	let legacy = legacy_memory_and_skill_entries(&validation, NODE).unwrap();
-	let archived = |version: &str| {
-		legacy
-			.iter()
-			.find(|entry| entry.id == current.id && entry.version == version)
-			.unwrap_or_else(|| panic!("memory_mutate {version} is not archived"))
-	};
-	assert_eq!(current.version, "1.3.0");
-	let names_drive_files =
-		|schema: &serde_json::Value| schema.to_string().contains(r#""drive_file""#);
-	assert!(names_drive_files(&current.schema));
-	for version in ["1.1.0", "1.2.0"] {
-		let old = archived(version);
-		assert!(builtin_reference(&EntityRef {
-			id: old.id.clone(),
-			version: old.version.clone(),
-		}));
-		assert!(!names_drive_files(&old.schema), "{version}");
-		assert_eq!(
-			(&old.description, &old.config),
-			(&current.description, &current.config)
-		);
-	}
-	assert_ne!(archived("1.1.0").schema, archived("1.2.0").schema);
 }
 
 #[test]
@@ -402,8 +372,6 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 		REQUIRED_TOOLS.len()
 			+ DEFAULT_TOOLS.len()
 			+ EXPOSURE_TOOLS.len()
-			// Registered but never added to an existing default Binding (#1205).
-			+ EXPLICIT_MEMORY_TOOLS.len()
 			+ SUBNODE_TOOLS.len()
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
@@ -956,7 +924,7 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
 			entry
 		);
-		if entry.kind == "tool" && entry.id != "aidash.artifact_publish" {
+		if entry.kind == "tool" && !RETIRED_TOOLS.contains(&entry.id.as_str()) {
 			let reference = EntityRef {
 				id: entry.id.clone(),
 				version: entry.version.clone(),

@@ -485,9 +485,6 @@ pub(crate) struct Access {
 	/// a Node alone for a while after it did not answer (#770). A single read, a
 	/// Read Recheck and an inference stream always ask.
 	pub(crate) lists: bool,
-	/// Items a native read loop left out because a Node did not answer, until its
-	/// caller takes them (#770). Loops in the application crate count their own.
-	pub(crate) unconfirmed: aidash_domain::unconfirmed::Tally,
 	/// Whether a `require` of this authority has denied. Such a denial is a
 	/// real refusal, so it is never reported as a Node that could not answer.
 	pub(super) denied: bool,
@@ -503,12 +500,6 @@ pub(crate) struct Access {
 	/// The first read that stopped a walk in this authority boundary.
 	pub(crate) read_block:
 		Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	/// Why the Built-in Memory check that just refused did. The walk takes it right after
-	/// that check and turns it into a `ReadBlock::Memory` naming the Run (#1449).
-	pub(crate) memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	/// Remaining visits while checking recalled sources, including nested Run walks.
-	pub(crate) memory_source_budget: Option<usize>,
 	/// Live Deployment gate for the ADR 0240 Conductor Request contract, shared
 	/// with `Store` so `conductor_ask` exposure matches intake admission.
 	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -625,9 +616,6 @@ pub(crate) struct PublicationContext {
 	checking_reads: aidash_application::authorization::visits::ReadVisits,
 	read_verdicts: aidash_application::authorization::visits::ReadVerdicts,
 	read_block: Option<aidash_application::authorization::visibility::provenance::ReadBlock>,
-	memory_cause:
-		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
-	memory_source_budget: Option<usize>,
 	dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	recheck_owner: Option<DecisionOwner>,
 	walk_root: Option<DecisionOwner>,
@@ -956,7 +944,7 @@ impl Access {
 			)
 			.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value.expect("mode Access::scoped_boxed_mode always opens"))
 		})
@@ -997,7 +985,7 @@ impl Access {
 			)
 			.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value.expect("Access::scoped_boxed_exclusive always opens"))
 		})
@@ -1038,7 +1026,7 @@ impl Access {
 			)
 			.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value.expect("Access::scoped_boxed_subject always opens"))
 		})
@@ -1157,7 +1145,7 @@ impl Access {
 				})
 				.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value.expect("Access::scoped_boxed_change always opens"))
 		})
@@ -1201,7 +1189,7 @@ impl Access {
 		)
 		.await?;
 		if let Some(starts) = starts {
-			Box::pin(starts.after_commit(outside)).await;
+			starts.after_commit(outside).await;
 		}
 		Ok(value.expect("Access::scoped_deciding always opens"))
 	}
@@ -1229,7 +1217,7 @@ impl Access {
 			})
 			.await?;
 		if let Some(starts) = starts {
-			Box::pin(starts.after_commit(outside)).await;
+			starts.after_commit(outside).await;
 		}
 		Ok(value)
 	}
@@ -1275,7 +1263,7 @@ impl Access {
 			})
 			.await?;
 		if let Some(starts) = starts {
-			Box::pin(starts.after_commit(outside)).await;
+			starts.after_commit(outside).await;
 		}
 		Ok(value.expect("Access::scoped_with_opened_tx always opens"))
 	}
@@ -1308,7 +1296,7 @@ impl Access {
 			)
 			.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value)
 		})
@@ -1500,37 +1488,40 @@ impl Access {
 	}
 
 	/// Revalidate another saved disclosure authority using existing pool capacity.
-	pub(crate) async fn begin_on(
-		pool: &Pool,
-		node: &str,
+	pub(crate) fn begin_on<'a>(
+		pool: &'a Pool,
+		node: &'a str,
 		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
-		identity: &SubjectIdentity,
+		identity: &'a SubjectIdentity,
 		proof: Proof,
-	) -> Result<Self> {
-		if matches!(proof, Proof::Now { .. }) {
-			identity.check_binding(pool).await?;
-		}
-		let mut tx = pool.begin(&identity.tenancy()?).await?;
-		let snapshot = match proof {
-			Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await {
-				Ok(snapshot) => snapshot,
-				Err(error) => return Err(tx.abandon(error).await),
-			},
-			Proof::AtRefresh => PolicySnapshot {
-				revision: 0,
-				bundle: PolicyBundle {
-					evaluation_chain: None,
-					tenant: identity.tenant.clone(),
-					subjects: Default::default(),
-					groups: Default::default(),
-					roles: Default::default(),
-					policies: vec![],
+	) -> BoxFuture<'a, Result<Self>> {
+		Box::pin(async move {
+			if matches!(proof, Proof::Now { .. }) {
+				identity.check_binding(pool).await?;
+			}
+			let mut tx = pool.begin(&identity.tenancy()?).await?;
+			let snapshot = match proof {
+				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
+				{
+					Ok(snapshot) => snapshot,
+					Err(error) => return Err(tx.abandon(error).await),
 				},
-			},
-		};
-		Ok(Self::from_transaction(
-			tx, pool, node, wire, identity, snapshot,
-		))
+				Proof::AtRefresh => PolicySnapshot {
+					revision: 0,
+					bundle: PolicyBundle {
+						evaluation_chain: None,
+						tenant: identity.tenant.clone(),
+						subjects: Default::default(),
+						groups: Default::default(),
+						roles: Default::default(),
+						policies: vec![],
+					},
+				},
+			};
+			Ok(Self::from_transaction(
+				tx, pool, node, wire, identity, snapshot,
+			))
+		})
 	}
 
 	pub(crate) fn from_transaction(
@@ -1554,7 +1545,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1562,8 +1552,6 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			walking_run: None,
 			dependency_frontier: None,
@@ -1746,8 +1734,6 @@ impl Access {
 			checking_reads: std::mem::take(&mut self.checking_reads),
 			read_verdicts: std::mem::take(&mut self.read_verdicts),
 			read_block: self.read_block.take(),
-			memory_cause: self.memory_cause.take(),
-			memory_source_budget: self.memory_source_budget.take(),
 			dependency_frontier: self.dependency_frontier.take(),
 			recheck_owner: self.recheck_owner.take(),
 			walk_root: self.walk_root.take(),
@@ -1789,8 +1775,6 @@ impl Access {
 		self.checking_reads = old.checking_reads;
 		self.read_verdicts = old.read_verdicts;
 		self.read_block = old.read_block;
-		self.memory_cause = old.memory_cause;
-		self.memory_source_budget = old.memory_source_budget;
 		self.dependency_frontier = old.dependency_frontier;
 		self.recheck_owner = old.recheck_owner;
 		self.walk_root = old.walk_root;
@@ -1828,7 +1812,6 @@ impl Access {
 			unavailable_peers: Default::default(),
 			row_silence: None,
 			lists: false,
-			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -1836,8 +1819,6 @@ impl Access {
 			checking_reads: Default::default(),
 			read_verdicts: Default::default(),
 			read_block: None,
-			memory_cause: None,
-			memory_source_budget: None,
 			conductor_requests: lease.conductor_requests.clone(),
 			walking_run: None,
 			dependency_frontier: None,
@@ -2546,37 +2527,6 @@ impl Access {
 		}
 	}
 
-	/// The Nodes this authority found silent, taken so that a publisher view
-	/// can hand them back to the reader it ran for (#751).
-	pub(crate) fn take_peer_marks(&mut self) -> std::collections::BTreeSet<String> {
-		std::mem::take(&mut self.unavailable_peers)
-	}
-
-	/// Preserve discoverable peer marks from the publisher for retries. Only
-	/// its final row outcome may identify an unconfirmed row to the reader.
-	pub(crate) async fn adopt_silent_peers(
-		&mut self,
-		nodes: impl IntoIterator<Item = String>,
-		row_silence: Option<String>,
-	) -> Result<()> {
-		let mut nodes: std::collections::BTreeSet<String> = nodes.into_iter().collect();
-		if let Some(node) = &row_silence {
-			nodes.insert(node.clone());
-		}
-		for node in nodes {
-			let resource = self.resource("node", &node, json!({"remote_node":node}));
-			if self.decide(&resource, "federation.discover").await? {
-				let earlier = self.row_silence.take();
-				self.skip_peer(&node);
-				self.row_silence = earlier;
-				if row_silence.as_deref() == Some(node.as_str()) {
-					self.row_silence.get_or_insert(node);
-				}
-			}
-		}
-		Ok(())
-	}
-
 	/// The error for a Run whose graph a memory step found invalid, for the call
 	/// that began at `mark`. `Authority` and `Invalidated` both come from a read
 	/// that was not confirmed, so when this call's own checks met a Node that did
@@ -2738,9 +2688,7 @@ impl Access {
 		if disposed
 			&& let Some(starts) = starts
 			&& let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
-				Box::pin(async move {
-					starts.after_commit(outside).await;
-				})
+				starts.after_commit(outside)
 			})
 			.await
 		{
@@ -2776,7 +2724,7 @@ impl Access {
 		let mut disposed = true;
 		if result.is_ok() {
 			if let Err(error) = finisher.write(&mut tx, true).await {
-				disposed = match tx.rollback().await {
+				disposed = match erased(tx.rollback()).await {
 					Ok(()) => true,
 					Err(rollback_error) => {
 						tracing::warn!(%rollback_error, "rolling back after audit append failure failed");
@@ -2785,12 +2733,12 @@ impl Access {
 				};
 				return (Err(error), disposed);
 			}
-			if let Err(error) = tx.commit().await {
+			if let Err(error) = erased(tx.commit()).await {
 				disposed = !crate::database::native::is_unconfirmed_disposal(&error);
 				return (Err(error), disposed);
 			}
 		} else {
-			if let Err(error) = tx.rollback().await {
+			if let Err(error) = erased(tx.rollback()).await {
 				// Keep the operation's cause and still attempt a durable denial.
 				disposed = false;
 				tracing::warn!(%error, "rolling back a failed authority operation failed");
@@ -2818,7 +2766,7 @@ impl Access {
 		}
 		if finisher.audit_at_end
 			&& disposed
-			&& let Err(error) = auxiliary::before_effect().await
+			&& let Err(error) = erased(auxiliary::before_effect()).await
 		{
 			disposed = !crate::database::native::is_unconfirmed_disposal(&error);
 			if result.is_ok() {
@@ -2830,6 +2778,12 @@ impl Access {
 		// which Node could not answer.
 		(result.map_err(|error| finisher.named(error)), disposed)
 	}
+}
+
+/// End a step's concrete type here, so that the generic
+/// [`Access::complete_disposing`] does not repeat it for every `T` (#2245).
+fn erased<'a, T>(step: impl Future<Output = T> + Send + 'a) -> BoxFuture<'a, T> {
+	Box::pin(step)
 }
 
 struct AuditFinisher {
@@ -2851,41 +2805,45 @@ impl AuditFinisher {
 
 	/// Write what waited in a transaction of its own, once the authority's
 	/// transaction was rolled back. Also returns whether that transaction ended.
-	async fn write_alone(&mut self, decisions: bool) -> (Result<()>, bool) {
-		let mut rolled_back = true;
-		let written: Result<()> = async {
-			let scope = self.identity.tenancy()?;
-			let mut audit = self.pool.begin_audit(&scope).await?;
-			if let Err(error) = self.write(&mut audit, decisions).await {
-				rolled_back = audit.rollback().await.is_ok();
-				return Err(error);
+	fn write_alone(&mut self, decisions: bool) -> BoxFuture<'_, (Result<()>, bool)> {
+		Box::pin(async move {
+			let mut rolled_back = true;
+			let written: Result<()> = async {
+				let scope = self.identity.tenancy()?;
+				let mut audit = self.pool.begin_audit(&scope).await?;
+				if let Err(error) = self.write(&mut audit, decisions).await {
+					rolled_back = audit.rollback().await.is_ok();
+					return Err(error);
+				}
+				audit.commit().await
 			}
-			audit.commit().await
-		}
-		.await;
-		let confirmed = rolled_back
-			&& written
-				.as_ref()
-				.err()
-				.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
-		(written, confirmed)
+			.await;
+			let confirmed = rolled_back
+				&& written
+					.as_ref()
+					.err()
+					.is_none_or(|error| !crate::database::native::is_unconfirmed_disposal(error));
+			(written, confirmed)
+		})
 	}
 
 	/// Write the audit rows that waited for the end of the authority in `tx`.
-	async fn write(
-		&mut self,
-		tx: &mut crate::database::native::Transaction,
+	fn write<'a>(
+		&'a mut self,
+		tx: &'a mut crate::database::native::Transaction,
 		decisions: bool,
-	) -> Result<()> {
-		for reads in std::mem::take(&mut self.pending_reads) {
-			reads.write(tx).await?;
-		}
-		if decisions {
-			let rows = Access::take_decisions(&mut self.pending_decisions);
-			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
-				.await?;
-		}
-		Ok(())
+	) -> BoxFuture<'a, Result<()>> {
+		Box::pin(async move {
+			for reads in std::mem::take(&mut self.pending_reads) {
+				reads.write(tx).await?;
+			}
+			if decisions {
+				let rows = Access::take_decisions(&mut self.pending_decisions);
+				AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
+					.await?;
+			}
+			Ok(())
+		})
 	}
 
 	fn named(&self, error: Error) -> Error {
@@ -2970,7 +2928,7 @@ impl NativeAccess {
 			)
 			.await?;
 			if let Some(starts) = starts {
-				Box::pin(starts.after_commit(outside)).await;
+				starts.after_commit(outside).await;
 			}
 			Ok(value.expect("ordinary NativeAccess::scoped_boxed_ordinary always opens"))
 		})
@@ -3128,19 +3086,6 @@ impl Access {
 			&& self
 				.silence_memory()
 				.is_some_and(|silent| silent.recent(&self.identity.tenant, node))
-	}
-	/// A native read loop leaves one item out because `node` did not answer.
-	pub(crate) fn leave_out(
-		&mut self,
-		node: &str,
-		kind: aidash_domain::unconfirmed::Kind,
-		thread: Uuid,
-	) {
-		self.unconfirmed.record(node, kind, thread);
-	}
-	/// What native read loops have left out since the last call.
-	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
-		std::mem::take(&mut self.unconfirmed)
 	}
 	/// A list loop's row begins.
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {

@@ -1,4 +1,4 @@
-//! Model input and deterministic, section-local document changes (ADR 0217).
+//! Model input and deterministic, section-local document changes (ADR 0241).
 use super::{
 	documents::{DocumentPath, MemoryScope},
 	synthesis::{MAX_SECTION_BYTES, PAGE_BYTES},

@@ -17,7 +17,6 @@ pub enum Root {
 	MemoryDocument,
 	MemoryDistilledCandidate,
 	MemoryFactSupersession,
-	Unit,
 	Entry,
 	Grant,
 	Admission,
@@ -200,9 +199,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "memory_journal_proofs"
 		| "memory_run_bindings"
 		| "memory_document_reads"
- | "memory_run_reads"
-		| "memory_run_read_gates"
-		| "memory_receiver_caches"
 		| "semantic_run_reads"
 		| "context_compaction_attempts"
 		| "decision_attempts"
@@ -236,9 +232,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "remote_connection_calls"
 		| "authorization_remote_execution"
 		| "authorization_remote_outputs"
-		| "authorization_remote_grant_reads"
-		| "memory_remote_read_gates" => Link("grant_id", Grant),
-		"memory_remote_document_reads" | "memory_remote_reads" => Link("grant_id", Grant),
+		| "authorization_remote_grant_reads" => Link("grant_id", Grant),
+		"memory_remote_document_reads" | "memory_remote_read_gates" => Link("grant_id", Grant),
 		"semantic_remote_reads" => SourceReads,
 		"semantic_remote_operations" => SemanticJournals,
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),
@@ -258,21 +253,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "memory_sources"
 		| "memory_sharing_grants"
 		| "memory_revocation_fences" => Shared,
-		"memory_bank_decay"
-		| "memory_bank_settings"
-		| "memory_units"
-		| "memory_history"
-		| "memory_unit_retention"
-		| "memory_dependencies"
-		| "memory_candidates"
-		| "memory_receipts"
-		| "memory_model_operations"
-		| "memory_publications"
-		| "memory_candidate_reviews"
-		| "memory_purge_jobs"
-		| "memory_engine_jobs"
-		| "memory_bank_policy_changes" => Link("bank_id", Bank),
-		"memory_unit_origins" | "memory_unit_run_origins" => Link("unit_id", Unit),
+		"memory_model_operations" | "memory_engine_jobs" => Link("bank_id", Bank),
 		"memory_model_attempts" => Link("operation_id", MemoryOperation),
 		"remote_run_message_fences" => Link("task_id", Task),
 		// Every Egress request names its Run; the operation it once named is
@@ -350,7 +331,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "tenant_deletions"
 		| "tenants"
 		| "memory_learning_discovery"
-		| "memory_tenant_scope"
 		| "semantic_vector_collections"
 		| "marketplace_audiences"
 		| "marketplace_consents"

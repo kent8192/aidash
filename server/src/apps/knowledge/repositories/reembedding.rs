@@ -151,10 +151,7 @@ async fn prepare_with_outside(
 		mutations::validate_index(store, &spec)?;
 		let entries = store
 			.pool
-			.atomic(&scope, async |tx| {
-				mutations::check_memory_pins(tx, index.thread_id, &spec).await?;
-				sources(tx, &index, false).await
-			})
+			.atomic(&scope, async |tx| sources(tx, &index, false).await)
 			.await?;
 		let mut points = Vec::with_capacity(entries.len());
 		for source in entries {
@@ -365,7 +362,6 @@ async fn lock_generation(tx: &mut dyn TransactionExecutor, plan: &Generation) ->
 		query,
 	)
 	.await?;
-	mutations::check_memory_pins(tx, thread, &plan.spec).await?;
 	let entries = sources(tx, &plan.index, true).await?;
 	if entries.len() != plan.points.len() {
 		return Err(Error::Conflict("Thread source set changed".into()));

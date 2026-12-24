@@ -75,6 +75,31 @@ impl AuthorizationScope for PolicyTransaction<'_> {
 	}
 }
 
+/// Waits for the policy row as an Authority Change. A first policy has no
+/// running work to wait for, so only its Tenant is held. A transaction that
+/// also locks its caller's identity calls this first (ADR 0256).
+///
+/// Returns the refusal when there is no row to hold. Give it only after the
+/// caller is authorized, and do not call this again: a missing row is not
+/// recorded as held, so a second attempt would break the lock order.
+pub(crate) async fn lock_replaced_policy(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	expected_revision: i64,
+) -> crate::Result<Option<crate::Error>> {
+	if expected_revision == 0 {
+		let exists = super::models::Tenant::exists(tx, tenant).await?;
+		return Ok((!exists).then(|| crate::Error::NotFound("tenant".into())));
+	}
+	match AuthorizationBundle::lock_frozen(tx, tenant, true).await {
+		Ok(_) => Ok(None),
+		Err(crate::Error::NotFound(_)) => Ok(Some(crate::Error::Conflict(
+			"authorization revision changed".into(),
+		))),
+		Err(error) => Err(error),
+	}
+}
+
 pub(crate) async fn replace_policy_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -83,14 +108,8 @@ pub(crate) async fn replace_policy_in(
 	actor: &str,
 ) -> crate::Result<i64> {
 	let document = serde_json::to_value(bundle)?;
-	// Nothing has locked the policy yet, so this replacement waits for its
-	// row as an Authority Change. A first policy has no running work to wait for.
-	if expected_revision != 0 {
-		match AuthorizationBundle::lock_frozen(tx, tenant, true).await {
-			// `replace` answers a missing policy as it always has.
-			Ok(_) | Err(crate::Error::NotFound(_)) => {}
-			Err(error) => return Err(error),
-		}
+	if let Some(refusal) = lock_replaced_policy(tx, tenant, expected_revision).await? {
+		return Err(refusal);
 	}
 	AuthorizationBundle::replace(tx, tenant, expected_revision, document, actor, None).await
 }

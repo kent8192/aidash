@@ -151,41 +151,45 @@ async fn insert_root(
 	};
 	for _ in 0..8 {
 		let name = TenantName::from_entropy(*Uuid::new_v4().as_bytes()).into_string();
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new(Tenant::table_name()))
-			.columns(
-				[
-					"name",
-					"label",
-					"personal",
-					"created_at",
-					"created_by_kind",
-					"created_by_identity",
-					"default_time_zone",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				IntoValue::into_value(name.clone()),
-				IntoValue::into_value(label.to_owned()),
-				IntoValue::into_value(personal),
-				IntoValue::into_value(now),
-				IntoValue::into_value(creator.kind()),
-				IntoValue::into_value(creator.identity()),
-				IntoValue::into_value(default_time_zone.clone()),
-			])
-			.on_conflict(
-				OnConflict::column(Alias::new("name"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		if tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			== 1
-		{
+		// The drawn name is new, so nobody else can hold this row, and reading
+		// it again in this transaction follows no lock order (ADR 0256).
+		let inserted = crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tenants,
+			crate::database::lock_order::LockKey::Text(name.clone()),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"name",
+							"label",
+							"personal",
+							"created_at",
+							"created_by_kind",
+							"created_by_identity",
+							"default_time_zone",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						IntoValue::into_value(name.clone()),
+						IntoValue::into_value(label.to_owned()),
+						IntoValue::into_value(personal),
+						IntoValue::into_value(now),
+						IntoValue::into_value(creator.kind()),
+						IntoValue::into_value(creator.identity()),
+						IntoValue::into_value(default_time_zone.clone()),
+					])
+					.on_conflict(
+						OnConflict::column(Alias::new("name"))
+							.do_nothing()
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		if inserted == 1 {
 			return Ok((name, now));
 		}
 	}

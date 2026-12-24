@@ -26,6 +26,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// A Serving Version that has not run since it was chosen.
+pub const STARTING: &str = "starting";
+
 const PREVIEW_SCOPE: DeploymentScopeReason = DeploymentScopeReason::PreviewGateway;
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
@@ -144,6 +147,25 @@ pub struct ServingVersionRecord {
 	pub always_on: bool,
 	pub pod_status: String,
 	pub updated_at: DateTime<Utc>,
+}
+
+impl ServingVersionRecord {
+	/// The version that answers until this one has run once. A version keeps
+	/// `starting` in its row until then, whichever process sees it run.
+	pub fn answering_meanwhile(&self) -> Option<&str> {
+		(self.pod_status == STARTING)
+			.then_some(self.previous_version.as_deref())
+			.flatten()
+	}
+
+	/// The version to go back to when `next` replaces this one: the last that
+	/// ran, not a replacement that never did.
+	pub fn last_run_before(&self, next: &str) -> Option<String> {
+		self.answering_meanwhile()
+			.or(self.version.as_deref())
+			.filter(|version| *version != next)
+			.map(str::to_owned)
+	}
 }
 
 /// Stored App Placement decoded with its stable Preview origin label when present.
@@ -391,6 +413,29 @@ pub async fn get_serving_version(
 		.pop()
 		.map(serving_from_row)
 		.transpose()
+}
+
+/// Notes that the chosen version runs, which ends the time its predecessor
+/// answers for it.
+pub async fn settle_serving_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	app_id: &str,
+	version: &str,
+) -> Result<()> {
+	// orm-query-exception: one guarded UPDATE cannot settle a version chosen since
+	let (sql, values) = Query::update()
+		.table(Alias::new(AppServingVersionRow::table_name()))
+		.value(Alias::new("pod_status"), "running")
+		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+		.and_where(Expr::col(Alias::new("app_id")).eq(Expr::value(app_id)))
+		.and_where(Expr::col(Alias::new("version")).eq(Expr::value(version)))
+		.and_where(Expr::col(Alias::new("pod_status")).eq(Expr::value(STARTING)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?;
+	Ok(())
 }
 
 pub async fn list_serving_versions(
@@ -1289,4 +1334,49 @@ pub async fn delete_bundled_script_tools(
 		}
 	}
 	Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::first_choice("1.0.0", None, STARTING, None, "2.0.0", Some("1.0.0"))]
+	#[case::replacement_starts(
+		"2.0.0",
+		Some("1.0.0"),
+		STARTING,
+		Some("1.0.0"),
+		"3.0.0",
+		Some("1.0.0")
+	)]
+	#[case::replacement_ran("2.0.0", Some("1.0.0"), "running", None, "3.0.0", Some("2.0.0"))]
+	#[case::back_before_it_ran("2.0.0", Some("1.0.0"), STARTING, Some("1.0.0"), "1.0.0", None)]
+	fn a_version_answers_until_its_replacement_ran(
+		#[case] version: &str,
+		#[case] previous: Option<&str>,
+		#[case] pod_status: &str,
+		#[case] answering: Option<&str>,
+		#[case] next: &str,
+		#[case] kept: Option<&str>,
+	) {
+		let row = ServingVersionRecord {
+			tenant: "acme".into(),
+			app_id: "acme.board".into(),
+			source: AppSource::Marketplace,
+			version_id: Some(Uuid::nil()),
+			version: Some(version.into()),
+			previous_version: previous.map(str::to_owned),
+			selected_by: None,
+			selected_at: None,
+			withdrawn_reason: None,
+			withdrawn_at: None,
+			always_on: false,
+			pod_status: pod_status.into(),
+			updated_at: DateTime::UNIX_EPOCH,
+		};
+		assert_eq!(row.answering_meanwhile(), answering);
+		assert_eq!(row.last_run_before(next).as_deref(), kept);
+	}
 }

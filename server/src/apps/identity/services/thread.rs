@@ -145,7 +145,6 @@ impl Access {
 			Some(ReadBlock::Definition(_)) => authority("registry.read"),
 			Some(ReadBlock::RemoteRead) => authority("read from another Node"),
 			Some(ReadBlock::SemanticRead) => authority("semantic read"),
-			Some(ReadBlock::Memory { .. }) => authority("Built-in Memory read"),
 			Some(ReadBlock::Source { kind, .. }) => authority(&format!("{kind} read")),
 			Some(ReadBlock::Removed { kind, .. }) => RunRefusal::Removed {
 				check: format!("{kind} read"),
@@ -701,10 +700,6 @@ fn read_block_reason(
 		ReadBlock::Source { kind, .. } | ReadBlock::Removed { kind, .. } => {
 			RunReadsBlock::Source { source: kind }
 		}
-		// Named by kind only: the fact's sources are not this reader's to hear about.
-		ReadBlock::Memory { .. } => RunReadsBlock::Source {
-			source: "Built-in Memory fact".into(),
-		},
 	}
 }
 
