@@ -160,6 +160,25 @@ async fn a_patch_claimed_before_a_thread_wipe_never_reaches_the_guest() {
 	accepted(&fresh, &at(patch(&replaced), 2, 1)).await;
 }
 
+/// The Runner's check and the patch are two steps, and no lock spans them. A wipe that
+/// falls between them is refused by the helper, which keeps its count (#2199).
+#[tokio::test]
+async fn a_patch_checked_before_a_thread_wipe_is_refused_by_the_helper() {
+	let rig = Rig::new().await;
+	let first = accepted(&rig.server, &request("pod_ensure")).await;
+	let hold = Cluster::arm(&rig.cluster.patch_exec);
+	let case = patch(&first);
+	let (answered, ()) = tokio::join!(send(&rig.server, &case), async {
+		hold.entered().await;
+		accepted(&rig.server, &clear_now(Uuid::new_v4())).await;
+		hold.release();
+	});
+	assert_eq!(
+		(answered.0, &answered.1["code"]),
+		(409, &json!("layer_gone"))
+	);
+}
+
 /// Without its receipt a wipe is not proven, so the server must send it again.
 #[tokio::test]
 async fn a_wipe_without_a_receipt_is_no_wipe() {

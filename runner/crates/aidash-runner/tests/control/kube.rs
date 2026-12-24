@@ -107,6 +107,10 @@ pub struct Cluster {
 	pub not_ready: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.
 	pub image_status: Gate,
+	/// A patch in its exec, after the Runner checked the volume.
+	pub patch_exec: Gate,
+	/// The Thread wipe count the helper keeps beside its patch receipts.
+	wiped_clears: Arc<Mutex<u64>>,
 	pub pod_deletion: Gate,
 	pub pod_creation: Gate,
 	pub claim_deletion: Gate,
@@ -734,6 +738,17 @@ impl KubeTransport for Cluster {
 				.split_whitespace()
 				.next()
 				.unwrap();
+			if op == "patch" {
+				pass(&self.patch_exec).await;
+			}
+			let fenced = {
+				let mut wiped = self.wiped_clears.lock().unwrap();
+				if op == "clear_thread" {
+					let counted = payload["clears"].as_u64();
+					*wiped = (*wiped).max(counted.expect("a wipe carries its count"));
+				}
+				op == "patch" && *wiped > payload["clears"].as_u64().unwrap_or(0)
+			};
 			let result = match op {
 				"write" => json!({"size":2}),
 				"read" => json!({"data":"AP8=","size":2,"next_offset":2,"eof":true}),
@@ -748,7 +763,11 @@ impl KubeTransport for Cluster {
 				"clear_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
-			json!({"result":result})
+			if fenced {
+				json!({"error":{"code":"layer_gone"}})
+			} else {
+				json!({"result":result})
+			}
 		} else if cmd.contains("port-check") {
 			json!({"ready":self.port_busy.load(Ordering::SeqCst)})
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools browser ctl ") {
