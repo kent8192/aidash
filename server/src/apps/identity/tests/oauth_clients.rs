@@ -145,12 +145,11 @@ impl Store for Remote {
 	}
 	async fn create_oauth_client(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
-		aidash_server::database::test_root(async |outside| self.create(outside, tenant, id).await)
-			.await
+		self.create(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,

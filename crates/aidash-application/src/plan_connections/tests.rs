@@ -960,7 +960,8 @@ impl Store for FakeStore {
 	) -> Result<Vec<String>> {
 		let during = self.1.lock().unwrap().during_versions.take();
 		if let Some(during) = during {
-			during.await;
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
 		}
 		Ok(self
 			.0
@@ -986,7 +987,8 @@ impl Store for FakeStore {
 	) -> Result<()> {
 		let during = self.1.lock().unwrap().during_destroy.take();
 		if let Some(during) = during {
-			during.await;
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
 		}
 		{
 			let mut faults = self.1.lock().unwrap();
@@ -1186,7 +1188,8 @@ impl Authorization for FakeAuthorization {
 		}
 		let during = self.during_revoke.lock().unwrap().take();
 		if let Some(during) = during {
-			during.await;
+			// Another caller runs on a task of its own, with its own root.
+			tokio::spawn(during).await.unwrap();
 		}
 		self.calls
 			.lock()

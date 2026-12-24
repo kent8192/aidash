@@ -96,7 +96,7 @@ impl GenerationPages for Pages {
 		let pause = {
 			let mut state = self.state.lock().unwrap();
 			if self.subject {
-				assert_eq!(state.active, 1, "authority must cover every page");
+				assert_eq!(state.active, 0, "no scope stays open around a page read");
 			}
 			state.calls.push(format!("page:{offset}"));
 			if state.failure == Some("page") {
@@ -291,7 +291,7 @@ impl GenerationReadScope for Scope {
 
 #[rstest]
 #[tokio::test]
-async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_under_one_lease() {
+async fn subject_scan_skips_denied_rows_and_decides_each_page_in_a_scope_of_its_own() {
 	let repo = Repository::new(true);
 	repo.seed(550);
 	repo.state.lock().unwrap().denied = (1..=300).map(Uuid::from_u128).collect();
@@ -308,10 +308,10 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 		vec!["page:0", "page:200", "page:400"]
 	);
 	let calls = repo.calls();
-	assert_eq!(&calls[..2], ["pages", "begin"]);
-	assert_eq!(&calls[calls.len() - 2..], ["pages.drop", "finish"]);
+	assert_eq!(&calls[..3], ["pages", "page:0", "begin"]);
+	assert_eq!(&calls[calls.len() - 2..], ["finish", "pages.drop"]);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 1, 0));
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 3, 0));
 }
 #[rstest]
 #[tokio::test]
@@ -368,22 +368,19 @@ async fn page_owner_failure_preserves_the_original_error_before_tenant_dispatch(
 }
 #[rstest]
 #[tokio::test]
-async fn page_failure_finishes_and_rolls_back_the_same_subject_scope() {
+async fn a_page_that_fails_opens_no_subject_scope() {
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().failure = Some("page");
 	assert!(
 		matches!(list(&repo,"tenant").await,Err(Error::Internal(message)) if message=="page failed")
 	);
-	assert_eq!(
-		repo.calls(),
-		vec!["pages", "begin", "page:0", "pages.drop", "finish"]
-	);
+	assert_eq!(repo.calls(), vec!["pages", "page:0", "pages.drop"]);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 0));
 }
 #[rstest]
 #[tokio::test]
-async fn cancellation_releases_page_owner_and_subject_scope_without_success_audit() {
+async fn cancelling_a_page_read_releases_its_owner_and_opens_no_subject_scope() {
 	let repo = Repository::new(true);
 	repo.state.lock().unwrap().pause_page = true;
 	assert!(
@@ -392,11 +389,8 @@ async fn cancellation_releases_page_owner_and_subject_scope_without_success_audi
 			.is_err()
 	);
 	let state = repo.state.lock().unwrap();
-	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
-	assert_eq!(
-		&state.calls[state.calls.len() - 2..],
-		["pages.drop", "scope.drop"]
-	);
+	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 0));
+	assert_eq!(state.calls, ["pages", "page:0", "pages.drop"]);
 }
 async fn detail(repo: &Repository, tenant: &str, operation: &str) -> Result<()> {
 	match operation {
