@@ -519,7 +519,6 @@ async fn unavailable(
 	let Some(agent) = approved(access, Some(node), name).await? else {
 		return Ok(Some(AppAgentUnavailable::NotApproved));
 	};
-
 	match startable(store, access, name).await {
 		Ok(()) => return Ok(None),
 		Err(
