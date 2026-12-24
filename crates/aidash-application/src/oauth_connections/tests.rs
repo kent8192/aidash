@@ -963,7 +963,7 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 		.await;
 	assert!(matches!(
 		refused,
-		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert!(f.repo.rows.lock().await.rows.is_empty());
 	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
@@ -982,7 +982,7 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 	let refused = f.service.complete(begin.pending, Some("code"), None).await;
 	assert!(matches!(
 		refused,
-		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	let row = f.repo.rows.lock().await.rows[&id].clone();
 	assert_eq!(row.state, ConnectionState::Pending);

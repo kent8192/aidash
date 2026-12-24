@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::NoticeText;
 use std::collections::{BTreeMap, BTreeSet};
 use team::{
 	LoopChoice, PieceContent, Work,
@@ -170,7 +171,7 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 		wake2,
 		[team::Notice {
 			recipient: Some("reader".into()),
-			messages: vec!["page 2 ok".into()],
+			messages: vec![NoticeText::agent("page 2 ok")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -210,7 +211,7 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 }
 
 #[test]
-fn a_work_queue_ask_stored_with_its_header_is_delivered_with_one() {
+fn a_work_queue_ask_is_delivered_with_one_header() {
 	let doc = flow(
 		&["lead", "r1", "r2", "expert"],
 		&["lead"],
@@ -227,22 +228,10 @@ fn a_work_queue_ask_stored_with_its_header_is_delivered_with_one() {
 			.flat_map(|notice| notice.messages)
 			.collect::<Vec<_>>()
 	};
-	// The previous Work Queue writer stored the rendered header itself.
-	let stored = work
-		.ask_request(
-			&doc,
-			"r1",
-			"link-0",
-			"expert",
-			"[request_id: req-1]\nq1",
-			"req-1",
-		)
-		.unwrap();
-	assert_eq!(delivered(stored), ["[request_id: req-1]\nq1"]);
 	let current = work
 		.ask_request(&doc, "r2", "link-1", "expert", "q2", "req-2")
 		.unwrap();
-	assert_eq!(delivered(current), ["[request_id: req-2]\nq2"]);
+	assert_eq!(delivered(current), [NoticeText::asked("req-2", "q2")]);
 }
 
 #[test]
@@ -468,7 +457,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		reply2,
 		[team::Notice {
 			recipient: Some("r2".into()),
-			messages: vec!["ans-2".into()],
+			messages: vec![NoticeText::agent("ans-2")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -478,7 +467,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		.answer_request(&doc, "expert", "req-2", "dup")
 		.unwrap_err();
 	assert_eq!(refusal, ambiguous);
-	assert!(refusal.contains("current Ask header [request_id: ...]"));
+	assert!(refusal.contains("current ask_request notice"));
 	assert!(refusal.contains("question set to null"));
 	assert!(!refusal.contains("req-1") && !refusal.contains("req-2"));
 	assert_eq!(work.held_requests("expert").len(), 1);
@@ -492,7 +481,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 		reply1,
 		[team::Notice {
 			recipient: Some("r1".into()),
-			messages: vec!["ans-1".into()],
+			messages: vec![NoticeText::agent("ans-1")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -518,7 +507,7 @@ fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 			.unwrap(),
 		[team::Notice {
 			recipient: Some("r1".into()),
-			messages: vec!["ans-3".into()],
+			messages: vec![NoticeText::agent("ans-3")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -645,7 +634,7 @@ fn release_for_final_enqueue_wakes_blocked_join() {
 		notices,
 		[team::Notice {
 			recipient: Some("collector".into()),
-			messages: vec!["side ready".into()],
+			messages: vec![NoticeText::agent("side ready")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -1246,7 +1235,7 @@ fn staged_output_reaches_the_collector_once_after_settlement() {
 		notices,
 		[team::Notice {
 			recipient: Some("collector".into()),
-			messages: vec!["page two verified".into()],
+			messages: vec![NoticeText::agent("page two verified")],
 			pieces: Vec::new(),
 		}]
 	);
@@ -1326,7 +1315,8 @@ fn only_current_routed_answers_follow_the_result_across_restart() {
 				delivery: reference
 			},
 			text
-		)]
+		)
+		.by_agent()]
 	);
 	assert!(parent.take_released_results("reviewer", None).is_empty());
 	assert_eq!(parent.take_released_results("collector", None), [reference]);

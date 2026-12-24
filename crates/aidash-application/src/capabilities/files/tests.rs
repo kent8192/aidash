@@ -1597,18 +1597,18 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 	}
 }
 
-/// An Agent bound to `file_read` and to the Thread read that lets it select
-/// a Thread Attachment.
-fn attachment_fixture() -> (Scope, RunMetadata) {
+/// An Agent bound to `file_read` and to the Thread read, narrowed by `thread_read`,
+/// that lets it select a Thread Attachment.
+fn attachment_fixture(thread_read: Value) -> (Scope, RunMetadata) {
 	let (mut scope, mut run, _) = invoke_fixture("file_read", json!({}));
 	let node = "aidash://local";
 	let operations = ["file_read", "thread_read"];
 	let mut agent = crate::test_support::agent("agent");
-	agent.config["bindings"] = json!(operations.map(|operation| crate::test_support::binding(
-		"tool",
-		node,
-		&format!("aidash.{operation}")
-	)));
+	let mut bindings = operations.map(|operation| {
+		crate::test_support::binding("tool", node, &format!("aidash.{operation}"))
+	});
+	bindings[1]["narrow"] = thread_read;
+	agent.config["bindings"] = json!(bindings);
 	let tools = operations
 		.iter()
 		.map(|operation| {
@@ -1627,7 +1627,8 @@ fn attachment_fixture() -> (Scope, RunMetadata) {
 
 #[tokio::test]
 async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
-	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	// Every Agent has `thread_read`; this one may read messages only.
+	let (mut scope, run) = attachment_fixture(json!({"scope":{"kind":["message"]}}));
 	let result = invoke(
 		&mut scope,
 		&run,
@@ -1637,7 +1638,10 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 	)
 	.await;
 	assert!(
-		matches!(result, Err(Error::ForbiddenBecause(_))),
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		),
 		"{result:?}"
 	);
 }
@@ -1656,7 +1660,7 @@ async fn an_attachment_is_opened_only_as_one_page_image(
 	#[case] mut input: Value,
 	#[case] refusal: PodFault,
 ) {
-	let (mut scope, run) = attachment_fixture();
+	let (mut scope, run) = attachment_fixture(json!({}));
 	input["attachment_id"] = json!(Uuid::new_v4());
 	let result = invoke(&mut scope, &run, "file_read", input, "request").await;
 	assert!(

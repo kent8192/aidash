@@ -1250,8 +1250,7 @@ async fn a_task_that_does_not_exist_is_a_rejected_call(
 	)
 	.await;
 	assert!(
-		matches!(result, Err(Error::Invalid(ref message))
-			if message.contains(&id(9).to_string()) && message.contains("task_create")),
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if *refusal == TaskRefusal::NotVisible.refused()),
 		"{result:?}"
 	);
 }

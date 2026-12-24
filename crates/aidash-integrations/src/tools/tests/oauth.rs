@@ -965,7 +965,10 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 		))
 		.await;
 	if status == 200 {
-		assert_eq!(result.unwrap(), body);
+		assert_eq!(
+			result.unwrap(),
+			aidash_domain::agent_result::outside_body(body)
+		);
 	} else {
 		assert_connection(
 			result.unwrap_err(),
@@ -1066,7 +1069,10 @@ async fn brokered_http_refusals_come_from_status_never_from_a_success_body(#[cas
 		.await;
 	let resource = aidash_domain::oauth_connections::canonical_resource(endpoint).unwrap();
 	match status {
-		200 => assert_eq!(result.unwrap(), body),
+		200 => assert_eq!(
+			result.unwrap(),
+			aidash_domain::agent_result::outside_body(body)
+		),
 		401 => assert_connection(result.unwrap_err(), "connection_required", &resource, None),
 		_ => assert_connection(
 			result.unwrap_err(),

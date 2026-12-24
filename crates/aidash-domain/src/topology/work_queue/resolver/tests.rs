@@ -62,7 +62,7 @@ fn execution() -> ItemExecution {
 /// Participant `a` waits for work it asked upstream seat `up` to deliver.
 fn upstream_work() -> crate::topology::team::Work {
 	from_value(json!({
-		"pieces": [{"holder": "up", "asker": "a", "rounds": {}, "message": "help"}],
+		"pieces": [{"holder": "up", "asker": "a", "rounds": {}, "message": [NoticeText::agent("help")]}],
 		"waiting": ["a"], "answers": {}
 	}))
 	.unwrap()

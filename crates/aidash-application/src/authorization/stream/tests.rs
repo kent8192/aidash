@@ -471,7 +471,7 @@ async fn selected_stream_denial_precedes_query_notification_and_event_rows(mut s
 		stream_page(&mut session, 0, Some(Uuid::from_u128(1)), || queried
 			.set(true))
 		.await,
-		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(!queried.get());
 	assert!(session.queries.is_empty());

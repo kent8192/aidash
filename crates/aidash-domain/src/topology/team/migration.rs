@@ -778,15 +778,18 @@ mod tests {
 		let pass = work.pass(&doc, "b", "forward", None, 10).unwrap();
 		assert_eq!(pass.notices.len(), 2);
 		for n in pass.notices {
-			assert_eq!(n.messages, [NoticeText::asked("host", "forward")]);
+			assert_eq!(
+				n.messages,
+				[NoticeText::asked("host", "forward").by_agent()]
+			);
 		}
 		work.pass(&doc, "c", "left", None, 10).unwrap();
 		let joined = work.pass(&doc, "d", "right", None, 10).unwrap();
 		assert_eq!(
 			joined.notices[0].messages,
 			[
-				NoticeText::asked("host", "left"),
-				NoticeText::asked("host", "right")
+				NoticeText::asked("host", "left").by_agent(),
+				NoticeText::asked("host", "right").by_agent()
 			]
 		);
 		let mut mixed = work.clone();
@@ -882,7 +885,7 @@ mod tests {
 			second_reply,
 			vec![Notice {
 				recipient: Some("a".into()),
-				messages: vec!["style ok".into(), "facts ok".into()],
+				messages: vec![NoticeText::agent("style ok"), NoticeText::agent("facts ok")],
 				pieces: Vec::new(),
 			}]
 		);
@@ -1228,7 +1231,21 @@ mod tests {
 			handoff_notices,
 			vec![Notice {
 				recipient: Some("d".into()),
-				messages: vec![NoticeText::asked("req-1", "Finish part 2")],
+				messages: vec![NoticeText::Work {
+					aidash: vec![
+						crate::agent_result::HostNotice::Team(TeamNotice::AskRequest {
+							request_id: "req-1".into(),
+						}),
+						crate::agent_result::HostNotice::Team(TeamNotice::MigrationHandoff {
+							migration: "mig-move-ask".into(),
+							units: Vec::new(),
+						}),
+					],
+					words: vec![crate::agent_result::Said {
+						by: crate::agent_result::Writer::Unrecorded,
+						text: "Finish part 2".into(),
+					}],
+				}],
 				pieces: Vec::new(),
 			}]
 		);
@@ -1237,7 +1254,7 @@ mod tests {
 			final_notices,
 			vec![Notice {
 				recipient: Some("a".into()),
-				messages: vec!["ans-1".into(), "ans-2".into()],
+				messages: vec![NoticeText::agent("ans-1"), NoticeText::agent("ans-2")],
 				pieces: Vec::new(),
 			}]
 		);

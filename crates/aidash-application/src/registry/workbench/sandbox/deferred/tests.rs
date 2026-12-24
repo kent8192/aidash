@@ -50,11 +50,14 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 			})
 	};
 	// Act / Assert: an unadvertised capability is answered, not simulated.
+	let mut not_loaded = rejected(PodFault::CapabilityNotLoaded {
+		alias: "thread_observe".into(),
+	});
+	// The refusal offers the tool that loads it.
+	not_loaded["error"]["available"] = json!(["capability_load"]);
 	assert_eq!(
 		evaluate("thread_observe", json!({}), &mut state),
-		Some(rejected(PodFault::CapabilityNotLoaded {
-			alias: "thread_observe".into()
-		}))
+		Some(not_loaded)
 	);
 	assert_eq!(
 		evaluate(

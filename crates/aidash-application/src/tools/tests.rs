@@ -460,6 +460,8 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 	)
 	.await
 	.unwrap();
+	// The read did not come back, so it is reported as failed rather than refused.
+	assert_eq!(result["status"], "failed");
 	assert_eq!(
 		result["refusal"]["knowledge"]["reason"],
 		"memory_unavailable"
@@ -1390,7 +1392,7 @@ async fn thread_search_refuses_retired_working_area_selectors(fixture: Fixture) 
 	};
 	assert!(matches!(
 		invoke_builtin(&tool, &ctx, json!({"image":image}), "key").await,
-		Err(Error::ToolRefused(_))
+		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 
@@ -1418,7 +1420,7 @@ async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fix
 
 	// Assert
 	assert!(accepted.is_ok());
-	assert!(matches!(refused, Err(Error::ToolRefused(_))));
+	assert!(matches!(refused, Err(Error::Invalid(_))));
 	assert!(matches!(
 		invoke_builtin(
 			&tool,
@@ -1561,7 +1563,15 @@ async fn denied_native_urls_never_reach_the_transport(fixture: Fixture, #[case] 
 	)
 	.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Invalid(_))));
+	assert!(
+		matches!(result, Err(Error::ToolRefused(ref refusal)) if matches!(
+			**refusal,
+			aidash_domain::tool::ReceiptRefusal::Outside(
+				aidash_domain::tool::outside::OutsideRefusal::UrlNotAllowed
+			)
+		)),
+		"{result:?}"
+	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
@@ -3183,7 +3193,7 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 	.unwrap();
 	assert_eq!(
 		result,
-		json!({"status":"failed","refusal":{"knowledge":{"reason":"memory_unavailable"}}})
+		json!({"status":"refused","refusal":{"knowledge":{"reason":"memory_unavailable"}}})
 	);
 	let agent = snapshot
 		.definitions

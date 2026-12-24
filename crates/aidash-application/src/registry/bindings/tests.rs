@@ -1678,12 +1678,16 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 	] {
 		input[field] = json!(malformed);
 		let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "bad").await;
-		let Err(Error::Invalid(code)) = result else {
-			panic!("expected a correctable digest refusal, got {result:?}");
-		};
-		let guidance = crate::capabilities::input_correction::guidance(&code).unwrap();
-		assert!(guidance.contains("skill_list") && guidance.contains(field));
-		assert!(!guidance.contains(&malformed));
+		// The typed refusal carries none of the malformed text.
+		assert!(
+			matches!(result, Err(Error::ToolRefused(ref refusal)) if matches!(
+				**refusal,
+				aidash_domain::tool::ReceiptRefusal::Knowledge(
+					aidash_domain::tool::knowledge_refusal::KnowledgeRefusal::SkillDigestInvalid
+				)
+			)),
+			"{result:?}"
+		);
 	}
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
 	input[field] = json!(aidash_domain::registry::rules::digest(

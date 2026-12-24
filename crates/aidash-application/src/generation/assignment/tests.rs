@@ -1394,7 +1394,7 @@ async fn subnode_assignment_reuses_only_members_and_never_generates(
 			Some(&members)
 		)
 		.await,
-		Err(Error::Refused(_))
+		Err(Error::ToolRefused(ref refusal)) if *refusal == aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused()
 	));
 	assert!(no_match.effects.is_empty());
 }

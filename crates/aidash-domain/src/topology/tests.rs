@@ -8,6 +8,7 @@ mod work_queue_items;
 mod work_queues;
 
 use super::*;
+use crate::agent_result::NoticeText;
 use serde_json::{Value, json};
 
 fn agent(id: &str) -> Value {
@@ -539,7 +540,10 @@ fn concurrent_handoffs_to_one_node_keep_their_own_returns() {
 		done,
 		vec![team::Notice {
 			recipient: None,
-			messages: vec!["second result".into(), "first result".into()],
+			messages: vec![
+				NoticeText::agent("second result"),
+				NoticeText::agent("first result")
+			],
 			pieces: Vec::new(),
 		}]
 	);

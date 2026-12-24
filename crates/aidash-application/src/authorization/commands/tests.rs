@@ -163,11 +163,15 @@ async fn a_replay_key_cannot_be_rebound_to_changed_input(mut scope: Scope) {
 	);
 }
 #[rstest]
-#[case::missing("missing")]
-#[case::admission("admission")]
-#[case::run("run")]
+#[case::missing("missing", ForbiddenReason::NotVisible)]
+#[case::admission("admission", ForbiddenReason::WrongScope)]
+#[case::run("run", ForbiddenReason::WrongScope)]
 #[tokio::test]
-async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] change: &str) {
+async fn binding_mismatches_fail_before_task_reads(
+	mut scope: Scope,
+	#[case] change: &str,
+	#[case] reason: ForbiddenReason,
+) {
 	let mut data = json!({"key":"id"});
 	match change {
 		"missing" => scope.binding = None,
@@ -177,7 +181,7 @@ async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] cha
 	}
 	assert!(matches!(
 		prepare(&mut scope, input(&data)).await,
-		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		Err(Error::ForbiddenBecause(found)) if found == reason
 	));
 	assert_eq!(scope.calls, vec!["binding"]);
 }

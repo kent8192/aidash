@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::AgentResult;
 use crate::provider::ToolCall;
 
 fn content(
@@ -33,6 +34,7 @@ fn passed() -> serde_json::Value {
 	json!({"ok":true,"status":"cargo test passed"})
 }
 
+/// The history holds the typed result a transport's receipt `result` is recorded as.
 fn tool_with(seq: u64, arguments: serde_json::Value, result: serde_json::Value) -> HistoryEntry {
 	HistoryEntry {
 		seq,
@@ -42,7 +44,7 @@ fn tool_with(seq: u64, arguments: serde_json::Value, result: serde_json::Value) 
 				name: "file_read".into(),
 				arguments,
 			},
-			result,
+			json!(AgentResult::from_transport(result)),
 		),
 	}
 }

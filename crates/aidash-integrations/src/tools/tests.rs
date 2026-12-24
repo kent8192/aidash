@@ -766,7 +766,7 @@ mod destinations {
 			))
 			.await
 			.unwrap(),
-			input
+			aidash_domain::agent_result::outside_body(input.clone())
 		);
 		let result =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -1074,7 +1074,10 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 	))
 	.await
 	.unwrap();
-	assert_eq!(with["authorization"], "Bearer tenant-secret-value");
+	assert_eq!(
+		with[OUTSIDE_BODY]["authorization"],
+		"Bearer tenant-secret-value"
+	);
 	let without =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -1082,7 +1085,10 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 		))
 		.await
 		.unwrap();
-	assert_eq!(without["authorization"], Value::Null);
+	assert_eq!(
+		without[OUTSIDE_BODY].get("authorization"),
+		Some(&Value::Null)
+	);
 	server.abort();
 	let _ = server.await;
 }

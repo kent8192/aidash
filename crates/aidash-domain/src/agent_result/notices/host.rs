@@ -236,6 +236,15 @@ impl NoticeText {
 		}
 	}
 
+	/// The same delivery, with its words passed on by the Agent.
+	pub(crate) fn by_agent(mut self) -> Self {
+		if let Self::Work { words, .. } = &mut self {
+			for said in words {
+				said.by = Writer::Agent;
+			}
+		}
+		self
+	}
 	pub(crate) fn asked(request_id: &str, words: &str) -> Self {
 		Self::labelled(
 			TeamNotice::AskRequest {

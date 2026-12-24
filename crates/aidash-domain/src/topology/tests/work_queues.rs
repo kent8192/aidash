@@ -335,7 +335,7 @@ fn queue_settlement_forwards_only_its_own_piece_through_the_written_members() {
 				replies,
 				[team::Notice {
 					recipient: None,
-					messages: vec!["second".into(), "first".into()],
+					messages: vec![NoticeText::agent("second"), NoticeText::agent("first")],
 					pieces: Vec::new(),
 				}]
 			);
@@ -570,7 +570,7 @@ fn concurrent_manifests_bind_only_the_work_for_their_node_task() {
 		work.answer_node(&doc, "finish", second, "ok 2").unwrap(),
 		[team::Notice {
 			recipient: None,
-			messages: vec!["ok 1".into(), "ok 2".into()],
+			messages: vec![NoticeText::agent("ok 1"), NoticeText::agent("ok 2")],
 			pieces: Vec::new(),
 		}]
 	);

@@ -918,7 +918,7 @@ fn referenced_run_message_requires_every_record_chunk() {
 		typed_event(serde_json::json!({
 			"kind":"tool",
 			"call":{"id":"read-message","name":"workspace_read","arguments":{"kind":"message","id":id}},
-			"result":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}
+			"result":{"status":"done","data":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}}
 		}))
 	};
 	let mut context = aidash_domain::context::Context::default();
@@ -1072,7 +1072,7 @@ fn renamed_record_tool_retains_message_coverage_and_required_read_behavior() {
 	));
 	let event = aidash_domain::context::ContextEvent::tool(
 		call,
-		serde_json::json!({"kind":"message", "id":id, "encoding":"json", "offset":0, "content":"😀界", "total_chars":2, "next_offset":null}),
+		serde_json::json!({"status":"done", "data":{"kind":"message", "id":id, "encoding":"json", "offset":0, "content":"😀界", "total_chars":2, "next_offset":null}}),
 	);
 	assert_eq!(
 		super::message_read_range_for(&contract, &event),
