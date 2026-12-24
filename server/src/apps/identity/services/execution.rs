@@ -5541,11 +5541,12 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 }
 
 /// Whether the next step of `run` calls tools: it starts from an answer that
-/// asked for them, or takes up a call that waited for its operation.
+/// asked for them, or takes up a call that waited for its operation. An answer
+/// that asked for none is the Run's last one, and its step works in phases.
 fn calls_tools(run: &Run) -> bool {
 	use aidash_domain::run_state::{RunState, WaitingState};
 	match &run.state {
-		RunState::ToolCall(_) => true,
+		RunState::ToolCall(answer) => !answer.response.tool_calls.is_empty(),
 		RunState::Waiting(waiting) => matches!(**waiting, WaitingState::Operation { .. }),
 		_ => false,
 	}

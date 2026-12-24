@@ -498,6 +498,14 @@ pub struct ToolContract {
 	pub reach: ToolReach,
 }
 impl ToolContract {
+	/// Whether an admitted call runs without the step's authority lease. An
+	/// Authority Change would wait for that lease itself. A Journal Query waits
+	/// for the Runner, and proves the Run's authority again in each of its own
+	/// transactions (ADR 0234).
+	pub fn dispatches_without_lease(&self) -> bool {
+		self.behavior.authority_change
+			|| matches!(&self.identity, ToolIdentity::Builtin(name) if name == "builtin:journal_query")
+	}
 	pub fn replay_safe(&self) -> bool {
 		!matches!(self.behavior.effect, ToolEffect::Unsafe(_))
 	}
