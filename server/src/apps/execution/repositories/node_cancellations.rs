@@ -120,7 +120,7 @@ pub(in crate::apps::execution) async fn record(
 				.column(Alias::new("id"))
 				.from(Alias::new(table))
 				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-				.and_where(Expr::col("id").is_in(ids))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
 				.order_by(Alias::new("id"), Order::Asc)
 				.to_owned(),
 			None,

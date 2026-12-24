@@ -2320,6 +2320,20 @@ impl Access {
 		result
 	}
 
+	/// [`Self::require`] for the check before a claim. It reads the Subnode of
+	/// the Thread without a lock, because the claim locks and checks it again
+	/// after the Task and its Runs. Nothing else may rely on this answer.
+	pub(crate) async fn require_before_claim(
+		&mut self,
+		resource: &Resource,
+		action: &str,
+	) -> Result<()> {
+		let claiming = std::mem::replace(&mut self.claiming, true);
+		let result = self.require(resource, action).await;
+		self.claiming = claiming;
+		result
+	}
+
 	/// Requires again, in the transaction that acts on it, what an earlier one
 	/// allowed and recorded. Only a refusal is recorded anew.
 	pub(crate) async fn recheck(&mut self, resource: &Resource, action: &str) -> Result<()> {

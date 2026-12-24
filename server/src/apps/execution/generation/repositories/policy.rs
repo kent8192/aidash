@@ -476,7 +476,7 @@ fn row_of(tenant: &str, id: &str) -> SelectStatement {
 	query
 }
 
-fn decode(tenant: &str, id: &str, row: Option<reinhardt::db::backends::Row>) -> Result<Policy> {
+fn decode(tenant: &str, id: &str, row: Option<crate::database::native::Row>) -> Result<Policy> {
 	let row = row.ok_or_else(|| Error::NotFound("generation policy".into()))?;
 	let revision: i64 = row.try_get("revision")?;
 	let spec: Value = row.try_get("spec")?;
