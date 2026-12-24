@@ -1328,7 +1328,9 @@ fn beside_admission_refused() -> Error {
 }
 
 pub(super) mod ownership;
-pub(crate) use ownership::{beside, borrowed, in_other_cell, opening_in_other_cell};
+pub(crate) use ownership::{
+	beside, borrowed, in_other_cell, opening_in_other_cell, opening_under_lease,
+};
 pub(super) mod poison;
 pub(crate) use poison::SavepointMark;
 #[cfg(test)]

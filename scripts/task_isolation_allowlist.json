@@ -1307,6 +1307,14 @@
       "reason": "Gives leave to open in the other Cell, whose transaction runs beside the one the task holds (ADR 0234)."
     },
     {
+      "path": "server/src/database/native/ownership.rs",
+      "site": "opening_under_lease",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Gives leave to open under the lease the caller holds; each transaction ends before the caller goes on (ADR 0234)."
+    },
+    {
       "path": "server/src/database/provider_io.rs",
       "site": "isolated_root_under",
       "kind": "independent-root",

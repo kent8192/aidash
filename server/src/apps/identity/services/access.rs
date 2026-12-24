@@ -1072,7 +1072,10 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		identity.check_binding_opening(&store.pool).await?;
+		crate::database::native::opening_under_lease(async |opening| {
+			identity.check_binding_opening(&opening, &store.pool).await
+		})
+		.await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
