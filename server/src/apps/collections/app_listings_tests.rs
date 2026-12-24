@@ -438,7 +438,7 @@ async fn versions_registered_at_once_keep_one_origin(
 }
 
 /// Puts an ordinary definition into the Registry of `globex`.
-async fn define(env: &TestEnv, id: &str, kind: &str) {
+async fn define(env: &TestEnv, id: &str, version: &str, kind: &str) {
 	let config = match kind {
 		"tool" => json!({
 			"registry_deployment": env.federation.config.deployment,
@@ -461,12 +461,13 @@ async fn define(env: &TestEnv, id: &str, kind: &str) {
 	};
 	sqlx::query(
 		"INSERT INTO registry (tenant, id, version, kind, metadata) \
-		 VALUES ('globex', $1, '1.0.0', $2, $3)",
+		 VALUES ('globex', $1, $2, $3, $4)",
 	)
 	.bind(id)
+	.bind(version)
 	.bind(kind)
 	.bind(json!({
-		"id": id, "version": "1.0.0", "kind": kind, "name": { "en": "Mine" },
+		"id": id, "version": version, "kind": kind, "name": { "en": "Mine" },
 		"description": { "en": "Mine" }, "capabilities": [], "tags": [],
 		"languages": [], "schema": {}, "config": config,
 	}))
@@ -489,9 +490,9 @@ async fn an_app_never_replaces_another_kind_of_definition(
 		.await;
 	let gina = env.browser_person(&globex, "globex", "gina").await;
 	if kind == "agent" {
-		define(&env, "mine-model", "model").await;
+		define(&env, "mine-model", "1.0.0", "model").await;
 	}
-	define(&env, APP, kind).await;
+	define(&env, APP, "1.0.0", kind).await;
 	let before = stored(&env).await;
 	let bundle = app(APP, "1.0.0", "app");
 	let (status, body) = post(&env, &gina, "/api/tenant-apps/install", bundle).await;
@@ -517,16 +518,7 @@ async fn an_app_never_replaces_another_kind_of_definition(
 	.await
 	.unwrap();
 	let tool = format!("{APP}.count");
-	define(&env, &tool, kind).await;
-	sqlx::query(
-		"UPDATE registry SET version = '1.1.0', \
-		 metadata = jsonb_set(metadata, '{version}', '\"1.1.0\"') \
-		 WHERE tenant = 'globex' AND id = $1",
-	)
-	.bind(&tool)
-	.execute(env.driver())
-	.await
-	.unwrap();
+	define(&env, &tool, "1.1.0", kind).await;
 	let definition = async || -> (String, String) {
 		sqlx::query_as(
 			"SELECT kind, metadata::text FROM registry WHERE tenant = 'globex' AND id = $1",
