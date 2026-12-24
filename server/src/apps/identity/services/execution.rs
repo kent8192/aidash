@@ -3447,7 +3447,7 @@ impl WorkerAuthority {
 					if fresh.identity.subject != identity.subject
 						|| fresh.identity.tenant != identity.tenant
 					{
-						returnfresh
+						return fresh
 							.finish(Err(Error::ForbiddenBecause(
 								aidash_domain::ForbiddenReason::AuthorityChanged,
 							)))

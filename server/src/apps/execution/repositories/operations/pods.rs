@@ -1959,7 +1959,7 @@ pub(crate) async fn require_writable_storage(
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<()> {
-	letpending = store
+	let pending = store
 		.control_pool
 		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			storage_write_hold(tx, tenant, task).await

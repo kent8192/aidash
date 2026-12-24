@@ -821,7 +821,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						header,
 						source,
 					};
-					letauthority = self.authority.clone();
+					let authority = self.authority.clone();
 					loop {
 						let call = self.call(outside).await?;
 						let mut render = None;

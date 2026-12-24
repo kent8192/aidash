@@ -398,12 +398,12 @@ async fn post_message(
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 	let id = description.transfer_id;
-	let (mutaccess, _) = crate::database::native::Open::lending(outside, async |outside| {
+	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
 		super::super::delivery_lease(outside, f, node, input.grant_id).await
 	})
 	.await?
 	.split();
-	let mut lease = crate::collaboration::access::Lease::from_borrowed(&mutaccess);
+	let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
 	let result: Result<Value> = async {
 		let thread = admission.thread;
 		let resource = lease.access_mut().thread(thread).await?;
