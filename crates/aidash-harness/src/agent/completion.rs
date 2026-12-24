@@ -673,12 +673,16 @@ fn judge_commands(
 }
 
 /// Keep outcomes and failures outside model history so context compaction cannot erase them.
+///
+/// `result` is the call's typed result, which a live call and a replayed one both hold. The
+/// tool's receipt is not passed: a replayed error has none.
 pub(super) fn record_completion_tool(
 	context: &mut Context,
 	contract: &ToolContract,
 	call: &ToolCall,
-	output: &Value,
+	result: &Value,
 ) {
+	let output = aidash_domain::agent_result::payload(result);
 	if contract.behavior.tenant_tool_call() {
 		return;
 	}

@@ -268,6 +268,71 @@ fn a_publication_conflict_is_failed_and_keeps_its_paths_in_a_quote() {
 	);
 }
 
+/// A new refusal has to be placed here, and its code then has to agree: a code that names a
+/// publication job keeps the Run from recording the job's failure a second time.
+#[rstest]
+fn only_the_codes_of_publication_job_refusals_name_a_job() {
+	let job = Uuid::nil();
+	let detail = String::new;
+	let mut refusals = vec![
+		DriveRefusal::Access,
+		DriveRefusal::NotFound,
+		DriveRefusal::ScratchAccess,
+		DriveRefusal::PatternInvalid { detail: detail() },
+		DriveRefusal::ByproductMissing { detail: detail() },
+		DriveRefusal::ExchangeNotArchived {
+			job,
+			detail: detail(),
+		},
+		DriveRefusal::Invalid { detail: detail() },
+		DriveRefusal::Conflict { detail: detail() },
+		DriveRefusal::CopyWouldDisclose,
+		DriveRefusal::CopyUndone {
+			path: detail(),
+			emptied: false,
+			cause: Box::new(DriveRefusal::CopyWouldDisclose),
+		},
+		DriveRefusal::PublicationUnread {
+			job,
+			detail: detail(),
+		},
+		DriveRefusal::PublicationConflict { detail: detail() },
+	];
+	refusals.extend(
+		["forbidden", "conflict", "not_found", "invalid", "other"].map(|code| {
+			DriveRefusal::PublicationFailed {
+				job,
+				failure: PublicationFailure::read(code),
+				detail: detail(),
+			}
+		}),
+	);
+	for refusal in refusals {
+		let has_job = match refusal {
+			DriveRefusal::PublicationUnread { .. }
+			| DriveRefusal::PublicationFailed { .. }
+			| DriveRefusal::PublicationConflict { .. } => true,
+			DriveRefusal::Access
+			| DriveRefusal::NotFound
+			| DriveRefusal::ScratchAccess
+			| DriveRefusal::PatternInvalid { .. }
+			| DriveRefusal::ByproductMissing { .. }
+			| DriveRefusal::ExchangeNotArchived { .. }
+			| DriveRefusal::Reason(_)
+			| DriveRefusal::Invalid { .. }
+			| DriveRefusal::Conflict { .. }
+			| DriveRefusal::CopyWouldDisclose
+			| DriveRefusal::CopyUndone { .. } => false,
+		};
+		let code = refusal.explain().code();
+		assert_eq!(
+			DriveRefusal::is_publication_job_code(code.as_str()),
+			has_job,
+			"{refusal:?}"
+		);
+	}
+}
+
 #[rstest]
 #[case::no_text(
 	DriveItemError::NoText,

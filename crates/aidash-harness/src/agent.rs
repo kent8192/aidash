@@ -5691,7 +5691,7 @@ impl<'a> Executor<'a> {
 				let receipt = outcome.data().unwrap_or(&output).clone();
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
-				completion::record_completion_tool(&mut context, &contract, call, &receipt);
+				completion::record_completion_tool(&mut context, &contract, call, &output);
 				let event = ContextEvent::Tool { call: call.clone(), result: output.clone(), media: anchor };
 				record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 				let growth = context::tool_event_growth(&context, &event);
