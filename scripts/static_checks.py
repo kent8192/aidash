@@ -3100,6 +3100,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
 }
 OUTSIDE_TX_HINT_TOKENS = (
     "with_root",
+    "test_root",
     "run_root",
     "OutsideTx",
     "outside_tx",
@@ -3108,7 +3109,7 @@ OUTSIDE_TX_HINT_TOKENS = (
 )
 OUTSIDE_TX_WITH_ROOT = re.compile(r"(?:\br#)?\bwith_root\b")
 OUTSIDE_TX_RUN_ROOT = re.compile(r"(?:\br#)?\brun_root\b")
-OUTSIDE_TX_TEST_ROOT = re.compile(r"\b(?:database|provider_io|OutsideTx)\s*::\s*test_root\b")
+OUTSIDE_TX_TEST_ROOT = re.compile(r"(?:\br#)?\btest_root\b")
 OUTSIDE_TX_PUB_USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]+);")
 OUTSIDE_TX_REEXPORT_TOKEN = re.compile(r"\b(?:OutsideTx|outside_tx)\b")
 OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN = re.compile(r"\b(?:run_root|provider_io)\b")
@@ -3253,7 +3254,13 @@ def check_outside_tx_roots(
         if rel.endswith(("/testing.rs", "/test_support.rs")):
             fixtures = 0
         for match in OUTSIDE_TX_TEST_ROOT.finditer(clean):
-            if not 0 <= fixtures <= match.start():
+            defined = rel in (OUTSIDE_TX_ROOT_DEF, OUTSIDE_TX_RUN_ROOT_DEF) and (
+                OUTSIDE_TX_FN_PREFIX.search(clean[max(0, match.start() - 20) : match.start()])
+            )
+            reexported = rel in run_root_reexports and any(
+                start <= match.start() < end for start, end in run_root_reexport_spans
+            )
+            if not (defined or reexported or 0 <= fixtures <= match.start()):
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line}: test_root is for tests; take the caller's OutsideTx (ADR 0234)"

@@ -2704,12 +2704,17 @@ class OutsideTxRootsTests(unittest.TestCase):
         tree = self.base_tree()
         call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"
         tree.write("server/src/apps/worker.rs", call)
+        tree.write(
+            "server/src/apps/imported.rs",
+            "use crate::database::test_root as open;\nasync fn f() { open(async |_| {}).await; }\n",
+        )
         tree.write("server/src/apps/worker/testing.rs", call)
         tree.write("server/src/apps/worker/tests.rs", call)
         tree.write("server/src/apps/other.rs", f"#[cfg(test)]\nmod tests {{\n    {call}}}\n")
         errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
-        self.assertEqual(len(errors), 1, errors)
-        self.assertTrue(errors[0].startswith("server/src/apps/worker.rs:1: test_root is for tests"), errors)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(errors[0].startswith("server/src/apps/imported.rs:1: test_root is for tests"), errors)
+        self.assertTrue(errors[1].startswith("server/src/apps/worker.rs:1: test_root is for tests"), errors)
 
     def test_stale_allowlist_entry_fails(self):
         tree = self.base_tree()
