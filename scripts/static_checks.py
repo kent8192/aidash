@@ -1937,6 +1937,33 @@ def _iter_rust_functions(with_strings, without_strings):
         )
 
 
+LEASE_FORK = re.compile(r"\bAccess\s*::\s*under_lease(?:_on|_with)?\s*\(")
+LEASE_FORK_END = re.compile(r"\.\s*(?:finish|commit|rollback|abandon)\s*\(")
+OUTSIDE_TOKEN_USE = re.compile(r"(?<![.\w])outside\b(?!\s*:)")
+
+
+def _outside_uses_in_lease_forks(clean):
+    """Offsets where the token is used between a lease fork and its end.
+
+    `Access::under_lease` borrows the lease, not the token, so the compiler
+    does not refuse this. A fork moved into another function has no end here
+    and is not judged.
+    """
+    for fork in LEASE_FORK.finditer(clean):
+        depth = 0
+        end = fork.end()
+        while end < len(clean) and depth >= 0:
+            depth += {"{": 1, "}": -1}.get(clean[end], 0)
+            end += 1
+        closed = LEASE_FORK_END.search(clean, fork.end(), end)
+        if closed is None:
+            continue
+        # The arguments of the closing call may take the token back.
+        use = OUTSIDE_TOKEN_USE.search(clean, fork.end(), closed.start())
+        if use:
+            yield use.start()
+
+
 def check_runner_outside_locks(
     root,
     known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS,
@@ -1953,9 +1980,17 @@ def check_runner_outside_locks(
                 continue
             rel = rel_path.as_posix()
             raw = path.read_text()
-            if not (RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
+            forks = LEASE_FORK.search(raw)
+            if not (forks or RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
                 continue
             with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            if forks:
+                for offset in _outside_uses_in_lease_forks(without_strings):
+                    line = without_strings.count("\n", 0, offset) + 1
+                    errors.append(
+                        f"{rel}:{line}: a fork of the Run's lease is open here; finish it and "
+                        "release the lease before work outside the database (ADR 0224, ADR 0255)"
+                    )
             for item in RUST_STRUCT_FIELDS.finditer(without_strings):
                 fields = item[2] or item[3] or ""
                 if LOCK_PARAM_TYPES.search(fields) and RUNNER_CLIENT_TYPES.search(fields):
