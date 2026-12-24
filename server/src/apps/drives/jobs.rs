@@ -842,7 +842,7 @@ async fn publish_exchange(
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::Forbidden);
 	}
-	check_run_fence(access.tx.as_mut(), job).await?;
+	hold_publishing_run(access.tx.as_mut(), job).await?;
 	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
 		let record = access
 			.tool_thread_record(run.thread_id, exchange.thread, "attachment", attachment)
@@ -1067,8 +1067,43 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 	.await
 }
 
+/// [`check_run_fence`] for the transaction that publishes. Recording the outputs
+/// reads the attempt of this Run under a `NoKeyUpdate` lock after the Drive is
+/// held, and a lock cannot be strengthened then (ADR 0256), so the fence takes
+/// that mode at once.
+async fn hold_publishing_run(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
+	lock_run_fence(
+		tx,
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		&job.tenant,
+		job.run_id,
+		job.task_id,
+		job.plan.control_revision,
+	)
+	.await
+}
+
 async fn check_run_fence_fields(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run_id: Uuid,
+	task_id: Uuid,
+	control_revision: i64,
+) -> Result<()> {
+	lock_run_fence(
+		tx,
+		crate::database::lock_order::LockMode::Share,
+		tenant,
+		run_id,
+		task_id,
+		control_revision,
+	)
+	.await
+}
+
+async fn lock_run_fence(
+	tx: &mut dyn TransactionExecutor,
+	mode: crate::database::lock_order::LockMode,
 	tenant: &str,
 	run_id: Uuid,
 	task_id: Uuid,
@@ -1088,7 +1123,7 @@ async fn check_run_fence_fields(
 		tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
-		crate::database::lock_order::LockMode::Share,
+		mode,
 		Some(crate::database::lock_order::NonBlocking::Nowait),
 		query,
 		None,
@@ -1281,7 +1316,7 @@ async fn publish_prepared(
 		return Err(Error::Forbidden);
 	}
 	prepared.recheck_goal(access, run).await?;
-	check_run_fence(access.tx.as_mut(), job).await?;
+	hold_publishing_run(access.tx.as_mut(), job).await?;
 	lock_source(access.tx.as_mut(), job).await?;
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
