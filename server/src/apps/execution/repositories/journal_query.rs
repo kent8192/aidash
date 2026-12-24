@@ -482,8 +482,8 @@ async fn attempt(
 	if matches!(opened, OpenSession::Reset { .. }) {
 		core_records::update(&mut access, &mut scope.record).await?;
 		access.finish(Ok(())).await?;
-		// The new kernel is kept; the cell of this call was never sent.
-		return Ok(KnowledgeRefusal::JournalSessionReset.receipt(Settlement::Rejected));
+		// The new kernel is kept, so part of the call took effect; its cell was never sent.
+		return Ok(KnowledgeRefusal::JournalSessionReset.receipt(Settlement::PartKept));
 	}
 	if !same {
 		let epoch = scope.record.data["epoch"]

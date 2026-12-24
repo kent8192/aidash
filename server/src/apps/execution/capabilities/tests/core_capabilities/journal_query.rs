@@ -298,6 +298,21 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		reset["refusal"]["knowledge"]["reason"],
 		"journal_session_reset"
 	);
+	// The new kernel is kept, so the Agent is told that part of the call happened.
+	let seen = serde_json::to_value(aidash_domain::tool::builtin_result(
+		"journal_query",
+		reset.clone(),
+		true,
+	))
+	.unwrap();
+	assert_eq!(
+		(
+			seen["status"].as_str(),
+			seen["error"]["may_have_run"].as_bool()
+		),
+		(Some("failed"), Some(true)),
+		"{seen}"
+	);
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, "journal-reset", &reset)
 		.await
@@ -437,6 +452,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.await
 		.unwrap();
 	assert!(fresh["stdout"].as_str().unwrap().contains("call-withdrawn"));
+	let recovered_session = current_session(driver).await;
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &fresh)
 		.await
@@ -470,10 +486,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	assert_eq!(
 		submitted[4]["path"],
-		format!(
-			"/v2/journal-eval/sessions/{}/query",
-			recovered["session_id"].as_str().unwrap()
-		)
+		format!("/v2/journal-eval/sessions/{}/query", recovered_session)
 	);
 
 	let input = json!({"code":"journal()"});
@@ -741,7 +754,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	// Another range needs another session. The Runner closes the old one even
 	// when its reply to the stop is lost, so the first range must not find it
 	// again (#2196).
-	let closed = reset["session_id"].clone();
+	let closed = current_session(driver).await;
 	let head = run.context.journal.head;
 	let other_range = json!({
 		"code":"journal()",
@@ -768,12 +781,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_ne!(reset["session_id"], closed);
-	let closed_stop = format!(
-		"/v2/journal-eval/sessions/{}/stop",
-		closed.as_str().unwrap()
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
 	);
+	assert_ne!(current_session(driver).await, closed);
+	let closed_stop = format!("/v2/journal-eval/sessions/{closed}/stop");
 	assert_eq!(
 		calls
 			.lock()
@@ -785,7 +798,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 
 	// The same loss after a failed cell must not leave the Run without a session.
-	let closed = reset["session_id"].clone();
+	let closed = current_session(driver).await;
 	cell_uncertain.store(true, Ordering::SeqCst);
 	lose_stop_reply.store(true, Ordering::SeqCst);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -803,12 +816,15 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_ne!(reset["session_id"], closed);
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
+	assert_ne!(current_session(driver).await, closed);
 
 	// A Runner that lost the session runs nothing for it: the call answers with
 	// a new session, and the next cell runs there.
-	let gone = reset["session_id"].as_str().unwrap().to_owned();
+	let gone = current_session(driver).await;
 	*lost_session.lock().unwrap() = Some(gone.clone());
 	let reset =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -817,8 +833,11 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		}))
 		.await
 		.unwrap();
-	assert_eq!(reset["error"]["code"], "SESSION_RESET");
-	assert_ne!(reset["session_id"], gone);
+	assert_eq!(
+		reset["refusal"]["knowledge"]["reason"],
+		"journal_session_reset"
+	);
+	assert_ne!(current_session(driver).await, gone);
 	let resumed =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			tool.invoke(outside, &context, input, "journal-lost").await
@@ -892,6 +911,17 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	c.close().await;
 	drop(runner);
+}
+
+/// The Runner session the Run's Journal Query record names. The receipt of a reset does not
+/// carry it: the Agent has no use for it.
+async fn current_session(driver: &sqlx::PgPool) -> String {
+	sqlx::query_scalar(
+		"SELECT data->>'session_id' FROM core_records WHERE kind = 'journal_session'",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap()
 }
 
 #[rstest::rstest]
