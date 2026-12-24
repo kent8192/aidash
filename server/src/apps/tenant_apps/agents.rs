@@ -519,12 +519,14 @@ async fn unavailable(
 	let Some(agent) = approved(access, Some(node), name).await? else {
 		return Ok(Some(AppAgentUnavailable::NotApproved));
 	};
+
 	match startable(store, access, name).await {
 		Ok(()) => return Ok(None),
 		Err(
 			Error::ForbiddenBecause(_)
 			| Error::AuthorityRefused(_)
 			| Error::Refused(_)
+			| Error::ToolRefused(_)
 			| Error::NotFound(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)
