@@ -21,7 +21,7 @@ pub(super) struct Prepared {
 	pub(super) changes: Vec<Change>,
 	pub(super) evidence: Vec<dependencies::Evidence>,
 	sources: BTreeSet<Uuid>,
-	changed_proposals: Vec<dependencies::Evidence>,
+	pub(super) changed_proposals: Vec<dependencies::Evidence>,
 	observed_keys: Vec<(Option<String>, dependencies::Evidence)>,
 }
 

@@ -272,30 +272,60 @@ impl SubnodeRecord {
 		{
 			return Err(Error::Invalid("new Subnode must be active".into()));
 		}
-		let row = Self::build()
-			.id(value.id.0)
-			.tenant(value.tenant.clone())
-			.node(value.node.clone())
-			.creator_run(value.creator_run_id)
-			.creator_task_id(value.creator_task_id)
-			.creator_agent_id(value.creator_agent.id.clone())
-			.creator_agent_version(value.creator_agent.version.clone())
-			.leader_agent_id(value.leader.as_ref().map(|agent| agent.id.clone()))
-			.leader_agent_version(value.leader.as_ref().map(|agent| agent.version.clone()))
-			.allowance(Json(serde_json::to_value(&value.allowance)?))
-			.thread(value.thread_id)
-			.title(value.title.clone())
-			.state("active".to_owned())
-			.created_at(value.created_at)
-			.ended_at(None)
-			.ended_reason(None)
-			.creation_key(key.to_owned())
-			.creation_fingerprint(fingerprint.to_owned())
-			.finish();
-		Self::objects()
-			.insert_with_executor(tx, &row)
-			.await
-			.map_err(framework)?;
+		let allowance = serde_json::to_value(&value.allowance)?;
+		// The id and the Thread are new, and the caller holds the creator Run that
+		// scopes the creation key, so this insert waits for nobody. No other
+		// transaction sees the row yet: locking it again here, in any mode, follows
+		// no lock order (ADR 0256).
+		lock_order::execute_fresh_row(
+			tx,
+			LockResource::Subnodes,
+			LockKey::Uuid(value.id.0),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"creator_run_id",
+							"creator_task_id",
+							"creator_agent_id",
+							"creator_agent_version",
+							"leader_agent_id",
+							"leader_agent_version",
+							"allowance",
+							"thread_id",
+							"title",
+							"state",
+							"created_at",
+							"creation_key",
+							"creation_fingerprint",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(value.id.0),
+						Expr::value(value.tenant.clone()),
+						Expr::value(value.node.clone()),
+						Expr::value(value.creator_run_id),
+						Expr::value(value.creator_task_id),
+						Expr::value(value.creator_agent.id.clone()),
+						Expr::value(value.creator_agent.version.clone()),
+						Expr::value(value.leader.as_ref().map(|agent| agent.id.clone())),
+						Expr::value(value.leader.as_ref().map(|agent| agent.version.clone())),
+						Expr::value(allowance),
+						Expr::value(value.thread_id),
+						Expr::value(value.title.clone()),
+						Expr::value("active"),
+						Expr::value(value.created_at),
+						Expr::value(key.to_owned()),
+						Expr::value(fingerprint.to_owned()),
+					]);
+			},
+		)
+		.await?;
 		for member in &value.members {
 			let row = SubnodeMemberRecord::build()
 				.subnode_id(value.id.0)

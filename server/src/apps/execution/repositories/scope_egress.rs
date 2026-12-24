@@ -181,9 +181,9 @@ impl DurableScopes {
 		let (traffic, posted, exhausted) = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
 				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
-					let _ = locked_state(tx, id, "debit").await?;
 					let mut traffic = None;
 					let bytes = if let Some(request) = request {
+						accounting::hold_run(tx, &id.tenant, settings.run_id).await?;
 						use reinhardt::query::ExprTrait as _;
 						let mut req_query = reinhardt::query::Query::select();
 						req_query
@@ -246,6 +246,7 @@ impl DurableScopes {
 					} else {
 						target
 					};
+					let _ = locked_state(tx, id, "debit").await?;
 					let mut total = daily(tx, id, day, "").await?;
 					let max = current
 						.as_ref()
@@ -735,8 +736,8 @@ impl EgressScopes for CallerTask {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
-					let _ = locked_state(tx, id, "debit").await?;
 					let mut row = locked_connection(tx, settings, connection).await?;
+					let _ = locked_state(tx, id, "debit").await?;
 					let charged = match direction {
 						Direction::Sent => &mut row.charged_sent,
 						Direction::Received => &mut row.charged_received,
@@ -780,6 +781,7 @@ impl EgressScopes for CallerTask {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					accounting::hold_run(tx, &id.tenant, settings.run_id).await?;
 					let mut row = locked_connection(tx, settings, connection).await?;
 					let stored = match direction {
 						Direction::Sent => &mut row.sent_bytes,
@@ -854,6 +856,9 @@ impl EgressScopes for CallerTask {
 				let (observed, sent, row, now, posted) =
 					scoped_timed(outside, &self.store.pool, &tenant, async |tx| {
 						use reinhardt::query::ExprTrait as _;
+						if record.outcome != "unsettled" {
+							accounting::hold_run(tx, &record.scope.tenant, record.run_id).await?;
+						}
 						let mut query = reinhardt::query::Query::select();
 						query
 							.column(reinhardt::query::ColumnRef::Asterisk)

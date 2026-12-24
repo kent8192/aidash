@@ -2199,6 +2199,16 @@ impl Store {
 				));
 			}
 			let run_id: Uuid = exec_row.try_get("id")?;
+			// Only a subject's own admission passes its Binding snapshot.
+			if admitted.is_some() {
+				crate::apps::identity::repositories::subnodes::hold_admission(
+					tx,
+					&tenant,
+					&claimed,
+					&aidash_domain::registry::EntityRef::from(agent),
+				)
+				.await?;
+			}
 			{
 				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 				let producer: Option<Uuid> = crate::database::native::query_scalar(
@@ -2496,6 +2506,13 @@ impl Store {
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **tx)
+		.await?;
+		crate::apps::identity::repositories::subnodes::hold_admission(
+			tx,
+			&tenant,
+			&claimed,
+			&aidash_domain::registry::EntityRef::from(entry),
+		)
 		.await?;
 		{
 			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};

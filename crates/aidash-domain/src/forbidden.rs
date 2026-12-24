@@ -38,6 +38,8 @@ pub enum ForbiddenReason {
 	NotGranted,
 	// The creator of a Subnode reads its Thread and never writes it.
 	SubnodeThreadReadOnly,
+	// The Conductor was to lead a Thread that is not a Conducted Thread.
+	ThreadNotConducted,
 }
 
 /// What an Agent reads for a row that does not exist, and so for one that is hidden from it.
@@ -119,6 +121,13 @@ impl Explain for ForbiddenReason {
 				),
 				SameCall::FailsAgain,
 			),
+			Self::ThreadNotConducted => (
+				agent_code!("thread_not_conducted"),
+				statement!(
+					"The Conductor leads only a Conducted Thread, and this Thread is not one."
+				),
+				SameCall::FailsAgain,
+			),
 			Self::NotGranted => (
 				agent_code!("not_granted"),
 				statement!(
@@ -157,6 +166,7 @@ mod tests {
 	#[case(ForbiddenReason::LocalRunOnly, "local_run_only")]
 	#[case(ForbiddenReason::NotGranted, "not_granted")]
 	#[case(ForbiddenReason::SubnodeThreadReadOnly, "subnode_thread_read_only")]
+	#[case(ForbiddenReason::ThreadNotConducted, "thread_not_conducted")]
 	fn a_visible_resource_states_its_reason(#[case] reason: ForbiddenReason, #[case] code: &str) {
 		let explanation = reason.explain();
 

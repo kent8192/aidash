@@ -479,15 +479,27 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		config: &AgentConfig,
 		agent: &str,
 	) -> Result<Option<Uuid>> {
-		crate::capabilities::sessions::prepare_admission(
+		let thread = crate::capabilities::sessions::prepare_admission(
 			&self.f.store,
 			self.access,
 			task,
 			config,
 			agent,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		// The Conductor leads a Thread only while it takes new Tasks.
+		if agent == aidash_domain::tool::conductor::ID
+			&& !crate::apps::workspaces::models::Thread::lock_for_task(
+				&mut **self.access.tx,
+				task.thread_id,
+			)
+			.await?
+		{
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadNotConducted,
+			));
+		}
+		Ok(thread)
 	}
 	async fn prepare_external_thread(
 		&mut self,
@@ -543,7 +555,7 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			.store
 			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
 			.await
-			.map_err(aidash_application::Error::from)
+			.map_err(Into::into)
 	}
 	async fn admit_thread(
 		&mut self,

@@ -2152,7 +2152,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -3016,7 +3017,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -3915,7 +3917,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -4741,7 +4744,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -5662,7 +5666,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -7047,7 +7052,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -34111,7 +34117,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -39365,7 +39372,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -53939,7 +53947,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -58553,7 +58562,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -59513,7 +59523,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -60945,7 +60956,8 @@
               "authority_changed",
               "local_run_only",
               "not_granted",
-              "subnode_thread_read_only"
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },

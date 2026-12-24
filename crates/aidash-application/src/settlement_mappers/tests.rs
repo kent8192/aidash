@@ -133,6 +133,7 @@ fn all_authority_reasons_collapse_to_authority_denied_public_code() {
 		ForbiddenReason::AccountSuspended,
 		ForbiddenReason::HandoffProvenanceDenied,
 		ForbiddenReason::SubnodeThreadReadOnly,
+		ForbiddenReason::ThreadNotConducted,
 	];
 	for reason in reasons {
 		let failure = map_authority_reason(reason);
