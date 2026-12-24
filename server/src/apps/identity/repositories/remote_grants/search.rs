@@ -213,7 +213,7 @@ impl SemanticSearchScope for Scope<'_> {
 		usage: &Usage,
 	) -> Result<Vec<Reserved>> {
 		let store = self.runtime.store.clone();
-		crate::generation::remote::reserve(outside, self.access()?, &store, usage)
+		crate::generation::remote::reserve(self.access()?, &store, usage)
 			.await
 			.map_err(Into::into)
 	}

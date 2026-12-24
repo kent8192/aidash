@@ -562,12 +562,12 @@ impl AgentToolRepository for Repository {
 		self.check("lease")?;
 		Ok(Box::new(Scope(self)))
 	}
-	async fn replace_remote_authority(&self) -> Result<bool> {
+	async fn replace_remote_authority(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		self.record("replace");
 		self.check("replace")?;
 		Ok(self.replace)
 	}
-	async fn grant_output(&self, task: Uuid) -> Result<bool> {
+	async fn grant_output(&self, _outside: &mut crate::OutsideTx, task: Uuid) -> Result<bool> {
 		self.record(format!("grant_output:{task}"));
 		Ok(self.outputs.contains(&task))
 	}

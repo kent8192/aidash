@@ -28,7 +28,7 @@ pub async fn migrate(
 	);
 	for (alias, url) in cell_databases(settings, config.database_url)? {
 		context.set_option("database".into(), url);
-		super::migrations::run(outside, &context)
+		super::migrations::run(&context)
 			.await
 			.map_err(|error| Error::Unavailable(format!("migration on {alias}: {error}")))?;
 	}

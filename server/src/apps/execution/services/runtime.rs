@@ -34,7 +34,8 @@ impl Harness {
 			// Admitted before the claim, so a step never waits for connections
 			// while it holds a Run (ADR 0153).
 			let mut admitted = self.federation.store.step_admission.admit().await;
-			let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
+			let visibility =
+				VisibilityEpoch::begin_for(outside, &self.federation.store, "step").await?;
 			let token = Uuid::new_v4();
 			let started = tokio::time::Instant::now();
 			let Some(run) = self
@@ -206,6 +207,7 @@ pub(crate) async fn wait_for_inference_interruption(
 			// report (ADR 0153) or count against the step task's open
 			// transactions (ADR 0224, #1967).
 			match crate::database::visibility::exempt(inference_interruption(
+				outside,
 				&store,
 				&scope,
 				id,

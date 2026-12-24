@@ -439,12 +439,26 @@ impl Plugin {
 						let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 						if preinstalled {
 							ctx.operations
-								.preinstalled_secret(name, endpoint, *secret_owner, call, key)
+								.preinstalled_secret(
+									outside,
+									name,
+									endpoint,
+									*secret_owner,
+									call,
+									key,
+								)
 								.await?
 						} else {
 							match ctx
 								.operations
-								.tenant_secret_for(name, endpoint, *secret_owner, call, key)
+								.tenant_secret_for(
+									outside,
+									name,
+									endpoint,
+									*secret_owner,
+									call,
+									key,
+								)
 								.await
 							{
 								Ok(secret) => Some(secret),

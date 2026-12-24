@@ -207,7 +207,7 @@ async fn answer(
 	let _visibility = if super::inbound::is_transaction_protocol(&request) {
 		None
 	} else {
-		match VisibilityEpoch::begin_for(&f.store, "peer").await {
+		match VisibilityEpoch::begin_for(outside, &f.store, "peer").await {
 			Ok(visibility) => Some(visibility),
 			Err(error) => return Ok(error.into()),
 		}
@@ -497,9 +497,7 @@ async fn dispatch(
 			use crate::generation::remote::{dispatch, protocol};
 			let input = input!(body, dispatch::Input);
 			match *operation {
-				"reserve" => {
-					respond(boxed(|| protocol::reserve(outside, f, admitted, input)).await)
-				}
+				"reserve" => respond(boxed(|| protocol::reserve(f, admitted, input)).await),
 				_ => respond(boxed(|| protocol::verify(outside, f, admitted, input)).await),
 			}
 		}

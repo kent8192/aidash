@@ -99,7 +99,12 @@ impl WorkerEntryRepository<Scope> for Repository {
 		drop(state);
 		Ok(remote.then(|| (self.scope(true), agent(files))))
 	}
-	async fn local_lease(&self, run: &RunMetadata, durable_audit: bool) -> Result<Option<Scope>> {
+	async fn local_lease(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+		durable_audit: bool,
+	) -> Result<Option<Scope>> {
 		assert_eq!(run.task_id, Uuid::from_u128(2));
 		assert!(durable_audit);
 		self.step("local").await?;

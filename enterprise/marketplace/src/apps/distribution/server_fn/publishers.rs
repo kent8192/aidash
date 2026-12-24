@@ -18,7 +18,6 @@ pub async fn marketplace_publishers(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				"/api/marketplace/publishers",
@@ -39,7 +38,6 @@ pub async fn marketplace_publisher_plugins(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				&(format!(
@@ -65,7 +63,6 @@ pub async fn marketplace_create_publisher(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::POST,
 				"/api/marketplace/publishers",
@@ -87,7 +84,6 @@ pub async fn marketplace_create_plugin(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::POST,
 				"/api/marketplace/plugins",
@@ -113,7 +109,6 @@ pub async fn marketplace_publish(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::POST,
 				&(format!(

@@ -112,7 +112,7 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
-				visibility.resume().await?;
+				visibility.resume(outside).await?;
 				return Err(error);
 			}
 			// Lives only from the race to its match, so its size costs nothing.
@@ -224,7 +224,7 @@ impl Executor<'_> {
 			if let Some(guard) = guard {
 				let released = guard.release().await;
 				if let Err(error) = released {
-					visibility.resume().await?;
+					visibility.resume(outside).await?;
 					return Err(error);
 				}
 			}
@@ -242,7 +242,7 @@ impl Executor<'_> {
 				store.complete_model_call(run, attempt, &refused, Outcome::Refused),
 			)
 			.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
 				reservation.abort().await?;
 			}
@@ -275,7 +275,7 @@ impl Executor<'_> {
 			store.complete_model_call(run, attempt, &usage, outcome),
 		)
 		.await;
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(reservation) = reservation {
 			if let Some(response) = settled_usage(&result) {
 				reservation.settle(outside, response).await?;

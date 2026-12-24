@@ -1361,11 +1361,14 @@ impl ExecutionVisibility for Visibility<'_> {
 	/// After a model or plugin wait, the harness rechecks its Visibility Epoch
 	/// before reacquiring authority. The Run can wait behind an Authority Change
 	/// here without holding an authority transaction (ADR 0121).
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if let Some(tenant) = self.tenant {
 			crate::database::authority_change::enter(&self.store.pool, tenant).await;
 		}
-		self.visibility.resume(self.store).await.map_err(Into::into)
+		self.visibility
+			.resume(outside, self.store)
+			.await
+			.map_err(Into::into)
 	}
 }
 #[cfg(test)]
@@ -2114,7 +2117,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				store: &self.federation.store,
 				tenant: tenant.as_str(),
 			}
-			.published_versions(run.task_id)
+			.published_versions(outside, run.task_id)
 			.await?;
 		}
 		if !attachments.is_empty() {

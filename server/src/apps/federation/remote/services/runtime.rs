@@ -412,12 +412,7 @@ impl Federation {
 	///
 	/// Callers send to several Nodes at once from one task, so each lookup runs
 	/// its transaction on a task of its own (ADR 0220, ADR 0234).
-	pub async fn route(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		sender: &Sender,
-		node: &str,
-	) -> Result<Route> {
+	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
 		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
 		crate::database::provider_io::try_isolated_task(async move {
 			let own = &runtime.config.deployment;
@@ -436,7 +431,6 @@ impl Federation {
 	/// Delivery of an immutable durable obligation may outlive its sending Node.
 	pub(crate) async fn route_delivery(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		sender: &Sender,
 		node: &str,
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,

@@ -111,7 +111,8 @@ pub async fn create_account(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::http::json_status(
 			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				let owner =
+					session_identity(outside, &runtime, &request.headers, &request.method).await?;
 				let account = super::billing(&runtime)?
 					.create_account(outside, owner, &input.label)
 					.await?;
@@ -132,7 +133,8 @@ pub async fn accounts(#[inject] runtime: Federation, request: Request) -> ViewRe
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::http::json(
 			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				let owner =
+					session_identity(outside, &runtime, &request.headers, &request.method).await?;
 				super::billing(&runtime)?.accounts(outside, owner).await
 			}
 			.await,
@@ -155,7 +157,8 @@ pub async fn account_usage(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::http::json(
 			async {
-				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				let owner =
+					session_identity(outside, &runtime, &request.headers, &request.method).await?;
 				super::billing(&runtime)?
 					.account_usage(outside, owner, account, period.starts_at, period.ends_at)
 					.await

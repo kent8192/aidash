@@ -1276,7 +1276,11 @@ async fn admission_decides_from_held_state_and_dedicated_admits_everything(
 		fn name(&self) -> &'static str {
 			"test"
 		}
-		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		async fn subscription(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_server::Result<Option<Subscription>> {
 			Ok(Some(self.0.clone()))
 		}
 		async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
@@ -1501,7 +1505,11 @@ impl PaymentState for DelayedTier {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		account: Uuid,
+	) -> aidash_server::Result<Option<Subscription>> {
 		store::subscription(&self.pool, account).await
 	}
 	async fn change_tier(&self, account: Uuid, tier: &str) -> aidash_server::Result<()> {
@@ -1614,7 +1622,11 @@ impl PaymentState for DelayedRead {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(&self, account: Uuid) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		account: Uuid,
+	) -> aidash_server::Result<Option<Subscription>> {
 		let subscription = store::subscription(&self.pool, account).await;
 		self.entered.notify_one();
 		self.release.notified().await;
@@ -1733,7 +1745,11 @@ impl PaymentState for SilentProcessor {
 	fn name(&self) -> &'static str {
 		"test"
 	}
-	async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+	async fn subscription(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> aidash_server::Result<Option<Subscription>> {
 		if let Some((pool, account)) = &self.expire {
 			expire_tier_change(pool, *account).await;
 		}
@@ -3765,7 +3781,11 @@ async fn the_covering_tier_caps_schedules_on_cloud_only(
 		fn name(&self) -> &'static str {
 			"test"
 		}
-		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+		async fn subscription(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_server::Result<Option<Subscription>> {
 			Ok(self.0.clone())
 		}
 		async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {

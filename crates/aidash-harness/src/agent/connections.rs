@@ -265,7 +265,7 @@ impl Executor<'_> {
 				.environment
 				.reconnect_plugin_tools(outside, run, &pending.resource)
 				.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(guard) = guard {
 				guard.resume().await?;
 			}

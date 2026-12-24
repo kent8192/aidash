@@ -77,7 +77,13 @@ impl InferenceAdmissionRepository<u64> for Repository {
 	fn remote(&self) -> bool {
 		self.remote
 	}
-	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<u64> {
+	async fn admit_remote(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		attempt: Uuid,
+		digest: String,
+		summary: bool,
+	) -> Result<u64> {
 		self.record("remote")?;
 		self.summary.lock().unwrap().push(summary);
 		*self.admitted.lock().unwrap() = Some((attempt, digest));

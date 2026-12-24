@@ -150,7 +150,7 @@ pub(crate) async fn run_watchers(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-	let due = match repository::due_watchers(&f.store.pool, now, BATCH).await {
+	let due = match repository::due_watchers(outside, &f.store.pool, now, BATCH).await {
 		Ok(due) => due,
 		Err(error) => {
 			tracing::warn!(%error, "due Watchers could not be read");

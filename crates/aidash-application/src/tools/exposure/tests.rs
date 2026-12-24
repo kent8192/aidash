@@ -120,7 +120,13 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: read_record_chunk")
 	}
-	async fn human_request(&self, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> Result<HumanRequest> {
 		panic!("unexpected tool effect: human_request")
 	}
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {

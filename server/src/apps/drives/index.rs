@@ -629,7 +629,7 @@ async fn run_plan(
 				tokio::spawn(async move {
 					let outcome =
 						leased_settlement::reconcile_until_expiry(staging::LEASE_TIME, || {
-							claim.reconcile_release(&store, &tenant, build, state)
+							claim.reconcile_release(outside, &store, &tenant, build, state)
 						})
 						.await;
 					report_unexecuted_release(&claim, &outcome);

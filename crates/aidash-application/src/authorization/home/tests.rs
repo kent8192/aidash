@@ -163,7 +163,7 @@ impl Repository {
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	async fn node_address(&self, _: Uuid) -> Result<String> {
+	async fn node_address(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<String> {
 		Ok("aidash://home/airy-hawk-2lu4as22".into())
 	}
 	fn identity(&self) -> Option<ExecutionPrincipal> {
@@ -227,6 +227,7 @@ impl HomeRepository for Repository {
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		_: &str,
 		path: &str,
@@ -290,6 +291,7 @@ impl HomeRepository for Repository {
 	}
 	async fn semantic_status(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		binding: &Binding,
 		reason: Option<Failure>,

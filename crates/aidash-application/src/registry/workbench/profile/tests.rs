@@ -156,7 +156,11 @@ impl ProfileRepository for Repository {
 			result
 		})
 	}
-	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
+	async fn page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+	) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
 		let mut s = self.state.lock().unwrap();
 		assert!(!s.active);
@@ -173,7 +177,12 @@ impl ProfileRepository for Repository {
 			profile("partial", true, json!([rule(), foreign])),
 		])
 	}
-	async fn administered(&self, tenant: &str, _after: Option<&str>) -> Result<Vec<TestProfile>> {
+	async fn administered(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		_after: Option<&str>,
+	) -> Result<Vec<TestProfile>> {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("administered");
 		if !self.authorized {
@@ -189,17 +198,33 @@ impl ProfileRepository for Repository {
 		}
 		Ok(())
 	}
-	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
+	async fn tenant_secret_hosts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		name: &str,
+	) -> Result<Option<Vec<String>>> {
 		assert_eq!(tenant, "tenant");
 		self.state.lock().unwrap().calls.push("secret");
 		Ok((name == "key" && !self.secret_hosts.is_empty()).then(|| self.secret_hosts.clone()))
 	}
-	async fn definition(&self, tenant: &str, entry: &EntityRef) -> Result<Entry> {
+	async fn definition(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		entry: &EntityRef,
+	) -> Result<Entry> {
 		assert_eq!((tenant, entry), ("tenant", &reference("tool")));
 		self.state.lock().unwrap().calls.push("definition");
 		Ok(tool())
 	}
-	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile> {
+	async fn save(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: &str,
+		input: &ProfileInput,
+	) -> Result<TestProfile> {
 		assert_eq!(tenant, "tenant");
 		assert_eq!(id, "profile");
 		let mut s = self.state.lock().unwrap();

@@ -62,6 +62,7 @@ impl Authority for Fake {
 	}
 	async fn served(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		_: uuid::Uuid,
 		bytes: u64,
@@ -298,7 +299,13 @@ impl Authority for LiveAuthority {
 			Ok(Some(self.proxy.clone()))
 		}
 	}
-	async fn served(&self, _: &str, _: uuid::Uuid, _: u64) -> aidash_application::Result<()> {
+	async fn served(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: uuid::Uuid,
+		_: u64,
+	) -> aidash_application::Result<()> {
 		Ok(())
 	}
 }

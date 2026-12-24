@@ -253,13 +253,18 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn source_revision(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
 		self.inner.source_revision(source, run).await
 	}
 
-	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		self.inner.cache_scope(run).await
 	}
 
@@ -316,6 +321,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn wait_for_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<aidash_application::ports::execution::InferenceInterruption> {
@@ -326,6 +332,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	fn watch_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Pin<
@@ -345,6 +352,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -567,7 +575,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 						Box::pin(disposal::run_owner(async move {
 							let guard = Guard::begin(&f_parent, &leased).await.unwrap();
 							let mut visibility_epoch =
-								VisibilityEpoch::begin_for(&f_parent.store, "step")
+								VisibilityEpoch::begin_for(outside, &f_parent.store, "step")
 									.await
 									.unwrap();
 							let expected = ExpectedVisibilityEpoch(visibility_epoch.commit_epoch());

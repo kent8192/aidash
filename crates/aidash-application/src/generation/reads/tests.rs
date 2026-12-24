@@ -86,7 +86,12 @@ impl Drop for Pages {
 }
 #[async_trait]
 impl GenerationPages for Pages {
-	async fn page(&mut self, _tenant: &str, offset: usize) -> Result<Vec<Request>> {
+	async fn page(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		offset: usize,
+	) -> Result<Vec<Request>> {
 		let pause = {
 			let mut state = self.state.lock().unwrap();
 			if self.subject {

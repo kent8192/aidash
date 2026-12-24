@@ -18,7 +18,6 @@ pub async fn marketplace_session(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				"/api/marketplace/session",
@@ -38,7 +37,6 @@ pub async fn marketplace_catalog(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				"/api/marketplace/catalog",
@@ -59,7 +57,6 @@ pub async fn marketplace_detail(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				&(format!(

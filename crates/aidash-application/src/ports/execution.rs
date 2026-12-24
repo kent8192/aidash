@@ -1251,7 +1251,7 @@ pub trait ExecutionAuthority: Send + Sync {
 pub trait ExecutionVisibility: Send {
 	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
-	async fn resume(&mut self) -> Result<()>;
+	async fn resume(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// Expected Visibility Epoch propagated into parent-correlated child tasks
 	/// (Tool Batch, Decision Judge; ADR 0153, ADR 0234).
 	fn expected_epoch(&self) -> Option<crate::task_group::ExpectedVisibilityEpoch> {

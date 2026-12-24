@@ -358,7 +358,11 @@ impl GenerationProtocolLease for Lease {
 }
 #[async_trait]
 impl GenerationProtocolReservation for Lease {
-	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
+	async fn reserve(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		usage: &Usage,
+	) -> Result<Vec<Reserved>> {
 		self.world.point("local.reserve").await?;
 		self.reserved = true;
 		Ok(vec![Reserved {
@@ -393,11 +397,21 @@ impl GenerationProtocolAuthority for World {
 		let available = self.0.lock().unwrap().worker_available;
 		Ok(available.then(|| self.lease() as Box<dyn GenerationProtocolReservation>))
 	}
-	async fn verify_semantic(&self, _: &Description, operation: &Operation) -> Result<()> {
+	async fn verify_semantic(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Description,
+		operation: &Operation,
+	) -> Result<()> {
 		assert_eq!(operation.query, "日本");
 		self.point("semantic.verify").await
 	}
-	async fn verify_peer(&self, _: &str, input: &Input) -> Result<bool> {
+	async fn verify_peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		input: &Input,
+	) -> Result<bool> {
 		assert!(matches!(
 			input.usage.purpose,
 			Purpose::Inference | Purpose::Summary
@@ -405,7 +419,12 @@ impl GenerationProtocolAuthority for World {
 		self.point("peer.verify").await?;
 		Ok(self.0.lock().unwrap().peer_verified)
 	}
-	async fn reserve_peer(&self, home: &str, input: &Input) -> Result<Vec<Reserved>> {
+	async fn reserve_peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		home: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>> {
 		assert_eq!(home, "aidash://home");
 		assert_eq!(self.0.lock().unwrap().active, 0);
 		self.point("peer.reserve").await?;
@@ -423,20 +442,31 @@ impl GenerationProtocolAuthority for World {
 }
 #[async_trait]
 impl GenerationProtocolRepository for World {
-	async fn description(&self, run: Uuid, home: &str) -> Result<Description> {
+	async fn description(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: Uuid,
+		home: &str,
+	) -> Result<Description> {
 		self.point("description").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(run, state.run.id);
 		assert_eq!(home, state.run.home_node);
 		Ok(state.description.clone())
 	}
-	async fn run(&self, admission: Uuid) -> Result<Run> {
+	async fn run(&self, _outside: &mut crate::OutsideTx, admission: Uuid) -> Result<Run> {
 		self.point("run").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(admission, state.run.id);
 		Ok(state.run.clone())
 	}
-	async fn semantic_ready(&self, admission: Uuid, grant: Uuid, step: i32) -> Result<bool> {
+	async fn semantic_ready(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		admission: Uuid,
+		grant: Uuid,
+		step: i32,
+	) -> Result<bool> {
 		self.point("semantic.ready").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(
@@ -449,13 +479,17 @@ impl GenerationProtocolRepository for World {
 struct Visibility(World);
 #[async_trait]
 impl DispatchVisibility for Visibility {
-	async fn terminal_record(&mut self, _: Uuid) -> Result<Option<Record>> {
+	async fn terminal_record(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Record>> {
 		Ok(self.0.0.lock().unwrap().record.clone())
 	}
-	async fn abort_stale_preparations(&mut self) -> Result<()> {
+	async fn abort_stale_preparations(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		panic!("admission does not reconcile")
 	}
-	async fn pending(&mut self) -> Result<Vec<Uuid>> {
+	async fn pending(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		panic!("admission does not reconcile")
 	}
 }
@@ -481,11 +515,16 @@ impl GenerationDispatchRepository for World {
 		self.0.lock().unwrap().record = Some(record);
 		Ok(())
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
+	async fn record(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
 		self.point("dispatch.record").await?;
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		input: &Input,
+		receipts: &[Reserved],
+	) -> Result<u64> {
 		self.point("dispatch.admit").await?;
 		assert_eq!(self.0.lock().unwrap().active, 0);
 		assert_eq!(receipts.len(), 2);
@@ -499,7 +538,14 @@ impl GenerationDispatchRepository for World {
 		self.0.lock().unwrap().record.as_mut().unwrap().state = "DISPATCHED".into();
 		Ok(1)
 	}
-	async fn finalize(&self, _: Uuid, from: &str, state: &str, result: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		from: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<u64> {
 		self.point("dispatch.finalize").await?;
 		let mut data = self.0.lock().unwrap();
 		let record = data.record.as_mut().unwrap();
@@ -510,11 +556,14 @@ impl GenerationDispatchRepository for World {
 		record.finalization = Some(result.clone());
 		Ok(1)
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		self.point("visibility").await?;
 		Ok(Box::new(Visibility(self.clone())))
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		self.point("peer.finalized").await?;
 		self.0
 			.lock()
@@ -528,11 +577,21 @@ impl GenerationDispatchRepository for World {
 }
 #[async_trait]
 impl GenerationDispatchSettlement for World {
-	async fn local(&self, _: &Usage, result: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Usage,
+		result: &Finalization,
+	) -> Result<()> {
 		assert_eq!(result, &Finalization::Aborted {});
 		self.point("local.abort").await
 	}
-	async fn peer(&self, _: &str, input: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		input: &FinalizeInput,
+	) -> Result<bool> {
 		assert_eq!(input.result, Finalization::Aborted {});
 		self.point("peer.abort").await?;
 		Ok(true)

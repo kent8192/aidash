@@ -286,6 +286,7 @@ impl Watch<Event> for Context {
 	}
 	async fn frame(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		event: &Event,
 		control: &Control,
 	) -> std::result::Result<Option<Frame>, Closed> {
@@ -403,7 +404,7 @@ impl Service {
 		context.authority(true).await?;
 		context.admitted();
 		if cursor < 0 {
-			let _visibility = VisibilityEpoch::begin_for(&context.f.store, "sse").await?;
+			let _visibility = VisibilityEpoch::begin_for(outside, &context.f.store, "sse").await?;
 			self.record_read(Reasons::INITIAL);
 			cursor = crate::database::native::query_scalar(
 				&reinhardt::query::Query::select()

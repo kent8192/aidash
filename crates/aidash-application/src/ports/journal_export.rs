@@ -78,6 +78,7 @@ mod tests {
 	impl JournalSource for Source {
 		async fn export(
 			&self,
+			_outside: &mut crate::OutsideTx,
 			_: &TenancyScope,
 			_: Uuid,
 			_: Uuid,

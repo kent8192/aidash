@@ -787,7 +787,12 @@ fn scripted<'a>(answer: Answer) -> Scripted<'a> {
 
 #[async_trait::async_trait]
 impl ConsumerReader for Scripted<'_> {
-	async fn read(&self, sample: &Sample, _consumer: Uuid) -> PilotReadOutcome {
+	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		sample: &Sample,
+		_consumer: Uuid,
+	) -> PilotReadOutcome {
 		provider_io::require_no_transaction("scripted consumer read");
 		self.reads.fetch_add(1, Ordering::SeqCst);
 		if let Some(meet) = &self.meet {

@@ -206,7 +206,7 @@ impl Drop for Read {
 }
 #[async_trait]
 impl GenerationProvisionRead for Read {
-	async fn jobs(&mut self) -> Result<Vec<Request>> {
+	async fn jobs(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Request>> {
 		point(&self.0, "scan").await?;
 		Ok(self.0.lock().unwrap().scan.clone())
 	}
@@ -224,7 +224,7 @@ impl GenerationProvisioning for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		self.0.lock().unwrap().now
 	}
-	async fn dispatch_remote(&self) -> Result<()> {
+	async fn dispatch_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "dispatch").await
 	}
 	async fn reconcile_foreign(&self) -> Result<()> {
@@ -233,7 +233,10 @@ impl GenerationProvisioning for Repository {
 	async fn reconcile_retirements(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn begin_read(&self) -> Result<Box<dyn GenerationProvisionRead>> {
+	async fn begin_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn GenerationProvisionRead>> {
 		point(&self.0, "read_begin").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Read(self.0.clone())))

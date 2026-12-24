@@ -262,7 +262,7 @@ pub async fn notice_pass(
 	use repository::NoticeDelivery;
 	let now = Utc::now();
 	let mut completed = 0;
-	for budget in repository::with_soft_limits(&f.store.pool).await? {
+	for budget in repository::with_soft_limits(outside, &f.store.pool).await? {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&budget.tenant)?;
 		let window = budget
 			.definition

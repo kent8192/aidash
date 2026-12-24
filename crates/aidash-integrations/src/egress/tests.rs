@@ -44,11 +44,16 @@ trait Authority: Send + Sync {
 struct AuthorityScopes(Arc<dyn Authority>);
 #[async_trait]
 impl EgressScopes for AuthorityScopes {
-	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
+	async fn resolve(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+	) -> Result<aidash_application::egress::ScopeSettings> {
 		Ok(scope_settings())
 	}
 	async fn admit_external(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 		service: &str,
 		method: &str,
@@ -1218,11 +1223,16 @@ struct ScopeServiceFixture {
 }
 #[async_trait]
 impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
-	async fn resolve(&self, credential: &str) -> Result<aidash_application::egress::ScopeSettings> {
+	async fn resolve(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		credential: &str,
+	) -> Result<aidash_application::egress::ScopeSettings> {
 		self.scopes.resolve(credential).await
 	}
 	async fn admit_external(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 		service: &str,
 		_: &str,
@@ -3100,11 +3110,16 @@ struct GatewayTestScopes {
 
 #[async_trait]
 impl EgressScopes for GatewayTestScopes {
-	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
+	async fn resolve(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+	) -> Result<aidash_application::egress::ScopeSettings> {
 		Ok(scope_settings())
 	}
 	async fn admit_external(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &str,
 		_: &str,
 		_: &str,

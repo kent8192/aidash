@@ -303,7 +303,7 @@ async fn initialize_as(
 	crate::apps::identity::services::sign_in::check_restrictions(outside, &federation).await?;
 	dashboard_authority(&federation).reconcile_policy().await?;
 	if let Some(sign_in) = &federation.config.sign_in {
-		sign_in.reconcile(&federation).await?;
+		sign_in.reconcile(outside, &federation).await?;
 	}
 	context.set_singleton(settings.clone());
 	context.set_singleton(federation.clone());
@@ -770,6 +770,7 @@ impl RuntimeTasks {
 			tasks.spawn_service(
 				"dashboard display retention",
 				runtime_task(crate::dashboard_auth::enforce_display_retention(
+					outside,
 					recovery_runtime.clone(),
 					receiver.clone(),
 				)),
@@ -785,7 +786,9 @@ impl RuntimeTasks {
 					move |_| {
 						let runtime = runtime.clone();
 						async move {
-							match crate::dashboard_auth::settle_restorations(&runtime).await {
+							match crate::dashboard_auth::settle_restorations(outside, &runtime)
+								.await
+							{
 								Ok(0) => {}
 								Ok(left) => {
 									tracing::warn!(left, "identity restorations are not withdrawn");
@@ -829,8 +832,10 @@ impl RuntimeTasks {
 							Err(error) => tracing::warn!(%error, "schedules pass failed"),
 						}
 						// Soft Limit mail of Budgets rides the same loop (#1012).
-						if let Err(error) =
-							crate::apps::identity::services::budgets::notice_pass(&scheduler).await
+						if let Err(error) = crate::apps::identity::services::budgets::notice_pass(
+							outside, &scheduler,
+						)
+						.await
 						{
 							tracing::warn!(%error, "budget notice pass failed");
 						}
@@ -957,7 +962,7 @@ impl RuntimeTasks {
 			let commits = recovery_runtime.notify.clone();
 			tasks.spawn_service("Task Pod placement", async move {
 				crate::apps::execution::repositories::placement::watch_releases(
-					&observer, commits, shutdown,
+					outside, &observer, commits, shutdown,
 				)
 				.await
 			});

@@ -58,10 +58,7 @@ pub(super) fn cell_aliases<'a>(names: impl Iterator<Item = &'a String>) -> Resul
 /// including creation of the native ledger. Dropping the transaction on errors
 /// or cancellation releases it; no session lock can leak into the pool.
 #[allow(clippy::disallowed_methods)] // The owner applies migrations; no Tenant data is read.
-pub async fn run(
-	outside: &mut aidash_application::OutsideTx,
-	context: &CommandContext,
-) -> Result<()> {
+pub async fn run(context: &CommandContext) -> Result<()> {
 	let url = context
 		.option("database")
 		.ok_or_else(|| Error::Invalid("migration database is required".into()))?;
@@ -75,7 +72,7 @@ pub async fn run(
 		.map_err(|_| {
 			Error::Unavailable("Failed to connect to PostgreSQL migration database".into())
 		})?;
-	let mut schema_lock = connection.begin_with(outside).await?;
+	let mut schema_lock = connection.begin().await?;
 	let (sql, values) = Query::select()
 		.expr(SimpleExpr::FunctionCall(
 			"pg_advisory_xact_lock".into_iden(),
@@ -402,7 +399,7 @@ pub async fn run_local(
 ) -> Result<()> {
 	let settings = crate::config::startup::load_settings()?;
 	let _issuer = super::workload::prepare_migration(&settings).await?;
-	run(outside, context).await
+	run(context).await
 }
 
 /// Reuse Reinhardt's argument grammar and selected settings. Other management
@@ -514,7 +511,7 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
 			for (alias, url) in targets {
 				context.set_option("database".into(), url);
-				run(outside, &context).await.map_err(|error| {
+				run(&context).await.map_err(|error| {
 					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
 				})?;
 			}

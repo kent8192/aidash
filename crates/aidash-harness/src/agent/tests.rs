@@ -474,6 +474,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn conductor_completion_gate(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(self
@@ -512,7 +513,11 @@ impl ExecutionStore for Backend {
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		Ok(self.0.plan_activity.lock().unwrap().clone())
 	}
-	async fn duty_script(&self, _: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+	async fn duty_script(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::duties::scripts::TaskScript> {
 		Ok(self.0.duty_script.clone())
 	}
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
@@ -520,7 +525,13 @@ impl ExecutionStore for Backend {
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
+	async fn wait_events(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		after: i64,
+		filter: &WaitFilter,
+	) -> Result<WaitEvents> {
 		let rows = self.0.workspace_events.lock().unwrap();
 		let upper_bound_gen = run.recovery.wait_continuation.as_ref().map_or_else(
 			|| rows.last().map_or(after, |e| e.generation),
@@ -547,6 +558,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn external_agent_allowance_end(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		operation: Uuid,
 	) -> Result<Option<ExternalAgentSeatHoldState>> {
@@ -583,6 +595,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn outage_turn(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &str,
 		_: chrono::DateTime<chrono::Utc>,
@@ -683,7 +696,13 @@ impl ExecutionStore for Backend {
 		outcomes.push(outcome);
 		Ok(())
 	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+		kind: &str,
+		data: Value,
+	) -> Result<Event> {
 		assert!(matches!(kind, "mcp.input_failed" | "execution.recovered"));
 		self.0
 			.emitted
@@ -703,7 +722,11 @@ impl ExecutionStore for Backend {
 			created_at: chrono::Utc::now(),
 		})
 	}
-	async fn run_inputs(&self, run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<Vec<aidash_domain::run_input::RunInput>> {
 		let _ = run;
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
@@ -780,6 +803,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn completed_invocation(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		token: Uuid,
 		key: &str,
@@ -904,7 +928,11 @@ impl ExecutionStore for Backend {
 		}
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		let _ = messages;
 		Ok(self.0.human_media_pending)
 	}
@@ -924,6 +952,7 @@ impl ExecutionStore for Backend {
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -1035,6 +1064,7 @@ impl ExecutionCatalog for Backend {
 impl ExecutionHome for Backend {
 	async fn human_request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		kind: &str,
 		prompt: &str,
@@ -1094,7 +1124,12 @@ impl ExecutionHome for Backend {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
-	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		task: &Task,
+		agent: &Entry,
+	) -> Result<Task> {
 		let _ = (task, agent);
 		self.record("home.claim");
 		Ok(self.task_value())
@@ -1304,7 +1339,12 @@ impl ExecutionHome for Backend {
 		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
 	}
-	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		parent: Uuid,
+		ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		let _ = parent;
 		self.record("home.abandon_unassigned");
 		let skipped = self.0.abandon_skipped.lock().unwrap();
@@ -1316,7 +1356,13 @@ impl ExecutionHome for Backend {
 		self.0.abandoned.lock().unwrap().push(abandoned.clone());
 		Ok(abandoned)
 	}
-	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		kind: &str,
+		data: Value,
+	) -> Result<()> {
 		let _ = (key, kind, data);
 		self.record("home.report");
 		Ok(())
@@ -1529,7 +1575,7 @@ impl ExecutionAuthority for Backend {
 		self.record("authority.release");
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("authority.resume");
 		if self.0.deny_resume {
 			Err(Error::Forbidden)
@@ -1609,6 +1655,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn hydrate_start_l0(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
@@ -1796,13 +1843,18 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn source_revision(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
 		let _ = run;
 		Ok(*self.0.skill_revision.lock().unwrap())
 	}
-	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		let _ = run;
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
@@ -1838,6 +1890,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn url_intents(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(self.0.url_intents.clone())
@@ -1867,6 +1920,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption> {
@@ -1885,6 +1939,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	fn watch_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		included_input_seq: i64,
 	) -> std::pin::Pin<
@@ -1979,7 +2034,7 @@ impl ExecutionVisibility for Backend {
 		self.record("visibility.suspend");
 		Ok(())
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("visibility.resume");
 		if self.0.deny_visibility_resume {
 			Err(Error::Unavailable("visibility resume failed".into()))
@@ -2199,7 +2254,7 @@ impl InferenceReservation for Backend {
 		self.record("reservation.settle");
 		Ok(())
 	}
-	async fn abort(self: Box<Self>) -> Result<()> {
+	async fn abort(self: Box<Self>, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("reservation.abort");
 		Ok(())
 	}

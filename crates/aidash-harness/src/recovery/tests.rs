@@ -31,6 +31,7 @@ impl ExecutionRecoveryStore for Repository {
 	}
 	async fn connection_wait_policy(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_application::connection_wait::Policy>> {
 		Ok(self
@@ -42,6 +43,7 @@ impl ExecutionRecoveryStore for Repository {
 	}
 	async fn connection_request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		prompt: &str,
 		_key: &str,
@@ -59,7 +61,11 @@ impl ExecutionRecoveryStore for Repository {
 		})
 	}
 
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		Ok((token == self.token)
 			.then(|| self.run.lock().unwrap().clone())
 			.flatten())

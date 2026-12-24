@@ -115,6 +115,7 @@ struct Sources {
 impl Peers for Sources {
 	async fn route(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		node: &str,
 		request: &crate::federation::inbound::RequestDigest<'_>,
 	) -> Result<Route> {
@@ -137,7 +138,13 @@ struct Wire {
 }
 #[async_trait]
 impl Transport for Wire {
-	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		route: &Route,
+		path: &str,
+		body: &Value,
+	) -> Result<Reply> {
 		assert_eq!(body, &json!({"grant_id":"grant"}));
 		self.log
 			.lock()
@@ -283,7 +290,13 @@ async fn personal_call_preserves_known_nondelivery_and_typed_results() {
 	}
 	#[async_trait]
 	impl Transport for CallWire {
-		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &Route,
+			_: &str,
+			_: &Value,
+		) -> Result<Reply> {
 			if !self.delivered {
 				return Err(Error::ToolNotDelivered {
 					message: "peer unavailable".into(),
@@ -304,6 +317,7 @@ async fn personal_call_preserves_known_nondelivery_and_typed_results() {
 	impl Peers for CallPeers {
 		async fn route(
 			&self,
+			_outside: &mut crate::OutsideTx,
 			node: &str,
 			request: &crate::federation::inbound::RequestDigest<'_>,
 		) -> Result<Route> {
@@ -417,6 +431,7 @@ async fn a_home_command_outlasts_one_leaf_authority_call() {
 	impl Peers for HomePeer {
 		async fn route(
 			&self,
+			_outside: &mut crate::OutsideTx,
 			node: &str,
 			_: &crate::federation::inbound::RequestDigest<'_>,
 		) -> Result<Route> {
@@ -426,7 +441,13 @@ async fn a_home_command_outlasts_one_leaf_authority_call() {
 	struct SlowWire;
 	#[async_trait]
 	impl Transport for SlowWire {
-		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &Route,
+			_: &str,
+			_: &Value,
+		) -> Result<Reply> {
 			tokio::time::sleep(HOME_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
 			Ok(reply(200))
 		}
@@ -445,6 +466,7 @@ async fn a_home_command_that_never_answers_ends_at_the_command_budget() {
 	impl Peers for HomePeer {
 		async fn route(
 			&self,
+			_outside: &mut crate::OutsideTx,
 			node: &str,
 			_: &crate::federation::inbound::RequestDigest<'_>,
 		) -> Result<Route> {
@@ -454,7 +476,13 @@ async fn a_home_command_that_never_answers_ends_at_the_command_budget() {
 	struct SilentWire;
 	#[async_trait]
 	impl Transport for SilentWire {
-		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &Route,
+			_: &str,
+			_: &Value,
+		) -> Result<Reply> {
 			std::future::pending().await
 		}
 	}
@@ -489,6 +517,7 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 	impl Peers for HomePeer {
 		async fn route(
 			&self,
+			_outside: &mut crate::OutsideTx,
 			node: &str,
 			_: &crate::federation::inbound::RequestDigest<'_>,
 		) -> Result<Route> {
@@ -498,7 +527,13 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 	struct HomeWire(Option<u16>);
 	#[async_trait]
 	impl Transport for HomeWire {
-		async fn request(&self, _: &Route, path: &str, _: &Value) -> Result<Reply> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &Route,
+			path: &str,
+			_: &Value,
+		) -> Result<Reply> {
 			match self.0 {
 				Some(status) => Ok(reply(status)),
 				None if path.ends_with("/describe") => std::future::pending().await,

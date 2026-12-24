@@ -446,7 +446,7 @@ impl NodeRegistrations {
 				// transactions.
 				let _visibility = match choice {
 					AskChoice::RunOnly => None,
-					_ => Some(VisibilityEpoch::begin_for(&f.store, "registration").await?),
+					_ => Some(VisibilityEpoch::begin_for(outside, &f.store, "registration").await?),
 				};
 				f.store
 					.pool
@@ -586,7 +586,7 @@ impl NodeRegistrations {
 				listed = Some(pattern.as_str().to_owned());
 				let visibility = match choice {
 					AskChoice::RunOnly => None,
-					_ => Some(VisibilityEpoch::begin_for(&f.store, "registration").await?),
+					_ => Some(VisibilityEpoch::begin_for(outside, &f.store, "registration").await?),
 				};
 				f.store
 					.pool

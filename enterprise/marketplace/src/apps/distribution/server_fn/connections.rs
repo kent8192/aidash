@@ -18,7 +18,6 @@ pub async fn marketplace_connections(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				"/api/marketplace/connections",

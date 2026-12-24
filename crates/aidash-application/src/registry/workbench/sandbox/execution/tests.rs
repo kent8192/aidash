@@ -177,7 +177,7 @@ impl ExecutionRepository for Repository {
 			result
 		})
 	}
-	async fn read_session(&self, id: Uuid) -> Result<TestSession> {
+	async fn read_session(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<TestSession> {
 		assert_eq!(id, session().id);
 		let mut s = self.state.lock().unwrap();
 		assert!(!s.active);
@@ -187,6 +187,7 @@ impl ExecutionRepository for Repository {
 	}
 	async fn progress(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		id: Uuid,
 		conversation: Value,
 		calls: Value,
@@ -206,7 +207,12 @@ impl ExecutionRepository for Repository {
 		}
 		Ok(())
 	}
-	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()> {
+	async fn finish(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		outcome: &TestOutcome,
+	) -> Result<()> {
 		assert_eq!(id, session().id);
 		let mut s = self.state.lock().unwrap();
 		assert!(!s.active);

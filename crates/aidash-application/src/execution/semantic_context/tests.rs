@@ -170,7 +170,7 @@ impl RunSemanticRepository for Repository {
 		state.budget = Some(budget);
 		Ok(state.remote_result.clone())
 	}
-	async fn refresh_remote(&self) -> Result<()> {
+	async fn refresh_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.0.lock().unwrap().record("refresh")
 	}
 	async fn local_scope(&self) -> Result<Box<dyn RunSemanticScope + '_>> {

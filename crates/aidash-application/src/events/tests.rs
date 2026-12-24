@@ -37,7 +37,7 @@ impl Drop for Batch {
 }
 #[async_trait]
 impl EventOutbox for Outbox {
-	async fn claim(&self) -> Result<Box<dyn EventOutboxBatch>> {
+	async fn claim(&self, _outside: &mut crate::OutsideTx) -> Result<Box<dyn EventOutboxBatch>> {
 		self.state.held.store(true, Ordering::SeqCst);
 		Ok(Box::new(Batch {
 			events: self.events.clone(),
@@ -56,7 +56,12 @@ impl EventOutboxBatch for Batch {
 	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch> {
 		Some(ExpectedVisibilityEpoch(CLAIMED))
 	}
-	async fn finish(&self, id: Uuid, error: Option<String>) -> Result<bool> {
+	async fn finish(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		error: Option<String>,
+	) -> Result<bool> {
 		assert!(self.state.held.load(Ordering::SeqCst));
 		// As a database transaction does, on whichever task it runs.
 		if check_expected_epoch(self.state.moved_to.unwrap_or(CLAIMED)).is_err() {
@@ -241,7 +246,7 @@ impl EventSubscription for Subscription {
 }
 #[async_trait]
 impl EventInbox for Receiver {
-	async fn receive(&self, _id: Uuid) -> Result<bool> {
+	async fn receive(&self, _outside: &mut crate::OutsideTx, _id: Uuid) -> Result<bool> {
 		self.calls.lock().unwrap().push("commit");
 		if self.fail {
 			Err(Error::Internal("inbox unavailable".into()))

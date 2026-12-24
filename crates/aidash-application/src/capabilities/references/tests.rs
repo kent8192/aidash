@@ -16,7 +16,7 @@ impl ReferenceRepository for Receipts {
 	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
-	async fn snapshot(&self, _: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
 	async fn read_for_drive(
@@ -45,13 +45,17 @@ impl ReferenceRepository for Receipts {
 	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
-	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
 		Ok(self.rows.clone())
 	}
-	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}
@@ -139,7 +143,7 @@ impl ReferenceRepository for Harvesting {
 	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
-	async fn snapshot(&self, _: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
 	async fn read_for_drive(
@@ -168,17 +172,21 @@ impl ReferenceRepository for Harvesting {
 	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
-	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
 		// The settled Reference keeps the proof it persisted before the harvest.
 		Ok(vec![(
 			Uuid::from_u128(1),
 			json!({"operation_id": self.operation, "document_job": {}, "result_digest": "a".repeat(64)}),
 		)])
 	}
-	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}

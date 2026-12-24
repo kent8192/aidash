@@ -1657,7 +1657,10 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -1980,7 +1983,10 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -2430,7 +2436,10 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 		) -> aidash_application::Result<()> {
 			result
 		}
-		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+		async fn resume_visibility(
+			&mut self,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> aidash_application::Result<()> {
 			Ok(())
 		}
 	}
@@ -2474,7 +2483,9 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 	let a_runs = Arc::new(AtomicUsize::new(0));
 	match a_admitted {
 		None => {
-			let vis = VisibilityEpoch::begin_for(&store, "step").await.unwrap();
+			let vis = VisibilityEpoch::begin_for(outside, &store, "step")
+				.await
+				.unwrap();
 			let harness = crate::apps::execution::services::runtime::Harness {
 				federation: f.clone(),
 			};

@@ -188,6 +188,7 @@ impl RemoteGrants {
 		// The chain was just re-evaluated, so a grant near its hour is renewed
 		// while its Run lives (ADR 0109); never fails the description.
 		renewal::after_use(
+			outside,
 			&f,
 			&description.source_tenant,
 			&admitted.sender.to_string(),

@@ -134,7 +134,7 @@ impl Accounts for Scope {
 	fn now(&self) -> DateTime<Utc> {
 		self.state.lock().unwrap().now
 	}
-	async fn identities(&self) -> Result<Vec<Account>> {
+	async fn identities(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
 		let account = self.state.lock().unwrap().account.clone();
 		Ok(if account.disabled_at.is_none() {
 			vec![account]
@@ -142,7 +142,7 @@ impl Accounts for Scope {
 			vec![]
 		})
 	}
-	async fn active(&self) -> Result<Vec<Account>> {
+	async fn active(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Account>> {
 		Ok(if self.active {
 			vec![self.state.lock().unwrap().account.clone()]
 		} else {
@@ -151,6 +151,7 @@ impl Accounts for Scope {
 	}
 	async fn record_valid(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		started: DateTime<Utc>,
 		valid_since: Option<DateTime<Utc>>,
@@ -165,7 +166,12 @@ impl Accounts for Scope {
 		}
 		Ok(())
 	}
-	async fn disable_if_current(&self, _: Uuid, _: Option<DateTime<Utc>>) -> Result<bool> {
+	async fn disable_if_current(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: Option<DateTime<Utc>>,
+	) -> Result<bool> {
 		let mut state = self.state.lock().unwrap();
 		state.trace.push("disable-current".into());
 		if !self.newer_validity {
@@ -173,7 +179,7 @@ impl Accounts for Scope {
 		}
 		Ok(!self.newer_validity)
 	}
-	async fn mark_waiting_disabled(&self, _: Uuid) -> Result<()> {
+	async fn mark_waiting_disabled(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		self.state
 			.lock()
 			.unwrap()
@@ -188,10 +194,10 @@ impl Accounts for Scope {
 struct Recovery(Arc<Mutex<State>>);
 #[async_trait]
 impl StatusRecovery for Recovery {
-	async fn account(&mut self, _: Uuid) -> Result<Account> {
+	async fn account(&mut self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Account> {
 		Ok(self.0.lock().unwrap().account.clone())
 	}
-	async fn waiting(&mut self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn waiting(&mut self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(self.0.lock().unwrap().waiting.clone())
 	}
 	async fn resume_original(&mut self, _: Uuid, run: Uuid) -> Result<bool> {
@@ -199,7 +205,12 @@ impl StatusRecovery for Recovery {
 		state.trace.push(format!("resume:{run}"));
 		Ok(state.permitted.contains(&run))
 	}
-	async fn restore(&mut self, _: Uuid, started: DateTime<Utc>) -> Result<()> {
+	async fn restore(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		started: DateTime<Utc>,
+	) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("restore".into());
 		state.recorded.push(started);
@@ -392,7 +403,12 @@ async fn active_identity_cannot_be_restored_without_a_disabled_state(scope: Scop
 
 #[async_trait]
 impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
+	async fn fulfil_demo_reservations(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -400,7 +416,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 			.push(format!("demo:{identity}:{email}"));
 		Ok(())
 	}
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
+	async fn provision_personal(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -411,7 +431,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 	async fn find(&mut self, _: &SignIn) -> Result<Option<Account>> {
 		Ok(None)
 	}
-	async fn register(&mut self, sign_in: &SignIn) -> Result<Account> {
+	async fn register(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		sign_in: &SignIn,
+	) -> Result<Account> {
 		let mut state = self.0.lock().unwrap();
 		state
 			.trace
@@ -423,7 +447,12 @@ impl crate::ports::authorization::dashboard::LoginAccounts for Recovery {
 struct ExistingLogin(Arc<Mutex<State>>);
 #[async_trait]
 impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
+	async fn fulfil_demo_reservations(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -431,7 +460,11 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 			.push(format!("demo:{identity}:{email}"));
 		Ok(())
 	}
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
+	async fn provision_personal(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
 		self.0
 			.lock()
 			.unwrap()
@@ -447,7 +480,7 @@ impl crate::ports::authorization::dashboard::LoginAccounts for ExistingLogin {
 				.then(|| state.account.clone()),
 		)
 	}
-	async fn register(&mut self, _: &SignIn) -> Result<Account> {
+	async fn register(&mut self, _outside: &mut crate::OutsideTx, _: &SignIn) -> Result<Account> {
 		let mut state = self.0.lock().unwrap();
 		state.trace.push("register".into());
 		Ok(state.account.clone())
@@ -761,7 +794,11 @@ impl crate::ports::authorization::dashboard::BackchannelLogout for Recovery {
 		// A valid signed envelope still cannot establish logout semantics.
 		Ok(serde_json::json!({"sub":"subject","jti":"replay","nonce":"login-nonce"}))
 	}
-	async fn revoke(&self, _: &aidash_domain::identity::dashboard::LogoutClaims) -> Result<()> {
+	async fn revoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &aidash_domain::identity::dashboard::LogoutClaims,
+	) -> Result<()> {
 		self.0.lock().unwrap().trace.push("revoke".into());
 		Ok(())
 	}

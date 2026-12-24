@@ -94,7 +94,8 @@ impl GenerationProvisioning for NativeProvisioning {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
-		let visibility = VisibilityEpoch::begin_for(&self.runtime.store, "provisioning").await?;
+		let visibility =
+			VisibilityEpoch::begin_for(outside, &self.runtime.store, "provisioning").await?;
 		Ok(Box::new(Read {
 			runtime: self.runtime.clone(),
 			_visibility: visibility,

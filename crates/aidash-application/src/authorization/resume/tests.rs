@@ -75,7 +75,7 @@ impl WorkerResumeRepository for Repository {
 	fn remote(&self) -> bool {
 		self.0.lock().unwrap().remote
 	}
-	async fn refresh_remote(&self) -> Result<()> {
+	async fn refresh_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		state.calls.push("remote_refresh".into());
 		if state.remote_denied {
@@ -120,7 +120,7 @@ impl WorkerResumeRepository for Repository {
 }
 #[async_trait]
 impl WorkerResumeScope for Scope {
-	async fn refresh(&mut self) -> Result<()> {
+	async fn refresh(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.step("refresh").await
 	}
 	async fn guard(&mut self) -> Result<()> {

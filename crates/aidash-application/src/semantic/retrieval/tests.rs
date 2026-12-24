@@ -280,7 +280,13 @@ impl VectorIndex for Vector {
 	async fn upsert(&self, _: &VectorConfig, _: &str, _: Uuid, _: &[f32], _: Value) -> Result<()> {
 		panic!("retrieval must not mutate points")
 	}
-	async fn delete_point(&self, _: &VectorConfig, _: &str, _: Uuid) -> Result<()> {
+	async fn delete_point(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &VectorConfig,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("retrieval must not delete points")
 	}
 	async fn delete_collection(&self, _: &VectorConfig, _: &str) -> Result<()> {
@@ -288,6 +294,7 @@ impl VectorIndex for Vector {
 	}
 	async fn present(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		_: &str,
@@ -301,6 +308,7 @@ impl VectorIndex for Vector {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		embedding: &[f32],

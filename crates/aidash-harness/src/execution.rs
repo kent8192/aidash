@@ -313,7 +313,7 @@ async fn advance_step(
 	// A commit during the step has already failed it with Stale, or is reported
 	// here: either way the step's own result says what happened, and its
 	// recovery below must run from the fresh epoch (ADR 0153).
-	match scope.resume_visibility().await {
+	match scope.resume_visibility(outside).await {
 		Ok(()) | Err(Error::VisibilityChanged) => {}
 		Err(error) => return Err(error),
 	}

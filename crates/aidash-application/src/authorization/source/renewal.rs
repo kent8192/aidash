@@ -189,14 +189,24 @@ mod tests {
 
 	#[async_trait]
 	impl RenewalRepository for Fake {
-		async fn life(&self, _: Uuid) -> Result<Option<GrantLife>> {
+		async fn life(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: Uuid,
+		) -> Result<Option<GrantLife>> {
 			Ok(Some(self.state.lock().unwrap().clone()))
 		}
 		async fn chain_holds(&self, _: Uuid) -> Result<bool> {
 			*self.chain_checks.lock().unwrap() += 1;
 			Ok(self.chain)
 		}
-		async fn extend(&self, _: Uuid, seen: DateTime<Utc>, ttl: i64) -> Result<bool> {
+		async fn extend(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: Uuid,
+			seen: DateTime<Utc>,
+			ttl: i64,
+		) -> Result<bool> {
 			let mut state = self.state.lock().unwrap();
 			if state.revoked || state.expires_at != seen || state.expires_at <= self.now {
 				return Ok(false);

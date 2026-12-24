@@ -350,7 +350,7 @@ impl OperationAdmissionScope<Uuid> for Scope {
 			},
 		})
 	}
-	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
+	async fn admit_sandboxed_tool(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.record("admit")
 	}
 	fn operation_id(&self) -> Uuid {

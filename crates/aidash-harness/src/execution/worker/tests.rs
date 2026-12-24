@@ -22,7 +22,11 @@ fn scope() -> Scope {
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, _: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Run>> {
 		Ok(None)
 	}
 	async fn save(
@@ -114,7 +118,10 @@ impl WorkerStep for Scope {
 		self.calls.push("finish");
 		result
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		panic!("admission does not own visibility supervision")
 	}
 }

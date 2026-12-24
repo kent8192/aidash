@@ -682,7 +682,7 @@ pub(crate) async fn distill_tenant(
 		let drafted = std::sync::Arc::clone(&drafted_for_jobs);
 		let reused = std::sync::Arc::clone(&reused_for_jobs);
 		Box::pin(async move {
-			let (attempt, status) = run_job(&pool, job).await?;
+			let (attempt, status) = run_job(outside, &pool, job).await?;
 			if matches!(attempt, Attempt::Published) {
 				match status {
 					DraftStatus::Drafted => {

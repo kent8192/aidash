@@ -25,7 +25,11 @@ fn saved(fixture: &Fixture, event: &str) -> Vec<Run> {
 
 #[async_trait]
 impl aidash_application::ports::ExecutionRecoveryStore for Backend {
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		assert_eq!(token, self.0.token);
 		Ok(self
 			.0

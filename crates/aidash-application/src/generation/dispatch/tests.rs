@@ -159,7 +159,11 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl DispatchVisibility for Visibility {
-	async fn terminal_record(&mut self, _: Uuid) -> Result<Option<Record>> {
+	async fn terminal_record(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Record>> {
 		point(&self.state, "terminal_record").await?;
 		Ok(self
 			.state
@@ -169,10 +173,10 @@ impl DispatchVisibility for Visibility {
 			.clone()
 			.filter(|r| matches!(r.state.as_str(), "ABORTED" | "SETTLED")))
 	}
-	async fn abort_stale_preparations(&mut self) -> Result<()> {
+	async fn abort_stale_preparations(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.state, "abort_stale").await
 	}
-	async fn pending(&mut self) -> Result<Vec<Uuid>> {
+	async fn pending(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		point(&self.state, "pending").await?;
 		Ok(self.state.lock().unwrap().pending.clone())
 	}
@@ -211,17 +215,29 @@ impl GenerationDispatchRepository for Repository {
 		prep.committed = true;
 		Ok(())
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
+	async fn record(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
 		point(&self.0, "record").await?;
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		input: &Input,
+		receipts: &[Reserved],
+	) -> Result<u64> {
 		point(&self.0, "admit").await?;
 		assert!(receipts.is_empty());
 		assert_eq!(input.usage.attempt_id, Uuid::from_u128(2));
 		Ok(self.0.lock().unwrap().admit_rows)
 	}
-	async fn finalize(&self, _: Uuid, from: &str, state: &str, value: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		from: &str,
+		state: &str,
+		value: &Value,
+	) -> Result<u64> {
 		point(&self.0, "persist").await?;
 		let mut data = self.0.lock().unwrap();
 		data.writes.push((from.into(), state.into(), value.clone()));
@@ -232,14 +248,17 @@ impl GenerationDispatchRepository for Repository {
 		}
 		Ok(data.finalize_rows)
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		point(&self.0, "begin_visibility").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			state: self.0.clone(),
 		}))
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "acknowledge").await?;
 		self.0
@@ -254,7 +273,12 @@ impl GenerationDispatchRepository for Repository {
 }
 #[async_trait]
 impl GenerationDispatchSettlement for Repository {
-	async fn local(&self, usage: &Usage, result: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		usage: &Usage,
+		result: &Finalization,
+	) -> Result<()> {
 		{
 			let data = self.0.lock().unwrap();
 			assert_eq!(
@@ -270,7 +294,12 @@ impl GenerationDispatchSettlement for Repository {
 		}
 		point(&self.0, "local").await
 	}
-	async fn peer(&self, node: &str, input: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &FinalizeInput,
+	) -> Result<bool> {
 		{
 			let data = self.0.lock().unwrap();
 			assert_eq!(

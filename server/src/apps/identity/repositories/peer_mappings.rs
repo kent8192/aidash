@@ -99,7 +99,10 @@ impl MappingRepository for Repository<'_> {
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		Box::pin(async move {
 			let _visibility = if enabled {
-				Some(VisibilityEpoch::begin_for(&self.runtime.store, "peer_mapping").await?)
+				Some(
+					VisibilityEpoch::begin_for(outside, &self.runtime.store, "peer_mapping")
+						.await?,
+				)
 			} else {
 				None
 			};

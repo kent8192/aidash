@@ -193,7 +193,7 @@ impl OperationReconciliationRepository for Repository {
 			None => Ok(()),
 		}
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
@@ -315,7 +315,12 @@ impl OperationReconciliationScope for Scope {
 	fn timeout_ceiling(&self, _: &str) -> Option<u64> {
 		self.repository.0.lock().unwrap().timeout_ceiling
 	}
-	async fn load(&mut self, _: Uuid, run: Uuid) -> Result<Loaded> {
+	async fn load(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		run: Uuid,
+	) -> Result<Loaded> {
 		assert_eq!(run, Uuid::from_u128(3));
 		self.repository.call("load")?;
 		let trace = self.repository.0.lock().unwrap();

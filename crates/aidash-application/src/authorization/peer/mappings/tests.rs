@@ -122,6 +122,7 @@ impl MappingRepository for Repository {
 	}
 	async fn resolved(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		node: &NodeName,
 		source: &NodeAddress,
@@ -139,7 +140,11 @@ impl MappingRepository for Repository {
 		self.called("resolve");
 		Ok(Some(mapping()))
 	}
-	async fn credential_subject(&self, _: &Mapping) -> Result<Option<String>> {
+	async fn credential_subject(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Mapping,
+	) -> Result<Option<String>> {
 		self.called("resolve-credential");
 		Ok(Some("local-subject".into()))
 	}

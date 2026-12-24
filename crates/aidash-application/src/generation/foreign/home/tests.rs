@@ -171,7 +171,7 @@ impl HomeGenerationRepository for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		self.now
 	}
-	async fn load(&self, id: Uuid) -> Result<Record> {
+	async fn load(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record> {
 		assert_eq!(id, input().id);
 		point(&self.world, "load").await?;
 		self.world

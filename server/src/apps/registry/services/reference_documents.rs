@@ -808,7 +808,7 @@ pub async fn work_once(
 		Err(error) => {
 			let store = store.clone();
 			tokio::spawn(async move {
-				release_unexecuted_claim(&store, &claimed, dispatch_state).await;
+				release_unexecuted_claim(outside, &store, &claimed, dispatch_state).await;
 			});
 			return Err(error.into());
 		}

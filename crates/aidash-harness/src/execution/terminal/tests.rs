@@ -265,10 +265,18 @@ struct Repository {
 }
 #[async_trait]
 impl TerminalRepository for Repository {
-	async fn claim_failure(&self, _: Uuid, _: i32) -> Result<Option<Box<dyn FailureScope>>> {
+	async fn claim_failure(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: i32,
+	) -> Result<Option<Box<dyn FailureScope>>> {
 		Ok(None)
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(Some(self.run.clone()))
 	}
 	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
@@ -276,7 +284,11 @@ impl TerminalRepository for Repository {
 		self.calls.lock().unwrap().push("deliver");
 		Err(Error::Unavailable("Home unavailable".into()))
 	}
-	async fn defer_inputs(&self, run: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<()> {
 		assert_eq!(run, self.run.id);
 		self.calls.lock().unwrap().push("defer");
 		Ok(())

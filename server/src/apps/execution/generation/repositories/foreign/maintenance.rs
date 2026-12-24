@@ -38,7 +38,7 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Box<dyn ForeignGenerationVisibility>> {
 		Ok(Box::new(
-			VisibilityEpoch::begin_for(&self.federation.store, "maintenance").await?,
+			VisibilityEpoch::begin_for(outside, &self.federation.store, "maintenance").await?,
 		))
 	}
 	async fn reserve_retry(

@@ -257,7 +257,7 @@ impl ParticipantRepository for Adapter {
 	fn receiver(&self) -> Option<&str> {
 		self.1
 	}
-	async fn begin(&self) -> Result<Box<dyn ParticipantScope>> {
+	async fn begin(&self, _outside: &mut crate::OutsideTx) -> Result<Box<dyn ParticipantScope>> {
 		self.event("begin")?;
 		Ok(self.scope(false))
 	}
@@ -336,13 +336,18 @@ impl CoordinatorRepository for Adapter {
 	}
 	async fn transition(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_id: Uuid,
 		_change: CoordinatorTransition,
 		_detail: &str,
 	) -> Result<()> {
 		unexpected()
 	}
-	async fn acquire_recovery(&self, _id: Uuid) -> Result<Box<dyn RecoveryScope>> {
+	async fn acquire_recovery(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_id: Uuid,
+	) -> Result<Box<dyn RecoveryScope>> {
 		unexpected()
 	}
 	async fn recovery_batch(&self, _aborted: bool) -> Result<Box<dyn RecoveryBatch>> {
@@ -363,12 +368,13 @@ impl CoordinatorRepository for Adapter {
 }
 #[async_trait]
 impl ParticipantTransport for Adapter {
-	async fn decision(&self, _share: &Share) -> Result<Decision> {
+	async fn decision(&self, _outside: &mut crate::OutsideTx, _share: &Share) -> Result<Decision> {
 		self.event("proof")?;
 		Ok(self.0.lock().unwrap().proof.decision())
 	}
 	async fn send(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_share: &Share,
 		_node: &str,
 		_operation: ParticipantOperation,

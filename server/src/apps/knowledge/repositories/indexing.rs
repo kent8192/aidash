@@ -76,7 +76,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Box<dyn SemanticVisibility>> {
 		Ok(Box::new(Visibility {
-			_visibility: VisibilityEpoch::begin_for(&self.store, "indexing").await?,
+			_visibility: VisibilityEpoch::begin_for(outside, &self.store, "indexing").await?,
 		}))
 	}
 	async fn due(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Uuid>> {

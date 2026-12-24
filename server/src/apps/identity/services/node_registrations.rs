@@ -179,7 +179,8 @@ impl NodeRegistrations {
 				// this transaction from the table's atomic write guard. A Visibility
 				// Epoch checks the write against the gate and returns 503 if an Atomic
 				// Transaction is pending. Begin it after fetching the counterpart.
-				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
+				let _visibility =
+					VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
 				f.store
 					.pool
 					.atomic_with(outside, &administrator.scope()?, async |tx| {
@@ -247,7 +248,8 @@ impl NodeRegistrations {
 						.await
 				};
 				// Check this list change against pending Atomic Transactions.
-				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
+				let _visibility =
+					VisibilityEpoch::begin_for(outside, &f.store, "registration").await?;
 				f.store
 					.pool
 					.atomic_with(outside, &administrator.scope()?, async |tx| {

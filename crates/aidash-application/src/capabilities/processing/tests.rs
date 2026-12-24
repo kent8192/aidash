@@ -66,7 +66,7 @@ impl OperationReconciliationRepository for Repository {
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
 		Err(Error::Forbidden)
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push(format!("snapshot:{id}"));
 		if trace.quota {
@@ -117,7 +117,7 @@ impl OperationProcessingRepository for Repository {
 		self.0.lock().unwrap().runner_configured.then_some(usage)
 	}
 
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("active".into());
 		if trace.active_failure {
@@ -126,7 +126,7 @@ impl OperationProcessingRepository for Repository {
 			Ok(trace.active.clone())
 		}
 	}
-	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>> {
+	async fn receipts(&self, _outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Receipt>> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("receipts".into());
 		trace.after.push(after);
@@ -144,7 +144,7 @@ impl OperationProcessingRepository for Repository {
 			})
 			.collect())
 	}
-	async fn mark_acknowledged(&self, id: Uuid) -> Result<()> {
+	async fn mark_acknowledged(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("mark".into());
 		if trace.mark_failure {
@@ -154,7 +154,12 @@ impl OperationProcessingRepository for Repository {
 			Ok(())
 		}
 	}
-	async fn storage_blocked(&self, id: Uuid, detail: Value) -> Result<()> {
+	async fn storage_blocked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		detail: Value,
+	) -> Result<()> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push(format!("blocked:{id}"));
 		if trace.block_failure {

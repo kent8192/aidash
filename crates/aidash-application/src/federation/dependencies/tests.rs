@@ -181,7 +181,13 @@ struct Transport {
 }
 #[async_trait]
 impl DependencyTransport for Transport {
-	async fn check(&self, peer: &Route, input: &Input, remaining: Duration) -> Check {
+	async fn check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		peer: &Route,
+		input: &Input,
+		remaining: Duration,
+	) -> Check {
 		self.calls.lock().unwrap().push((
 			peer.target.deployment.to_string(),
 			serde_json::to_value(input).unwrap(),

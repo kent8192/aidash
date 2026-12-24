@@ -56,7 +56,11 @@ fn leases() -> Leases {
 }
 #[async_trait]
 impl WorkerLeases for Leases {
-	async fn current_id(&self, _: Uuid) -> Result<Uuid> {
+	async fn current_id(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Uuid> {
 		self.trace.lock().unwrap().push("lookup");
 		Err(Error::Conflict("worker lease lost".into()))
 	}
@@ -204,7 +208,11 @@ impl Drop for Scope {
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		assert_eq!(token, Uuid::nil());
 		self.trace.lock().unwrap().push("recover");
 		Ok(Some(self.run.clone()))
@@ -320,13 +328,21 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("finish");
 		result
 	}
-	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+		space: Uuid,
+	) -> Result<()> {
 		assert_eq!(token, Uuid::nil());
 		assert_eq!(self.placement, Some(space));
 		self.trace.lock().unwrap().push("defer");
 		Ok(())
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		self.trace.lock().unwrap().push("resume");
 		if self.resume_failed {
 			Err(Error::TransactionPending)
@@ -666,12 +682,16 @@ struct Burst(Mutex<VecDeque<RunMetadata>>);
 impl TerminalRepository for Burst {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(None)
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(self.0.lock().unwrap().front().cloned())
 	}
 	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
@@ -679,7 +699,11 @@ impl TerminalRepository for Burst {
 		assert_eq!(delivered.map(|delivered| delivered.id), Some(run.id));
 		Ok(())
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("a healthy delivery is never deferred")
 	}
 }
@@ -1534,18 +1558,26 @@ struct Claims(Mutex<Option<Box<dyn aidash_application::ports::execution::termina
 impl TerminalRepository for Claims {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(self.0.lock().unwrap().take())
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(None)
 	}
 	async fn deliver_inputs(&self, _: &RunMetadata) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
 }

@@ -589,7 +589,7 @@ impl Executor<'_> {
 					call.guard.release().await?;
 					call.visibility.suspend().await?;
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-					call.visibility.resume().await?;
+					call.visibility.resume(outside).await?;
 					call.guard.resume().await?;
 					call.guard.inference(outside).await?;
 				}
@@ -869,7 +869,7 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
-				call.visibility.resume().await?;
+				call.visibility.resume(outside).await?;
 				return Err(error);
 			}
 			if let Err(error) = store.start_inference(run, token, attempt).await {
@@ -884,7 +884,7 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
-				call.visibility.resume().await?;
+				call.visibility.resume(outside).await?;
 				return Err(error);
 			}
 			let mut progress =
@@ -1040,7 +1040,7 @@ impl Executor<'_> {
 			}
 			let resumed = async {
 				call.visibility
-					.resume()
+					.resume(outside)
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
 				checked.map_err(|error| (InterruptionReason::Revoked, error))?;

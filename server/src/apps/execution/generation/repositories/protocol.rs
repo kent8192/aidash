@@ -110,7 +110,7 @@ impl GenerationProtocolReservation for ReservationLease {
 		outside: &mut aidash_application::OutsideTx,
 		usage: &Usage,
 	) -> Result<Vec<Reserved>> {
-		crate::generation::remote::reserve(outside, &mut self.access, &self.store, usage)
+		crate::generation::remote::reserve(&mut self.access, &self.store, usage)
 			.await
 			.map_err(Into::into)
 	}

@@ -155,7 +155,11 @@ impl InboundRepository for World {
 	fn now(&self) -> u64 {
 		NOW
 	}
-	async fn node_tenant(&self, name: &NodeName) -> Result<Option<TenantName>> {
+	async fn node_tenant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		name: &NodeName,
+	) -> Result<Option<TenantName>> {
 		self.asked.lock().unwrap().push("node_tenant");
 		Ok(self
 			.nodes
@@ -163,14 +167,24 @@ impl InboundRepository for World {
 			.find(|(held, _)| held == name)
 			.map(|(_, tenant)| tenant.clone()))
 	}
-	async fn tenant_live(&self, tenant: &TenantName) -> Result<bool> {
+	async fn tenant_live(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+	) -> Result<bool> {
 		Ok(!self.deleted.contains(tenant))
 	}
-	async fn node_live(&self, tenant: &TenantName, node: &NodeName) -> Result<bool> {
+	async fn node_live(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+		node: &NodeName,
+	) -> Result<bool> {
 		Ok(self.nodes.contains(&(node.clone(), tenant.clone())) && !self.deleted.contains(tenant))
 	}
 	async fn closed_node_request(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &TenantName,
 		_: &NodeAddress,
 		_: &NodeAddress,
@@ -182,6 +196,7 @@ impl InboundRepository for World {
 	}
 	async fn registration(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -211,11 +226,21 @@ impl InboundRepository for World {
 			})
 			.cloned())
 	}
-	async fn subject_may_use(&self, _: &TenantName, _: &NodeName, _: &str) -> Result<bool> {
+	async fn subject_may_use(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &TenantName,
+		_: &NodeName,
+		_: &str,
+	) -> Result<bool> {
 		self.asked.lock().unwrap().push("policy");
 		Ok(self.may_use)
 	}
-	async fn receiving_keys(&self, owner: &ReceivingKeyOwner) -> Result<Option<ReceivingKeys>> {
+	async fn receiving_keys(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		owner: &ReceivingKeyOwner,
+	) -> Result<Option<ReceivingKeys>> {
 		Ok(self
 			.trust
 			.lock()
@@ -226,6 +251,7 @@ impl InboundRepository for World {
 	}
 	async fn record_token(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &DeploymentId,
@@ -253,6 +279,7 @@ impl InboundRepository for World {
 	}
 	async fn advance_recovery_keys(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &ReceivingKeyOwner,
 		_: i64,
 		_: i64,
@@ -266,6 +293,7 @@ impl InboundRepository for World {
 
 	async fn advance_keys(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,

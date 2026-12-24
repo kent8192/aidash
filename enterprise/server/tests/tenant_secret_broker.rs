@@ -895,6 +895,7 @@ struct GatewayScopes {
 impl aidash_application::egress::EgressScopes for GatewayScopes {
 	async fn resolve(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 	) -> Result<aidash_application::egress::ScopeSettings, Error> {
 		use aidash_application::egress::ScopeSettings;
@@ -917,6 +918,7 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 	}
 	async fn admit_external(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 		service: &str,
 		_method: &str,

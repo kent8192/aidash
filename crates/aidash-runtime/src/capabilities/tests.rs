@@ -32,7 +32,11 @@ impl OperationReconciliationRepository for Repository {
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
 		Err(Error::Forbidden)
 	}
-	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
+	async fn snapshot(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
 	}
 	fn with_scope<'o>(
@@ -56,7 +60,10 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl OperationProcessingRepository for Repository {
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		self.ticks.fetch_add(1, Ordering::SeqCst);
 		self.entered.notify_one();
 		if self.block {
@@ -67,13 +74,26 @@ impl OperationProcessingRepository for Repository {
 		}
 		Ok(vec![])
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<Receipt>> {
+	async fn receipts(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<Receipt>> {
 		Ok(vec![])
 	}
-	async fn mark_acknowledged(&self, _: Uuid) -> Result<()> {
+	async fn mark_acknowledged(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn storage_blocked(&self, _: Uuid, _: Value) -> Result<()> {
+	async fn storage_blocked(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: Value,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 	async fn runner_request(

@@ -48,28 +48,57 @@ impl GenerationDispatchRepository for NoEffects {
 	async fn prepare(&self, _: &Input, _: &str, _: &str) -> Result<()> {
 		panic!("unexpected prepare effect in disclosure scenario")
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<DispatchRecord>> {
+	async fn record(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<DispatchRecord>> {
 		panic!("unexpected record effect in disclosure scenario")
 	}
-	async fn admit(&self, _: &Input, _: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Input,
+		_: &[Reserved],
+	) -> Result<u64> {
 		panic!("unexpected admit effect in disclosure scenario")
 	}
-	async fn finalize(&self, _: Uuid, _: &str, _: &str, _: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+		_: &str,
+		_: &Value,
+	) -> Result<u64> {
 		panic!("unexpected finalize effect in disclosure scenario")
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		panic!("unexpected begin_visibility effect in disclosure scenario")
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		panic!("unexpected mark_peer_finalized effect in disclosure scenario")
 	}
 }
 #[async_trait]
 impl GenerationDispatchSettlement for NoEffects {
-	async fn local(&self, _: &Usage, _: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Usage,
+		_: &Finalization,
+	) -> Result<()> {
 		panic!("unexpected local effect in disclosure scenario")
 	}
-	async fn peer(&self, _: &str, _: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &FinalizeInput,
+	) -> Result<bool> {
 		panic!("unexpected peer effect in disclosure scenario")
 	}
 }
@@ -114,6 +143,7 @@ impl VectorIndex for NoEffects {
 	}
 	async fn delete_point(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: uuid::Uuid,
@@ -129,6 +159,7 @@ impl VectorIndex for NoEffects {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: &[f32],
@@ -139,6 +170,7 @@ impl VectorIndex for NoEffects {
 	}
 	async fn present(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: &str,
@@ -415,10 +447,15 @@ impl JournalRepository for Journal {
 			result
 		})
 	}
-	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
+	async fn bound(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
+	async fn expire_cached(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
@@ -683,7 +720,12 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn verify_operation(&self, node: &str, op: &Operation) -> Result<bool> {
+	async fn verify_operation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		node: &str,
+		op: &Operation,
+	) -> Result<bool> {
 		assert_eq!(node, "aidash://receiver");
 		assert_eq!(op.id, operation().id);
 		assert_eq!(self.authority.lock().unwrap().active, 1);
@@ -693,7 +735,12 @@ impl SemanticSearchRepository for Repository {
 		}
 		Ok(self.denied != Some("receiver"))
 	}
-	async fn receiver_reservations(&self, _: &str, _: &Input) -> Result<Vec<Reserved>> {
+	async fn receiver_reservations(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &Input,
+	) -> Result<Vec<Reserved>> {
 		panic!("empty candidates must not reserve provider usage")
 	}
 }
@@ -770,7 +817,11 @@ impl SemanticSearchScope for Scope<'_> {
 		}
 		Ok(prepared)
 	}
-	async fn reserve_home(&mut self, _: &Usage) -> Result<Vec<Reserved>> {
+	async fn reserve_home(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: &Usage,
+	) -> Result<Vec<Reserved>> {
 		panic!("empty candidates must not debit Home allowance")
 	}
 	async fn finish_search(

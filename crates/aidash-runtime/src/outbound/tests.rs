@@ -46,12 +46,19 @@ impl OutboundRepository for Repository {
 			output_bytes: 0,
 		}
 	}
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		self.scans.fetch_add(1, Ordering::SeqCst);
 		self.entered.notify_one();
 		Ok(self.ids.clone())
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
+	async fn snapshot(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Record> {
 		self.snapshots.fetch_add(1, Ordering::SeqCst);
 		let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
 		self.maximum.fetch_max(active, Ordering::SeqCst);
@@ -94,7 +101,12 @@ impl OutboundRepository for Repository {
 	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {
+	async fn fail(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		message: &str,
+	) -> Result<()> {
 		assert_eq!(message, "OUTBOUND_EFFECT_UNCERTAIN");
 		Ok(())
 	}

@@ -359,15 +359,20 @@ impl VisibilityEpoch {
 	/// Begin a unit labelled `unit` (for `aidash_visibility_checks_total`).
 	/// Inside another unit of the same task that is looking, it fails as Stale
 	/// if an Atomic Transaction committed since that unit last looked.
-	pub async fn begin_for(store: &crate::store::Store, unit: &'static str) -> Result<Self> {
-		Self::begin_on_pool(&store.control_pool, unit).await
+	pub async fn begin_for(
+		outside: &mut OutsideTx,
+		store: &crate::store::Store,
+		unit: &'static str,
+	) -> Result<Self> {
+		Self::begin_on_pool(outside, &store.control_pool, unit).await
 	}
 
 	pub(crate) async fn begin_on_pool(
+		outside: &mut OutsideTx,
 		pool: &crate::database::native::Pool,
 		unit: &'static str,
 	) -> Result<Self> {
-		let commit_epoch = exempt(read(pool)).await?;
+		let commit_epoch = exempt(read(outside, pool)).await?;
 		let task = tokio::task::try_id();
 		let id = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
 		if let Some(task) = task {
@@ -446,12 +451,16 @@ impl VisibilityEpoch {
 	/// unit last looked, or if one of its transactions was refused as Stale;
 	/// either way the unit then goes on from the fresh epoch. A pending commit
 	/// is waited out.
-	pub async fn resume(&mut self, store: &crate::store::Store) -> Result<()> {
+	pub async fn resume(
+		&mut self,
+		outside: &mut OutsideTx,
+		store: &crate::store::Store,
+	) -> Result<()> {
 		self.same_task();
 		let epoch = super::retry::until(
 			"visibility_check",
 			|error| matches!(error, Error::TransactionPending) || error.is_transient_database(),
-			|| exempt(read(&store.control_pool)),
+			async || exempt(read(outside, &store.control_pool)).await,
 		)
 		.await?;
 		let remembered = self.commit_epoch;
@@ -489,11 +498,24 @@ impl Drop for VisibilityEpoch {
 /// resuming waits for its commit rather than meeting it at its next
 /// transaction. Nothing is held once this returns.
 #[allow(clippy::disallowed_methods)] // The gate is Deployment-wide and reads no Tenant row.
-async fn read(pool: &crate::database::native::Pool) -> Result<i64> {
-	let mut tx = pool.connection().begin().await?;
-	let epoch = share_in(tx.as_mut()).await;
-	let _ = tx.rollback().await;
-	epoch?.ok_or(Error::TransactionPending)
+async fn read(outside: &mut OutsideTx, pool: &crate::database::native::Pool) -> Result<i64> {
+	crate::database::native::with_disposal_fence(outside, "a visibility check", async || {
+		let mut tx = match pool.connection().begin().await {
+			Ok(tx) => tx,
+			Err(error) => {
+				let error = Error::from(error);
+				let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+				return (Err(error), disposed);
+			}
+		};
+		let epoch = share_in(tx.as_mut()).await;
+		let disposed = tx.rollback().await.is_ok();
+		let epoch = epoch
+			.map_err(Error::from)
+			.and_then(|epoch| epoch.ok_or(Error::TransactionPending));
+		(epoch, disposed)
+	})
+	.await
 }
 
 #[cfg(test)]

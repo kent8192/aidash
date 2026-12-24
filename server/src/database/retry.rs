@@ -44,15 +44,11 @@ pub(crate) fn transient_reason(error: &Error) -> &'static str {
 /// Run `attempt` until it succeeds or fails with an error that waiting
 /// cannot fix and `retryable` does not accept. `what` names the work in the
 /// reports.
-pub(crate) async fn until<T, Attempt, Fut>(
+pub(crate) async fn until<T>(
 	what: &'static str,
 	retryable: impl Fn(&Error) -> bool,
-	mut attempt: Attempt,
-) -> Result<T>
-where
-	Attempt: FnMut() -> Fut,
-	Fut: Future<Output = Result<T>>,
-{
+	mut attempt: impl AsyncFnMut() -> Result<T>,
+) -> Result<T> {
 	let started = Instant::now();
 	let mut reported = started;
 	let mut ceiling = FIRST;

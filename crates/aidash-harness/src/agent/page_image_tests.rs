@@ -162,7 +162,7 @@ impl ExecutionVisibility for NoVisibility {
 	async fn suspend(&mut self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -215,6 +215,7 @@ impl ExecutionCatalog for HarnessBackend {
 impl ExecutionStore for HarnessBackend {
 	async fn wait_events(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: i64,
 		_: &aidash_domain::WaitFilter,
@@ -269,7 +270,13 @@ impl ExecutionStore for HarnessBackend {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+		kind: &str,
+		data: Value,
+	) -> Result<Event> {
 		Ok(Event {
 			sequence: 1,
 			id: Uuid::new_v4(),
@@ -280,7 +287,11 @@ impl ExecutionStore for HarnessBackend {
 			created_at: chrono::Utc::now(),
 		})
 	}
-	async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<RunInput>> {
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
 	async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
@@ -338,13 +349,18 @@ impl ExecutionStore for HarnessBackend {
 		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(messages
 			.iter()
 			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -411,7 +427,12 @@ impl ExecutionHome for HarnessBackend {
 	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.0.task.lock().unwrap().clone())
 	}
-	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Task,
+		_: &Entry,
+	) -> Result<Task> {
 		Ok(self.0.task.lock().unwrap().clone())
 	}
 	async fn transition(
@@ -500,10 +521,21 @@ impl ExecutionHome for HarnessBackend {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		Ok(completion.clone())
 	}
-	async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Value,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn response_message(
@@ -527,7 +559,7 @@ impl InferenceReservation for HarnessBackend {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn abort(self: Box<Self>) -> Result<()> {
+	async fn abort(self: Box<Self>, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -681,7 +713,7 @@ impl ExecutionAuthority for HarnessBackend {
 	async fn recheck_inference(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
 			return Err(Error::Forbidden);
 		}
@@ -802,10 +834,19 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> Result<Option<String>> {
 		Ok(None)
 	}
-	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+	async fn source_revision(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ContextSourceHandle,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
-	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
@@ -856,6 +897,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn wait_for_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i64,
 	) -> Result<InferenceInterruption> {
@@ -863,6 +905,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	fn watch_inference_interruption(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i64,
 	) -> std::pin::Pin<

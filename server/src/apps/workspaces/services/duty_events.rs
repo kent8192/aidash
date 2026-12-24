@@ -1188,7 +1188,7 @@ pub(super) async fn deliver_due_delayed(
 	let mut after = None;
 	let mut fired = 0;
 	loop {
-		let due = repository::due_delayed_events(&f.store.pool, now, after, BATCH).await?;
+		let due = repository::due_delayed_events(outside, &f.store.pool, now, after, BATCH).await?;
 		let last_page = due.len() < BATCH as usize;
 		for item in due {
 			after = Some((item.deliver_at, item.id));
@@ -1356,7 +1356,8 @@ pub(super) async fn deliver_pending(
 	let mut after_seq = None;
 	let mut delivered = 0;
 	loop {
-		let page = repository::pending_duties(&f.store.pool, now, after_seq, BATCH).await?;
+		let page =
+			repository::pending_duties(outside, &f.store.pool, now, after_seq, BATCH).await?;
 		let last_page = page.len() < BATCH as usize;
 		for pending in page {
 			after_seq = Some(pending.min_seq);

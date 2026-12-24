@@ -733,13 +733,19 @@ struct Policy;
 impl ConnectionPolicy for Policy {
 	async fn registered_clients(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &str,
 		_: &str,
 	) -> Result<(Option<domain::OAuthClient>, Option<domain::OAuthClient>)> {
 		Ok((None, None))
 	}
-	async fn scope_ceiling(&self, _: &str, _: &str) -> Result<Option<Vec<String>>> {
+	async fn scope_ceiling(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<Option<Vec<String>>> {
 		Ok(Some(vec!["read".into()]))
 	}
 }

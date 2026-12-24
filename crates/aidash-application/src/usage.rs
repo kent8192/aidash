@@ -135,7 +135,12 @@ mod tests {
 
 	#[async_trait]
 	impl Admission for Refuses {
-		async fn admit(&self, _: &str, _: Work) -> Result<Verdict> {
+		async fn admit(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_: &str,
+			_: Work,
+		) -> Result<Verdict> {
 			Ok(Verdict::refuse("suspended"))
 		}
 	}

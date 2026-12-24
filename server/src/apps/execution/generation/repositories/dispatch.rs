@@ -257,7 +257,7 @@ Query::select()
 	) -> Result<Box<dyn DispatchVisibility>> {
 		Ok(Box::new(Visibility {
 			store: self.store.clone(),
-			_visibility: VisibilityEpoch::begin_for(&self.store, "dispatch").await?,
+			_visibility: VisibilityEpoch::begin_for(outside, &self.store, "dispatch").await?,
 		}))
 	}
 	async fn mark_peer_finalized(

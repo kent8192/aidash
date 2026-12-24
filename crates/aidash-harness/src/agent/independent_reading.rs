@@ -595,7 +595,7 @@ mod tests {
 		async fn suspend(&mut self) -> Result<()> {
 			Ok(())
 		}
-		async fn resume(&mut self) -> Result<()> {
+		async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -639,6 +639,7 @@ mod tests {
 	impl ExecutionStore for TestBackend {
 		async fn wait_events(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: i64,
 			_: &aidash_domain::WaitFilter,
@@ -683,7 +684,13 @@ mod tests {
 		) -> Result<()> {
 			Ok(())
 		}
-		async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+		async fn emit(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			thread: Option<Uuid>,
+			kind: &str,
+			data: Value,
+		) -> Result<Event> {
 			Ok(Event {
 				sequence: 1,
 				id: Uuid::new_v4(),
@@ -694,7 +701,11 @@ mod tests {
 				created_at: chrono::Utc::now(),
 			})
 		}
-		async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
+		async fn run_inputs(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> Result<Vec<RunInput>> {
 			Ok(self.0.inputs.lock().unwrap().clone())
 		}
 		async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
@@ -785,11 +796,16 @@ mod tests {
 			*self.0.last_diagnostic.lock().unwrap() = Some((attempt, diagnostic.clone()));
 			Ok(())
 		}
-		async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
+		async fn run_message_has_media(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &[Uuid],
+		) -> Result<bool> {
 			Ok(false)
 		}
 		async fn context_journal(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: u64,
 			_: u64,
@@ -839,7 +855,12 @@ mod tests {
 		async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 			Ok(self.0.task.lock().unwrap().clone())
 		}
-		async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
+		async fn claim(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Task,
+			_: &Entry,
+		) -> Result<Task> {
 			Ok(self.0.task.lock().unwrap().clone())
 		}
 		async fn transition(
@@ -929,10 +950,21 @@ mod tests {
 			self.0.complete_called.store(true, Ordering::SeqCst);
 			Ok(completion.clone())
 		}
-		async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
+		async fn abandon_unassigned(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+			_: &[Uuid],
+		) -> Result<Vec<Uuid>> {
 			Ok(vec![])
 		}
-		async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
+		async fn report(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &str,
+			_: &str,
+			_: Value,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn response_message(
@@ -956,7 +988,10 @@ mod tests {
 		) -> Result<()> {
 			Ok(())
 		}
-		async fn abort(self: Box<Self>) -> Result<()> {
+		async fn abort(
+			self: Box<Self>,
+			_outside: &mut aidash_application::OutsideTx,
+		) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -1084,7 +1119,7 @@ mod tests {
 		async fn recheck_inference(&self) -> Result<()> {
 			Ok(())
 		}
-		async fn resume(&self) -> Result<()> {
+		async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -1257,10 +1292,19 @@ mod tests {
 		) -> Result<Option<String>> {
 			Ok(None)
 		}
-		async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+		async fn source_revision(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &ContextSourceHandle,
+			_: &Run,
+		) -> Result<Option<i64>> {
 			Ok(None)
 		}
-		async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+		async fn cache_scope(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<aidash_domain::projection::CacheScope> {
 			Ok(aidash_domain::projection::CacheScope {
 				tenant: "tenant-a".into(),
 				key_version: 1,
@@ -1322,6 +1366,7 @@ mod tests {
 		}
 		async fn wait_for_inference_interruption(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: i64,
 		) -> Result<InferenceInterruption> {
@@ -1329,6 +1374,7 @@ mod tests {
 		}
 		fn watch_inference_interruption(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: i64,
 		) -> std::pin::Pin<

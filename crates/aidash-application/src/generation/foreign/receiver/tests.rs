@@ -135,7 +135,12 @@ impl ForeignGenerationReceiver for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		DateTime::from_timestamp(1000, 0).unwrap()
 	}
-	async fn describe(&self, source: &str, id: Uuid) -> Result<Intent> {
+	async fn describe(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		source: &str,
+		id: Uuid,
+	) -> Result<Intent> {
 		assert_eq!(
 			(source, id),
 			("aidash://home/brave-otter-k3m9q2xa", Uuid::from_u128(4))

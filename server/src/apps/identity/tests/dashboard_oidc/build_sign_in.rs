@@ -83,6 +83,7 @@ impl SignInProvider for FixtureSignIn {
 	// is shown the sign-in page.
 	async fn login(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		query: LoginQuery,
@@ -95,6 +96,7 @@ impl SignInProvider for FixtureSignIn {
 	}
 	async fn discover(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		input: LoginDiscovery,
@@ -105,6 +107,7 @@ impl SignInProvider for FixtureSignIn {
 	}
 	async fn transaction(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_server::federation::Federation,
 		_: http::HeaderMap,
 		_: String,
@@ -115,6 +118,7 @@ impl SignInProvider for FixtureSignIn {
 	// its provider verified for the pending login's issuer.
 	async fn exchange(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		state: String,

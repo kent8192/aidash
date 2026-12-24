@@ -68,7 +68,11 @@ impl StreamAuthorityStore for Authority {
 	fn now(&self) -> DateTime<Utc> {
 		now()
 	}
-	async fn current(&self, _: Option<Uuid>) -> Result<Option<AuthorityRecord>> {
+	async fn current(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Option<Uuid>,
+	) -> Result<Option<AuthorityRecord>> {
 		self.reads.fetch_add(1, Ordering::SeqCst);
 		if self.fail {
 			return Err(Error::Port(Box::new(std::io::Error::other("snapshot"))));

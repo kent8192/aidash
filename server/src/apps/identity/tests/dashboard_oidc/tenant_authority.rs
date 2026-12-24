@@ -1734,6 +1734,7 @@ async fn invitation_waits_when_member_admission_is_refused(
 	impl aidash_application::usage::Admission for RefuseMember {
 		async fn admit(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &str,
 			work: aidash_application::usage::Work,
 		) -> aidash_application::Result<aidash_application::usage::Verdict> {

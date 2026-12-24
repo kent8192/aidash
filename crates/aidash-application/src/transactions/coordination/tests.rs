@@ -138,11 +138,16 @@ struct Scope {
 
 #[async_trait]
 impl RecoveryScope for Scope {
-	async fn touch(&mut self) -> Result<()> {
+	async fn touch(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		self.connection = true;
 		self.adapter.event("touch")
 	}
-	async fn acknowledge(&mut self, node: &str, phase: &str) -> Result<()> {
+	async fn acknowledge(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		node: &str,
+		phase: &str,
+	) -> Result<()> {
 		self.adapter.event(format!("ack:{node}:{phase}"))?;
 		let mut state = self.adapter.state.lock().unwrap();
 		state
@@ -154,7 +159,7 @@ impl RecoveryScope for Scope {
 		state.status.last_error = None;
 		Ok(())
 	}
-	async fn record_error(&mut self, error: &str) -> Result<()> {
+	async fn record_error(&mut self, _outside: &mut crate::OutsideTx, error: &str) -> Result<()> {
 		self.adapter.event("record_error")?;
 		self.adapter.state.lock().unwrap().status.last_error = Some(error.into());
 		Ok(())
@@ -224,6 +229,7 @@ impl CoordinatorRepository for Adapter {
 	}
 	async fn transition(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_id: Uuid,
 		change: CoordinatorTransition,
 		detail: &str,
@@ -254,7 +260,11 @@ impl CoordinatorRepository for Adapter {
 		}
 		Ok(())
 	}
-	async fn acquire_recovery(&self, _id: Uuid) -> Result<Box<dyn RecoveryScope>> {
+	async fn acquire_recovery(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_id: Uuid,
+	) -> Result<Box<dyn RecoveryScope>> {
 		self.event("lease.acquire")?;
 		if self.state.lock().unwrap().busy {
 			return Err(Error::TransactionPending);
@@ -293,7 +303,7 @@ impl CoordinatorRepository for Adapter {
 
 #[async_trait]
 impl ParticipantTransport for Adapter {
-	async fn decision(&self, share: &Share) -> Result<Decision> {
+	async fn decision(&self, _outside: &mut crate::OutsideTx, share: &Share) -> Result<Decision> {
 		self.event("remote.decision")?;
 		let mut state = self.state.lock().unwrap();
 		state.asked.push(share.clone());
@@ -301,6 +311,7 @@ impl ParticipantTransport for Adapter {
 	}
 	async fn send(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		share: &Share,
 		node: &str,
 		operation: ParticipantOperation,

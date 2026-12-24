@@ -71,7 +71,11 @@ impl ExecutionGrantRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://node"
 	}
-	async fn grant(&self, _: Uuid) -> Result<Option<ExecutionGrant>> {
+	async fn grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<ExecutionGrant>> {
 		self.touch("grant")?;
 		Ok(self.current.clone())
 	}

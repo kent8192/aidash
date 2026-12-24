@@ -525,7 +525,6 @@ pub async fn count_live(
 /// Creates a Node under the Tenant's lock, within "Nodes per Tenant" narrowed
 /// by the Tier, and records the creation.
 async fn create_in(
-	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tx: &mut reinhardt::db::orm::AtomicTransaction,
 	tenant: &str,

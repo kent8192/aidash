@@ -131,7 +131,13 @@ impl AdmissionScope for Adapter {
 	async fn node_tenant(&mut self, _node: &str) -> Result<Option<String>> {
 		Ok(self.0.lock().unwrap().coordinator_tenant.clone())
 	}
-	async fn trusted(&mut self, _: &str, _node: &str, _origin: Option<&Origin>) -> Result<bool> {
+	async fn trusted(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_node: &str,
+		_origin: Option<&Origin>,
+	) -> Result<bool> {
 		self.event("trusted")?;
 		Ok(self.0.lock().unwrap().trusted)
 	}

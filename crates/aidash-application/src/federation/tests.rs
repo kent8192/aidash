@@ -10,10 +10,10 @@ struct Repository {
 }
 #[async_trait]
 impl FederationRepository for Repository {
-	async fn routes(&self) -> Result<Vec<Route>> {
+	async fn routes(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Route>> {
 		Ok(self.routes.clone())
 	}
-	async fn route(&self, node: &str) -> Result<Route> {
+	async fn route(&self, _outside: &mut crate::OutsideTx, node: &str) -> Result<Route> {
 		Ok(peer(node))
 	}
 }
@@ -28,6 +28,7 @@ struct Transport {
 impl PeerTransport for Transport {
 	async fn request(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		peer: &Route,
 		_method: &str,
 		path: &str,

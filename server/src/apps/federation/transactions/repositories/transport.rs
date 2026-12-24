@@ -43,7 +43,7 @@ pub(crate) async fn remote<T: DeserializeOwned>(
 			outside,
 			async {
 				runtime
-					.route_delivery(outside, &sender, node, &request)
+					.route_delivery(&sender, node, &request)
 					.await
 					.map_err(Into::into)
 			},

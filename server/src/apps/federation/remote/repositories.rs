@@ -18,7 +18,7 @@ impl FederationRepository for Repository {
 		node: &str,
 	) -> Result<Route> {
 		self.federation
-			.route(outside, &self.sender, node)
+			.route(&self.sender, node)
 			.await
 			.map_err(Into::into)
 	}
@@ -39,7 +39,7 @@ impl aidash_application::ports::federation::authority::Peers for Repository {
 		request: &aidash_application::federation::inbound::RequestDigest<'_>,
 	) -> Result<Route> {
 		self.federation
-			.route_delivery(outside, &self.sender, node, request)
+			.route_delivery(&self.sender, node, request)
 			.await
 			.map_err(Into::into)
 	}

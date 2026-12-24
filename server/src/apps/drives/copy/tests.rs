@@ -70,7 +70,12 @@ impl CopyPhases for Script {
 		}
 		Ok(4)
 	}
-	async fn complete(&mut self, _: &(), _: u64) -> Result<Value> {
+	async fn complete(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &(),
+		_: u64,
+	) -> Result<Value> {
 		self.ran.push("complete");
 		self.completion
 			.clone()

@@ -1534,7 +1534,7 @@ impl WorkerAuthority {
 			.await?;
 		let mut call = self.call(outside).await?;
 		let result = async {
-			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
 			// Placing the Task Pod runs with the lease released; the copy is
 			// then checked again under a new fork. So does reading the attachment.
 			let mut placed = None;
@@ -3377,7 +3377,7 @@ impl WorkerAuthority {
 		outer.release().await?;
 		let result = wait.await;
 		// Settlement rechecks already-admitted work (ADR 0121).
-		let visibility = VisibilityEpoch::begin_for(store, "tool")
+		let visibility = VisibilityEpoch::begin_for(outside, store, "tool")
 			.await
 			.map_err(after_effect)?;
 		self.retake(outside, outer)
@@ -3412,7 +3412,7 @@ impl WorkerAuthority {
 		// restores the authority after the Runner call.
 		let mut call = self.call(outside).await?;
 		let result = async {
-			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
 			if call.opened() {
 				Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 			}

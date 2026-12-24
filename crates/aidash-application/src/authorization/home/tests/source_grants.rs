@@ -111,15 +111,24 @@ impl GrantRepository for SourceRepository {
 		);
 		crate::marketplace::installations::tests::validation()
 	}
-	async fn source_begin(&self) -> Result<SourceSession> {
+	async fn source_begin(&self, _outside: &mut crate::OutsideTx) -> Result<SourceSession> {
 		self.repository.call("source_begin");
 		Ok(self.scope())
 	}
-	async fn source_grant(&self, _: Uuid, _: &str) -> Result<Option<Grant>> {
+	async fn source_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<Grant>> {
 		self.repository.call("source_grant");
 		Ok(self.current.clone())
 	}
-	async fn begin_grant(&self, _: &Grant) -> Result<SourceSession> {
+	async fn begin_grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Grant,
+	) -> Result<SourceSession> {
 		self.repository.call("begin_saved");
 		if self.saved_unauthorized {
 			Err(Error::Unauthorized)

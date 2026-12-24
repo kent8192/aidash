@@ -97,15 +97,20 @@ impl RunMessages for Scope {
 	fn run(&self) -> &RunMetadata {
 		&self.run
 	}
-	async fn inputs(&self) -> Result<Vec<RunInput>> {
+	async fn inputs(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<RunInput>> {
 		self.call("inputs");
 		Ok(self.inputs.lock().unwrap().clone())
 	}
-	async fn has_media(&self, _: Uuid) -> Result<bool> {
+	async fn has_media(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<bool> {
 		self.call("media");
 		Ok(self.media)
 	}
-	async fn sequence(&self, key: &str, content: &str) -> Result<i64> {
+	async fn sequence(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<i64> {
 		self.call("sequence");
 		self.inputs
 			.lock()
@@ -119,12 +124,20 @@ impl RunMessages for Scope {
 		self.call("limit");
 		Ok(4096)
 	}
-	async fn accept(&self, sender: &str, content: &str, key: &str, _: usize) -> Result<()> {
+	async fn accept(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		sender: &str,
+		content: &str,
+		key: &str,
+		_: usize,
+	) -> Result<()> {
 		self.call("accept");
 		self.admission(sender, content, key)
 	}
 	async fn import_and_accept(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &[(String, Message)],
 		sender: &str,
 		content: &str,
@@ -134,7 +147,12 @@ impl RunMessages for Scope {
 		self.call("import-accept");
 		self.admission(sender, content, key)
 	}
-	async fn import_history(&self, history: &[(String, Message)], limit: usize) -> Result<()> {
+	async fn import_history(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		history: &[(String, Message)],
+		limit: usize,
+	) -> Result<()> {
 		self.call("import-history");
 		self.limits.lock().unwrap().push(limit);
 		for (key, message) in history {
@@ -150,16 +168,22 @@ impl RunMessages for Scope {
 		}
 		Ok(())
 	}
-	async fn bind(&self, key: &str, message: Uuid) -> Result<()> {
+	async fn bind(&self, _outside: &mut crate::OutsideTx, key: &str, message: Uuid) -> Result<()> {
 		self.call("bind");
 		self.bound.lock().unwrap().push((key.into(), message));
 		Ok(())
 	}
-	async fn reserve(&self, _: &str, _: &str) -> Result<bool> {
+	async fn reserve(&self, _outside: &mut crate::OutsideTx, _: &str, _: &str) -> Result<bool> {
 		self.call("reserve");
 		Ok(self.reserve_supported)
 	}
-	async fn promote(&self, _: &str, _: &str, sequence: i64) -> Result<bool> {
+	async fn promote(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		sequence: i64,
+	) -> Result<bool> {
 		self.call(format!("promote:{sequence}"));
 		if let Some(error) = self.promotion_error.lock().unwrap().take() {
 			Err(error)
@@ -167,24 +191,38 @@ impl RunMessages for Scope {
 			Ok(self.promote_supported)
 		}
 	}
-	async fn release(&self, keys: &[String]) -> Result<()> {
+	async fn release(&self, _outside: &mut crate::OutsideTx, keys: &[String]) -> Result<()> {
 		self.call(format!("release:{}", keys.join(",")));
 		Ok(())
 	}
-	async fn acknowledge(&self, keys: &[String]) -> Result<()> {
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, keys: &[String]) -> Result<()> {
 		self.call(format!("ack:{}", keys.len()));
 		self.acknowledged.lock().unwrap().push(keys.to_vec());
 		Ok(())
 	}
-	async fn delivery(&self, _: &str, _: &str) -> Result<Option<Message>> {
+	async fn delivery(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<Option<Message>> {
 		self.call("delivery");
 		Ok(self.delivery.clone())
 	}
-	async fn legacy_message(&self, _: &str, _: &str) -> Result<()> {
+	async fn legacy_message(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> Result<()> {
 		self.call("legacy-message");
 		Ok(())
 	}
-	async fn snapshot_page(&self, _: Option<Uuid>) -> Result<SnapshotPage> {
+	async fn snapshot_page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Option<Uuid>,
+	) -> Result<SnapshotPage> {
 		self.call("snapshot");
 		Ok(self
 			.snapshots
@@ -196,7 +234,11 @@ impl RunMessages for Scope {
 				next: None,
 			}))
 	}
-	async fn history_page(&self, offset: usize) -> Result<Option<Vec<Message>>> {
+	async fn history_page(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		offset: usize,
+	) -> Result<Option<Vec<Message>>> {
 		self.call(format!("history:{offset}"));
 		Ok(self
 			.history
@@ -205,7 +247,7 @@ impl RunMessages for Scope {
 			.pop_front()
 			.unwrap_or(Some(vec![])))
 	}
-	async fn capability(&self) -> Result<Option<Value>> {
+	async fn capability(&self, _outside: &mut crate::OutsideTx) -> Result<Option<Value>> {
 		self.call("capability");
 		Ok(Some(json!({"protocol":2})))
 	}

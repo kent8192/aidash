@@ -24,8 +24,8 @@ impl EventOutbox for Outbox {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Box<dyn EventOutboxBatch>> {
-		let visibility = VisibilityEpoch::begin_for(&self.store, "outbox").await?;
-		let records = Record::claim_outbox(&self.store.pool).await?;
+		let visibility = VisibilityEpoch::begin_for(outside, &self.store, "outbox").await?;
+		let records = Record::claim_outbox(outside, &self.store.pool).await?;
 		Ok(Box::new(Batch {
 			records,
 			pool: self.store.pool.clone(),

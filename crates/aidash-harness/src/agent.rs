@@ -230,7 +230,7 @@ async fn enter_provider_gate(
 	}
 	visibility.suspend().await?;
 	if let Err(error) = provider.admit(outside, retry).await {
-		visibility.resume().await?;
+		visibility.resume(outside).await?;
 		if let Some(guard) = guard {
 			guard.resume().await?;
 		}
@@ -1672,7 +1672,7 @@ impl<'a> Executor<'a> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
-				visibility.resume().await?;
+				visibility.resume(outside).await?;
 				return Err(error);
 			}
 			let mut probe = cache::prepare(
@@ -1797,7 +1797,7 @@ impl<'a> Executor<'a> {
 				),
 			)
 			.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
 				if let Some(response) = settled_usage(&result) {
 					reservation.settle(outside, response).await?;
@@ -2100,7 +2100,7 @@ impl<'a> Executor<'a> {
 		}
 		visibility.suspend().await?;
 		let pinned = self.environment.pin_plugin_tools(outside, run).await;
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(guard) = guard {
 			guard.resume().await?;
 		}
@@ -3526,7 +3526,7 @@ impl<'a> Executor<'a> {
 						if let Some(reservation) = reservation {
 							reservation.abort().await?;
 						}
-						visibility.resume().await?;
+						visibility.resume(outside).await?;
 						return Err(error);
 					}
 					let started = tokio::time::Instant::now();
@@ -3696,10 +3696,10 @@ impl<'a> Executor<'a> {
 					if let Some(guard) = guard
 						&& let Err(error) = guard.release().await
 					{
-						visibility.resume().await?;
+						visibility.resume(outside).await?;
 						return Err(error);
 					}
-					let resumed = visibility.resume().await;
+					let resumed = visibility.resume(outside).await;
 					// Cancellation, supersession, stalls and unreadable responses leave
 					// usage unknown. A truncated or refused completion still reports its
 					// billed usage, and a typed Context Overflow is a provider rejection.
@@ -6776,7 +6776,7 @@ async fn invoke_sequential(
 	} else {
 		return Ok(invoke().await);
 	};
-	let resumed = visibility.resume().await;
+	let resumed = visibility.resume(outside).await;
 	guard.resume().await?;
 	resumed?;
 	Ok(outcome)

@@ -178,15 +178,22 @@ impl Drop for Cleanup {
 
 #[async_trait]
 impl SemanticIndexingRepository for Fixture {
-	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn SemanticVisibility>> {
 		self.record("visibility")?;
 		Ok(Box::new(Visibility(self.clone())))
 	}
-	async fn due(&self) -> Result<Vec<Uuid>> {
+	async fn due(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		self.record("due")?;
 		Ok(vec![self.id()])
 	}
-	async fn initial(&self, _: Uuid) -> Result<Option<(Uuid, Value)>> {
+	async fn initial(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<(Uuid, Value)>> {
 		self.record("initial")?;
 		let s = self.0.lock().unwrap();
 		Ok(s.exists.then(|| (s.entry.thread_id, s.authority.clone())))
@@ -254,7 +261,7 @@ impl SemanticIndexingRepository for Fixture {
 		}
 		Ok(INDEXED_IMAGE.to_vec())
 	}
-	async fn cleanup_due(&self) -> Result<CleanupBatch> {
+	async fn cleanup_due(&self, _outside: &mut crate::OutsideTx) -> Result<CleanupBatch> {
 		self.record("cleanup_due")?;
 		let s = self.0.lock().unwrap();
 		Ok(CleanupBatch {
@@ -518,7 +525,13 @@ impl VectorIndex for Fixture {
 		self.0.lock().unwrap().payload = Some(payload);
 		Ok(())
 	}
-	async fn delete_point(&self, _: &VectorConfig, _: &str, _: Uuid) -> Result<()> {
+	async fn delete_point(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &VectorConfig,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		self.record("delete_point")
 	}
 	async fn delete_collection(&self, _: &VectorConfig, _: &str) -> Result<()> {
@@ -526,6 +539,7 @@ impl VectorIndex for Fixture {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &VectorConfig,
 		_: &str,
 		_: &[f32],
@@ -534,7 +548,14 @@ impl VectorIndex for Fixture {
 	) -> Result<Vec<Point>> {
 		panic!("indexing cannot query candidates")
 	}
-	async fn present(&self, _: &VectorConfig, _: &str, _: &str, _: &[Uuid]) -> Result<bool> {
+	async fn present(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &VectorConfig,
+		_: &str,
+		_: &str,
+		_: &[Uuid],
+	) -> Result<bool> {
 		self.record("present")?;
 		Ok(self.0.lock().unwrap().present)
 	}

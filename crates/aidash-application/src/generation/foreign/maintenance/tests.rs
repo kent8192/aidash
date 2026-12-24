@@ -84,14 +84,17 @@ impl ForeignGenerationMaintenance for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		DateTime::from_timestamp(1000, 0).unwrap()
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn ForeignGenerationVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn ForeignGenerationVisibility>> {
 		point(&self.0, "visibility").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			world: self.0.clone(),
 		}))
 	}
-	async fn reserve_retry(&self, id: Uuid) -> Result<u64> {
+	async fn reserve_retry(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<u64> {
 		assert_eq!(id, Uuid::from_u128(4));
 		point(&self.0, "reserve").await?;
 		let mut w = self.0.lock().unwrap();
@@ -100,35 +103,45 @@ impl ForeignGenerationMaintenance for Repository {
 		w.claimed = true;
 		Ok(count)
 	}
-	async fn send_cancel(&self, target: &str, id: Uuid) -> Result<bool> {
+	async fn send_cancel(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		target: &str,
+		id: Uuid,
+	) -> Result<bool> {
 		assert_eq!((target, id), ("aidash://executor", Uuid::from_u128(4)));
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "send").await?;
 		Ok(self.0.lock().unwrap().acknowledged)
 	}
-	async fn mark_delivered(&self, id: Uuid) -> Result<()> {
+	async fn mark_delivered(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		assert_eq!(id, Uuid::from_u128(4));
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "delivered").await?;
 		self.0.lock().unwrap().delivered = true;
 		Ok(())
 	}
-	async fn pending(&self) -> Result<Vec<(Uuid, Value)>> {
+	async fn pending(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<(Uuid, Value)>> {
 		assert_eq!(self.0.lock().unwrap().visibility, 1);
 		point(&self.0, "pending").await?;
 		Ok(self.0.lock().unwrap().pending.clone())
 	}
-	async fn jobs(&self) -> Result<Vec<Request>> {
+	async fn jobs(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Request>> {
 		assert_eq!(self.0.lock().unwrap().visibility, 1);
 		point(&self.0, "jobs").await?;
 		Ok(self.0.lock().unwrap().jobs.clone())
 	}
-	async fn cancel_job(&self, source: &str, id: Uuid) -> Result<Option<Request>> {
+	async fn cancel_job(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		source: &str,
+		id: Uuid,
+	) -> Result<Option<Request>> {
 		assert_eq!((source, id), ("aidash://home", Uuid::from_u128(4)));
 		point(&self.0, "cancel_job").await?;
 		Ok(self.0.lock().unwrap().job.clone())
 	}
-	async fn run_phase(&self, id: Uuid) -> Result<RunPhase> {
+	async fn run_phase(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<RunPhase> {
 		assert_eq!(id, Uuid::from_u128(5));
 		point(&self.0, "phase").await?;
 		Ok(self.0.lock().unwrap().phase)

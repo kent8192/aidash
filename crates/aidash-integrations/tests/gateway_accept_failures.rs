@@ -46,7 +46,13 @@ impl preview::Authority for NoAuthority {
 	async fn live(&self, _: &str, _: &str, _: bool) -> Result<Option<preview::Proxy>> {
 		unreachable!("the request names no Host")
 	}
-	async fn served(&self, _: &str, _: Uuid, _: u64) -> Result<()> {
+	async fn served(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: Uuid,
+		_: u64,
+	) -> Result<()> {
 		unreachable!("the request names no Host")
 	}
 }

@@ -8,7 +8,6 @@ use aidash_application::federation::inbound::Admitted;
 use aidash_application::generation::protocol;
 
 pub(crate) async fn reserve(
-	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Input,

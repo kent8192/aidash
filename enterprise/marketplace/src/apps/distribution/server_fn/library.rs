@@ -18,7 +18,6 @@ pub async fn marketplace_library(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::GET,
 				"/api/marketplace/library",
@@ -40,7 +39,6 @@ pub async fn marketplace_acquire(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::POST,
 				&(format!(
@@ -65,7 +63,6 @@ pub async fn marketplace_logout(
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		runtime
 			.call(
-				outside,
 				&request,
 				http::Method::POST,
 				"/auth/logout",

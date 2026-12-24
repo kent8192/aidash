@@ -824,7 +824,7 @@ pub async fn drive(
 		&& !operation.run_cancelled
 		&& !operation.admission_disabled
 		&& (operation.state == "prepared" || is_pre_dispatch_refused(&operation));
-	if operation.state == "prepared" && !repository.placement_ready(&operation).await? {
+	if operation.state == "prepared" && !repository.placement_ready(outside, &operation).await? {
 		return Ok(());
 	}
 	let context = match repository.context(outside, &operation).await {

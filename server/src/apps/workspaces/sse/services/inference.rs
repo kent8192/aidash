@@ -154,15 +154,16 @@ impl Watch<Delivery> for RunContext {
 		// Run-read and source revocation close an idle stream, not only the next frame.
 		// A pending atomic transaction skips this tick; the next frame or tick
 		// rechecks under a fresh Visibility Epoch.
-		let mut visibility = match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
-			Ok(visibility) => visibility,
-			Err(Error::TransactionPending) => return Ok(()),
-			Err(_) => return Err(Closed::Database),
-		};
+		let mut visibility =
+			match VisibilityEpoch::begin_for(outside, &self.base.f.store, "sse").await {
+				Ok(visibility) => visibility,
+				Err(Error::TransactionPending) => return Ok(()),
+				Err(_) => return Err(Closed::Database),
+			};
 		let visible = self.visible().await;
 		// A commit during the check skips this tick (ADR 0153).
 		if matches!(
-			visibility.resume(&self.base.f.store).await,
+			visibility.resume(outside, &self.base.f.store).await,
 			Err(Error::StaleInference)
 		) {
 			return Ok(());
@@ -180,7 +181,7 @@ impl Watch<Delivery> for RunContext {
 	) -> std::result::Result<Option<Frame>, Closed> {
 		loop {
 			self.base.service.gate_check();
-			match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
+			match VisibilityEpoch::begin_for(outside, &self.base.f.store, "sse").await {
 				Ok(mut visibility) => {
 					control.waiting_for_gate(&self.base.service, false);
 					let outcome = async {
@@ -202,7 +203,7 @@ impl Watch<Delivery> for RunContext {
 					// A commit during the frame may have refused one of its checks:
 					// decide again from fresh state instead of closing (ADR 0153).
 					if matches!(
-						visibility.resume(&self.base.f.store).await,
+						visibility.resume(outside, &self.base.f.store).await,
 						Err(Error::StaleInference)
 					) {
 						continue;
@@ -287,7 +288,8 @@ impl Service {
 		};
 		context.base.authority(true).await?;
 		let cursor = {
-			let _visibility = VisibilityEpoch::begin_for(&context.base.f.store, "sse").await?;
+			let _visibility =
+				VisibilityEpoch::begin_for(outside, &context.base.f.store, "sse").await?;
 			if !context.visible_on_open().await? {
 				return Err(Error::Forbidden);
 			}
@@ -334,7 +336,7 @@ async fn read_run(
 	loop {
 		observation.take_changes();
 		service.gate_check();
-		let visibility = match VisibilityEpoch::begin_for(&store, "sse").await {
+		let visibility = match VisibilityEpoch::begin_for(outside, &store, "sse").await {
 			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => {
 				control.waiting_for_gate(&service, true);
