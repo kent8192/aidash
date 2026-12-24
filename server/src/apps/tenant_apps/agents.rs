@@ -231,6 +231,22 @@ pub(crate) async fn settle_approvals(
 	decided: &[Approval],
 ) -> Result<()> {
 	let tenant = access.identity.tenant.clone();
+	// A Recall changes app versions without the policy lease this transaction has.
+	let mut apps = BTreeSet::new();
+	for approval in decided {
+		if repository::get_app_version(
+			access.tx.native_mut(),
+			&tenant,
+			&approval.entry.id,
+			&approval.entry.version,
+		)
+		.await?
+		.is_some()
+		{
+			apps.insert((tenant.clone(), approval.entry.id.clone()));
+		}
+	}
+	repository::lock_apps(&mut **access.tx, apps, true).await?;
 	for approval in decided {
 		let versions =
 			repository::list_app_versions(access.tx.native_mut(), &tenant, &approval.entry.id)
@@ -267,7 +283,7 @@ pub(crate) async fn settle_approvals(
 		} else {
 			stored.approved = approved_somewhere(access, &approval.entry).await?;
 		}
-		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
+		repository::update_app_version(&mut **access.tx, &tenant, &stored).await?;
 		if approval.enabled && !stored.manifest.bundled_tools.is_empty() {
 			repository::register_bundled_script_tools(
 				&mut **access.tx,

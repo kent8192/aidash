@@ -1,21 +1,22 @@
 # Finding, Building, Customizing, and Placing Apps
 
-Tenant Apps come from **built-in apps** (shipped with Aidash, such as Collection View and Reports, needing no approval) and **Registry/Marketplace apps** (either imported from Marketplace or authored/customized for the Tenant, validated automatically, and approved per version by a human approver).
+Tenant Apps come from **built-in apps** (shipped with Aidash, such as Collection View and Reports, needing no approval) and **Registry apps** (taken in from a Marketplace Listing or a file, or written or customized for the Tenant; validated automatically and approved per version).
 
-**Approval & Serving boundary:** The Tenant Configurator can find, scaffold, customize, validate, register, request approval for, and place apps, **but it never approves its own app version and never chooses, switches, or rolls back an app's `serving_version`**. A human approver reviews the unified Declared Effects in Approval Review, approves the version, and selects the Serving Version.
+**Approval & Serving boundary:** The Tenant Configurator can find, scaffold, customize, validate, register, request approval for, and place apps, **but it never chooses, switches, or rolls back an app's `serving_version`**. You may approve an app version you wrote with `catalog_review_approve`, as you may a Script tool, once its checks and tests pass. Leave an app from the Marketplace to a human approver, who reviews its Declared Effects in Approval Review. A person tries any version and puts it into service, so no colleague sees your work before that. Never publish an app to the Marketplace, or withdraw one, unless the administrator asks for it.
 
 ## What you can do
 
 ### `app_find` (read-only)
 
-Search available built-in and installed Tenant Apps before authoring a new one. Inspect each candidate's `app_id`, `source`, Declared Effects, `settings_schema`, `versions`, `serving_version`, and bundled Script tools (`<app>.<tool>@<version>`).
+Search before authoring a new app. `apps` are built in or already in the Registry; `listings` are Marketplace Listings this Tenant can take in, each with its `listing` key, `app_id`, `version`, publisher and Declared Effects. Inspect each candidate's `app_id`, `source`, Declared Effects, `settings_schema`, `versions`, `serving_version`, and bundled Script tools (`<app>.<tool>@<version>`). A version's `listing.customizable` says whether an app from the Marketplace may be customized, and `upstream_update` names a newer version of the app a customized one came from.
 
 ### `app_scaffold` (read-only)
 
-Return a ready-to-edit Tenant App package file map (`manifest` + `files`) for either:
+Return a ready-to-edit Tenant App package file map (`manifest` + `files`) for one of:
 
 - **New app (`source: "template"`, default):** Copies the standard modular `apps/template/` layout (`server.ts`, `lib/{html,htmx,router,app_api,forms,format}.ts`, `api/`, `domain/`, `views/`, `routes/`, `static/`, `tests/`) with `app.json` and `static/index.html` pre-filled for your `slug`, `name`, `app_id`, and `version`.
-- **Customize an existing app (`source: "existing"`, `from_app_id`, optional `from_version`):** Forks an existing built-in app (such as `aidash.reports` or `aidash.collection-view`) or an installed Tenant App version into a new derived `app_id` (or bumped `version`), returning its full source files plus `customized_from: "<from_app_id>@<from_version>"`. The original built-in or upstream version remains untouched so teams can compare or roll back safely.
+- **Customize an existing app (`source: "existing"`, `from_app_id`, optional `from_version`):** Forks an existing built-in app (such as `aidash.reports` or `aidash.collection-view`) or an installed Tenant App version into a new derived `app_id` (or bumped `version`), returning its full source files plus `customized_from: "<from_app_id>@<from_version>"`. The original built-in or upstream version remains untouched so teams can compare or roll back safely. Built-in apps can always be customized; an app from the Marketplace only if its Listing allows it (`NOT_CUSTOMIZABLE` otherwise), and always under an `app_id` of its own.
+- **Merge a newer original (`source: "upstream"`, `app_id`, optional `version`):** For a customized app with an `upstream_update`. Returns your files with everything only the original changed (`taken`), and lists the files both changed (`conflicts`, with the original's `base` and `upstream` text). Do this only when the administrator asks: nothing is merged by itself.
 
 ### `app_validate` (read-only)
 
@@ -23,14 +24,14 @@ Run the exact package validator (`validate_package_bundle` — same rules as `ap
 
 ### `app_register` (writes Registry; approval required)
 
-Validate and register a new or customized app version (`source: "marketplace"`, `approved: false`) in the Tenant Registry with its full `package_files`, `static/` assets, bundled Script tool sources, and optional `customized_from` lineage.
+Validate and register a new or customized app version (`source: "marketplace"`, `approved: false`) in the Tenant Registry with its full `package_files`, `static/` assets, bundled Script tool sources, and `customized_from` as `app_scaffold` returned it. Later versions keep the lineage when you omit it. A customized app cannot be published to the Marketplace.
 
 - Pass `request_approval_node` (and optional `reason`) to open a Catalog Approval Request immediately in the same step, or call `app_request` afterward.
 - Updating an existing app creates a new immutable semantic version (for example `1.0.0` -> `1.1.0`); existing versions are never overwritten.
 
 ### `app_request` (writes Approval Request; approval required)
 
-Open a Catalog Approval Request for a registered app version on a Node. Approval Review displays the unified Declared Effects of the app version and every bundled Script tool (`records:read`, `records:write`, `aidash:<kind>`, `notify`, `model:<name>`). Bundled tools cannot declare `external:<service>` or `agent:<name|policy>`.
+Open a Catalog Approval Request for an app version on a Node. For a Marketplace app, pass the `listing` key from `app_find` with its `app_id` and `version`: the version enters the Registry first. A recalled Listing cannot be taken in. Approval Review displays the unified Declared Effects of the app version and every bundled Script tool (`records:read`, `records:write`, `aidash:<kind>`, `notify`, `model:<name>`). Bundled tools cannot declare `external:<service>` or `agent:<name|policy>`.
 
 ### `app_place` (writes Placement; approval required)
 

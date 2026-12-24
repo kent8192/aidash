@@ -5,6 +5,7 @@
 use super::{
 	builtins,
 	duty_drafts::{self, CreateAppDutyRequest, DutyDraftRequest},
+	listings::{self, PublishAppRequest, TakeInAppRequest},
 	service::{
 		self, CreatePlacementRequest, IssueTicketRequest, MarketplacePackageBundle,
 		SelectServingVersionRequest, SetAlwaysOnRequest, TenantAppsError, TenantAppsResult,
@@ -310,6 +311,60 @@ pub async fn withdraw_version(
 	})
 	.await;
 	respond_empty(result)
+}
+
+#[post(
+	"/api/tenant-apps/{app_id}/versions/{version}/publish",
+	name = "tenant-app-version-publish",
+	auth = "protected"
+)]
+pub async fn publish_version(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((app_id, version)): Path<(String, String)>,
+	Json(input): Json<PublishAppRequest>,
+) -> ViewResult<Response> {
+	if let Err(error) = crate::http::validate(&input) {
+		return Ok(error.http_response());
+	}
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		Ok(listings::publish(outside, &runtime, &identity, &app_id, &version, input).await?)
+	})
+	.await;
+	Ok(result.unwrap_or_else(TenantAppsError::http_response))
+}
+
+#[post(
+	"/api/marketplace/packages/{key}/app",
+	name = "marketplace-take-in-app",
+	auth = "protected"
+)]
+pub async fn take_in_listing(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(key): Path<String>,
+	Json(input): Json<TakeInAppRequest>,
+) -> ViewResult<Response> {
+	if let Err(error) = crate::http::validate(&input) {
+		return Ok(error.http_response());
+	}
+	let result = rooted(async |outside| {
+		let identity = require_subject(actor)?;
+		let loaded = builtins::shipped()?;
+		listings::take_in(
+			outside,
+			&runtime,
+			&identity,
+			loaded,
+			&key,
+			Some(&input.digest),
+			None,
+		)
+		.await
+	})
+	.await;
+	respond(StatusCode::CREATED, result)
 }
 
 #[patch(

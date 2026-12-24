@@ -159,6 +159,7 @@ resources! {
 	MarketplaceProvenance = 1280 => "marketplace_provenance",
 	MarketplacePluginRecalls = 1290 => "marketplace_plugin_recalls",
 	MarketplacePlaybookRecalls = 1295 => "marketplace_playbook_recalls",
+	MarketplaceAppPackages = 1297 => "marketplace_app_packages",
 	AdvisoryTenantApp = 1298 => "@tenant_app hash(tenant-app:{tenant}:{app},0)",
 	Registry = 1300 => "registry",
 	ScriptToolTests = 1302 => "script_tool_tests",

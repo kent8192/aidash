@@ -7,6 +7,8 @@ pub mod publication;
 
 pub mod duty_templates;
 
+pub mod apps;
+
 pub mod installations;
 
 pub mod playbooks;

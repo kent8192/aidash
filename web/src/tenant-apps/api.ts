@@ -100,6 +100,37 @@ export function withdrawAppVersion(
   );
 }
 
+/** Publishes one of the Tenant's app versions, shared with this Tenant alone. */
+export function publishAppVersion(
+  appId: string,
+  version: string,
+  input: { author: string; customizable: boolean; idempotency_key: string },
+): Promise<{ key: string; digest: string }> {
+  return apiFetch(
+    `/api/tenant-apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/publish`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+/** Takes a Marketplace app into the Tenant, where it waits for approval. */
+export function takeInAppListing(
+  key: string,
+  digest: string,
+): Promise<TenantAppSummary> {
+  return apiFetch<TenantAppSummary>(
+    `/api/marketplace/packages/${encodeURIComponent(key)}/app`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ digest }),
+    },
+  );
+}
+
 export function setAppAlwaysOn(
   appId: string,
   alwaysOn: boolean,

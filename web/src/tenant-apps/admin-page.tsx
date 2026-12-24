@@ -36,16 +36,18 @@ import { cn } from "../lib/utils";
 import { useI18n } from "../ui";
 import { AppDeclaredEffects } from "./app-effects";
 import { tenantAppsCopy } from "./copy";
-import type {
-  AppPlacement,
-  AppVersion,
-  PlacementAuditEntry,
-  TenantAppSummary,
+import {
+  isPublishable,
+  type AppPlacement,
+  type AppVersion,
+  type PlacementAuditEntry,
+  type TenantAppSummary,
 } from "./model";
 import {
   PlacementForm,
   type PlacementFormSubmitValues,
 } from "./placement-form";
+import { PublishDialog, type PublishAppInput } from "./publish";
 import { TrialDialog, type OpenTrialInput } from "./trial";
 
 function podTone(status: AppPlacement["pod_status"]) {
@@ -79,6 +81,7 @@ export function TenantAppsAdminPage({
   onToggleAlwaysOn,
   onWithdrawVersion,
   onTryVersion,
+  onPublishVersion,
   onCreatePlacement,
   onUpdatePlacement,
   onDeletePlacement,
@@ -104,6 +107,11 @@ export function TenantAppsAdminPage({
     version: AppVersion,
     input: OpenTrialInput,
   ) => Promise<void>;
+  onPublishVersion: (
+    appId: string,
+    version: string,
+    input: PublishAppInput,
+  ) => Promise<void>;
   onCreatePlacement: (values: PlacementFormSubmitValues) => Promise<void>;
   onUpdatePlacement: (
     placementId: string,
@@ -125,6 +133,8 @@ export function TenantAppsAdminPage({
   const [withdrawTarget, setWithdrawTarget] = useState<AppVersion | null>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
   const [trialTarget, setTrialTarget] = useState<AppVersion | null>(null);
+  const [publishTarget, setPublishTarget] = useState<AppVersion | null>(null);
+  const [notice, setNotice] = useState("");
   const [placementDialog, setPlacementDialog] = useState<
     | { mode: "closed" }
     | { mode: "create" }
@@ -297,6 +307,7 @@ export function TenantAppsAdminPage({
                       aria-current={active ? "page" : undefined}
                       onClick={() => {
                         setSelectedAppId(app.id);
+                        setNotice("");
                         setServingChoice("");
                         setActionError("");
                       }}
@@ -333,6 +344,19 @@ export function TenantAppsAdminPage({
           {selectedApp && (
             <MainColumn wide>
               {actionError && <Alert>{actionError}</Alert>}
+              {notice && <Notice role="status">{notice}</Notice>}
+              {selectedApp.upstream_update && (
+                <Notice tone="info">
+                  {copy.updateAvailable(
+                    selectedApp.upstream_update.app_id,
+                    selectedApp.upstream_update.from,
+                    selectedApp.upstream_update.latest,
+                  )}{" "}
+                  {selectedApp.upstream_update.mergeable
+                    ? copy.updateMerge
+                    : copy.updateNotMergeable}
+                </Notice>
+              )}
 
               <Section
                 title={local(selectedApp.name) || selectedApp.id}
@@ -557,6 +581,21 @@ export function TenantAppsAdminPage({
                                     {copy.trial}
                                   </Button>
                                 )}
+                                {isPublishable(selectedApp, version) && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    aria-label={`${copy.publish}: v${version.version}`}
+                                    disabled={busyAction}
+                                    onClick={() => {
+                                      setNotice("");
+                                      setPublishTarget(version);
+                                    }}
+                                  >
+                                    {copy.publish}
+                                  </Button>
+                                )}
                                 {version.approved && (
                                   <Button
                                     type="button"
@@ -574,6 +613,30 @@ export function TenantAppsAdminPage({
                               </div>
                             )}
                         </div>
+                        {(version.listing || version.customized_from) && (
+                          <Facts
+                            items={[
+                              ...(version.listing
+                                ? [
+                                    [
+                                      copy.fromListing,
+                                      `${version.listing.package_id}@${version.listing.version} (${version.listing.owner_tenant})`,
+                                      true,
+                                    ] as const,
+                                  ]
+                                : []),
+                              ...(version.customized_from
+                                ? [
+                                    [
+                                      copy.customizedFrom,
+                                      version.customized_from,
+                                      true,
+                                    ] as const,
+                                  ]
+                                : []),
+                            ]}
+                          />
+                        )}
                         <AppDeclaredEffects
                           appId={selectedApp.id}
                           declaredEffects={version.declared_effects}
@@ -597,6 +660,22 @@ export function TenantAppsAdminPage({
           node={node}
           open={(input) => onTryVersion(selectedApp, trialTarget, input)}
           onClose={() => setTrialTarget(null)}
+        />
+      )}
+
+      {selectedApp && publishTarget && (
+        <PublishDialog
+          version={publishTarget}
+          publish={async (input) => {
+            await onPublishVersion(
+              selectedApp.id,
+              publishTarget.version,
+              input,
+            );
+            setPublishTarget(null);
+            setNotice(copy.published);
+          }}
+          onClose={() => setPublishTarget(null)}
         />
       )}
 

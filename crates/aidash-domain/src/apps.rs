@@ -16,7 +16,9 @@
 pub mod agents;
 pub mod cdn;
 pub mod duty_template;
+pub mod listing;
 pub mod manifest;
+pub mod merge;
 pub mod package;
 pub mod placement;
 pub mod settings;
@@ -30,10 +32,15 @@ pub use cdn::{
 	validate_cdn_host,
 };
 pub use duty_template::{AppDutyTemplate, DutyDraft, TemplateParameter, TemplateTrigger};
+pub use listing::{
+	AppListing, ListingOrigin, files_digest, is_later, parse_lineage, refuse_manifest_secrets,
+	refuse_secrets, same_place,
+};
 pub use manifest::{
 	AppManifest, AppSource, BundledToolManifest, BundledToolRuntime, DutyTemplateRef,
 	MANIFEST_SCHEMA_VERSION,
 };
+pub use merge::{Conflict, MANIFEST_FILE, Merged, merge_upstream};
 pub use package::{
 	BUILTIN_APP_PREFIX, is_safe_relative_path, validate_app_manifest, validate_package_files,
 };

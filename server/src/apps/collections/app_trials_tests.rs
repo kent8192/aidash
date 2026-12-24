@@ -124,8 +124,8 @@ async fn serve(env: &TestEnv, person: &BrowserPerson, version: &str) -> (u16, Va
 	call(env, person, reqwest::Method::POST, &path, input).await
 }
 
-/// Waits until `count` other transactions wait for an advisory lock.
-async fn until_waiting(env: &TestEnv, count: i64) {
+/// Returns once `count` other transactions wait for an advisory lock.
+pub(super) async fn until_waiting(env: &TestEnv, count: i64) {
 	tokio::time::timeout(Duration::from_secs(30), async {
 		loop {
 			let waiting: i64 = sqlx::query_scalar(

@@ -1,6 +1,7 @@
 //! Authorized service layer and Viewer Token codec for Tenant Apps (#1658).
 use super::{
 	builtins::{self, BuiltinAppPackage},
+	listings::{self, UpstreamUpdateDto},
 	pod_runtime::{self, WarmApp},
 	reach::{AppApprovals, Reach, Viewer},
 	repository::{
@@ -10,7 +11,10 @@ use super::{
 };
 use crate::{
 	Error, Result,
-	apps::registry::services::management::{record_script_version, test_script_version},
+	apps::{
+		marketplace::services::storage,
+		registry::services::management::{record_script_version, test_script_version},
+	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	federation::Federation,
 };
@@ -25,9 +29,9 @@ use aidash_application::{
 use aidash_domain::{
 	app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
 	apps::{
-		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, PlacementScopeKind,
-		PlacementSpec, ServingVersionDecision, SettingsValidationError, ViewerAccess,
-		decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
+		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, ListingOrigin,
+		PlacementScopeKind, PlacementSpec, ServingVersionDecision, SettingsValidationError,
+		ViewerAccess, decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
 		narrow_allowed_nodes, narrow_viewer_access, validate_placement_settings,
 	},
 	identity::tenant_administration::{
@@ -175,6 +179,10 @@ pub struct AppVersionDto {
 	pub withdrawn_at: Option<DateTime<Utc>>,
 	pub created_at: DateTime<Utc>,
 	pub cdn_urls: Vec<String>,
+	/// The Marketplace Listing the version was taken from.
+	pub listing: Option<ListingOrigin>,
+	/// `<app id>@<version>` of the app it was customized from.
+	pub customized_from: Option<String>,
 }
 
 /// DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.
@@ -262,6 +270,9 @@ pub struct TenantAppSummaryDto {
 	pub versions: Vec<AppVersionDto>,
 	pub serving: Option<ServingVersionDto>,
 	pub placements: Vec<AppPlacementDto>,
+	/// A newer version of the app this one was customized from. Only a Tenant
+	/// Administrator is told.
+	pub upstream_update: Option<UpstreamUpdateDto>,
 }
 
 /// DTO matching `AppTicketResponse` in `web/src/tenant-apps/model.ts`.
@@ -443,6 +454,8 @@ fn builtin_version_dto(pkg: &BuiltinAppPackage) -> AppVersionDto {
 			.iter()
 			.map(|dep| dep.url.clone())
 			.collect(),
+		listing: None,
+		customized_from: None,
 	}
 }
 
@@ -467,6 +480,8 @@ fn stored_version_dto(stored: &StoredAppVersion) -> AppVersionDto {
 			.iter()
 			.map(|dep| dep.url.clone())
 			.collect(),
+		listing: stored.listing.clone(),
+		customized_from: stored.customized_from.clone(),
 	}
 }
 
@@ -507,6 +522,12 @@ pub(crate) async fn readable_local_nodes(access: &mut Access) -> Result<Vec<Node
 async fn require_tenant_admin(access: &mut Access) -> Result<()> {
 	let resource = access.resource("policy", COLLECTION, json!({}));
 	access.require(&resource, POLICY_UPDATE).await
+}
+
+/// Whether the caller is a Tenant Administrator, as a hint for what to show.
+pub(super) async fn administers(access: &mut Access) -> Result<bool> {
+	let resource = access.resource("policy", COLLECTION, json!({}));
+	access.decide_hint(&resource, POLICY_UPDATE).await
 }
 
 pub(crate) async fn require_manage_placement(
@@ -556,7 +577,7 @@ pub(super) async fn require_catalog_approver(
 	access.require(&resource, CATALOG_APPROVE).await
 }
 
-async fn require_marketplace_install(access: &mut Access) -> Result<()> {
+pub(super) async fn require_marketplace_install(access: &mut Access) -> Result<()> {
 	let resource = access.resource(
 		"registry",
 		format!("app/{COLLECTION}"),
@@ -839,6 +860,9 @@ pub async fn list_tenant_apps(
 		let last_opened =
 			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer.subject).await?;
 
+		let mut upstream_updates =
+			listings::upstream_updates(f, access, builtins, &marketplace_versions).await?;
+
 		let mut app_ids = BTreeSet::new();
 		for pkg in builtins {
 			app_ids.insert(pkg.manifest.id.clone());
@@ -897,6 +921,7 @@ pub async fn list_tenant_apps(
 				}
 			}
 			summaries.push(TenantAppSummaryDto {
+				upstream_update: upstream_updates.remove(&app_id),
 				id: app_id,
 				source,
 				name: localized(&name),
@@ -1012,6 +1037,48 @@ pub async fn select_serving_version(
 	Ok(dto)
 }
 
+/// Withdraws `target` with its bundled tools, and takes it out of service. The
+/// caller read it under [`repository::lock_app`].
+pub(super) async fn withdraw_in(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	mut target: StoredAppVersion,
+	reason: &str,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let EntityRef { id, version } = target.manifest.reference();
+	target.withdrawn = true;
+	target.withdrawn_at = Some(now);
+	target.withdrawn_reason = Some(reason.to_owned());
+	repository::update_app_version(&mut *tx, tenant, &target).await?;
+	repository::delete_bundled_script_tools(&mut *tx, tenant, &id, &version).await?;
+	let existing = repository::get_serving_version(&mut *tx, tenant, &id).await?;
+	let decision = decide_serving_withdrawal(
+		existing.as_ref().and_then(|e| e.version_id),
+		target.version_id,
+		reason,
+	);
+	if let Some(ServingVersionDecision::Unavailable { .. }) = decision {
+		let next = ServingVersionRecord {
+			tenant: tenant.to_owned(),
+			app_id: id,
+			source: target.source,
+			version_id: None,
+			version: None,
+			previous_version: existing.as_ref().and_then(|e| e.version.clone()),
+			selected_by: None,
+			selected_at: None,
+			withdrawn_reason: Some(reason.to_owned()),
+			withdrawn_at: Some(now),
+			always_on: existing.as_ref().is_some_and(|e| e.always_on),
+			pod_status: "withdrawn".to_owned(),
+			updated_at: now,
+		};
+		repository::upsert_serving_version(&mut *tx, &next).await?;
+	}
+	Ok(())
+}
+
 pub async fn withdraw_app_version(
 	outside: &mut OutsideTx,
 	f: &Federation,
@@ -1036,50 +1103,14 @@ pub async fn withdraw_app_version(
 		let tenant = identity.tenant.clone();
 		let now = Utc::now();
 		repository::lock_app(&mut **access.tx, &tenant, app_id).await?;
-		let mut target =
+		let target =
 			repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version_str)
 				.await?
 				.ok_or_else(|| {
 					Error::NotFound(format!("app version '{app_id}@{version_str}' not found"))
 				})?;
 		require_catalog_approver(access, app_id, version_str, target.source).await?;
-		target.withdrawn = true;
-		target.withdrawn_at = Some(now);
-		target.withdrawn_reason = Some(reason.clone());
-		repository::upsert_app_version(&mut **access.tx, &tenant, &target).await?;
-		repository::delete_bundled_script_tools(
-			access.tx.native_mut(),
-			&tenant,
-			app_id,
-			version_str,
-		)
-		.await?;
-		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
-		let decision = decide_serving_withdrawal(
-			existing.as_ref().and_then(|e| e.version_id),
-			target.version_id,
-			&reason,
-		);
-		if let Some(ServingVersionDecision::Unavailable { .. }) = decision {
-			let always_on = existing.as_ref().is_some_and(|e| e.always_on);
-			let previous_version = existing.as_ref().and_then(|e| e.version.clone());
-			let next = ServingVersionRecord {
-				tenant: tenant.clone(),
-				app_id: app_id.to_owned(),
-				source: target.source,
-				version_id: None,
-				version: None,
-				previous_version,
-				selected_by: None,
-				selected_at: None,
-				withdrawn_reason: Some(reason),
-				withdrawn_at: Some(now),
-				always_on,
-				pod_status: "withdrawn".to_owned(),
-				updated_at: now,
-			};
-			repository::upsert_serving_version(&mut **access.tx, &next).await?;
-		}
+		withdraw_in(access.tx.native_mut(), &tenant, target, &reason, now).await?;
 		Ok(())
 	})
 	.await?;
@@ -1147,18 +1178,36 @@ pub async fn set_app_always_on(
 	.await
 }
 
-/// Whether the person may import `manifest`, and its version is not here yet.
-async fn require_new_version(access: &mut Access, manifest: &AppManifest) -> TenantAppsResult<()> {
+/// Checks that the person may import `manifest`, that its version is not here
+/// yet and that its app id belongs to the same place, and finds the app it was
+/// customized from. With `storing`, no other version of the app can be stored
+/// until the transaction ends.
+async fn require_new_version(
+	f: &Federation,
+	access: &mut Access,
+	builtins: &[BuiltinAppPackage],
+	manifest: &AppManifest,
+	customized_from: Option<&str>,
+	listing: Option<&ListingOrigin>,
+	storing: bool,
+) -> TenantAppsResult<Option<listings::Lineage>> {
+	// The distribution lock comes before the app's, and before every Registry
+	// read. The lineage of a customized app may need it too.
+	if let Some(listing) = listing {
+		listings::recheck(f, access, listing).await?;
+	} else if customized_from.is_some() {
+		storage::lock(access.tx.native_mut(), false).await?;
+	}
 	require_marketplace_install(access).await?;
 	let tenant = access.identity.tenant.clone();
-	if repository::get_app_version(
-		access.tx.native_mut(),
-		&tenant,
-		&manifest.id,
-		&manifest.version,
-	)
-	.await?
-	.is_some()
+	if storing {
+		repository::lock_app(&mut **access.tx, &tenant, &manifest.id).await?;
+	}
+	let versions =
+		repository::list_app_versions(access.tx.native_mut(), &tenant, &manifest.id).await?;
+	if versions
+		.iter()
+		.any(|version| version.manifest.version == manifest.version)
 	{
 		return Err(TenantAppsError::conflict(
 			"VERSION_EXISTS",
@@ -1168,7 +1217,19 @@ async fn require_new_version(access: &mut Access, manifest: &AppManifest) -> Ten
 			),
 		));
 	}
-	Ok(())
+	listings::require_same_place(&versions, &manifest.id, listing)?;
+	if listing.is_some() {
+		return Ok(None);
+	}
+	listings::lineage(
+		f,
+		access,
+		builtins,
+		&versions,
+		&manifest.id,
+		customized_from,
+	)
+	.await
 }
 
 /// A text file of a package whose files are UTF-8 text or `base64:` bytes.
@@ -1209,6 +1270,20 @@ pub async fn install_marketplace_package(
 	builtins: &[BuiltinAppPackage],
 	cdn_allowlist: &[String],
 	bundle: MarketplacePackageBundle,
+) -> TenantAppsResult<TenantAppSummaryDto> {
+	store_app_package(outside, f, identity, builtins, cdn_allowlist, bundle, None).await
+}
+
+/// Checks a package, runs its bundled tools' example tests and stores it as an
+/// app version for approval. `listing` is where the Marketplace offers it.
+pub(super) async fn store_app_package(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	cdn_allowlist: &[String],
+	bundle: MarketplacePackageBundle,
+	listing: Option<ListingOrigin>,
 ) -> TenantAppsResult<TenantAppSummaryDto> {
 	let validated = check_package(
 		&bundle.manifest,
@@ -1260,7 +1335,17 @@ pub async fn install_marketplace_package(
 	})
 	.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
 	scoped(outside, f, identity, async |access| {
-		require_new_version(access, &validated.manifest).await
+		require_new_version(
+			f,
+			access,
+			builtins,
+			&validated.manifest,
+			bundle.customized_from.as_deref(),
+			listing.as_ref(),
+			false,
+		)
+		.await
+		.map(drop)
 	})
 	.await?;
 	// A bundled tool is an ordinary Script tool, so importing the app runs its
@@ -1278,10 +1363,22 @@ pub async fn install_marketplace_package(
 	// The gates keep the packages from collection until the version commits.
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
-		require_new_version(access, &validated.manifest).await?;
+		let lineage = require_new_version(
+			f,
+			access,
+			builtins,
+			&validated.manifest,
+			bundle.customized_from.as_deref(),
+			listing.as_ref(),
+			true,
+		)
+		.await?;
 		for (version, gate) in &mut tested {
 			record_script_version(access, version, gate).await?;
 		}
+		let (customized_from, base_files) = lineage
+			.map(|lineage| (lineage.from, lineage.base_files))
+			.unzip();
 		let stored = StoredAppVersion {
 			version_id: Uuid::now_v7(),
 			source: AppSource::Marketplace,
@@ -1294,23 +1391,33 @@ pub async fn install_marketplace_package(
 			withdrawn_reason: None,
 			viewer_access: ViewerAccess::AllMembers,
 			allowed_nodes: None,
-			package_ref: format!(
-				"marketplace-file://{}@{}",
-				validated.manifest.id, validated.manifest.version
-			),
+			package_ref: match &listing {
+				Some(listing) => format!("marketplace://{}", listing.key),
+				None => format!(
+					"marketplace-file://{}@{}",
+					validated.manifest.id, validated.manifest.version
+				),
+			},
 			manifest_digest: validated.manifest_digest,
 			static_assets_b64,
 			bundled_tool_sources: tool_sources,
 			package_files: bundle.files.clone(),
-			customized_from: bundle
-				.customized_from
-				.as_deref()
-				.map(str::trim)
-				.filter(|s| !s.is_empty())
-				.map(ToOwned::to_owned),
+			customized_from,
+			base_files: base_files.unwrap_or_default(),
+			listing: listing.clone(),
 			created_at: now,
 		};
-		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
+		if !repository::insert_app_version(&mut **access.tx, &tenant, &stored).await? {
+			// The app's own versions were checked above, so this is an Agent, a
+			// tool or another kind of definition.
+			return Err(TenantAppsError::conflict(
+				"REGISTRY_ID_TAKEN",
+				format!(
+					"the Registry has another entry '{}@{}'; choose another app id",
+					stored.manifest.id, stored.manifest.version
+				),
+			));
+		}
 		Ok(())
 	})
 	.await?;
