@@ -422,11 +422,19 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	assert_eq!(line["seq"], seq);
 	let child_task = rig.create_task(member, "handed-child", &[]).await;
 	let child = rig.delegate(member, child_task, "subnode-second").await;
-	let child_lines = f
-		.store
-		.export(&TEST_FIXTURE, child, rig.creator_run, Some((seq, seq)))
-		.await
-		.unwrap();
+	let child_lines = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				child,
+				rig.creator_run,
+				Some((seq, seq)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(child_lines[0].seq, seq);
 	assert!(
 		test_root(async |outside| f
@@ -451,7 +459,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.is_err()
 	);
 	assert!(
-		JournalSource::snapshot(
+		aidash_server::database::test_root(async |outside| JournalSource::snapshot(
 			&f.store,
 			outside,
 			&TEST_FIXTURE,
@@ -459,6 +467,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 			rig.creator_run,
 			Some((seq, seq + 1))
 		)
+		.await)
 		.await
 		.is_err()
 	);

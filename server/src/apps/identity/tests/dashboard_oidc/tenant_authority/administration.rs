@@ -25,7 +25,7 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	crate::database::test_root(async |outside| {
+	aidash_server::database::test_root(async |outside| {
 		t.d.federation
 			.registry
 			.register(outside, &tenant, entry)

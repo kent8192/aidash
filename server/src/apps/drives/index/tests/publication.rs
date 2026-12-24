@@ -88,9 +88,11 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		copy("raw.bin", "application/octet-stream"),
 	];
 	let request = f.commit_files(access, drive, grant, changes).await;
-	crate::database::test_root(async |outside| tick(outside, &f.store).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(log.lock().unwrap().as_slice(), &["shared"]);
 	let hits = f.hits("alice").await;
@@ -141,7 +143,7 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 		let mut tx = f
 			.store
 			.pool
-			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.begin_elsewhere(&TenancyScope::tenant(TENANT).unwrap())
 			.await
 			.unwrap();
 		for (table, resource) in [
@@ -328,7 +330,11 @@ async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
 	assert_eq!(first[32], "y".repeat(500));
 	assert_eq!(f.records("drive_index_parts").await.len(), 32);
 	assert!(f.records("drive_index_inputs").await[0]["passage_count"].is_null());
-	assert!(f.records("drive_index_files").await.is_empty());
+	assert!(
+		crate::database::test_root(async |outside| f.records(outside, "drive_index_files").await)
+			.await
+			.is_empty()
+	);
 	assert!(f.hits("alice").await.is_empty());
 	let (prompts, progress) = f.status("alice").await;
 	assert_eq!(progress[0].prepared, 0);
@@ -506,8 +512,11 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 		.await
 		.unwrap();
 	let target = reference("2.0.0");
-	let selection = test_root(async |outside| {
-		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
+	let selection = crate::database::test_root(async |outside| {
+		test_root(outside, async |outside| {
+			embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
+		})
+		.await
 	})
 	.await
 	.unwrap();
@@ -731,9 +740,14 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 	.unwrap();
 	assert_eq!(selection.pending, Some(target.clone()));
 	// Personal work that is not ready must not hold back activation.
-	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
+	crate::database::test_root(async |outside| {
+		test_root(outside, async |outside| {
+			reembedding::sweep(outside, &f.store).await
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		f.records("tenant_embedding_settings").await[0]["active"]["version"],
 		"2.0.0"
@@ -785,7 +799,11 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 		.await
 		.unwrap();
 	let path = plan.missing[0].entry.file.path.clone();
-	let replacement = f.put(&mut access, path.clone(), "corrected".into()).await;
+	let replacement = crate::database::test_root(async |outside| {
+		f.put(outside, &mut access, path.clone(), "corrected".into())
+			.await
+	})
+	.await;
 	let next = f
 		.commit_at(
 			access,

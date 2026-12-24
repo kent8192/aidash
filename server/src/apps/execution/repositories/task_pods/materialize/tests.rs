@@ -786,7 +786,10 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 			.expect_err("nothing publishes");
 	assert!(matches!(failure, Failure::Stale), "{failure:?}");
 	crate::database::test_root(async |outside| {
-		settle(outside, &rig.store, &claimed, failure, FAST).await
+		crate::database::test_root(outside, async |outside| {
+			settle(outside, &rig.store, &claimed, failure, FAST).await
+		})
+		.await
 	})
 	.await
 	.unwrap();
@@ -803,9 +806,14 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 			"the request ended: {status:?}"
 		);
 	}
-	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| {
+			maintain(outside, &rig.store, FAST).await
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	for version in begun {
 		assert!(
 			!version_exists(&rig, version).await,

@@ -3108,10 +3108,13 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	until_holding(&s).await;
 	let id = open_ids(&ledger(&s).await).remove(0);
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		(aidash_server::authorization::Authorization {
-			pool: s.runtime.store.pool.clone(),
+		aidash_server::database::test_root(async |outside| {
+			(aidash_server::authorization::Authorization {
+				pool: s.runtime.store.pool.clone(),
+			})
+			.authenticate(outside, &s.token)
+			.await
 		})
-		.authenticate(&s.token)
 		.await
 		.unwrap()
 	else {

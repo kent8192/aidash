@@ -93,9 +93,12 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -104,7 +107,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	);
 	b.restart().await;
 	for _ in 0..10 {
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::status(outside, &a.f, manifest.id).await
 		})
 		.await
@@ -113,36 +116,33 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		{
 			break;
 		}
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &a.f, manifest.id).await
 		})
 		.await
 		.unwrap();
 	}
 	assert!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.visible
 	);
+	let share = common::share(&a.f, &manifest, &b.address).await;
 	// A real terminal result whose coordinator has not recorded its final ACK.
-	let terminal = crate::database::test_root(async |outside| {
-		participant::finish(
-			outside,
-			&b.f,
-			None,
-			&a.address,
-			&common::share(&a.f, &manifest, &b.address).await,
-		)
-		.await
+	let terminal = aidash_server::database::test_root(async |outside| {
+		participant::finish(outside, &b.f, None, &a.address, &share).await
 	})
 	.await
 	.unwrap();
 	assert_eq!(terminal.phase, "COMMITTED");
 	assert!(
-		!crate::database::test_root(async |outside| coordinator::status(
+		!aidash_server::database::test_root(async |outside| coordinator::status(
 			outside,
 			&a.f,
 			manifest.id
@@ -465,28 +465,25 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 			path: "/transactions/finish",
 			body: &body,
 		};
-		let admitted = inbound::accept(
-			outside,
-			Inbound {
-				receiver: b.node_address(),
-				sender: a.node_address(),
-				subject: String::new(),
-				proof: Proof::Token(token.expose_secret().to_owned()),
-			},
-			&digest,
-			&Clock(&b.f, after),
-		)
-		.await
-		.unwrap();
-		let terminal = crate::database::test_root(async |outside| {
-			participant::finish(
+		let admitted = aidash_server::database::test_root(async |outside| {
+			inbound::accept(
 				outside,
-				&b.f,
-				Some(&admitted),
-				&a.address,
-				&common::share(&a.f, &manifest, &b.address).await,
+				Inbound {
+					receiver: b.node_address(),
+					sender: a.node_address(),
+					subject: String::new(),
+					proof: Proof::Token(token.expose_secret().to_owned()),
+				},
+				&digest,
+				&Clock(&b.f, after),
 			)
 			.await
+		})
+		.await
+		.unwrap();
+		let share = common::share(&a.f, &manifest, &b.address).await;
+		let terminal = aidash_server::database::test_root(async |outside| {
+			participant::finish(outside, &b.f, Some(&admitted), &a.address, &share).await
 		})
 		.await
 		.unwrap();
@@ -500,7 +497,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		.await
 		.unwrap();
 		assert!(matches!(
-			inbound::accept(
+			aidash_server::database::test_root(async |outside| inbound::accept(
 				outside,
 				Inbound {
 					receiver: b.node_address(),
@@ -511,6 +508,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 				&digest,
 				&Clock(&b.f, after)
 			)
+			.await)
 			.await,
 			Err(aidash_application::Error::Unauthorized)
 		));

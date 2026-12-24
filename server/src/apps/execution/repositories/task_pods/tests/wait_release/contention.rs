@@ -556,7 +556,7 @@ async fn placement_judges_the_budget_the_space_has_when_it_places(
 		.await
 		.unwrap();
 
-		let refused = crate::database::test_root(async |outside| admitted.place(outside, store).await).await.map(drop);
+		let refused = crate::database::test_root(async |outside| crate::database::test_root(outside, async |outside| admitted.place(outside, store).await).await).await.map(drop);
 
 		assert!(
 			matches!(&refused, Err(Error::Invalid(reason)) if reason.contains("cannot fit one Task Pod")),

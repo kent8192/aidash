@@ -73,7 +73,9 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 		let refused = store.pool.begin(&TenancyScope::NoTenant).await.err();
 		// A caller that swallowed the first refusal is refused again.
 		let still = store.pool.begin(&TenancyScope::NoTenant).await.err();
-		let resumed = unit.resume(store).await;
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
 		let next = store.pool.begin(&TenancyScope::NoTenant).await;
 		// Assert
 		assert!(
@@ -142,7 +144,9 @@ async fn a_suspended_unit_is_not_checked_and_resume_reports_the_commit(
 		commit_atomic_transaction(&app).await;
 		// Act
 		let progress = store.pool.begin(&TenancyScope::NoTenant).await;
-		let resumed = unit.resume(store).await;
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
 		// Assert
 		progress
 			.expect("a suspended unit does not check")
@@ -308,7 +312,8 @@ async fn cancelled_work_releases_the_gate_and_cannot_resume_a_stale_epoch(
 			Err(Error::StaleInference)
 		));
 		assert!(matches!(
-			unit.resume(store).await,
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await,
 			Err(Error::StaleInference)
 		));
 		store

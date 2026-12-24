@@ -158,7 +158,7 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &tenant, "research", "1.0.0").await).await.unwrap();
 		entry.version = "1.1.0".into();
 		entry.binding_normalization = None;
 		entry.config["remove_default"] = json!([]);

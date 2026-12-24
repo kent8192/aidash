@@ -318,7 +318,7 @@ impl Node {
 	}
 
 	pub async fn status(&self, id: Uuid) -> Status {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			aidash_server::transactions::coordinator::status(outside, &self.f, id).await
 		})
 		.await

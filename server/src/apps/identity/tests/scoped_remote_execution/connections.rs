@@ -121,11 +121,14 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 		.await
 		.unwrap();
 	let payload = json!({"access_token":CANARY,"refresh_token":null,"expires_at":null,"scope":["read"],"redirect_uri":"https://aidash.example/callback"});
-	let version = service
-		.store
-		.add_version("acme", &secret, &payload.to_string().into())
-		.await
-		.unwrap();
+	let version = aidash_server::database::test_root(async |outside| {
+		service
+			.store
+			.add_version(outside, "acme", &secret, &payload.to_string().into())
+			.await
+	})
+	.await
+	.unwrap();
 	let now = chrono::Utc::now();
 	let row = OAuthConnection {
 		id,
@@ -536,11 +539,12 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	);
 	assert_eq!(mcp.all_calls().len(), before);
 	assert!(
-		!store
-			.versions("acme", &store.connection_resource(connection))
-			.await
-			.unwrap()
-			.is_empty()
+		!aidash_server::database::test_root(async |outside| store
+			.versions(outside, "acme", &store.connection_resource(connection))
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	// Changing the source root to a service must bypass both personal lookup
 	// and existing replay, while preserving the executor's shared/anonymous option.

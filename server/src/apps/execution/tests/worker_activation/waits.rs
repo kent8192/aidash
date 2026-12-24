@@ -282,7 +282,11 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap_with_area(&f, &app, &provider.url).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
 	// Registry history also contains superseded bundles that share poll and

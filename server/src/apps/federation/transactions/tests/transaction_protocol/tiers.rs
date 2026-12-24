@@ -1,6 +1,6 @@
 use super::*;
-use crate::database::test_root;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -56,7 +56,7 @@ async fn independent_database_tiers_converge_after_partial_partition(
 			assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 503);
 		}
 		assert!(
-			!crate::database::test_root(async |outside| coordinator::status(
+			!aidash_server::database::test_root(async |outside| coordinator::status(
 				outside,
 				&nodes[0].f,
 				manifest.id
@@ -69,7 +69,7 @@ async fn independent_database_tiers_converge_after_partial_partition(
 		nodes[1].restart().await;
 		let restored = std::time::Instant::now();
 		for _ in 0..count * 4 + 5 {
-			if crate::database::test_root(async |outside| {
+			if aidash_server::database::test_root(async |outside| {
 				coordinator::advance(outside, &nodes[0].f, manifest.id).await
 			})
 			.await
@@ -80,7 +80,7 @@ async fn independent_database_tiers_converge_after_partial_partition(
 			}
 		}
 		assert!(restored.elapsed() < std::time::Duration::from_secs(180));
-		let result = crate::database::test_root(async |outside| {
+		let result = aidash_server::database::test_root(async |outside| {
 			coordinator::status(outside, &nodes[0].f, manifest.id).await
 		})
 		.await
@@ -92,7 +92,7 @@ async fn independent_database_tiers_converge_after_partial_partition(
 		);
 		for (node, thread) in nodes.iter().zip(&threads) {
 			assert_eq!(
-				crate::database::test_root(async |outside| node
+				aidash_server::database::test_root(async |outside| node
 					.f
 					.store
 					.thread(outside, &TEST_FIXTURE, *thread)

@@ -315,17 +315,20 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 		path: "/scoped/discover",
 		body: body_bytes.as_bytes(),
 	};
-	let admitted = inbound::accept(
-		outside,
-		inbound::Inbound {
-			receiver: receiver.clone(),
-			sender: sender.clone(),
-			subject: "source-subject".into(),
-			proof: inbound::Proof::Token(raw),
-		},
-		&digest,
-		&clock,
-	)
+	let admitted = aidash_server::database::test_root(async |outside| {
+		inbound::accept(
+			outside,
+			inbound::Inbound {
+				receiver: receiver.clone(),
+				sender: sender.clone(),
+				subject: "source-subject".into(),
+				proof: inbound::Proof::Token(raw),
+			},
+			&digest,
+			&clock,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(admitted.sender, sender);
@@ -344,7 +347,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	)
 	.await;
 	assert!(matches!(
-		inbound::accept(
+		aidash_server::database::test_root(async |outside| inbound::accept(
 			outside,
 			inbound::Inbound {
 				receiver: receiver.clone(),
@@ -355,6 +358,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 			&digest,
 			&clock
 		)
+		.await)
 		.await,
 		Err(aidash_application::Error::Unauthorized)
 	));

@@ -359,10 +359,13 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 		job["agent_id"].as_str().unwrap(),
 		"1.0.0",
 	);
-	let snapshot = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(!snapshot.bundle.subjects[&subject].enabled);
@@ -665,15 +668,18 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 	.await
 	.unwrap();
 	assert_eq!(runs.len(), 1);
-	let entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&runs[0].agent_id,
-			&runs[0].agent_version,
-		)
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&runs[0].agent_id,
+				&runs[0].agent_version,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(entry.config["instructions"], "Test approved work");
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
@@ -1336,14 +1342,17 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 		.is_empty()
 	);
 	assert!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				assignment["generation"]["agent_id"].as_str().unwrap(),
 				"1.0.0"
 			)
-			.await
-			.is_err()
+			.await)
+		.await
+		.is_err()
 	);
 	let (_, policies) = request(
 		&app,
@@ -2534,10 +2543,13 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 	assert_eq!(run.control.as_str(), "PAUSED");
 	assert_eq!(json!(run.state)["data"]["cursor"], 0);
 	assert_eq!(effects.load(Ordering::SeqCst), 0);
-	let snapshot = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut bundle = json!(snapshot.bundle);

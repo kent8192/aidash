@@ -26,7 +26,11 @@ impl Fixture {
 		let (tenant, alice_context) = d.tenant_of(&alice, "Team").await;
 		let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
 		let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-		d.federation.registry.seed(&name).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			d.federation.registry.seed(outside, &name).await
+		})
+		.await
+		.unwrap();
 		let mut agent = None;
 		for (kind, key, config) in [
 			(

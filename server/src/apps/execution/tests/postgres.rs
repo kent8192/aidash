@@ -289,7 +289,12 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 		&agent.version,
 	);
 	// Act: claiming would create the Run.
-	let rejected = unconfigured.claim(&ACME, task.id, 0, &owner, &agent).await;
+	let rejected = aidash_server::database::test_root(async |outside| {
+		unconfigured
+			.claim(outside, &ACME, task.id, 0, &owner, &agent)
+			.await
+	})
+	.await;
 	// Assert: no Run and no claim without a key.
 	assert!(
 		matches!(rejected, Err(aidash_server::Error::Invalid(_))),
@@ -330,11 +335,14 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 		common::bootstrap_unassigned(&federation, &app, "http://localhost:1", false, false).await;
 	let store = &federation.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = federation
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		federation
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.config["projection_version"] = json!("legacy");
 	let metadata = serde_json::to_value(agent).unwrap();
 	let updated = sqlx::query(
@@ -2406,11 +2414,15 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	// the primary mutation and its event roll back together.
 	assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 	assert!(
-		Registry::new(store.pool.clone(), &store.deployment)
-			.unwrap()
-			.get(ACME.tenant_name().unwrap(), "rollback", "1.0.0")
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| Registry::new(
+			store.pool.clone(),
+			&store.deployment
+		)
+		.unwrap()
+		.get(outside, ACME.tenant_name().unwrap(), "rollback", "1.0.0")
+		.await)
+		.await
+		.is_err()
 	);
 	// SeaQuery cannot add a CHECK constraint to an existing table.
 	sqlx::query(

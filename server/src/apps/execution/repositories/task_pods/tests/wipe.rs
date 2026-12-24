@@ -365,7 +365,12 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	let (uploading, resume) = blobs.arm(expected);
 	let reissue = async {
 		uploading.notified().await;
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut tx = rig
+			.store
+			.control_pool
+			.begin_elsewhere(&rig.scope)
+			.await
+			.unwrap();
 		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
 		crate::database::lock_order::execute_update_for_mode(
 			&mut *tx,

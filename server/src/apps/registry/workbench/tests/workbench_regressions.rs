@@ -80,10 +80,13 @@ impl Workbench {
 	}
 
 	async fn policy_revision(&self) -> i64 {
-		aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap()
 		.revision
@@ -511,9 +514,11 @@ async fn expired_real_tests_keep_profile_and_continuation_metadata_in_trust(
 	.await
 	.unwrap();
 	assert_eq!(
-		aidash_server::workbench::purge_expired(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::workbench::purge_expired(outside, &wb.f.store.pool).await
+		})
+		.await
+		.unwrap(),
 		2
 	);
 	let sessions = wb
@@ -806,7 +811,11 @@ async fn hidden_incident_backlog(
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let other = aidash_domain::tenancy::TenantName::new("other").unwrap();
 		for id in ["fixture-model", "fixture-tool"] {
-			let entry = wb.f.registry.get(&acme, id, "1.0.0").await.unwrap();
+			let entry = aidash_server::database::test_root(async |outside| {
+				wb.f.registry.get(outside, &acme, id, "1.0.0").await
+			})
+			.await
+			.unwrap();
 			test_root(async |outside| wb.f.registry.register(outside, &other, entry).await)
 				.await
 				.unwrap();
@@ -2280,9 +2289,11 @@ async fn recent_workbench_activity_preserves_an_old_sessions_running_slot(
 	.execute(wb.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::workbench::purge_expired(&wb.f.store.pool)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::workbench::purge_expired(outside, &wb.f.store.pool).await
+	})
+	.await
+	.unwrap();
 	let retained: (String, Option<uuid::Uuid>) = sqlx::query_as(
 		&Query::select()
 			.columns([Alias::new("status"), Alias::new("active_slot")])

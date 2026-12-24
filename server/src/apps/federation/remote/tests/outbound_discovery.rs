@@ -212,12 +212,14 @@ async fn task_model_picker_and_grant_acceptance_recheck_receiver_authority(
 	assert_eq!(status, 201, "{peer}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let node = aidash_domain::nodes::NodeName::parse(peer["name"].as_str().unwrap()).unwrap();
-	let mut agent = app
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
 	agent.config["model"] = Value::Null;
@@ -343,12 +345,14 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 	)
 	.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = pair
-		.destination_runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		pair.destination_runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.1.0".into();
 	agent.config["model"] = Value::Null;
 	agent.config["bindings"] = json!([]);
@@ -1018,15 +1022,18 @@ async fn registry_verification_uses_the_receiving_nodes_policy_resource(
 		}),
 	)
 	.await;
-	let entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let input = json!({"references":[{"entry":{"id":"research","version":"1.0.0"},"digest":aidash_server::registry::digest(&serde_json::to_value(entry).unwrap())}]});
 	let mut policy = fixture.policy.clone();
 	policy["policies"] = json!([

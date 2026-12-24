@@ -52,22 +52,30 @@ async fn an_agent_creates_a_node_only_when_its_root_person_may(
 	let run = admit(&c).await;
 	let before = live_nodes(&c).await;
 	// Act
-	let created = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let created = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let retried = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let retried = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Assert: one Node, recorded as the chain's, and a retry finds it.
@@ -108,13 +116,17 @@ async fn an_agent_creates_a_node_only_when_its_root_person_may(
 		denying(&c, "no-nodes", &["alice"], &["node.create"]),
 	)
 	.await;
-	let refused = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Sales"}),
-	)
+	let refused = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Sales"}),
+		)
+		.await
+	})
 	.await;
 	assert!(
 		matches!(&refused, Err(aidash_server::Error::Invalid(message)) if message.contains("node.create")),
@@ -143,19 +155,33 @@ async fn an_agent_deletes_its_own_flows_node_but_not_another_flows(
 	// another Root Task of hers in the same Thread. alice holds `node.delete`.
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let own = node_tool(&c.f, &run, "call-1", "node_create", json!({"label": "Own"}))
+	let own = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Own"}),
+		)
 		.await
-		.unwrap()["node"]
+	})
+	.await
+	.unwrap()["node"]
 		.as_str()
 		.unwrap()
 		.to_owned();
-	let others = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Another flow's"}),
-	)
+	let others = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Another flow's"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()
@@ -183,17 +209,42 @@ async fn an_agent_deletes_its_own_flows_node_but_not_another_flows(
 		.await
 		.unwrap();
 	// Act
-	let refused = node_tool(&c.f, &run, "call-3", "node_delete", json!({"node": others})).await;
-	let deleted = node_tool(&c.f, &run, "call-4", "node_delete", json!({"node": own}))
+	let refused = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-3",
+			"node_delete",
+			json!({"node": others}),
+		)
 		.await
-		.unwrap();
-	let default = node_tool(
-		&c.f,
-		&run,
-		"call-5",
-		"node_delete",
-		json!({"node": aidash_domain::nodes::NodeName::derived("acme").as_str()}),
-	)
+	})
+	.await;
+	let deleted = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-4",
+			"node_delete",
+			json!({"node": own}),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	let default = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-5",
+			"node_delete",
+			json!({"node": aidash_domain::nodes::NodeName::derived("acme").as_str()}),
+		)
+		.await
+	})
 	.await;
 	// Assert: the other flow's Node stays; her flow's own is deleted, not purged.
 	assert!(
@@ -243,13 +294,17 @@ async fn stopping_a_flow_cancels_its_runs_ends_its_subnodes_and_pauses_its_dutie
 			.unwrap();
 	assert_eq!(creating, Some(c.task));
 	let subnode = late_subnode::seed_subnode(&c.f, run.id, &[]).await;
-	let node = node_tool(
-		&c.f,
-		&run,
-		"call-2",
-		"node_create",
-		json!({"label": "Made by the flow"}),
-	)
+	let node = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-2",
+			"node_create",
+			json!({"label": "Made by the flow"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()
@@ -648,13 +703,17 @@ async fn the_org_chart_shows_each_person_what_they_may_see(
 	// default Node, reads no Thread of hers and administers nothing.
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let node = node_tool(
-		&c.f,
-		&run,
-		"call-1",
-		"node_create",
-		json!({"label": "Research"}),
-	)
+	let node = aidash_server::database::test_root(async |outside| {
+		node_tool(
+			outside,
+			&c.f,
+			&run,
+			"call-1",
+			"node_create",
+			json!({"label": "Research"}),
+		)
+		.await
+	})
 	.await
 	.unwrap()["node"]
 		.as_str()

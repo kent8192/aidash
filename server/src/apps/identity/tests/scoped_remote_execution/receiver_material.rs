@@ -119,11 +119,13 @@ async fn bind_source(p: &Pair, source: &Value) -> (EntityRef, EntityRef) {
 
 async fn receiver_agent(p: &Pair) -> aidash_domain::registry::Entry {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry =
+	let mut entry = aidash_server::database::test_root(async |outside| {
 		p.b.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	entry.id = "receiver-research".into();
 	entry.binding_normalization = None;
 	entry.config["remove_default"] = json!([]);

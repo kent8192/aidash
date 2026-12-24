@@ -53,11 +53,13 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		)
 		.await
 		.unwrap();
-	let lead = f
-		.registry
-		.get(scope.tenant_name().unwrap(), "lead", "1.0.0")
-		.await
-		.unwrap();
+	let lead = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(outside, scope.tenant_name().unwrap(), "lead", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	endpoint_fixtures::local_run(&f.store, &scope, &task, &lead).await;
 	let worker = Uuid::new_v4();
 	let run = f.store.lease_run(worker, 120).await.unwrap().unwrap();

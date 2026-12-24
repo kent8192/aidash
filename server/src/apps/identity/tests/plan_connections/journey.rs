@@ -177,7 +177,11 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("alpha").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap();
 	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"] = json!([{"id":"journey-work","effect":"allow","subjects":{"any":true},
 		"actions":["*"],"resources":{"kinds":["*"]}}]);
@@ -502,7 +506,11 @@ async fn start_plan_worker(fixture: &Fixture, model_id: &str) -> aidash_server::
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("alpha").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap();
 	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"] = json!([{"id":"allowance-work","effect":"allow","subjects":{"any":true},
 		"actions":["*"],"resources":{"kinds":["*"]}}]);

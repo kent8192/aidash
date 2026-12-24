@@ -78,21 +78,32 @@ impl SecretStore for MemorySecretStore {
 	fn plan_resource(&self, id: Uuid) -> String {
 		format!("aidash-store/plan-connections/{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _: &mut aidash_application::OutsideTx, _: &str, id: Uuid) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.resource(id), vec![]);
 		Ok(())
 	}
-	async fn create_plan(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.plan_resource(id), vec![]);
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		use secrecy::ExposeSecret;
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions
@@ -101,7 +112,12 @@ impl SecretStore for MemorySecretStore {
 		entry.push(Some(key.expose_secret().to_owned()));
 		Ok(format!("{resource}/versions/{}", entry.len()))
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		let versions = self.versions.lock().unwrap();
 		let entry = versions
 			.get(resource)
@@ -113,10 +129,15 @@ impl SecretStore for MemorySecretStore {
 			.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
 			.collect())
 	}
-	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+	async fn disable(&self, _: &mut aidash_application::OutsideTx, _: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		version: &str,
+	) -> Result<()> {
 		let (resource, n) = version.rsplit_once("/versions/").unwrap();
 		let n: usize = n.parse().unwrap();
 		if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
@@ -124,7 +145,12 @@ impl SecretStore for MemorySecretStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -356,11 +382,19 @@ async fn install_plan_connection(
 		"refresh_token": "plan-refresh-1"
 	})
 	.to_string();
-	let access_ver = plan_store
-		.store
-		.add_version(tenant, &resource, &SecretString::from(secret_payload))
-		.await
-		.unwrap();
+	let access_ver = aidash_server::database::test_root(async |outside| {
+		plan_store
+			.store
+			.add_version(
+				outside,
+				tenant,
+				&resource,
+				&SecretString::from(secret_payload),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	sqlx::query("UPDATE plan_connections SET pinned_version = $1 WHERE id = $2")
 		.bind(access_ver)
 		.bind(connection_id)

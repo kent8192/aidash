@@ -245,15 +245,18 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 	if deferred {
 		plugin["exposure"] = json!("eager");
 	}
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	agent.version = version.into();
 	agent.binding_normalization = None;
 	agent.config["instructions"] = json!("Follow the scripted capability journey.");
@@ -1336,12 +1339,14 @@ async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
 	)
 	.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	agent.version = LEGACY.into();
 	agent.binding_normalization = None;
 	agent.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
@@ -1542,12 +1547,14 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	}
 	// No request, its instructions and tool results included, carries a pinned digest.
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let source =
+	let source = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "fixture-skills", "1.0.0")
+			.get(outside, &tenant, "fixture-skills", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let digests: Vec<&str> = source.config["source"]["attachments"]
 		.as_array()
 		.unwrap()
@@ -1808,20 +1815,24 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 	// Arrange: a second Source carrying the same Skills as `fixture-skills`.
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut duplicate =
+	let mut duplicate = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "fixture-skills", "1.0.0")
+			.get(outside, &tenant, "fixture-skills", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	duplicate.id = "duplicate-fixture-skills".into();
 	register_approved(&d.c, json!(duplicate)).await;
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let version = "2.1.0";
 	agent.version = version.into();
 	agent.binding_normalization = None;
@@ -1848,11 +1859,14 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 		"{response}"
 	);
 	assert!(
-		d.c.f
+		aidash_server::database::test_root(async |outside| d
+			.c
+			.f
 			.registry
-			.get(&tenant, "research", version)
-			.await
-			.is_err()
+			.get(outside, &tenant, "research", version)
+			.await)
+		.await
+		.is_err()
 	);
 	let (status, response) = request(
 		&d.c.app,
@@ -1887,33 +1901,37 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted_core: Deferred) {
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let base =
+	let base = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let node = d.c.f.config.deployment.clone();
 	let target = |id: &str| json!({"registry_deployment":node,"id":id,"version":"1.0.0"});
 	let tool = |narrow: Value| json!({"kind":"tool","target":target("http"),"alias":"fetch","narrow":narrow});
 	// Any sandboxed bundle the fixture approved for the Node.
-	let bundle = d
-		.c
-		.f
-		.registry
-		.list(
-			&tenant,
-			&aidash_server::registry::Search {
-				kind: Some("bundle".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-		.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
-		.unwrap();
+	let bundle = aidash_server::database::test_root(async |outside| {
+		d.c.f
+			.registry
+			.list(
+				outside,
+				&tenant,
+				&aidash_server::registry::Search {
+					kind: Some("bundle".into()),
+					..Default::default()
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
+	.unwrap();
 	let cases: Vec<(&str, ConfigEdit<'_>, &str)> = vec![
 		(
 			"exposure without the deferred policy",
@@ -2052,11 +2070,14 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 			"{case}: expected {reason:?} in {response}"
 		);
 		assert!(
-			d.c.f
+			aidash_server::database::test_root(async |outside| d
+				.c
+				.f
 				.registry
-				.get(&tenant, "research", &agent.version)
-				.await
-				.is_err(),
+				.get(outside, &tenant, "research", &agent.version)
+				.await)
+			.await
+			.is_err(),
 			"{case}: a refused version was stored"
 		);
 	}
@@ -2140,10 +2161,13 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let registry = &d.c.f.registry;
-	let mut source = registry
-		.get(&tenant, "fixture-skills", "1.0.0")
-		.await
-		.unwrap();
+	let mut source = aidash_server::database::test_root(async |outside| {
+		registry
+			.get(outside, &tenant, "fixture-skills", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	source.version = "1.1.0".into();
 	source.config["context_source"] = json!({
 		"provider":"aidash.native-context/1","operation":"skills","tools":{"read":[],"write":[],"detail":null},
@@ -2157,7 +2181,11 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 		.collect();
 	register_approved(&d.c, json!(source)).await;
 
-	let mut agent = registry.get(&tenant, "research", LEGACY).await.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		registry.get(outside, &tenant, "research", LEGACY).await
+	})
+	.await
+	.unwrap();
 	agent.version = "2.1.0".into();
 	agent.binding_normalization = None;
 	let binding = agent.config["bindings"]
@@ -2231,12 +2259,14 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 ) {
 	let d = scripted_core.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	agent.version = LEGACY.into();
 	agent.binding_normalization = None;
 	agent.config["remove_default"] = json!([]);
@@ -2327,12 +2357,14 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	// Register an agent WITHOUT any Skill bindings (remove default skills).
-	let mut plain =
+	let mut plain = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", DEFERRED)
+			.get(outside, &tenant, "research", DEFERRED)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	plain.id = "plain-participant".into();
 	plain.version = "1.0.0".into();
 	// The fetched definition carries server-owned normalization; a new
@@ -2356,10 +2388,13 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 		},
 	)
 	.await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: d.c.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: d.c.f.store.pool.clone(),
+		})
+		.authenticate(outside, &d.c.token)
+		.await
 	})
-	.authenticate(&d.c.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");
@@ -2415,12 +2450,14 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut participant =
+	let mut participant = aidash_server::database::test_root(async |outside| {
 		d.c.f
 			.registry
-			.get(&tenant, "research", DEFERRED)
+			.get(outside, &tenant, "research", DEFERRED)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	participant.id = "deferred-skill-participant".into();
 	participant.version = "1.0.0".into();
 	// The fetched definition carries server-owned normalization; a new
@@ -2443,10 +2480,13 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 		},
 	)
 	.await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: d.c.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: d.c.f.store.pool.clone(),
+		})
+		.authenticate(outside, &d.c.token)
+		.await
 	})
-	.authenticate(&d.c.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");

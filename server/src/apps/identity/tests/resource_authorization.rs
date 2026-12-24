@@ -1196,15 +1196,18 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	let _calls = fixture.calls;
 	let (mut bundle, token, mut task) =
 		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
-	let mut entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let default_node = common::default_node(&f.store, "acme").await.node;
 	let node = if named_node {
 		let node = f
@@ -1213,10 +1216,13 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 			.node(common::second_node_in(f.store.pool.fixture_driver(), "acme").await);
 		common::approve_agent_on(&f, "acme", &entry, &node).await;
 		bundle = serde_json::to_value(
-			aidash_server::authorization::Authorization {
-				pool: f.store.pool.clone(),
-			}
-			.snapshot("acme")
+			aidash_server::database::test_root(async |outside| {
+				aidash_server::authorization::Authorization {
+					pool: f.store.pool.clone(),
+				}
+				.snapshot(outside, "acme")
+				.await
+			})
 			.await
 			.unwrap()
 			.bundle,

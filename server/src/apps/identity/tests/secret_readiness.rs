@@ -148,20 +148,24 @@ async fn secrets(f: &EndpointFixture) -> Arc<SecretService> {
 }
 
 async fn put(service: &SecretService, tenant: &str, name: &str, host: &str) -> i64 {
-	service
-		.put(
-			tenant,
-			name,
-			Put {
-				expected_revision: 0,
-				value: Some(format!("readiness-canary-{tenant}-{name}").into()),
-				hosts: Some(vec![host.into()]),
-			},
-			"actor",
-		)
-		.await
-		.expect("the Tenant Secret is stored")
-		.revision
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				tenant,
+				name,
+				Put {
+					expected_revision: 0,
+					value: Some(format!("readiness-canary-{tenant}-{name}").into()),
+					hosts: Some(vec![host.into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.expect("the Tenant Secret is stored")
+	.revision
 }
 
 async fn set_policy(f: &EndpointFixture, bundle: Value) {
@@ -257,19 +261,23 @@ async fn agent_readiness_reports_every_status_and_repair(#[future] endpoint: End
 	}
 	// Replacing hosts and deleting a Secret after registration is what makes
 	// the two repairable statuses observable.
-	service
-		.put(
-			"alpha",
-			"image-key",
-			Put {
-				expected_revision: image,
-				value: None,
-				hosts: Some(vec!["other.example.test".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"image-key",
+				Put {
+					expected_revision: image,
+					value: None,
+					hosts: Some(vec!["other.example.test".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		service
 			.delete(outside, "alpha", "missing-key", missing, "actor")
@@ -403,19 +411,23 @@ async fn a_personal_only_tool_registers_without_a_shared_row_and_has_no_readines
 		.await
 		.is_err()
 	);
-	service
-		.put(
-			"alpha",
-			"shared-key",
-			Put {
-				expected_revision: shared,
-				value: None,
-				hosts: Some(vec!["moved.example.test".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"shared-key",
+				Put {
+					expected_revision: shared,
+					value: None,
+					hosts: Some(vec!["moved.example.test".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		f.runtime
 			.registry

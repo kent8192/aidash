@@ -122,12 +122,14 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		crate::database::test_root(async |outside| self.f.store.runs(outside, &TEST_FIXTURE).await)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == self.task)
-			.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == self.task)
+		.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
 	}
 
 	fn judge_calls(&self) -> usize {
@@ -261,7 +263,7 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	} else {
 		assert_eq!(s.judge_calls(), 0, "a Task without a Goal needs no judge");
 	}
-	let task = crate::database::test_root(async |outside| {
+	let task = aidash_server::database::test_root(async |outside| {
 		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
 	})
 	.await
@@ -373,7 +375,7 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
 	let s = Scenario::new(fixture, provider, None).await;
 	let run = s.run().await;
-	let task = crate::database::test_root(async |outside| {
+	let task = aidash_server::database::test_root(async |outside| {
 		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
 	})
 	.await
@@ -409,7 +411,7 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	assert_eq!(replay, committed);
 	assert!(replay.failed());
 	assert_eq!(
-		crate::database::test_root(async |outside| s
+		aidash_server::database::test_root(async |outside| s
 			.f
 			.store
 			.task(outside, &TEST_FIXTURE, task.id)
@@ -604,7 +606,7 @@ async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
 		Some(Verdict::Impossible),
 		"{run:?}"
 	);
-	let task = crate::database::test_root(async |outside| {
+	let task = aidash_server::database::test_root(async |outside| {
 		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
 	})
 	.await

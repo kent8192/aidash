@@ -1289,28 +1289,32 @@ async fn turning_plan_connections_off_keeps_status_and_disconnect(
 	)
 	.unwrap();
 	let (code, state, client) = fixture.openai.consent(&request.url);
-	service
-		.complete(
-			&owner,
-			identity_of(&fixture.f, "plan-connection-alice").await,
-			aidash_application::plan_connections::Pending {
-				state: request.state.expose_secret(),
-				verifier: &request.verifier,
-				nonce: request.nonce.expose_secret(),
-				redirect_uri: &request.redirect_uri,
-				saved_client: None,
-			},
-			&aidash_domain::plan_connections::Callback {
-				state,
-				result: aidash_domain::plan_connections::CallbackResult::Code {
-					code,
-					client_id: Some(client),
+	aidash_server::database::test_root(async |outside| {
+		service
+			.complete(
+				outside,
+				&owner,
+				identity_of(&fixture.f, "plan-connection-alice").await,
+				aidash_application::plan_connections::Pending {
+					state: request.state.expose_secret(),
+					verifier: &request.verifier,
+					nonce: request.nonce.expose_secret(),
+					redirect_uri: &request.redirect_uri,
+					saved_client: None,
 				},
-			},
-			"fixture",
-		)
-		.await
-		.unwrap();
+				&aidash_domain::plan_connections::Callback {
+					state,
+					result: aidash_domain::plan_connections::CallbackResult::Code {
+						code,
+						client_id: Some(client),
+					},
+				},
+				"fixture",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let status = json_body(&send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await);
 	assert_eq!(status["enabled"], false);
 	assert_eq!(status["unavailable"], "forbidden_by_deployment");
@@ -1421,17 +1425,18 @@ async fn approvals_retire_a_connection_left_without_a_mapping(
 		subject: "alice".into(),
 	};
 	assert_eq!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
 			.plan_connections
 			.as_ref()
 			.unwrap()
-			.status(&owner)
-			.await
-			.unwrap()
-			.unwrap()
-			.state,
+			.status(outside, &owner)
+			.await)
+		.await
+		.unwrap()
+		.unwrap()
+		.state,
 		aidash_domain::plan_connections::State::Ineligible
 	);
 	let (status, _) = map(&fixture, "browser-c", "alice").await;
@@ -1639,17 +1644,29 @@ async fn connections_serve_only_the_identity_that_connected_them(
 	};
 	let plans = f.store.plan_connections.as_ref().unwrap();
 	assert_eq!(
-		plans.status(&owner).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| plans.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
 		aidash_domain::plan_connections::State::Active
 	);
 	set_disabled(&f, "plan-connection-bob", false).await;
 	assert_eq!(
-		plans.status(&owner).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| plans.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
 		aidash_domain::plan_connections::State::Ineligible
 	);
 	set_disabled(&f, "plan-connection-bob", true).await;
 	assert_eq!(
-		plans.status(&owner).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| plans.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
 		aidash_domain::plan_connections::State::Active
 	);
 
@@ -1676,12 +1693,20 @@ async fn connections_serve_only_the_identity_that_connected_them(
 
 	set_disabled(&f, "plan-connection-alice", true).await;
 	assert_eq!(
-		plans.status(&owner).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| plans.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
 		aidash_domain::plan_connections::State::Ineligible
 	);
 	set_disabled(&f, "plan-connection-bob", false).await;
 	assert_eq!(
-		plans.status(&owner).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| plans.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap()
+			.state,
 		aidash_domain::plan_connections::State::Ineligible
 	);
 	assert!(matches!(
@@ -1974,14 +1999,18 @@ async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingS
 			id: &str,
 			version: &str,
 		) -> Result<aidash_domain::registry::Entry> {
-			self.0
-				.get(
-					&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
-					id,
-					version,
-				)
-				.await
-				.map_err(Into::into)
+			aidash_server::database::test_root(async |outside| {
+				self.0
+					.get(
+						outside,
+						&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
+						id,
+						version,
+					)
+					.await
+			})
+			.await
+			.map_err(Into::into)
 		}
 	}
 	aidash_application::registry::bindings::resolve(
@@ -2536,7 +2565,7 @@ impl Store for InterruptedStore {
 	}
 	async fn create(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
@@ -2544,7 +2573,7 @@ impl Store for InterruptedStore {
 	}
 	async fn create_plan(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
@@ -2552,7 +2581,7 @@ impl Store for InterruptedStore {
 	}
 	async fn add_version(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		value: &SecretString,
@@ -2578,11 +2607,11 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<Vec<String>> {
-		self.inner.versions(tenant, resource).await
+		self.inner.versions(outside, tenant, resource).await
 	}
 	async fn disable(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {
@@ -2594,7 +2623,7 @@ impl Store for InterruptedStore {
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {
-		self.inner.destroy(tenant, version).await?;
+		self.inner.destroy(outside, tenant, version).await?;
 		if self.after_destroy {
 			self.reached.notify_one();
 			std::future::pending::<()>().await;
@@ -2603,7 +2632,7 @@ impl Store for InterruptedStore {
 	}
 	async fn delete(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
@@ -2655,13 +2684,13 @@ async fn connect_durable(
 		tenant: "alpha".into(),
 		subject: "alice".into(),
 	};
-	let saved_client = service
-		.repository
-		.read_snapshot(&owner)
-		.await
-		.unwrap()
-		.row
-		.map(|row| row.client_id);
+	let saved_client = aidash_server::database::test_root(async |outside| {
+		service.repository.read_snapshot(outside, &owner).await
+	})
+	.await
+	.unwrap()
+	.row
+	.map(|row| row.client_id);
 	let request = plans::begin(
 		"urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60",
 		1457,
@@ -2698,27 +2727,29 @@ async fn connect_durable(
 	})
 	.await
 	.unwrap();
-	let mut row = service
-		.repository
-		.read_snapshot(&owner)
-		.await
-		.unwrap()
-		.row
-		.unwrap();
+	let mut row = aidash_server::database::test_root(async |outside| {
+		service.repository.read_snapshot(outside, &owner).await
+	})
+	.await
+	.unwrap()
+	.row
+	.unwrap();
 	let expected_revision = row.revision;
 	row.access_expires_at = chrono::Utc::now();
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.repository
 			.save_state(
+				outside,
 				&owner,
 				expected_revision,
 				&row,
 				"fixture.expired",
 				"fixture"
 			)
-			.await
-			.unwrap()
+			.await)
+		.await
+		.unwrap()
 	);
 	row
 }
@@ -2785,26 +2816,33 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		subject: row.subject.clone(),
 	};
 	assert_eq!(
-		restarted
+		aidash_server::database::test_root(async |outside| restarted
 			.repository
-			.read_snapshot(&owner)
-			.await
-			.unwrap()
-			.row
-			.unwrap()
-			.pinned_version,
+			.read_snapshot(outside, &owner)
+			.await)
+		.await
+		.unwrap()
+		.row
+		.unwrap()
+		.pinned_version,
 		row.pinned_version
 	);
 	let mut replacement_is_durable = false;
-	for version in encrypted
-		.versions(&row.tenant, &row.secret_resource)
-		.await
-		.unwrap()
-	{
-		let value = encrypted
-			.read(&row.tenant, &row.secret_resource, &version)
+	for version in aidash_server::database::test_root(async |outside| {
+		encrypted
+			.versions(outside, &row.tenant, &row.secret_resource)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	{
+		let value = aidash_server::database::test_root(async |outside| {
+			encrypted
+				.read(outside, &row.tenant, &row.secret_resource, &version)
+				.await
+		})
+		.await
+		.unwrap();
 		replacement_is_durable |= value.expose_secret().contains("plan-refresh-101");
 	}
 	assert_eq!(replacement_is_durable, after_commit);
@@ -2834,13 +2872,21 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 			);
 		}
 		assert!(
-			encrypted
-				.versions(&row.tenant, &row.secret_resource)
-				.await
-				.unwrap()
-				.is_empty()
+			aidash_server::database::test_root(async |outside| encrypted
+				.versions(outside, &row.tenant, &row.secret_resource)
+				.await)
+			.await
+			.unwrap()
+			.is_empty()
 		);
-		assert!(restarted.status(&owner).await.unwrap().is_none());
+		assert!(
+			aidash_server::database::test_root(async |outside| restarted
+				.status(outside, &owner)
+				.await)
+			.await
+			.unwrap()
+			.is_none()
+		);
 		fixture.cleanup().await;
 		return;
 	}
@@ -2848,7 +2894,12 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 	let recovered = test_root(async |outside| restarted.bearer(outside, pin).await).await;
 	if after_commit {
 		assert_eq!(recovered.unwrap().expose_secret(), "plan-access-101");
-		let status = restarted.status(&owner).await.unwrap().unwrap();
+		let status = aidash_server::database::test_root(async |outside| {
+			restarted.status(outside, &owner).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
 		assert_eq!(status.state, aidash_domain::plan_connections::State::Active);
 		assert!(status.refreshed_at.is_some());
 	} else {
@@ -2866,7 +2917,11 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		1,
 		"an interrupted refresh must never replay its spent token"
 	);
-	let status = restarted.status(&owner).await.unwrap().unwrap();
+	let status =
+		aidash_server::database::test_root(async |outside| restarted.status(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap();
 	let metadata = serde_json::to_string(&status).unwrap();
 	assert!(
 		!metadata.contains("plan-refresh")
@@ -2883,11 +2938,12 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 	.unwrap();
 	assert_eq!(disconnected.revoked, after_commit);
 	assert!(
-		encrypted
-			.versions(&row.tenant, &row.secret_resource)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| encrypted
+			.versions(outside, &row.tenant, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	fixture.cleanup().await;
 }

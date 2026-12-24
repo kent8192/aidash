@@ -174,11 +174,13 @@ pub(super) async fn bind_agent(c: &mut CoreFixture, sources: &[(&str, Value)]) {
 		bindings.push(json!({"kind":"source","target":{"registry_deployment":c.f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
 	}
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	agent.version = "1.2.0".into();
 	agent.binding_normalization = None;
 	agent.config["bindings"]
@@ -489,11 +491,13 @@ async fn the_same_path_in_two_sources_is_refused_at_registration(
 		bindings.push(json!({"kind":"source","target":{"registry_deployment":c.f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
 	}
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	agent.version = "1.2.0".into();
 	agent.binding_normalization = None;
 	agent.config["bindings"]

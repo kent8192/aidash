@@ -91,14 +91,23 @@ fn trace_errors() {
 }
 async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 	let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	if f.registry
-		.get(&name, &entry.id, &entry.version)
-		.await
-		.is_err()
+	if aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, &entry.id, &entry.version)
+			.await
+	})
+	.await
+	.is_err()
 	{
 		for source in ["a", "b", "c"] {
 			let source = aidash_domain::tenancy::TenantName::new(source).unwrap();
-			if let Ok(mut copy) = f.registry.get(&source, &entry.id, &entry.version).await {
+			if let Ok(mut copy) = aidash_server::database::test_root(async |outside| {
+				f.registry
+					.get(outside, &source, &entry.id, &entry.version)
+					.await
+			})
+			.await
+			{
 				copy.binding_normalization = None;
 				test_root(async |outside| f.registry.register(outside, &name, copy).await)
 					.await
@@ -399,15 +408,18 @@ async fn tenant_publication_pending_installation_and_revisions(
 		changed
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap()
-			.config["transport"]["endpoint"],
+			.await)
+		.await
+		.unwrap()
+		.config["transport"]["endpoint"],
 		"https://tools.example/original"
 	);
 	let current = request(&app, &a, "GET", "/api/registry", Value::Null).await;
@@ -659,15 +671,18 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 		json!([])
 	);
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("b").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	approve(&f, "b", &reference("hidden-model")).await;
 	let mut wrong = input.clone();
@@ -1435,15 +1450,18 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let denied = blocked.await.unwrap();
 	assert!(matches!(denied.0, 401 | 403), "{denied:?}");
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	assert!(
 		!test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
@@ -1668,15 +1686,18 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		old_ref.id
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&old_ref.id,
 				&old_ref.version
 			)
-			.await
-			.unwrap()
-			.config["instructions"],
+			.await)
+		.await
+		.unwrap()
+		.config["instructions"],
 		"Original instructions"
 	);
 	// A fresh harness resumes from durable rows, not a current active alias.
@@ -3029,10 +3050,13 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 			.last()
 			.unwrap()
 			.sequence;
-	let identity = match (Authorization {
-		pool: f.store.pool.clone(),
+	let identity = match aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, &a)
+		.await
 	})
-	.authenticate(&a)
 	.await
 	.unwrap()
 	{
@@ -3596,10 +3620,11 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	// The separate durable credential stays valid after logout; the browser
 	// session does not become a lifetime requirement for an already admitted Run.
 	assert!(
-		Authorization {
+		aidash_server::database::test_root(async |outside| Authorization {
 			pool: f.store.pool.clone()
 		}
-		.authenticate(&issued.token)
+		.authenticate(outside, &issued.token)
+		.await)
 		.await
 		.is_ok()
 	);

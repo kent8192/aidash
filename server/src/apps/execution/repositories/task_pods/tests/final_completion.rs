@@ -548,7 +548,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 				assert!(
 					crate::database::test_root(async |outside| {
 						attempts
-							.settle::<()>(
+							.settle::<(outside)>(
 								outside,
 								&f.store,
 								Ok(inherit::Attempt::Prepare(preparation)),
@@ -1272,7 +1272,7 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 		);
 		cursor = sequence;
 	}
-	f.complete(f.parent.id).await;
+	crate::database::test_root(async |outside| f.complete(outside, f.parent.id).await).await;
 	assert_eq!(f.current_files().await["shared/order"], last);
 	assert_eq!(f.completions().await.len(), 3);
 	assert!(

@@ -66,7 +66,7 @@ async fn abort_honors_manifest_attribute_denies(
 		403
 	);
 	assert!(
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			aidash_server::transactions::coordinator::status(
 				outside,
 				&f,
@@ -472,7 +472,7 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 	);
 	let manifest: aidash_server::transactions::Manifest = serde_json::from_value(input).unwrap();
 	assert!(
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			aidash_server::transactions::coordinator::status(outside, &f, manifest.id).await
 		})
 		.await

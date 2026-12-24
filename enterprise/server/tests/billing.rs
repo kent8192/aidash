@@ -3707,10 +3707,12 @@ async fn attribution_accepts_a_late_receipt_after_actual_completed_tenant_purge(
 		.execute(pool)
 		.await
 		.unwrap();
-	for deletion in
+	for deletion in aidash_server::database::test_root(async |outside| {
 		aidash_server::authorization::services::tenant_purge::claim(outside, &d.federation.store)
 			.await
-			.unwrap()
+	})
+	.await
+	.unwrap()
 	{
 		test_root(async |outside| {
 			aidash_server::authorization::services::tenant_purge::purge_tenant(

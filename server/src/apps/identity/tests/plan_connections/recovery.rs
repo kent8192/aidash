@@ -94,27 +94,29 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 	));
 	let row = connect_durable(&fixture, &service).await;
 	if expire {
-		let mut expired = service
-			.repository
-			.read_snapshot(&owner())
-			.await
-			.unwrap()
-			.row
-			.unwrap();
+		let mut expired = aidash_server::database::test_root(async |outside| {
+			service.repository.read_snapshot(outside, &owner()).await
+		})
+		.await
+		.unwrap()
+		.row
+		.unwrap();
 		let expected_revision = expired.revision;
 		expired.refresh_expires_at = chrono::Utc::now();
 		assert!(
-			service
+			aidash_server::database::test_root(async |outside| service
 				.repository
 				.save_state(
+					outside,
 					&owner(),
 					expected_revision,
 					&expired,
 					"fixture.expired",
 					"fixture",
 				)
-				.await
-				.unwrap()
+				.await)
+			.await
+			.unwrap()
 		);
 		assert!(matches!(
 			test_root(async |outside| service.bearer(outside, row.pin()).await).await,
@@ -122,7 +124,11 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 		));
 	}
 
-	let status = service.status(&owner()).await.unwrap().unwrap();
+	let status =
+		aidash_server::database::test_root(async |outside| service.status(outside, &owner()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	let interrupted = Arc::new(InterruptedStore {
 		inner: store.clone(),
 		after_commit: false,
@@ -150,7 +156,11 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 	// With no pin, the interrupted destroy removed the last encrypted
 	// intent. A new grant must retain uncertainty about that lost evidence.
 	connect_durable(&fixture, &service).await;
-	let status = service.status(&owner()).await.unwrap().unwrap();
+	let status =
+		aidash_server::database::test_root(async |outside| service.status(outside, &owner()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert!(
 		!test_root(async |outside| service
 			.disconnect(outside, &owner(), status.revision, "fixture")
@@ -160,11 +170,12 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 		.revoked
 	);
 	assert!(
-		store
-			.versions(&row.tenant, &row.secret_resource)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, &row.tenant, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	fixture.cleanup().await;
 }
@@ -238,7 +249,11 @@ master_key = {{ file = {:?} }}
 		assert!(!String::from_utf8_lossy(&output.stdout).contains("plan-refresh"));
 	}
 	let (service, store) = service_with_key(&fixture, &current, vec![]).await;
-	let status = service.status(&owner()).await.unwrap().unwrap();
+	let status =
+		aidash_server::database::test_root(async |outside| service.status(outside, &owner()).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(status.state, State::Active);
 	assert!(
 		!test_root(async |outside| service
@@ -249,11 +264,12 @@ master_key = {{ file = {:?} }}
 		.revoked
 	);
 	assert!(
-		store
-			.versions(&row.tenant, &row.secret_resource)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, &row.tenant, &row.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	fixture.cleanup().await;
 }

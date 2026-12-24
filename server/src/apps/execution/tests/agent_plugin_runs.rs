@@ -217,19 +217,23 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.host_str()
 			.unwrap()
 			.to_owned();
-		service
-			.put(
-				"acme",
-				"docs-token",
-				aidash_application::tenant_secrets::Put {
-					expected_revision: 0,
-					value: Some(SECRET_VALUE.into()),
-					hosts: Some(vec![host]),
-				},
-				"fixture",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			service
+				.put(
+					outside,
+					"acme",
+					"docs-token",
+					aidash_application::tenant_secrets::Put {
+						expected_revision: 0,
+						value: Some(SECRET_VALUE.into()),
+						hosts: Some(vec![host]),
+					},
+					"fixture",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		f.store.tenant_secrets = Some(service);
 		f.registry = f.registry.clone().with_tenant_secrets(true);
 		// HTTP routes resolve the runtime the application injects.

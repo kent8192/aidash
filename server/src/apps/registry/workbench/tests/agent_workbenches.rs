@@ -481,10 +481,17 @@ async fn draft_conflict_register_and_factual_inspection(
 		.0,
 		200
 	);
-	let catalog = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.catalog("acme", &aidash_domain::nodes::NodeName::derived("acme"))
+	let catalog = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(catalog.is_empty(), "{catalog:?}");

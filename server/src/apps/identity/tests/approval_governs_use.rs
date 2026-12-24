@@ -219,10 +219,13 @@ impl World {
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -358,10 +361,13 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 	w.add_policies(Some("carol"), vec![]).await;
 	// Restrict the old version to `carol` alone: `alice` may no longer use it.
 	let node = common::default_node(&w.f.store, "acme").await;
-	let current = aidash_server::authorization::Authorization {
-		pool: w.f.store.pool.clone(),
-	}
-	.catalog("acme", &node.node)
+	let current = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: w.f.store.pool.clone(),
+		}
+		.catalog(outside, "acme", &node.node)
+		.await
+	})
 	.await
 	.unwrap()
 	.into_iter()
@@ -563,10 +569,13 @@ impl World {
 	/// Restricts `id@version` on the default Node to the named subjects.
 	async fn restrict(&self, id: &str, version: &str, subjects: Vec<String>) {
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.catalog("acme", &node.node)
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.catalog(outside, "acme", &node.node)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()
@@ -753,7 +762,11 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		.deployment
 		.node(common::second_node_in(f.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&f, "acme", &agent, &second).await;
 	let (status, thread) = common::post(
 		&app,
@@ -857,7 +870,11 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let (_, token, first) =
 		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let research = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
 	let other = test_root(async |outside| f
 		.registry

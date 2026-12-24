@@ -142,10 +142,13 @@ impl World {
 	/// `subjects` may not read the listed definition, which the Run has read. Since #769 a
 	/// withdrawn Catalog Approval no longer hides what a Run read; a denied `registry.read` does.
 	async fn keep_definition_from(&self, subjects: &[&str]) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -802,10 +805,13 @@ async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
 
 impl World {
 	async fn edit_policy(&self, edit: impl FnOnce(&mut Value)) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();

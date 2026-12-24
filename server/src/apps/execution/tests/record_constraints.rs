@@ -938,14 +938,17 @@ async fn localized_metadata_requires_string_values_for_every_locale(
 	.await
 	.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		entry
 	);
 	cleanup(f, &url, &schema).await;
@@ -1026,14 +1029,17 @@ async fn registry_json_shapes_remain_deserializable(
 		.await
 		.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let mut full = good;
@@ -1045,14 +1051,17 @@ async fn registry_json_shapes_remain_deserializable(
 		.await
 		.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		2
 	);
 	cleanup(f, &url, &schema).await;

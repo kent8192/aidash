@@ -99,12 +99,14 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("endpoint").unwrap();
-	let seeded = app
-		.runtime
-		.registry
-		.list(&tenant, &Default::default())
-		.await
-		.unwrap();
+	let seeded = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(outside, &tenant, &Default::default())
+			.await
+	})
+	.await
+	.unwrap();
 
 	// Act + Assert: metadata is checked before any kind-specific rule.
 	let mut unsupported = definition("widget", "domain-widget", "1.0.0", json!({}));
@@ -662,11 +664,13 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 
 	// Assert: every refusal above left the Registry and its events untouched.
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap(),
 		seeded
 	);
 	let definitions = Definition::objects()
@@ -733,12 +737,14 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 		assert_eq!(created["kind"], entry["kind"]);
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap()
-			.len(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		seeded.len() + 6
 	);
 }

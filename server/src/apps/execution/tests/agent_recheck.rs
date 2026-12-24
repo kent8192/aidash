@@ -79,9 +79,12 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.unwrap();
 	}
 	let agent = crate::database::test_root(async |outside| {
-		f.registry
-			.get(outside, &name, "recheck-agent", "1.0.0")
-			.await
+		crate::database::test_root(outside, async |outside| {
+			f.registry
+				.get(outside, &name, "recheck-agent", "1.0.0")
+				.await
+		})
+		.await
 	})
 	.await
 	.unwrap();

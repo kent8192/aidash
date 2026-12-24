@@ -303,15 +303,18 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 				.unwrap()
 			{
 				Some(entry) => entry,
-				None => f
-					.registry
-					.get(
-						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-						id,
-						version,
-					)
-					.await
-					.unwrap(),
+				None => aidash_server::database::test_root(async |outside| {
+					f.registry
+						.get(
+							outside,
+							&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+							id,
+							version,
+						)
+						.await
+				})
+				.await
+				.unwrap(),
 			};
 		assert_eq!(
 			definition["digest"],
@@ -462,12 +465,14 @@ async fn an_agent_bound_to_an_agent_on_another_node_is_refused_like_any_foreign_
 	let registered = deployment_administrator(&home, "/api/registry", tool).await;
 	assert_eq!(registered.0, 200, "{}", registered.1);
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut parent = home
-		.runtime
-		.registry
-		.get(&acme, "parent", "1.0.0")
-		.await
-		.unwrap();
+	let mut parent = aidash_server::database::test_root(async |outside| {
+		home.runtime
+			.registry
+			.get(outside, &acme, "parent", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	parent.version = "1.0.1".into();
 	parent.binding_normalization = None;
 	let foreign_reference = |bindings: Value| {
@@ -501,10 +506,12 @@ async fn an_agent_bound_to_an_agent_on_another_node_is_refused_like_any_foreign_
 	assert_eq!(through_agent, "Binding origin is unavailable on this Node");
 	assert_eq!(through_agent, direct);
 	assert!(
-		home.runtime
+		aidash_server::database::test_root(async |outside| home
+			.runtime
 			.registry
-			.get(&acme, "parent", "1.0.1")
-			.await
-			.is_err()
+			.get(outside, &acme, "parent", "1.0.1")
+			.await)
+		.await
+		.is_err()
 	);
 }

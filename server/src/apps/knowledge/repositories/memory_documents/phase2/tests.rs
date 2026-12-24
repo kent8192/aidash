@@ -206,9 +206,13 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	}
 	tx.commit().await.unwrap();
 	assert_eq!(
-		crate::database::test_root(async |outside| sweep(outside, &pool).await)
-			.await
-			.unwrap(),
+		crate::database::test_root(async |outside| crate::database::test_root(
+			outside,
+			async |outside| sweep(outside, &pool).await
+		)
+		.await)
+		.await
+		.unwrap(),
 		4
 	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -1250,7 +1254,9 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let parts = [1, 2].map(|n| format!("parts/{}-{n}.md", "0f".repeat(16)));
 	for (part, text) in parts.iter().zip(["first half", "second half"]) {
-		let kept = source(&mut tx).await.unwrap();
+		let kept = crate::database::test_root(async |outside| source(outside, &mut tx).await)
+			.await
+			.unwrap();
 		let mut doc = Address {
 			tenant: TENANT,
 			scope: &scope,
@@ -1275,9 +1281,11 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	assert!(!listed.contains(&parts[1]), "{listed}");
 	tx.commit().await.unwrap();
 
-	crate::database::test_root(async |outside| sweep(outside, &pool).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| sweep(outside, &pool).await).await
+	})
+	.await
+	.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let body = active(&mut tx, &target).await.unwrap().body;
 	assert!(
@@ -1530,7 +1538,9 @@ async fn a_tenant_summary_comes_from_the_newest_episode_that_it_may_use(
 	let (pool, tenant) = setup(&db).await;
 	let path = "topics/release.md";
 	let target = job(MemoryScope::Tenant, path);
-	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut tx = crate::database::test_root(async |outside| pool.begin(outside, &tenant).await)
+		.await
+		.unwrap();
 	seed_authorization_bundle(&mut tx).await;
 	enable_tenant_dreaming(&mut tx).await;
 	let edited = typed_source(&mut tx, "tenant", false).await.unwrap();

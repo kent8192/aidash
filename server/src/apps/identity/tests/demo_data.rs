@@ -444,7 +444,13 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 	)
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new(acme.clone()).unwrap();
-	let tool = registry.get(&tenant, "weather-lookup", "1.0.0").unwrap();
+	let tool = aidash_server::database::test_root(async |outside| {
+		registry
+			.get(outside, &tenant, "weather-lookup", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(tool.config["registry_deployment"], DEPLOYMENT);
 	let listed = aidash_server::database::test_root(async |outside| {
 		registry.list(outside, &tenant, &Search::default()).await

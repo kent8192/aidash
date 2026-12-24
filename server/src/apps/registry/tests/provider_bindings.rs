@@ -142,11 +142,12 @@ async fn database_admits_personal_transports_and_rejects_invalid_connection_fiel
 				.await
 				.unwrap();
 			assert_eq!(
-				registry
-					.get(&tenant, &valid.id, &valid.version)
-					.await
-					.unwrap()
-					.config,
+				aidash_server::database::test_root(async |outside| registry
+					.get(outside, &tenant, &valid.id, &valid.version)
+					.await)
+				.await
+				.unwrap()
+				.config,
 				valid.config
 			);
 		}
@@ -232,14 +233,16 @@ async fn registry_accepts_context_sources_and_rejects_retired_memory_descriptors
 		let saved = result.unwrap();
 		assert_eq!(saved.config, entry.config);
 		assert_eq!(
-			registry
+			aidash_server::database::test_root(async |outside| registry
 				.get(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					&saved.id,
 					&saved.version
 				)
-				.await
-				.unwrap(),
+				.await)
+			.await
+			.unwrap(),
 			saved
 		);
 		let mut ambiguous = entry;
@@ -272,16 +275,20 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	let listed = registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Search {
-				kind: Some("tool".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap();
+	let listed = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search {
+					kind: Some("tool".into()),
+					..Default::default()
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let operations = aidash_application::registry::system::operations().collect::<Vec<_>>();
 	let validation = aidash_server::bootstrap::registry_validation();
 	use aidash_application::registry::system::{packages, pinned_declarations};
@@ -315,14 +322,18 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 	assert_eq!(listed, expected);
 	for operation in operations {
 		let identity = QualifiedRef::builtin("aidash://node", operation);
-		let entry = registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				&identity.id,
-				&identity.version,
-			)
-			.await
-			.unwrap();
+		let entry = aidash_server::database::test_root(async |outside| {
+			registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					&identity.id,
+					&identity.version,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 		assert_eq!(descriptor.operation, operation);
 		assert!(entry.tags.iter().any(|tag| tag == "system"));
@@ -338,14 +349,18 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 			.is_err()
 		);
 	}
-	let definitions = registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Search::default(),
-		)
-		.await
-		.unwrap()
-		.len();
+	let definitions = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.len();
 	let invalid:Entry=serde_json::from_value(json!({"id":"unsupported","version":"1.0.0","kind":"tool","name":{"en":"Test"},"description":{"en":"Test"},"config":{"registry_deployment":"aidash://node","provider":"integration.http@2","operation":"invoke","default_alias":"lookup","tier":"integration","transport":{"transport":"http","endpoint":"https://example.invalid","replay":"unsafe"}}})).unwrap();
 	assert!(
 		test_root(async |outside| registry
@@ -359,14 +374,16 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		.is_err()
 	);
 	assert_eq!(
-		registry
+		aidash_server::database::test_root(async |outside| registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Search::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		definitions
 	);
 }
@@ -402,10 +419,11 @@ async fn existing_workspace_tool_versions_are_preserved_when_seeding_attachment_
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	for entry in old {
 		assert_eq!(
-			registry
-				.get(&tenant, &entry.id, &entry.version)
-				.await
-				.unwrap(),
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &entry.id, &entry.version)
+				.await)
+			.await
+			.unwrap(),
 			entry
 		);
 		// workspace_search went from 1.0.0 straight to 1.1.0 (#622 part 2).
@@ -415,18 +433,22 @@ async fn existing_workspace_tool_versions_are_preserved_when_seeding_attachment_
 			"1.0.1"
 		};
 		assert_eq!(
-			registry
-				.get(&tenant, &entry.id, next)
-				.await
-				.unwrap()
-				.version,
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &entry.id, next)
+				.await)
+			.await
+			.unwrap()
+			.version,
 			next
 		);
 	}
-	let current = registry
-		.get(&tenant, "aidash.workspace_read", "1.1.0")
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		registry
+			.get(outside, &tenant, "aidash.workspace_read", "1.1.0")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		current.schema["properties"]["kind"]["enum"]
 			.as_array()
@@ -534,10 +556,11 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	for entry in &entries {
 		assert_eq!(
-			registry
-				.get(&tenant, &entry.id, &entry.version)
-				.await
-				.unwrap(),
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &entry.id, &entry.version)
+				.await)
+			.await
+			.unwrap(),
 			*entry
 		);
 	}
@@ -550,11 +573,12 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 	] {
 		let current = QualifiedRef::builtin("aidash://node", operation);
 		assert_eq!(
-			registry
-				.get(&tenant, &current.id, &current.version)
-				.await
-				.unwrap()
-				.version,
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &current.id, &current.version)
+				.await)
+			.await
+			.unwrap()
+			.version,
 			version
 		);
 	}
@@ -574,17 +598,21 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 		.await
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let entries = registry
-		.list(
-			&tenant,
-			&Search {
-				kind: Some("tool".into()),
-				tag: Some("preinstalled".into()),
-				..Search::default()
-			},
-		)
-		.await
-		.unwrap();
+	let entries = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&tenant,
+				&Search {
+					kind: Some("tool".into()),
+					tag: Some("preinstalled".into()),
+					..Search::default()
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let mut endpoints = BTreeSet::new();
 	let mut mail = BTreeMap::new();
@@ -774,12 +802,14 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 			} else {
 				assert_ne!(old, expected, "fixture must exercise drift for {}", old.id);
 			}
-			let persisted = app
-				.runtime
-				.registry
-				.get(&tenant, &old.id, &old.version)
-				.await
-				.unwrap();
+			let persisted = aidash_server::database::test_root(async |outside| {
+				app.runtime
+					.registry
+					.get(outside, &tenant, &old.id, &old.version)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(&persisted, expected);
 		}
 		assert_eq!(
@@ -812,10 +842,11 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(
-		registry
-			.get(&tenant, &skill.id, &skill.version)
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| registry
+			.get(outside, &tenant, &skill.id, &skill.version)
+			.await)
+		.await
+		.unwrap(),
 		skill
 	);
 }
@@ -850,13 +881,17 @@ async fn system_seed_restores_the_builds_reserved_bytes(#[future] database: Data
 	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	let entries = registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Search::default(),
-		)
-		.await
-		.unwrap();
+	let entries = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(entries.len() > 1);
 	assert_eq!(
 		entries
@@ -900,14 +935,16 @@ async fn bundle_members_must_exist_and_database_accepts_the_new_kind(
 	.unwrap();
 	assert_eq!(saved.kind, "bundle");
 	assert_eq!(
-		registry
+		aidash_server::database::test_root(async |outside| registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&saved.id,
 				&saved.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		saved
 	);
 	bundle.id = "foreign-package".into();
@@ -989,13 +1026,17 @@ async fn restart_seed_retains_definitions_during_pending_transaction_recovery(
 	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	let original = registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Search::default(),
-		)
-		.await
-		.unwrap();
+	let original = aidash_server::database::test_root(async |outside| {
+		registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Search::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut connection = database.lease.handle();
 	let participant = AtomicParticipant::build()
 		.coordinator("aidash://node")
@@ -1025,13 +1066,15 @@ async fn restart_seed_retains_definitions_during_pending_transaction_recovery(
 	.expect("restart seeding must not wait on the transaction write gate")
 	.unwrap();
 	assert_eq!(
-		registry
+		aidash_server::database::test_root(async |outside| registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Search::default()
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		original
 	);
 	let retained = AtomicGate::objects()

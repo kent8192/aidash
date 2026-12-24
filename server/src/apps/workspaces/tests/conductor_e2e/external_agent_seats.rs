@@ -1825,24 +1825,28 @@ async fn a_key_saved_around_the_wait_releases_it(
 		.await
 		.unwrap(),
 	);
-	Service {
-		repository: Arc::new(NativeRepository { pool }),
-		store: store.clone(),
-		reader: Some(store),
-		calls: None,
-		fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
-		max_per_tenant: 64,
-	}
-	.put(
-		"acme",
-		aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
-		Put {
-			expected_revision: 0,
-			value: Some("external-agent-account-canary".into()),
-			hosts: Some(vec!["api.anthropic.com".into()]),
-		},
-		"alice",
-	)
+	aidash_server::database::test_root(async |outside| {
+		Service {
+			repository: Arc::new(NativeRepository { pool }),
+			store: store.clone(),
+			reader: Some(store),
+			calls: None,
+			fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
+			max_per_tenant: 64,
+		}
+		.put(
+			outside,
+			"acme",
+			aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
+			Put {
+				expected_revision: 0,
+				value: Some("external-agent-account-canary".into()),
+				hosts: Some(vec!["api.anthropic.com".into()]),
+			},
+			"alice",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 

@@ -550,7 +550,12 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 	let pending = rig.rows(layer).await.checkpoints;
 	let hold = async {
 		control.snapshot.entered.notified().await;
-		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut holder = rig
+			.store
+			.control_pool
+			.begin_elsewhere(&rig.scope)
+			.await
+			.unwrap();
 		assert_eq!(
 			crate::database::lock_order::queries::query_all_models::<TaskLayer>(
 				&mut *holder,

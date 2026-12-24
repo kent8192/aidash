@@ -321,19 +321,23 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 		],
 	);
 	let secrets = secret_service(&f.runtime.store).await;
-	secrets
-		.put(
-			TENANT,
-			SECRET_NAME,
-			Put {
-				expected_revision: 0,
-				value: Some(SECRET.into()),
-				hosts: Some(vec![SERVICE_HOST.into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				TENANT,
+				SECRET_NAME,
+				Put {
+					expected_revision: 0,
+					value: Some(SECRET.into()),
+					hosts: Some(vec![SERVICE_HOST.into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.runtime.store.tenant_secrets = Some(secrets.clone());
 	f.runtime.registry = f.runtime.registry.clone().with_tenant_secrets(true);
 	f.context.set_singleton(f.runtime.clone());
@@ -1411,29 +1415,35 @@ async fn destination_attachment_observes_home_revocation_even_with_a_fresh_lease
 	.unwrap();
 	endpoint_fixtures::tenant_scope(&store, TENANT).await;
 	let secrets = secret_service(&store).await;
-	let metadata = secrets
-		.put(
-			TENANT,
-			SECRET_NAME,
-			Put {
-				expected_revision: 0,
-				value: Some("home-only-secret".into()),
-				hosts: Some(vec![SERVICE_HOST.into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	let metadata = aidash_server::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				TENANT,
+				SECRET_NAME,
+				Put {
+					expected_revision: 0,
+					value: Some("home-only-secret".into()),
+					hosts: Some(vec![SERVICE_HOST.into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
 	let node = aidash_domain::nodes::NodeName::derived(TENANT);
-	let entry = rig
-		._fixture
-		.runtime
-		.registry
-		.get(&tenant, SERVICE, "1.0.0")
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		rig._fixture
+			.runtime
+			.registry
+			.get(outside, &tenant, SERVICE, "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	let pin = EntityRef::from(&entry);
 	test_root(async |outside| {
 		aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
@@ -1773,19 +1783,23 @@ async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
 		aidash_domain::egress::SERVICES_HOST
 	);
 	let metadata = rig.secrets.get(TENANT, SECRET_NAME).await.unwrap();
-	rig.secrets
-		.put(
-			TENANT,
-			SECRET_NAME,
-			Put {
-				expected_revision: metadata.revision,
-				value: None,
-				hosts: Some(vec![FORBIDDEN_HOST.into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		rig.secrets
+			.put(
+				outside,
+				TENANT,
+				SECRET_NAME,
+				Put {
+					expected_revision: metadata.revision,
+					value: None,
+					hosts: Some(vec![FORBIDDEN_HOST.into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let refused = client.get(&url).send().await.unwrap();
 	assert_eq!(refused.status(), 424);
 	assert_eq!(

@@ -78,15 +78,18 @@ async fn malformed_registry_contracts_leave_no_definitions_or_events(
 ) {
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut invalid = vec![];
 	for schema in [
 		json!({"type":7}),
@@ -133,14 +136,17 @@ async fn malformed_registry_contracts_leave_no_definitions_or_events(
 		}
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		seeded_definitions
 	);
 	assert!(
@@ -187,15 +193,18 @@ async fn registry_nonblank_fields_follow_rust_unicode_whitespace(
 ) {
 	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let whitespace: Vec<_> = (0..=0x10ffff)
 		.filter_map(char::from_u32)
 		.filter(|c| c.is_whitespace())
@@ -223,14 +232,17 @@ async fn registry_nonblank_fields_follow_rust_unicode_whitespace(
 		}
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("endpoint").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		seeded_definitions
 	);
 	for (index, content) in ["\t\u{a0}content\u{3000}\n", "\u{200b}"]

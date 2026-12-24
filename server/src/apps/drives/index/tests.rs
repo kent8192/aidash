@@ -458,9 +458,11 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	let first = f.publish("batch", 100).await;
 
 	// Act through the actual worker tick. The 39 receipts are private.
-	crate::database::test_root(async |outside| tick(outside, &f.store).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
+	})
+	.await
+	.unwrap();
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 40);
 	let records = f.records("embedding_attempts").await;
@@ -707,38 +709,35 @@ async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
 			TENANT,
 			paid::Build::Drive(request.id),
 			part(&entry, &owner, 0),
-			async move |_outside, paid::Attempt(dispatch)| {
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					dispatch.begin(Some(&mut *outside)).await?;
-					let mut held = pool.begin().await.unwrap();
-					sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
-						.execute(&mut *held)
+			async move |outside, paid::Attempt(dispatch)| {
+				dispatch.begin(Some(&mut *outside)).await?;
+				let mut held = pool.begin().await.unwrap();
+				sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
+					.execute(&mut *held)
+					.await
+					.unwrap();
+				let sever = async {
+					loop {
+						let severed: Vec<bool> = sqlx::query_scalar(
+							"SELECT pg_terminate_backend(pid) FROM pg_locks \
+							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
+						)
+						.fetch_all(pool)
 						.await
 						.unwrap();
-					let sever = async {
-						loop {
-							let severed: Vec<bool> = sqlx::query_scalar(
-								"SELECT pg_terminate_backend(pid) FROM pg_locks \
-							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
-							)
-							.fetch_all(pool)
-							.await
-							.unwrap();
-							if !severed.is_empty() {
-								break;
-							}
-							tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+						if !severed.is_empty() {
+							break;
 						}
-					};
-					let vector = [0.0, 1.0, 0.0];
-					let (received, ()) =
-						tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
-					held.rollback().await.unwrap();
-					assert!(received.is_err());
-					assert!(!outside.is_usable());
-					received.map(|()| Vec::new())
-				}))
-				.await
+						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+					}
+				};
+				let vector = [0.0, 1.0, 0.0];
+				let (received, ()) =
+					tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
+				held.rollback().await.unwrap();
+				assert!(received.is_err());
+				assert!(!outside.is_usable());
+				received.map(|()| Vec::new())
 			},
 		)
 		.await
@@ -866,7 +865,10 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
 	let (provider, log) = provider_losing_reply(3).await;
-	let f = Fixture::new(database.await, &provider.url).await;
+	let f = crate::database::test_root(async |outside| {
+		Fixture::new(outside, database.await, &provider.url).await
+	})
+	.await;
 	let previous = f.publish("previous", 1).await;
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
@@ -1214,9 +1216,11 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 
 	// A switch processes at most 16 files a tick. Even an old reader that
 	// knows only the public cache must see no incomplete replacement.
-	crate::database::test_root(async |outside| tick(outside, &f.store).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| tick(outside, &f.store).await).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 33);
 	let visible = f.records("drive_passages").await;
 	assert_eq!(visible.len(), 17);

@@ -35,18 +35,18 @@ impl InboundRepository for Clock<'_> {
 		_outside: &mut aidash_application::OutsideTx,
 		node: &NodeName,
 	) -> aidash_application::Result<Option<TenantName>> {
-		self.0.node_tenant(node).await
+		self.0.node_tenant(outside, node).await
 	}
 	async fn tenant_live(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 	) -> aidash_application::Result<bool> {
 		self.0.tenant_live(outside, tenant).await
 	}
 	async fn node_live(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		node: &NodeName,
 	) -> aidash_application::Result<bool> {
@@ -54,7 +54,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn closed_node_request(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeAddress,
 		sender: &NodeAddress,
@@ -68,7 +68,7 @@ impl InboundRepository for Clock<'_> {
 
 	async fn registration(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -83,11 +83,13 @@ impl InboundRepository for Clock<'_> {
 		sender: &NodeAddress,
 		subject: &str,
 	) -> aidash_application::Result<Option<Mapping>> {
-		self.0.mapping(tenant, receiver, sender, subject).await
+		self.0
+			.mapping(outside, tenant, receiver, sender, subject)
+			.await
 	}
 	async fn subject_may_use(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		subject: &str,
@@ -98,14 +100,14 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn receiving_keys(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		owner: &ReceivingKeyOwner,
 	) -> aidash_application::Result<Option<ReceivingKeys>> {
 		self.0.receiving_keys(outside, owner).await
 	}
 	async fn record_token(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &DeploymentId,
@@ -118,7 +120,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn advance_keys(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		kr: i64,
 		ar: i64,
@@ -128,7 +130,7 @@ impl InboundRepository for Clock<'_> {
 	}
 	async fn advance_recovery_keys(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		kr: i64,
 		ar: i64,

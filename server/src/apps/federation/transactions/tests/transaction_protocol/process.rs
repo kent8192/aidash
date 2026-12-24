@@ -462,7 +462,7 @@ async fn real_server_sigkill_at_durable_cut(
 		.unwrap();
 	tokio::time::timeout(WallDuration::from_secs(180), async {
 		loop {
-			if crate::database::test_root(async |outside| {
+			if aidash_server::database::test_root(async |outside| {
 				coordinator::status(outside, &a.f, manifest.id).await
 			})
 			.await
@@ -476,7 +476,7 @@ async fn real_server_sigkill_at_durable_cut(
 	})
 	.await
 	.expect("convergence after service restoration");
-	let result = crate::database::test_root(async |outside| {
+	let result = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &a.f, manifest.id).await
 	})
 	.await

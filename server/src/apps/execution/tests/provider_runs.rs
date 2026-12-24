@@ -567,7 +567,12 @@ async fn start_agent(
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();
-	if f.registry.get(&tenant, agent, "1.0.0").await.is_err() {
+	if aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, agent, "1.0.0").await
+	})
+	.await
+	.is_err()
+	{
 		test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
 			.await
 			.unwrap();

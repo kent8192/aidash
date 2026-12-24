@@ -885,7 +885,7 @@ pub async fn share(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = crate::database::test_root(async |outside| {
+	let seed = aidash_server::database::test_root(async |outside| {
 		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
 	})
 	.await
@@ -1428,10 +1428,13 @@ pub async fn start_conducted_handoff(
 	goal: &str,
 ) -> aidash_server::authorization::services::execution::testing::ConductedHandoff {
 	let reference = fixture_topology(f, agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");
@@ -1463,10 +1466,13 @@ pub async fn try_start_research_handoff(
 		},
 	)
 	.await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");
@@ -1582,10 +1588,13 @@ pub async fn bootstrap_conducted(
 		version: "1.0.0".into(),
 	});
 	let reference = fixture_topology(f, &agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, &token)
+		.await
 	})
-	.authenticate(&token)
 	.await
 	.unwrap() else {
 		panic!("the fixture token is not a subject");

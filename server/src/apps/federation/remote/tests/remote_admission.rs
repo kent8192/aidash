@@ -75,7 +75,11 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = b.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			b.registry.get(outside, &tenant, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.config["projection_version"] = json!("ordered");
 		let changed = sqlx::query(
 			&Query::update()
@@ -181,10 +185,13 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	);
 	// Rebuilding the application seeds the Tenant Configurator subject (#1155),
 	// so the receiver's policy writes start from its live revision.
-	let b_snapshot = aidash_server::authorization::Authorization {
-		pool: b.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let b_snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: b.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let b_revision = b_snapshot.revision;
@@ -253,10 +260,13 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	);
 	// Remote reads can also seed the Configurator on the source. Keep its
 	// subject and start the source policy changes from that live revision.
-	let a_snapshot = aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let a_snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let a_revision = a_snapshot.revision;

@@ -97,7 +97,7 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
 	for _ in 0..count {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &node.f, id).await
 		})
 		.await
@@ -106,7 +106,7 @@ async fn steps(node: &Node, id: Uuid, count: usize) {
 }
 async fn complete(node: &Node, id: Uuid) -> Status {
 	for _ in 0..40 {
-		let state = crate::database::test_root(async |outside| {
+		let state = aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &node.f, id).await
 		})
 		.await
@@ -297,13 +297,14 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	assert!(done.visible);
 	for (node, thread_id) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
+		let share = share_for(&a.f, &manifest, &node.address).await;
 		assert_eq!(
-			crate::database::test_root(async |outside| participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
-				&share_for(&a.f, &manifest, &node.address).await
+				&share
 			)
 			.await)
 			.await
@@ -348,13 +349,14 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			.phase,
 			"ABORTED"
 		);
+		let share = share_for(&a.f, &manifest, &node.address).await;
 		assert_eq!(
-			crate::database::test_root(async |outside| participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
-				&share_for(&a.f, &manifest, &node.address).await
+				&share
 			)
 			.await)
 			.await
@@ -671,27 +673,15 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		);
 	}
 	for _ in 0..2 {
-		crate::database::test_root(async |outside| {
-			participant::finish(
-				outside,
-				&a.f,
-				None,
-				a.address.as_str(),
-				&share_for(&a.f, &manifest, &a.address).await,
-			)
-			.await
+		let share = share_for(&a.f, &manifest, &a.address).await;
+		aidash_server::database::test_root(async |outside| {
+			participant::finish(outside, &a.f, None, a.address.as_str(), &share).await
 		})
 		.await
 		.unwrap();
-		crate::database::test_root(async |outside| {
-			participant::finish(
-				outside,
-				&b.f,
-				None,
-				a.address.as_str(),
-				&share_for(&a.f, &manifest, &b.address).await,
-			)
-			.await
+		let share = share_for(&a.f, &manifest, &b.address).await;
+		aidash_server::database::test_root(async |outside| {
+			participant::finish(outside, &b.f, None, a.address.as_str(), &share).await
 		})
 		.await
 		.unwrap();
@@ -896,7 +886,7 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(
 	loop {
 		a.restart().await;
 		b.restart().await;
-		let state = crate::database::test_root(async |outside| {
+		let state = aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &a.f, manifest.id).await
 		})
 		.await
@@ -1078,7 +1068,7 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = crate::database::test_root(async |outside| {
+	let seed = aidash_server::database::test_root(async |outside| {
 		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
 	})
 	.await

@@ -310,7 +310,11 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	.await
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	common::tenant_root(&f, "other").await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
@@ -473,7 +477,11 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 	.await
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
 

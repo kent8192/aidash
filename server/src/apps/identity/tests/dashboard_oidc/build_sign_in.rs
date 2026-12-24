@@ -83,7 +83,7 @@ impl SignInProvider for FixtureSignIn {
 	// is shown the sign-in page.
 	async fn login(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		query: LoginQuery,
@@ -98,7 +98,7 @@ impl SignInProvider for FixtureSignIn {
 	}
 	async fn discover(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		input: LoginDiscovery,
@@ -128,7 +128,7 @@ impl SignInProvider for FixtureSignIn {
 	// its provider verified for the pending login's issuer.
 	async fn exchange(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		state: String,
@@ -370,13 +370,22 @@ impl Build {
 		if let Some(cookie) = cookie {
 			headers.insert("cookie", cookie.parse().unwrap());
 		}
-		self.federation
-			.config
-			.sign_in
-			.as_ref()
-			.unwrap()
-			.exchange(&self.federation, headers, state.into(), subject.into())
-			.await
+		aidash_server::database::test_root(async |outside| {
+			self.federation
+				.config
+				.sign_in
+				.as_ref()
+				.unwrap()
+				.exchange(
+					outside,
+					&self.federation,
+					headers,
+					state.into(),
+					subject.into(),
+				)
+				.await
+		})
+		.await
 	}
 
 	async fn session(&self, cookie: &str) -> u16 {

@@ -1051,12 +1051,13 @@ async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnect
 	let id: uuid::Uuid = listed[0]["id"].as_str().unwrap().parse().unwrap();
 	let service = t.f.store.oauth_connections.as_ref().unwrap();
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.store
-			.versions("acme", &service.store.connection_resource(id))
-			.await
-			.unwrap()
-			.is_empty(),
+			.versions(outside, "acme", &service.store.connection_resource(id))
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		"a refused consent stores no token version"
 	);
 
@@ -1080,12 +1081,13 @@ async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnect
 	assert_eq!(listed[0]["state"], "pending");
 	assert_eq!(listed[0]["revision"], 1, "a failure keeps the pending row");
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.store
-			.versions("acme", &service.store.connection_resource(id))
-			.await
-			.unwrap()
-			.is_empty(),
+			.versions(outside, "acme", &service.store.connection_resource(id))
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		"a failed exchange stores no token version"
 	);
 

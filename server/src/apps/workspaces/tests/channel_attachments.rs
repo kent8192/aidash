@@ -931,10 +931,13 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
-	let actor = aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.authenticate(&alice)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &alice)
+		.await
+	})
 	.await
 	.unwrap();
 	let index =
@@ -1134,10 +1137,13 @@ async fn a_posted_image_over_the_index_byte_limit_is_kept_without_being_embedded
 		.keyless
 		.permit_origin_of(&provider.url())
 		.unwrap();
-	let actor = aidash_server::authorization::Authorization {
-		pool: app.runtime.store.pool.clone(),
-	}
-	.authenticate(&token)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: app.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &token)
+		.await
+	})
 	.await
 	.unwrap();
 	// Pin an image-capable embedding so only the byte limit can refuse the image.

@@ -718,14 +718,18 @@ impl Scenario {
 				{
 					return Ok(entry);
 				}
-				self.0
-					.get(
-						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-						id,
-						version,
-					)
-					.await
-					.map_err(Into::into)
+				aidash_server::database::test_root(async |outside| {
+					self.0
+						.get(
+							outside,
+							&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+							id,
+							version,
+						)
+						.await
+				})
+				.await
+				.map_err(Into::into)
 			}
 		}
 
@@ -1351,13 +1355,16 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	);
 	let attempts = scenario.attempts().await;
 	let child = waiting.recovery.team_tasks[0];
-	let nested = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap()
-		.thread_id;
+	let nested = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, detail) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -1600,7 +1607,11 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut author = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	author.id = "skill-author".into();
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -2255,7 +2266,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let received = incoming.expect("receiver starts its Conductor");
 	let child = received.task_id;
 	if via_queue {
-		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		let source_task = aidash_server::database::test_root(async |outside| {
+			a.store.task(outside, &TEST_FIXTURE, child).await
+		})
+		.await
+		.unwrap();
 		assert!(
 			source_task
 				.description
@@ -2385,7 +2400,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
 	let pinned = if host_return {
-		let handed = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		let handed = aidash_server::database::test_root(async |outside| {
+			a.store.task(outside, &TEST_FIXTURE, child).await
+		})
+		.await
+		.unwrap();
 		let reference: Value = serde_json::from_str(&handed.description).unwrap();
 		assert_eq!(reference["returned_by"], "host");
 		let selected = &reference["completion_message_id"];
@@ -4878,12 +4897,15 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		RunPhase::Waiting,
 		"The Conductor stopped waiting for the Participant it still has at work"
 	);
-	let open = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap();
+	let open = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
 	let mut tx = scenario
@@ -6383,7 +6405,11 @@ async fn register_shell_worker(scenario: &Scenario) {
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut worker = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut worker = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	worker.id = "shell-worker".into();
 	worker.binding_normalization = None;
 	// Shell comes with its poll and control operations: approve and bind the

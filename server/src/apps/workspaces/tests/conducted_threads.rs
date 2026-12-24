@@ -33,10 +33,13 @@ async fn node_owner(app: &EndpointFixture) -> String {
 
 async fn service(app: &EndpointFixture, token: &str) -> Threads {
 	let store = app.runtime.store.clone();
-	let Actor::Subject(identity) = (Authorization {
-		pool: store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("expected subject")
@@ -94,12 +97,14 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	let store = &app.runtime.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	crate::endpoint::register_fixture_agent(&app, "card-worker").await;
-	let agent = app
-		.runtime
-		.registry
-		.get(&tenant, "card-worker", "1.0.0")
-		.await
-		.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "card-worker", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
 	let node = aidash_domain::nodes::NodeAddress {
 		deployment: store.deployment.clone(),
@@ -1078,11 +1083,13 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 	.await;
 	assert_eq!(status, 403, "{get}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let stored = app
-		.runtime
-		.registry
-		.get(&tenant, "retired-cluster", "1.0.0")
-		.await;
+	let stored = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "retired-cluster", "1.0.0")
+			.await
+	})
+	.await;
 	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }
 
@@ -1606,12 +1613,14 @@ async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	crate::endpoint::register_fixture_agent(app, "card-worker").await;
-	let agent = app
-		.runtime
-		.registry
-		.get(&tenant, "card-worker", "1.0.0")
-		.await
-		.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "card-worker", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
 	let node = aidash_domain::nodes::NodeAddress {
 		deployment: store.deployment.clone(),

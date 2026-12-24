@@ -1991,11 +1991,17 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
-	t.d.federation
-		.registry
-		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		t.d.federation
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
@@ -2055,11 +2061,17 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 				saved["disabled_preinstalled_tools"],
 				json!(["aidash.memory_lookup"])
 			);
-			t.d.federation
-				.registry
-				.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				t.d.federation
+					.registry
+					.seed(
+						outside,
+						&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 		for (path, expected) in [
 			(list, lookup_status),

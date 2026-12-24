@@ -274,19 +274,23 @@ fn discovery_reply(ready_execution: ExecutionFuture) -> ReplyFuture {
 		let execution = execution.lock().await;
 		DiscoveryReply {
 			key: crate::peering::KeyFile::generate(),
-			entry: execution
-				.as_ref()
-				.unwrap()
-				.app
-				.runtime
-				.registry
-				.get(
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"research",
-					"1.0.0",
-				)
-				.await
-				.unwrap(),
+			entry: aidash_server::database::test_root(async |outside| {
+				execution
+					.as_ref()
+					.unwrap()
+					.app
+					.runtime
+					.registry
+					.get(
+						outside,
+						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+						"research",
+						"1.0.0",
+					)
+					.await
+			})
+			.await
+			.unwrap(),
 			mode: Arc::new(AtomicUsize::new(0)),
 			pause: Arc::new(AtomicBool::new(false)),
 			started: Arc::new(Notify::new()),

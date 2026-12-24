@@ -183,11 +183,18 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 ) {
 	let w = world(fixture).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let agent =
+	let agent = aidash_server::database::test_root(async |outside| {
 		w.f.registry
-			.get(scope.tenant_name().unwrap(), "fixture-agent", "1.0.0")
+			.get(
+				outside,
+				scope.tenant_name().unwrap(),
+				"fixture-agent",
+				"1.0.0",
+			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let mut runs = vec![w.run];
 	let mut subnodes = vec![];
 	for depth in 1..=3 {

@@ -301,13 +301,16 @@ impl PilotCard {
 		reader: &dyn ConsumerReader,
 	) -> PilotVerificationStepResult {
 		crate::database::test_root(async |outside| {
-			step(
-				outside,
-				&self.federation,
-				Host::Subject(&self.env.alice),
-				&self.at(now),
-				reader,
-			)
+			crate::database::test_root(outside, async |outside| {
+				step(
+					outside,
+					&self.federation,
+					Host::Subject(&self.env.alice),
+					&self.at(now),
+					reader,
+				)
+				.await
+			})
 			.await
 		})
 		.await
@@ -804,7 +807,7 @@ impl ConsumerReader for Scripted<'_> {
 		}
 		if let Some(card) = self.waives {
 			// The deadline passes while the consumer reads, and a person answers.
-			let late = card.at(Utc::now() + Duration::seconds(901));
+			let late = card.at(outside, Utc::now() + Duration::seconds(901));
 			advance(
 				&card.federation,
 				Host::Subject(&card.env.alice),
@@ -1562,7 +1565,9 @@ fn an_attachment_is_read_with_its_message(#[from(database)] database: DatabaseFu
 				..file
 			});
 		}
-		tx.commit().await.unwrap();
+		crate::database::test_root(async |outside| tx.commit(outside).await)
+			.await
+			.unwrap();
 
 		card.finish(1, &outputs[..1]).await;
 		assert_eq!(
@@ -1682,7 +1687,10 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 #[rstest]
 fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) {
 	on_deep_stack(database, |database| async move {
-		let card = PilotCard::new(&database, "pilot-space", 15).await;
+		let card = crate::database::test_root(async |outside| {
+			PilotCard::new(outside, &database, "pilot-space", 15).await
+		})
+		.await;
 		let read = "a".repeat(64);
 		let mut tx = card.env.begin().await;
 		let space_id = space_base(&card, &mut tx, &read).await;

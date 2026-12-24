@@ -1253,12 +1253,14 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	// Seed a deployment-owned Agent in the disposable Tenant; the public Registry
 	// correctly rejects owner registrations under the aidash prefix.
-	let mut agent = app
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.id = "aidash.tenant-configurator".into();
 	agent.version = "1.0.0-setting-fixture".into();
 	sqlx::query(

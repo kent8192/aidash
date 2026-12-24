@@ -101,11 +101,14 @@ async fn hold(pool: &Pool, tenant: &str) -> Transaction {
 }
 
 async fn revision(pool: &Pool, tenant: &str) -> i64 {
-	Authorization { pool: pool.clone() }
-		.snapshot(tenant)
-		.await
-		.unwrap()
-		.revision
+	aidash_server::database::test_root(async |outside| {
+		Authorization { pool: pool.clone() }
+			.snapshot(outside, tenant)
+			.await
+	})
+	.await
+	.unwrap()
+	.revision
 }
 
 /// Asks to replace the policy as a Deployment Administrator would: an Authority

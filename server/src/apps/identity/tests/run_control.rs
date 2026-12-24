@@ -184,10 +184,13 @@ impl World {
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -700,7 +703,11 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await
 	.unwrap();
 	let name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let normalized = |entry: &aidash_server::registry::Entry| {
 		entry
 			.binding_normalization
@@ -737,7 +744,11 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await;
 
 	// Assert: the version keeps a consistent normalization, and its Run starts.
-	let migrated = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	let migrated = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	assert_eq!(migrated.config["bindings"], json!([]));
 	assert!(!normalized(&migrated));
 	common::subject_claim(&f, "acme", &task, &agent)
@@ -831,10 +842,13 @@ async fn manual_recompaction_exposes_exhaustion_diagnostics_and_requires_matchin
 	assert_eq!(status, 403, "{body}");
 
 	let node = common::default_node(&w.f.store, "acme").await;
-	let current = aidash_server::authorization::Authorization {
-		pool: w.f.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let current = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: w.f.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut bundle = serde_json::to_value(&current.bundle).unwrap();

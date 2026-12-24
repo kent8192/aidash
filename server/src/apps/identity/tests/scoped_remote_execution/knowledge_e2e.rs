@@ -41,7 +41,7 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread = crate::database::test_root(async |outside| {
+	let thread = aidash_server::database::test_root(async |outside| {
 		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
 	})
 	.await
@@ -106,7 +106,7 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread = crate::database::test_root(async |outside| {
+	let thread = aidash_server::database::test_root(async |outside| {
 		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
 	})
 	.await

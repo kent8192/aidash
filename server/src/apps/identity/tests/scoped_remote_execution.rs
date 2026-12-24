@@ -1464,10 +1464,14 @@ async fn configure_semantic(
 	assert_eq!(status, 200, "{body}");
 	// Thread indexes take the Tenant embedding over HTTP; this fixture pins
 	// its own model through the service, as the semantic tests do.
-	let actor = aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.authenticate(&common::tenant_token(&a.store, "acme").await)
+	let token = common::tenant_token(&a.store, "acme").await;
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.authenticate(outside, &token)
+		.await
+	})
 	.await
 	.unwrap();
 	let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
@@ -3495,9 +3499,12 @@ async fn new_cross_node_scoped_transaction_is_accepted_now_that_parts_are_sealed
 	// `transaction_acceptance` (fresh cross-Deployment subject submission).
 	assert_eq!(status, 202, "{body}");
 	assert!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &p.a, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&p.a,
+			manifest.id
 		)
+		.await)
 		.await
 		.is_ok()
 	);
@@ -4045,11 +4052,13 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research =
+	let research = aidash_server::database::test_root(async |outside| {
 		p.a.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let run = p.run().await;
 	for operation in ["agent_discover", "task_delegate"] {
@@ -4178,11 +4187,13 @@ async fn a_hop_through_an_executor_the_home_does_not_know_is_refused(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research =
+	let research = aidash_server::database::test_root(async |outside| {
 		p.a.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -4356,11 +4367,13 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research =
+	let research = aidash_server::database::test_root(async |outside| {
 		p.a.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -4446,11 +4459,13 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research =
+	let research = aidash_server::database::test_root(async |outside| {
 		p.a.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -8285,10 +8300,13 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	)
 	.await;
 	assert_eq!(status, 200, "{restored}");
-	let snapshot = aidash_server::authorization::Authorization {
-		pool: p.b.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: p.b.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut denied = serde_json::to_value(&snapshot.bundle).unwrap();
@@ -12013,12 +12031,13 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		);
 		sqlx::query("UPDATE tenant_deletions SET deleted_at=clock_timestamp()-interval '100 days',purge_after=clock_timestamp()-interval '70 days' WHERE tenant='acme' AND restored_at IS NULL")
             .execute(p.b.store.pool.fixture_driver()).await.unwrap();
-		let deletion =
-			aidash_server::apps::identity::services::tenant_purge::claim(outside, &p.b.store)
-				.await
-				.unwrap()
-				.pop()
-				.unwrap();
+		let deletion = aidash_server::database::test_root(async |outside| {
+			aidash_server::apps::identity::services::tenant_purge::claim(outside, &p.b.store).await
+		})
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
 		aidash_server::database::test_root(async |outside| {
 			aidash_server::apps::identity::services::tenant_purge::purge_tenant(
 				outside, &p.b.store, deletion,
@@ -12135,7 +12154,7 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 	.await
 	.unwrap();
 	for _ in 0..12 {
-		let state = crate::database::test_root(async |outside| {
+		let state = aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &p.a, manifest.id).await
 		})
 		.await
@@ -12144,7 +12163,7 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 			break;
 		}
 	}
-	let decided = crate::database::test_root(async |outside| {
+	let decided = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &p.a, manifest.id).await
 	})
 	.await
@@ -12185,7 +12204,7 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 		"the real pending decision deferred grant mutation"
 	);
 	for _ in 0..12 {
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &p.a, manifest.id).await
 		})
 		.await
@@ -12196,9 +12215,12 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 		}
 	}
 	assert!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &p.a, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&p.a,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.complete

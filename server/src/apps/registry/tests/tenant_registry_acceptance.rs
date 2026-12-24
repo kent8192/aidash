@@ -1062,10 +1062,13 @@ async fn actor(
 	// Credentials come from the host, never from Deployment Administrator
 	// authority over the Tenant's settings (#484).
 	let token = support::subject_credential(&fixture.runtime.store, tenant, subject).await;
-	aidash_server::authorization::Authorization {
-		pool: fixture.runtime.store.pool.clone(),
-	}
-	.authenticate(&token)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &token)
+		.await
+	})
 	.await
 	.unwrap()
 }
@@ -1279,16 +1282,22 @@ async fn registration_reads_the_stored_copy_and_another_tenant_cannot(
 		std::slice::from_ref(&reference),
 	))
 	.unwrap();
-	let orm_owned = fixture
-		.runtime
-		.registry
-		.validate_references(&TenantName::new("acme").unwrap(), &entry)
-		.await;
-	let orm_foreign = fixture
-		.runtime
-		.registry
-		.validate_references(&TenantName::new("globex").unwrap(), &entry)
-		.await;
+	let orm_owned = aidash_server::database::test_root(async |outside| {
+		fixture
+			.runtime
+			.registry
+			.validate_references(outside, &TenantName::new("acme").unwrap(), &entry)
+			.await
+	})
+	.await;
+	let orm_foreign = aidash_server::database::test_root(async |outside| {
+		fixture
+			.runtime
+			.registry
+			.validate_references(outside, &TenantName::new("globex").unwrap(), &entry)
+			.await
+	})
+	.await;
 	// Assert
 	assert_eq!(registered, 200, "{body}");
 	assert_eq!(

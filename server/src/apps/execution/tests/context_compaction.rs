@@ -174,7 +174,11 @@ impl LongRun {
 			json!({"node":node,"entry":{"id":"small","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		agent.config["model"] = json!({"id":"small","version":"1.0.0"});

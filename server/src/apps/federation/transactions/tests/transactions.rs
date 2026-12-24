@@ -114,7 +114,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	assert_eq!(status, if denied { 403 } else { 202 }, "{body}");
 	if denied {
 		assert!(matches!(
-			crate::database::test_root(async |outside| coordinator::status(
+			aidash_server::database::test_root(async |outside| coordinator::status(
 				outside,
 				&f,
 				manifest.id
@@ -149,7 +149,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		);
 	} else {
 		for _ in 0..12 {
-			if crate::database::test_root(async |outside| {
+			if aidash_server::database::test_root(async |outside| {
 				coordinator::advance(outside, &f, manifest.id).await
 			})
 			.await
@@ -159,7 +159,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 				break;
 			}
 		}
-		let outcome = crate::database::test_root(async |outside| {
+		let outcome = aidash_server::database::test_root(async |outside| {
 			coordinator::status(outside, &f, manifest.id).await
 		})
 		.await
@@ -167,7 +167,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		assert!(outcome.complete, "{outcome:?}");
 		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
 		for _ in 0..2 {
-			crate::database::test_root(async |outside| {
+			aidash_server::database::test_root(async |outside| {
 				participant::finish(
 					outside,
 					&f,
@@ -253,7 +253,7 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	let (status, body) = common::post(&app, &subject, "/api/transactions", json!(manifest)).await;
 	assert_eq!(status, 202, "{body}");
 	for _ in 0..steps_before_revocation {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &f, manifest.id).await
 		})
 		.await
@@ -289,7 +289,7 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 		);
 	}
 	for _ in 0..12 {
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &f, manifest.id).await
 		})
 		.await
@@ -299,7 +299,7 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 			break;
 		}
 	}
-	let outcome = crate::database::test_root(async |outside| {
+	let outcome = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &f, manifest.id).await
 	})
 	.await
@@ -408,7 +408,7 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 			.starts_with("Failed to deserialize the JSON body into the target type: ")
 	);
 	assert!(matches!(
-		crate::database::test_root(async |outside| coordinator::status(
+		aidash_server::database::test_root(async |outside| coordinator::status(
 			outside,
 			&f,
 			Uuid::parse_str(external["id"].as_str().unwrap()).unwrap()
@@ -480,7 +480,7 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 		return;
 	}
 	assert!(matches!(
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			aidash_server::transactions::coordinator::status(outside, &f, id).await
 		})
 		.await,
@@ -525,7 +525,7 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 			.0,
 		202
 	);
-	crate::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
+	aidash_server::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -576,20 +576,24 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 		json!([])
 	);
 	for _ in 0..12 {
-		if crate::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
-			.await
-			.unwrap()
-			.complete
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
 	}
 	assert_eq!(
-		crate::database::test_root(async |outside| coordinator::status(outside, &f, id).await)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(
+			async |outside| coordinator::status(outside, &f, id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	assert_eq!(
@@ -630,7 +634,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			.0,
 		202
 	);
-	crate::database::test_root(async |outside| {
+	aidash_server::database::test_root(async |outside| {
 		coordinator::advance(outside, &f, manifest.id).await
 	})
 	.await
@@ -697,7 +701,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	.await
 	.unwrap();
 	for _ in 0..8 {
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &f, manifest.id).await
 		})
 		.await
@@ -780,9 +784,12 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let (status, body) = as_administrator("POST", "/api/transactions", attempted).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(matches!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &f, attempted_id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&f,
+			attempted_id
 		)
+		.await)
 		.await,
 		Err(aidash_server::Error::NotFound(_))
 	));

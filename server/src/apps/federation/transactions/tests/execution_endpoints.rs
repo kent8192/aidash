@@ -129,7 +129,7 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		202,
 	);
 	for _ in 0..2 {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &app.runtime, id).await
 		})
 		.await
@@ -201,7 +201,7 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	// Commit and replay must persist exactly one Completion Message and its provenance.
 	let mut completed = false;
 	for _ in 0..8 {
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &app.runtime, id).await
 		})
 		.await
@@ -214,13 +214,14 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 	}
 	assert!(completed);
 	for _ in 0..2 {
+		let share = share_for(&app.runtime, &manifest, &node(&app.runtime).await).await;
 		assert_eq!(
-			crate::database::test_root(async |outside| participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&app.runtime,
 				None,
 				node(&app.runtime).await.as_str(),
-				&share_for(&app.runtime, &manifest, &node(&app.runtime).await).await
+				&share
 			)
 			.await)
 			.await
@@ -331,7 +332,7 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = crate::database::test_root(async |outside| {
+	let seed = aidash_server::database::test_root(async |outside| {
 		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
 	})
 	.await

@@ -380,15 +380,18 @@ impl Batching {
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
-		let mut agent = f
-			.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					"research",
+					"1.0.0",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		if deferred {
@@ -396,7 +399,11 @@ impl Batching {
 		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+			let mut model = aidash_server::database::test_root(async |outside| {
+				f.registry.get(outside, &tenant, "model", "1.0.0").await
+			})
+			.await
+			.unwrap();
 			model.version = AGENT_VERSION.into();
 			model.config["modalities"] = json!(["text", "image"]);
 			model.config["media_routes"] = json!([{
@@ -3071,10 +3078,7 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		.unwrap()
 		.push_back(answer(&[], None, "Nothing to keep."));
 	sweep_again(&b).await;
-	let scope = test_root(async |outside| jobs(probe, outside).await)
-		.await[0]
-		.1["episode"]["origin"]["scope"]
-		.clone();
+	let scope = jobs(probe).await[0].1["episode"]["origin"]["scope"].clone();
 	let hinted = list_topic(&pool, &scope, "project-osprey", "Project Osprey").await;
 
 	let (one, two) = (
@@ -3100,7 +3104,7 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	};
 	tokio::time::timeout(Duration::from_secs(60), async {
 		b.gate.entered.notified().await;
-		while test_root(async |outside| jobs(source, outside).await).await[0].0 != "complete" {
+		while jobs(source).await[0].0 != "complete" {
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
 	})
@@ -3112,10 +3116,7 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 	let states = |jobs: Vec<(String, Value)>| -> Vec<String> {
 		jobs.into_iter().map(|(state, _)| state).collect()
 	};
-	assert_eq!(
-		states(test_root(async |outside| jobs(source, outside).await).await),
-		["complete", "pending"]
-	);
+	assert_eq!(states(jobs(source).await), ["complete", "pending"]);
 	assert!(
 		episode_facts(&pool).await.is_empty(),
 		"no answer is authorized yet"
@@ -3127,19 +3128,13 @@ async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
 		.unwrap()
 		.push_back(answer(&[two], None, two));
 	sweep_again(&b).await;
-	assert_eq!(
-		states(test_root(async |outside| jobs(source, outside).await).await),
-		["pending", "complete"]
-	);
+	assert_eq!(states(jobs(source).await), ["pending", "complete"]);
 	b.responses
 		.lock()
 		.unwrap()
 		.push_back(answer(&[reworded], None, one));
 	sweep_again(&b).await;
-	assert_eq!(
-		states(test_root(async |outside| jobs(source, outside).await).await),
-		["complete", "complete"]
-	);
+	assert_eq!(states(jobs(source).await), ["complete", "complete"]);
 	assert_eq!(episode_facts(&pool).await, [reworded, two]);
 	let published: Vec<(String, Value)> = sqlx::query_as(
 		"SELECT d.body, d.metadata FROM memory_documents d \

@@ -248,13 +248,23 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 	));
 	let current = f.stage().await;
 	assert!(matches!(
-		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
+		crate::database::test_root(async |outside| crate::database::test_root(
+			outside,
+			async |outside| old.activate(outside, &f.store).await
+		)
+		.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
-	crate::database::test_root(async |outside| current.activate(outside, &f.store).await)
+	crate::database::test_root(async |outside| {
+		crate::database::test_root(outside, async |outside| {
+			current.activate(outside, &f.store).await
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
 		.await
 		.unwrap();
@@ -523,7 +533,12 @@ async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 	let f = Fixture::new(&database, bounds).await;
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, revision) = tokio::time::timeout(Duration::from_secs(10), async {
-		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+		// The rebuild has a root of its own, so it runs on a task of its own.
+		let rebuilt = tokio::spawn({
+			let (store, revision) = (f.store.clone(), f.revision);
+			async move { rebuild(&store, TENANT, revision).await }
+		});
+		tokio::join!(async { rebuilt.await.unwrap() }, async {
 			f.provider.accepted.notified().await;
 			let attempt = age_dispatch(&f).await;
 			decision(&f, attempt, paid::Decision::Decline)
@@ -690,9 +705,11 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	);
 	assert_eq!(f.calls(), 0);
 	f.expire().await;
-	crate::database::test_root(async |outside| f.stage().await.activate(outside, &f.store).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		f.stage(outside).await.activate(outside, &f.store).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(f.calls(), 1);
 }
 
@@ -819,7 +836,12 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 		.into();
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, updated) = tokio::time::timeout(Duration::from_secs(10), async {
-		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+		// The rebuild has a root of its own, so it runs on a task of its own.
+		let rebuilt = tokio::spawn({
+			let (store, revision) = (f.store.clone(), f.revision);
+			async move { rebuild(&store, TENANT, revision).await }
+		});
+		tokio::join!(async { rebuilt.await.unwrap() }, async {
 			f.provider.accepted.notified().await;
 			let changed = test_root(async |outside| {
 				embedding_settings_command::set(outside, &f.store.pool, "other", reference("e"))

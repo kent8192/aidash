@@ -68,7 +68,11 @@ mod controlled_context_composition {
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = f.registry.get(&acme, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &acme, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.version = "1.0.1".into();
 		agent.binding_normalization = None;
 		let mut bindings = vec![];
@@ -1123,10 +1127,13 @@ async fn configure(
 ) -> Value {
 	// The provider-under-test uses a deliberately isolated configuration.
 	// HTTP index settings always derive their model from the Tenant.
-	let actor = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.authenticate(token)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.authenticate(outside, token)
+		.await
+	})
 	.await
 	.unwrap();
 	serde_json::to_value(

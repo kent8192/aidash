@@ -49,15 +49,18 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
 	let app = application_fixture.application.clone();
-	let seeded_definitions = f
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap()
-		.len();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.len();
 	let mut entry = tool("");
 	entry.name.insert("en".into(), "calm-otter".into());
 	let key = Uuid::new_v4().to_string();
@@ -91,14 +94,17 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 		.insert("en".into(), "different input".into());
 	assert_eq!(register_keyed(&app, &token, &changed, &key).await.0, 409);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		seeded_definitions + 1
 	);
 	assert_eq!(
@@ -201,15 +207,18 @@ async fn registry_assigns_uuid_v7_to_blank_ids_and_preserves_explicit_ids(
 			assert_eq!(assigned, id);
 		}
 		assert_eq!(
-			f.registry
+			aidash_server::database::test_root(async |outside| f
+				.registry
 				.get(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					assigned,
 					"1.0.0"
 				)
-				.await
-				.unwrap()
-				.id,
+				.await)
+			.await
+			.unwrap()
+			.id,
 			assigned
 		);
 	}
@@ -547,15 +556,18 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 	.await
 	.unwrap();
 	for source in ["instructions", "skills", "tools"] {
-		let mut agent = f
-			.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					"research",
+					"1.0.0",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		agent.id = format!("oversized-{source}");
 		agent.binding_normalization = None;
 		if source == "instructions" {
@@ -587,14 +599,17 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 			400
 		);
 		assert!(
-			f.registry
+			aidash_server::database::test_root(async |outside| f
+				.registry
 				.get(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					&agent.id,
 					&agent.version
 				)
-				.await
-				.is_err()
+				.await)
+			.await
+			.is_err()
 		);
 	}
 	cleanup(f, &url, &schema).await;

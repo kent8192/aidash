@@ -106,7 +106,11 @@ async fn register_agents(scenario: &Scenario, extra: &[(&str, Value)]) {
 	}
 	common::replace_policy(&f.store, "acme", policy).await;
 	for (id, patch) in extra {
-		let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut entry = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		entry.id = (*id).into();
 		entry.binding_normalization = None;
 		for (key, value) in patch.as_object().unwrap() {
@@ -2132,12 +2136,15 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 	.await;
 	assert_eq!(status, 200, "{approval}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = scenario
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.binding_normalization = None;
 	for version in ["1.1.0", "1.2.0-rc.1"] {
 		agent.version = version.into();
@@ -2180,12 +2187,15 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		registered["config"]["bindings"][0]["target"]["version"],
 		"1.0.0"
 	);
-	let stored = scenario
-		.runtime
-		.registry
-		.get(&tenant, &binding.id, &binding.version)
-		.await
-		.unwrap();
+	let stored = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.registry
+			.get(outside, &tenant, &binding.id, &binding.version)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
 
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;

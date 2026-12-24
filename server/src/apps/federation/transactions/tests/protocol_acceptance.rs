@@ -637,7 +637,7 @@ async fn assert_only_own_parts(nodes: &[&Node], manifest: &Manifest) {
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
 	for _ in 0..count {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &node.f, id).await
 		})
 		.await
@@ -646,7 +646,7 @@ async fn steps(node: &Node, id: Uuid, count: usize) {
 }
 async fn complete(node: &Node, id: Uuid) -> aidash_server::transactions::Status {
 	for _ in 0..40 {
-		let state = crate::database::test_root(async |outside| {
+		let state = aidash_server::database::test_root(async |outside| {
 			coordinator::advance(outside, &node.f, id).await
 		})
 		.await
@@ -657,9 +657,12 @@ async fn complete(node: &Node, id: Uuid) -> aidash_server::transactions::Status 
 	}
 	panic!(
 		"transaction did not finish: {:?}",
-		crate::database::test_root(async |outside| coordinator::status(outside, &node.f, id).await)
-			.await
-			.unwrap()
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside, &node.f, id
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 }
 async fn unavailable(node: &Node, thread: Uuid) {
@@ -833,9 +836,12 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	);
 	steps(&a, manifest.id, 1).await; // Durable commit precedes any application.
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -860,9 +866,12 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		.unwrap()
 	);
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -907,7 +916,7 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		"new-b"
 	);
 	assert!(
-		!crate::database::test_root(async |outside| coordinator::status(
+		!aidash_server::database::test_root(async |outside| coordinator::status(
 			outside,
 			&a.f,
 			manifest.id
@@ -919,9 +928,12 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	);
 	steps(&a, manifest.id, 1).await; // Visibility certificate, barriers still retained.
 	assert!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.visible
@@ -934,7 +946,7 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			crate::database::test_root(async |outside| participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
@@ -1013,7 +1025,7 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			"ABORTED"
 		);
 		assert_eq!(
-			crate::database::test_root(async |outside| participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
 				outside,
 				&node.f,
 				None,
@@ -1049,7 +1061,7 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
-	let waiting = crate::database::test_root(async |outside| {
+	let waiting = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &a.f, manifest.id).await
 	})
 	.await
@@ -1071,7 +1083,7 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	// Real remote Finish and its reverse durable-decision read must learn B
 	// before virtualizing only the sender's retirement clock.
 	steps(&a, manifest.id, 1).await;
-	let applied = crate::database::test_root(async |outside| {
+	let applied = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &a.f, manifest.id).await
 	})
 	.await
@@ -1162,7 +1174,7 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 		.unwrap();
 	steps(&a, first.id, 1).await;
 	steps(&b, second.id, 1).await;
-	let waiting = crate::database::test_root(async |outside| {
+	let waiting = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &b.f, second.id).await
 	})
 	.await
@@ -1426,7 +1438,7 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		"{committed:?}"
 	);
 	for _ in 0..2 {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			participant::finish(
 				outside,
 				&a.f,
@@ -1438,7 +1450,7 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		})
 		.await
 		.unwrap();
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			participant::finish(
 				outside,
 				&b.f,
@@ -1622,9 +1634,12 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	steps(&a, manifest.id, 2).await;
 	// A terminal peer rejection must abort immediately, without waiting for the deadline.
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -1741,7 +1756,7 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 		let state = environment
 			.bounded(
 				format!("transition {transitions}: advance"),
-				crate::database::test_root(async |outside| {
+				aidash_server::database::test_root(async |outside| {
 					coordinator::advance(outside, &a.f, manifest.id).await
 				}),
 			)
@@ -1895,9 +1910,12 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	drop(worker); // SIGKILL the real coordinator worker, including its recovery loops.
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -1921,7 +1939,7 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
 		loop {
-			if crate::database::test_root(async |outside| {
+			if aidash_server::database::test_root(async |outside| {
 				coordinator::status(outside, &a.f, manifest.id).await
 			})
 			.await
@@ -2006,7 +2024,7 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 		test_root(async |outside| coordinator::recover_once(outside, &a.f).await)
 			.await
 			.unwrap();
-		if crate::database::test_root(async |outside| {
+		if aidash_server::database::test_root(async |outside| {
 			coordinator::status(outside, &a.f, local.id).await
 		})
 		.await
@@ -2017,9 +2035,10 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 		}
 	}
 	assert!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, local.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside, &a.f, local.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.complete
@@ -2221,7 +2240,7 @@ async fn mapped_transaction_admission_and_revocation(
 		.await;
 		assert_eq!(status, 403, "{body}");
 		assert!(matches!(
-			crate::database::test_root(async |outside| coordinator::status(
+			aidash_server::database::test_root(async |outside| coordinator::status(
 				outside,
 				&a.f,
 				manifest.id
@@ -2336,7 +2355,7 @@ async fn mapped_transaction_admission_and_revocation(
 			let f = a.f.clone();
 			let id = manifest.id;
 			let pending = tokio::spawn(async move {
-				crate::database::test_root(async |outside| {
+				aidash_server::database::test_root(async |outside| {
 					coordinator::advance(outside, &f, id).await
 				})
 				.await
@@ -2397,7 +2416,7 @@ async fn mapped_transaction_admission_and_revocation(
 				assert_eq!(
 					ticket["digest"],
 					json!(
-						crate::database::test_root(async |outside| coordinator::status(
+						aidash_server::database::test_root(async |outside| coordinator::status(
 							outside,
 							&a.f,
 							manifest.id
@@ -2707,9 +2726,12 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		crate::database::test_root(
-			async |outside| coordinator::status(outside, &a.f, manifest.id).await
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
 		)
+		.await)
 		.await
 		.unwrap()
 		.decision
@@ -2730,7 +2752,7 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 			.await;
 		assert_eq!(status, 200, "{value}");
 	}
-	let pending = crate::database::test_root(async |outside| {
+	let pending = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &a.f, manifest.id).await
 	})
 	.await
@@ -2748,7 +2770,7 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	a.application.context.set_singleton(a.f.clone());
 	b.application.context.set_singleton(b.f.clone());
 	steps(&a, manifest.id, 1).await;
-	let learned = crate::database::test_root(async |outside| {
+	let learned = aidash_server::database::test_root(async |outside| {
 		coordinator::status(outside, &a.f, manifest.id).await
 	})
 	.await

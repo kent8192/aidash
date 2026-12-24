@@ -277,7 +277,7 @@ async fn tenant_subject_abort_is_durable_while_recovery_owns_the_lease(
 	.await
 	.unwrap();
 	// Act
-	let pending = crate::database::test_root(async |outside| {
+	let pending = aidash_server::database::test_root(async |outside| {
 		coordinator::advance(outside, &app.runtime, id).await
 	})
 	.await;
@@ -437,7 +437,10 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 		.execute(&sql, convert_values(values))
 		.await
 		.unwrap();
-	let resumed = visibility.resume(&app.runtime.store).await;
+	let resumed = aidash_server::database::test_root(async |outside| {
+		visibility.resume(outside, &app.runtime.store).await
+	})
+	.await;
 	// Assert
 	assert_json(hidden, 503);
 	assert!(matches!(resumed, Err(Error::StaleInference)));

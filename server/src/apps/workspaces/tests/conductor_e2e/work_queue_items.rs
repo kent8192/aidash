@@ -466,7 +466,11 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 		json!({"kind": "agent", "node": address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = agent_id.into();
 	entry.binding_normalization = None;
 	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(entry)).await;

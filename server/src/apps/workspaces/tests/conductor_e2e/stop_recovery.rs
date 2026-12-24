@@ -307,12 +307,15 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 		run_of(probe, child).await.phase() == RunPhase::Cancelled
 	})
 	.await;
-	let task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(task.status.is_terminal(), "{:?}", task.status);
 }
 

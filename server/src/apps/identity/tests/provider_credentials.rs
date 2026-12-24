@@ -572,10 +572,13 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 	let alpha_token =
 		endpoint_fixtures::issued_credential(&f.runtime.store, "alpha", "alice").await;
 	// Completing an authorization is the Tenant Subject's act, never an Administrator's.
-	let alpha_actor = aidash_server::authorization::Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.authenticate(alpha_token["token"].as_str().unwrap())
+	let alpha_actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, alpha_token["token"].as_str().unwrap())
+		.await
+	})
 	.await
 	.unwrap();
 	let created = serde_json::to_value(
@@ -1549,14 +1552,18 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 			id: &str,
 			version: &str,
 		) -> Result<aidash_domain::registry::Entry> {
-			self.0
-				.get(
-					&aidash_domain::tenancy::TenantName::new("beta").unwrap(),
-					id,
-					version,
-				)
-				.await
-				.map_err(Into::into)
+			aidash_server::database::test_root(async |outside| {
+				self.0
+					.get(
+						outside,
+						&aidash_domain::tenancy::TenantName::new("beta").unwrap(),
+						id,
+						version,
+					)
+					.await
+			})
+			.await
+			.map_err(Into::into)
 		}
 	}
 	let snapshot = aidash_application::registry::bindings::resolve(
@@ -2231,12 +2238,19 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		.expose_secret(),
 		canary
 	);
-	assert!(store.read("beta", &resource, &old).await.is_err());
 	assert!(
-		store
-			.add_version("beta", &resource, &"other-key".into())
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| store
+			.read(outside, "beta", &resource, &old)
+			.await)
+		.await
+		.is_err()
+	);
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.add_version(outside, "beta", &resource, &"other-key".into())
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
 		aidash_server::database::test_root(async |outside| store
@@ -2255,7 +2269,11 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		)
 		.await
 		.unwrap();
-	let versions = store.versions("alpha", &resource).await.unwrap();
+	let versions = aidash_server::database::test_root(async |outside| {
+		store.versions(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	let stale = service
 		.rotate("alpha", row.id, 2, "stale-provider-key-157".into(), "actor")
 		.await;
@@ -2265,8 +2283,21 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 			aidash_domain::Error::Conflict(_)
 		))
 	));
-	assert_eq!(store.versions("alpha", &resource).await.unwrap(), versions);
-	assert!(store.read("alpha", &resource, &old).await.is_err());
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap(),
+		versions
+	);
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.read(outside, "alpha", &resource, &old)
+			.await)
+		.await
+		.is_err()
+	);
 	assert_eq!(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -2296,10 +2327,16 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		.is_err()
 	);
 	assert!(
-		store
-			.read("alpha", &resource, &format!("{resource}/versions/2"))
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| store
+			.read(
+				outside,
+				"alpha",
+				&resource,
+				&format!("{resource}/versions/2")
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	test_root(async |outside| service.delete(outside, "alpha", row.id, 4, "actor").await)
 		.await
@@ -2307,13 +2344,22 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	aidash_server::database::test_root(async |outside| store.disable(outside, "alpha", &old).await)
 		.await
 		.unwrap();
-	store.destroy("alpha", &old).await.unwrap();
+	aidash_server::database::test_root(async |outside| store.destroy(outside, "alpha", &old).await)
+		.await
+		.unwrap();
 	aidash_server::database::test_root(async |outside| {
 		store.delete(outside, "alpha", &resource).await
 	})
 	.await
 	.unwrap();
-	assert!(store.versions("alpha", &resource).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	use aidash_server::apps::identity::models::secret_store::{Resource, Version};
 	use reinhardt::db::orm::Model;
 	let mut tx = f.database.begin_fixture().await;
@@ -2443,20 +2489,32 @@ async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(
 	})
 	.await
 	.unwrap();
-	let old = store
-		.add_version("alpha", &resource, &"first-owner-key".into())
-		.await
-		.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &resource, &"first-owner-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	// The expired owner destroyed what it had listed; then it was reconnected.
-	store.destroy("alpha", &old).await.unwrap();
-	let new = store
-		.add_version("alpha", &resource, &"second-owner-key".into())
+	aidash_server::database::test_root(async |outside| store.destroy(outside, "alpha", &old).await)
 		.await
 		.unwrap();
+	let new = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &resource, &"second-owner-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	let late =
 		test_root(async |outside| store.delete_emptied(outside, "alpha", &resource).await).await;
 	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
-	let kept = store.read("alpha", &resource, &new).await.unwrap();
+	let kept = aidash_server::database::test_root(async |outside| {
+		store.read(outside, "alpha", &resource, &new).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(kept.expose_secret(), "second-owner-key");
 
 	let id = Uuid::now_v7();
@@ -2476,11 +2534,21 @@ async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(
 	let late =
 		test_root(async |outside| store.create_oauth_client(outside, "alpha", id).await).await;
 	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
-	let late = store
-		.add_version("alpha", &client, &"late-client-secret".into())
-		.await;
+	let late = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &client, &"late-client-secret".into())
+			.await
+	})
+	.await;
 	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
-	assert!(store.versions("alpha", &client).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &client)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 
 	// A deletion that comes before the create it raced with also wins.
 	let id = Uuid::now_v7();
@@ -2509,16 +2577,23 @@ async fn postgres_store_reports_database_outages_as_retryable_and_rejections_as_
 	aidash_server::database::test_root(async |outside| store.create(outside, "alpha", id).await)
 		.await
 		.unwrap();
-	let version = store
-		.add_version("alpha", &resource, &"outage-provider-key".into())
-		.await
-		.unwrap();
+	let version = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &resource, &"outage-provider-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	// A wrong Tenant or missing pin is a permanent admission/state failure.
 	for (tenant, pin) in [
 		("beta", version.clone()),
 		("alpha", format!("{resource}/versions/9")),
 	] {
-		let error = store.read(tenant, &resource, &pin).await.unwrap_err();
+		let error = aidash_server::database::test_root(async |outside| {
+			store.read(outside, tenant, &resource, &pin).await
+		})
+		.await
+		.unwrap_err();
 		assert!(
 			matches!(error, aidash_application::Error::Invalid(_)),
 			"{error:?}"
@@ -2527,7 +2602,11 @@ async fn postgres_store_reports_database_outages_as_retryable_and_rejections_as_
 	// Semantic indexing retries outside failures; a database outage must not
 	// permanently fail indexing or execution work.
 	f.runtime.store.control_pool.close().await;
-	let error = store.read("alpha", &resource, &version).await.unwrap_err();
+	let error = aidash_server::database::test_root(async |outside| {
+		store.read(outside, "alpha", &resource, &version).await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(error, aidash_application::Error::Upstream(_)),
 		"{error:?}"
@@ -2554,10 +2633,13 @@ async fn postgres_store_rejects_ciphertext_copied_to_another_identity(
 		.await
 		.unwrap();
 	let a_resource = store.resource(a);
-	let source = store
-		.add_version("alpha", &a_resource, &"source-provider-key".into())
-		.await
-		.unwrap();
+	let source = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &a_resource, &"source-provider-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	let resource = if same_resource || destination_tenant == "beta" {
 		a_resource.clone()
 	} else {
@@ -2573,14 +2655,18 @@ async fn postgres_store_rejects_ciphertext_copied_to_another_identity(
 		// Isolate Tenant binding: keep the resource and version unchanged.
 		source.clone()
 	} else {
-		store
-			.add_version(
-				destination_tenant,
-				&resource,
-				&"destination-provider-key".into(),
-			)
-			.await
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			store
+				.add_version(
+					outside,
+					destination_tenant,
+					&resource,
+					&"destination-provider-key".into(),
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	};
 	let mut tx = f.database.begin_fixture().await;
 	let rows = Version::objects()
@@ -2605,11 +2691,12 @@ async fn postgres_store_rejects_ciphertext_copied_to_another_identity(
 		);
 		drop(tx);
 		assert_eq!(
-			store
-				.read("alpha", &a_resource, &source)
-				.await
-				.unwrap()
-				.expose_secret(),
+			aidash_server::database::test_root(async |outside| store
+				.read(outside, "alpha", &a_resource, &source)
+				.await)
+			.await
+			.unwrap()
+			.expose_secret(),
 			"source-provider-key"
 		);
 		return;
@@ -2617,20 +2704,22 @@ async fn postgres_store_rejects_ciphertext_copied_to_another_identity(
 	saved.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store
-			.read(destination_tenant, &resource, &dest)
-			.await
-			.unwrap_err()
-			.to_string(),
+		aidash_server::database::test_root(async |outside| store
+			.read(outside, destination_tenant, &resource, &dest)
+			.await)
+		.await
+		.unwrap_err()
+		.to_string(),
 		"Secret Store cannot read the pinned version"
 	);
 	if destination_tenant == "alpha" {
 		assert_eq!(
-			store
-				.read("alpha", &a_resource, &source)
-				.await
-				.unwrap()
-				.expose_secret(),
+			aidash_server::database::test_root(async |outside| store
+				.read(outside, "alpha", &a_resource, &source)
+				.await)
+			.await
+			.unwrap()
+			.expose_secret(),
 			"source-provider-key"
 		);
 	}
@@ -2676,12 +2765,16 @@ async fn postgres_store_key_registry_handles_concurrent_boot_rotation_wrong_key_
 	let a = a.unwrap();
 	b.unwrap();
 	let id = Uuid::now_v7();
-	a.create("alpha", id).await.unwrap();
-	let resource = a.resource(id);
-	let first = a
-		.add_version("alpha", &resource, &"first-provider-key".into())
+	aidash_server::database::test_root(async |outside| a.create(outside, "alpha", id).await)
 		.await
 		.unwrap();
+	let resource = a.resource(id);
+	let first = aidash_server::database::test_root(async |outside| {
+		a.add_version(outside, "alpha", &resource, &"first-provider-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		test_root(async |outside| PostgresStore::new(
 			outside,
@@ -2719,44 +2812,62 @@ async fn postgres_store_key_registry_handles_concurrent_boot_rotation_wrong_key_
 	.await
 	.unwrap();
 	assert_eq!(
-		rotated
-			.read("alpha", &resource, &first)
-			.await
-			.unwrap()
-			.expose_secret(),
+		aidash_server::database::test_root(async |outside| rotated
+			.read(outside, "alpha", &resource, &first)
+			.await)
+		.await
+		.unwrap()
+		.expose_secret(),
 		"first-provider-key"
 	);
-	let second = rotated
-		.add_version("alpha", &resource, &"second-provider-key".into())
-		.await
-		.unwrap();
+	let second = aidash_server::database::test_root(async |outside| {
+		rotated
+			.add_version(outside, "alpha", &resource, &"second-provider-key".into())
+			.await
+	})
+	.await
+	.unwrap();
 	let retired_removed = test_root(async |outside| {
 		PostgresStore::new(outside, pool.clone(), new.clone().into(), vec![]).await
 	})
 	.await
 	.unwrap();
 	assert!(
-		retired_removed
-			.read("alpha", &resource, &first)
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| retired_removed
+			.read(outside, "alpha", &resource, &first)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
 		String::from_utf8(LOG.get().unwrap().lock().unwrap().clone())
 			.unwrap()
 			.contains("versions use an unconfigured Master Key")
 	);
-	retired_removed.disable("alpha", &first).await.unwrap();
-	retired_removed.destroy("alpha", &first).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		retired_removed.disable(outside, "alpha", &first).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		retired_removed.destroy(outside, "alpha", &first).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
-		retired_removed
-			.read("alpha", &resource, &second)
-			.await
-			.unwrap()
-			.expose_secret(),
+		aidash_server::database::test_root(async |outside| retired_removed
+			.read(outside, "alpha", &resource, &second)
+			.await)
+		.await
+		.unwrap()
+		.expose_secret(),
 		"second-provider-key"
 	);
-	retired_removed.delete("alpha", &resource).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		retired_removed.delete(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 	let mut tx = f.database.connection.begin().await.unwrap();
 	let rows = RegisteredKey::objects()
 		.all()
@@ -2796,11 +2907,14 @@ async fn postgres_store_allocates_monotonic_versions_even_after_destroy(
 	let resource = store.resource(id);
 	let first = SecretString::from("first-key");
 	let other = SecretString::from("other-key");
-	let (a, b) = tokio::join!(
-		store.add_version("alpha", &resource, &first),
-		store.add_version("alpha", &resource, &other)
-	);
-	let mut values = vec![a.unwrap(), b.unwrap()];
+	let add = |key: SecretString| {
+		let (store, resource) = (store.clone(), resource.clone());
+		tokio::spawn(aidash_server::database::test_root(async move |outside| {
+			store.add_version(outside, "alpha", &resource, &key).await
+		}))
+	};
+	let (a, b) = tokio::join!(add(first), add(other));
+	let mut values = vec![a.unwrap().unwrap(), b.unwrap().unwrap()];
 	values.sort();
 	assert_eq!(
 		values,
@@ -2809,19 +2923,38 @@ async fn postgres_store_allocates_monotonic_versions_even_after_destroy(
 			format!("{resource}/versions/2")
 		]
 	);
-	store.destroy("alpha", &values[1]).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store.destroy(outside, "alpha", &values[1]).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
-		store.versions("alpha", &resource).await.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap(),
 		vec![values[0].clone()]
 	);
 	use aidash_application::provider_access::KeyMaterialReader;
-	assert!(store.read("alpha", &resource, &values[1]).await.is_err());
-	store.destroy("alpha", &values[1]).await.unwrap();
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.read(outside, "alpha", &resource, &values[1])
+			.await)
+		.await
+		.is_err()
+	);
+	aidash_server::database::test_root(async |outside| {
+		store.destroy(outside, "alpha", &values[1]).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
-		store
-			.add_version("alpha", &resource, &"third-key".into())
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.add_version(outside, "alpha", &resource, &"third-key".into())
+			.await)
+		.await
+		.unwrap(),
 		format!("{resource}/versions/3")
 	);
 }
@@ -3368,10 +3501,18 @@ async fn recovery_loss_case(case: &ManageCase, f: EndpointFixture, partial: bool
 			.await
 			.unwrap();
 		// A configured-key orphan must be disabled by normal Revocation but retained intact.
-		known_store
-			.add_version("alpha", &resource, &"known-orphan-material-157".into())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			known_store
+				.add_version(
+					outside,
+					"alpha",
+					&resource,
+					&"known-orphan-material-157".into(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		endpoint_fixtures::tenant_root_in(f.runtime.store.pool.fixture_driver(), "gamma").await;
 		let gamma = known_service
 			.create(
@@ -3598,15 +3739,17 @@ async fn recovery_loss_case(case: &ManageCase, f: EndpointFixture, partial: bool
 		.provider_credential;
 	use aidash_application::provider_access::KeyMaterialReader;
 	assert_eq!(
-		recovered
+		aidash_server::database::test_root(async |outside| recovered
 			.read(
+				outside,
 				"reconnected",
 				&recovered.resource(fresh.id),
 				&format!("{}/versions/1", recovered.resource(fresh.id))
 			)
-			.await
-			.unwrap()
-			.expose_secret(),
+			.await)
+		.await
+		.unwrap()
+		.expose_secret(),
 		"reconnected-provider-material-157"
 	);
 	let output = recovery_command(case, &f, dir.path(), true).await;
@@ -3882,10 +4025,13 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 	);
 	let issued = endpoint_fixtures::issued_credential(&f.runtime.store, "alpha", "alice").await;
 	let token = issued["token"].as_str().unwrap();
-	let actor = Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.authenticate(token)
+	let actor = aidash_server::database::test_root(async |outside| {
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, token)
+		.await
+	})
 	.await
 	.unwrap();
 	let subject = reinhardt::test::fixtures::api_client_from_url(&f.server.url);
@@ -4111,10 +4257,13 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		200,
 	);
 	let issued = endpoint_fixtures::issued_credential(&f.runtime.store, "alpha", "alice").await;
-	let actor = Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.authenticate(issued["token"].as_str().unwrap())
+	let actor = aidash_server::database::test_root(async |outside| {
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, issued["token"].as_str().unwrap())
+		.await
+	})
 	.await
 	.unwrap();
 	let mut seen = std::collections::BTreeSet::new();
@@ -4228,19 +4377,23 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 		max_per_tenant: 64,
 	};
 	let canary = "tenant-secret-canary-never-in-storage-or-output-296";
-	let created = service
-		.put(
-			"alpha",
-			"image-key",
-			Put {
-				expected_revision: 0,
-				value: Some(canary.into()),
-				hosts: Some(vec!["api.example.test".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let created = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"image-key",
+				Put {
+					expected_revision: 0,
+					value: Some(canary.into()),
+					hosts: Some(vec!["api.example.test".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		service
 			.resolve_value("alpha", "image-key", "https://api.example.test/upload")
@@ -4263,19 +4416,23 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 	assert!(!metadata.contains(canary));
 	assert!(!metadata.contains("secret_resource"));
 	assert!(!all_database_text(&f).await.contains(canary));
-	let changed = service
-		.put(
-			"alpha",
-			"image-key",
-			Put {
-				expected_revision: created.revision,
-				value: Some("replacement-tenant-secret-296".into()),
-				hosts: None,
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let changed = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"image-key",
+				Put {
+					expected_revision: created.revision,
+					value: Some("replacement-tenant-secret-296".into()),
+					hosts: None,
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_ne!(created.fingerprint, changed.fingerprint);
 	assert_eq!(
 		service
@@ -4301,19 +4458,23 @@ async fn tenant_secrets_are_host_bound_write_only_and_purged_with_their_tenant(
 			.contains("secret_unavailable")
 	);
 	assert!(service.list("alpha").await.unwrap().is_empty());
-	service
-		.put(
-			"alpha",
-			"image-key",
-			Put {
-				expected_revision: 0,
-				value: Some("second-secret-296".into()),
-				hosts: Some(vec!["api.example.test".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"image-key",
+				Put {
+					expected_revision: 0,
+					value: Some("second-secret-296".into()),
+					hosts: Some(vec!["api.example.test".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		test_root(async |outside| service.purge_tenant(outside, "alpha").await)
 			.await
@@ -4391,11 +4552,12 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 			.await
 			.unwrap();
 		assert_eq!(
-			registry
-				.get(&tenant, &tool.id, &tool.version)
-				.await
-				.unwrap()
-				.config["transport"]["secret"],
+			aidash_server::database::test_root(async |outside| registry
+				.get(outside, &tenant, &tool.id, &tool.version)
+				.await)
+			.await
+			.unwrap()
+			.config["transport"]["secret"],
 			"image-key"
 		);
 		tool.id = format!("refused-{transport}");

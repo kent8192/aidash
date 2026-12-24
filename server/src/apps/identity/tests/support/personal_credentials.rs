@@ -100,20 +100,22 @@ pub async fn seed(f: &Federation, tenant: &str, subject: &str) -> Contents {
 }
 pub async fn assert_present(store: &dyn Store, tenant: &str, contents: &Contents, present: bool) {
 	assert_eq!(
-		!store
-			.versions(tenant, &contents.secret_resource)
-			.await
-			.unwrap()
-			.is_empty(),
+		!aidash_server::database::test_root(async |outside| store
+			.versions(outside, tenant, &contents.secret_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		present,
 		"personal secret versions"
 	);
 	assert_eq!(
-		!store
-			.versions(tenant, &contents.client_resource)
-			.await
-			.unwrap()
-			.is_empty(),
+		!aidash_server::database::test_root(async |outside| store
+			.versions(outside, tenant, &contents.client_resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		present,
 		"OAuth Client secret versions"
 	);

@@ -165,26 +165,32 @@ async fn admit_streaming_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut model = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"model",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut model = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"model",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	model.version = "1.0.1".into();
 	model.config["streaming"] = json!(true);
-	let mut agent = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");

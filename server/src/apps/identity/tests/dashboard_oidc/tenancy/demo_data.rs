@@ -341,10 +341,13 @@ async fn bootstrap_reserves_both_roles_and_reruns_idempotently(
 	assert_eq!(first.tenant, second.tenant);
 	assert!(first.created);
 	assert!(!second.created);
-	let snapshot = aidash_server::authorization::Authorization { pool: pool.clone() }
-		.snapshot(&first.tenant)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization { pool: pool.clone() }
+			.snapshot(outside, &first.tenant)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		aidash_domain::identity::tenancy::has_unconditional_administrator(
 			&snapshot.bundle,
@@ -855,10 +858,13 @@ impl Deployment {
 	}
 
 	async fn subject(&self, tenant: &str, name: &str) -> Option<aidash_domain::policy::Subject> {
-		aidash_server::authorization::Authorization {
-			pool: self.federation.store.pool.clone(),
-		}
-		.snapshot(tenant)
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.federation.store.pool.clone(),
+			}
+			.snapshot(outside, tenant)
+			.await
+		})
 		.await
 		.unwrap()
 		.bundle
@@ -989,10 +995,13 @@ async fn bootstrap_repairs_a_policy_without_administrators(
 	assert_eq!(outcome.tenant_administrator, "mapped");
 	assert_eq!(outcome.deployment_administrator, "granted");
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_mappings WHERE identity_id = '{identity}' AND tenant = '{tenant}' AND subject = '{}' AND enabled", outcome.subject)).await, 1);
-	let bundle = aidash_server::authorization::Authorization {
-		pool: d.federation.store.pool.clone(),
-	}
-	.snapshot(&tenant)
+	let bundle = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.federation.store.pool.clone(),
+		}
+		.snapshot(outside, &tenant)
+		.await
+	})
 	.await
 	.unwrap()
 	.bundle;
@@ -1035,10 +1044,13 @@ async fn bootstrap_refused_by_a_deny_still_grants_deployment_administrator(
 		});
 	})
 	.await;
-	let before = aidash_server::authorization::Authorization {
-		pool: d.federation.store.pool.clone(),
-	}
-	.snapshot(&tenant)
+	let before = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.federation.store.pool.clone(),
+		}
+		.snapshot(outside, &tenant)
+		.await
+	})
 	.await
 	.unwrap()
 	.revision;
@@ -1065,10 +1077,13 @@ async fn bootstrap_refused_by_a_deny_still_grants_deployment_administrator(
 	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
 	assert_eq!(d.mappings(identity, &tenant).await, 0);
-	let after = aidash_server::authorization::Authorization {
-		pool: d.federation.store.pool.clone(),
-	}
-	.snapshot(&tenant)
+	let after = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: d.federation.store.pool.clone(),
+		}
+		.snapshot(outside, &tenant)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(after.revision, before);

@@ -1361,8 +1361,8 @@ async fn leaving_and_tenant_deletion_stop_schedules_and_a_restore_leaves_them_st
 			id
 		}
 	};
-	let alices = test_root(async |outside| schedule(outside, "alice").await).await;
-	let bobs = test_root(async |outside| schedule(outside, "bob").await).await;
+	let alices = schedule("alice").await;
+	let bobs = schedule("bob").await;
 	let halt = |id: Uuid| {
 		let pool = d.federation.store.pool.fixture_driver().clone();
 		async move {
@@ -1417,7 +1417,11 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
 	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
 	let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-	d.federation.registry.seed(&name).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed(outside, &name).await
+	})
+	.await
+	.unwrap();
 	let mut entries = vec![];
 	for (kind, key, config) in [
 		(

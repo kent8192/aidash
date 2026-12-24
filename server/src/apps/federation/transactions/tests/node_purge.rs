@@ -554,15 +554,9 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	let admission = retired_admission(&a, &b, &finish_claims, &next_a, &body, after)
 		.await
 		.unwrap();
-	let terminal = crate::database::test_root(async |outside| {
-		participant::finish(
-			outside,
-			&b.f,
-			Some(&admission),
-			&a.address,
-			&share_for(&a.f, &manifest, &b.address).await,
-		)
-		.await
+	let share = share_for(&a.f, &manifest, &b.address).await;
+	let terminal = aidash_server::database::test_root(async |outside| {
+		participant::finish(outside, &b.f, Some(&admission), &a.address, &share).await
 	})
 	.await
 	.unwrap();
@@ -619,7 +613,7 @@ async fn share_for(
 	manifest: &aidash_server::transactions::Manifest,
 	node: &str,
 ) -> aidash_server::transactions::Share {
-	let seed = crate::database::test_root(async |outside| {
+	let seed = aidash_server::database::test_root(async |outside| {
 		aidash_server::transactions::coordinator::status(outside, coordinator, manifest.id).await
 	})
 	.await

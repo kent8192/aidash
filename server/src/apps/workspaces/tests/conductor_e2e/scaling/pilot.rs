@@ -81,7 +81,7 @@ async fn events(s: &Scenario, kind: &str) -> i64 {
 }
 
 async fn told_conductor(s: &Scenario, about: &str) -> usize {
-	crate::database::test_root(async |outside| {
+	aidash_server::database::test_root(async |outside| {
 		s.runtime
 			.store
 			.run_inputs(outside, &TEST_FIXTURE, s.run)

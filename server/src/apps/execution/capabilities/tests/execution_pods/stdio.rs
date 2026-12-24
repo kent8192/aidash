@@ -58,11 +58,13 @@ async fn attach_plugin(p: &mut Pod) {
 	)] = json!({"kind":"agent", "node":node});
 	common::replace_policy(&p.f.store, "acme", p.policy.clone()).await;
 
-	let mut entry =
+	let mut entry = aidash_server::database::test_root(async |outside| {
 		p.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	entry.version = VERSION.into();
 	entry.binding_normalization = None;
 	entry.config["agent_plugins"] = json!([AgentPluginRef::of(&loaded, SOURCE)]);

@@ -70,7 +70,10 @@ fn rebuild<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
 	Box::pin(async move {
 		if let Some(build) = prepare(store, tenant, revision).await? {
-			build.activate(store).await?;
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async move |outside| build.activate(outside, store).await,
+			))
+			.await?;
 		}
 		Ok(())
 	})

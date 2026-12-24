@@ -65,7 +65,7 @@ async fn metrics_all(processes: &[Process]) -> Vec<String> {
 }
 async fn prime(fixture: &Fixture, received: &mut mpsc::UnboundedReceiver<Received>) {
 	for thread in &fixture.threads {
-		crate::database::test_root(async |outside| {
+		aidash_server::database::test_root(async |outside| {
 			fixture
 				.f
 				.store

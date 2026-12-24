@@ -2152,7 +2152,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	// The second credential must only exist on the destination.
 	let (issued, token) = moved_channel::issue(&admin, &source_pool).await;
 	for bearer in [&reader.token, &token] {
-		test_root(async |outside| history(outside, bearer).await)
+		history(bearer)
 			.send()
 			.await
 			.unwrap()
@@ -2162,16 +2162,13 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	// Shortening must include destination-only credentials and skip the
 	// original, long-lived copy protected by the source write fence.
 	let expired = moved_channel::shorten_at_destination(&admin, &source_pool, &pool).await;
-	let rejection = test_root(async |outside| history(outside, &expired).await)
-		.send()
-		.await
-		.unwrap();
+	let rejection = history(&expired).send().await.unwrap();
 	assert_eq!(rejection.status(), 401);
 	assert_eq!(
 		rejection.json::<serde_json::Value>().await.unwrap()["reason"],
 		"expired"
 	);
-	test_root(async |outside| history(outside, &reader.token).await)
+	history(&reader.token)
 		.send()
 		.await
 		.unwrap()
@@ -2179,7 +2176,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	moved_channel::revoke(&admin, reader.credential.id).await;
 	assert_eq!(
-		test_root(async |outside| history(outside, &reader.token).await)
+		history(&reader.token)
 			.send()
 			.await
 			.unwrap()
@@ -2203,7 +2200,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			panic!("Cell policy follower stopped: {result:?}")
 		}
 	};
-	test_root(async |outside| history(outside, &host_token).await)
+	history(&host_token)
 		.send()
 		.await
 		.unwrap()
@@ -2261,7 +2258,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.clone();
 	assert!(after.is_string());
 	assert_ne!(after, before);
-	let page = test_root(async |outside| history(outside, &alice.token).await)
+	let page = history(&alice.token)
 		.send()
 		.await
 		.unwrap()
@@ -2348,7 +2345,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	};
 	set_home("offline").await;
 	assert_eq!(
-		test_root(async |outside| history(outside, &reader.token).await)
+		history(&reader.token)
 			.send()
 			.await
 			.unwrap()
@@ -2356,7 +2353,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.as_u16(),
 		401
 	);
-	let page = test_root(async |outside| history(outside, &token).await)
+	let page = history(&token)
 		.send()
 		.await
 		.unwrap()
@@ -2373,10 +2370,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.any(|entry| entry["message"]["id"] == after),
 		"{page}"
 	);
-	let offline_history = test_root(async |outside| history(outside, &alice.token).await)
-		.send()
-		.await
-		.unwrap();
+	let offline_history = history(&alice.token).send().await.unwrap();
 	assert_eq!(offline_history.status().as_u16(), 503);
 	assert_eq!(offline_history.headers()["retry-after"], "1");
 	assert_eq!(
@@ -2457,15 +2451,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	moved_channel::unavailable_owner_blocks_reduction(&admin).await;
 	moved_channel::revoke(&admin, issued).await;
 	node_file.revoked().await;
-	assert_eq!(
-		test_root(async |outside| history(outside, &token).await)
-			.send()
-			.await
-			.unwrap()
-			.status()
-			.as_u16(),
-		401
-	);
+	assert_eq!(history(&token).send().await.unwrap().status().as_u16(), 401);
 	// Return to the retired home, then replay both the current and stale requests.
 	let back = |action: &str| {
 		let mut cmd = deployment_command(&first_db.owner_url, directory);
@@ -2497,7 +2483,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let stderr = String::from_utf8_lossy(&interrupted.stderr);
 	assert!(stderr.contains("interrupt activation"), "{stderr}");
 	assert_eq!(
-		test_root(async |outside| history(outside, &alice.token).await)
+		history(&alice.token)
 			.send()
 			.await
 			.unwrap()
@@ -2530,7 +2516,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"default"
 	);
 	tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
-	let page = test_root(async |outside| history(outside, &alice.token).await)
+	let page = history(&alice.token)
 		.send()
 		.await
 		.unwrap()
@@ -2547,18 +2533,10 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.any(|entry| entry["message"]["id"] == after)
 	);
 	for bearer in [&reader.token, &token] {
-		assert_eq!(
-			test_root(async |outside| history(outside, bearer).await)
-				.send()
-				.await
-				.unwrap()
-				.status()
-				.as_u16(),
-			401
-		);
+		assert_eq!(history(bearer).send().await.unwrap().status().as_u16(), 401);
 	}
 	file.verify(&source_pool, attachment).await;
-	test_root(async |outside| history(outside, &host_token).await)
+	history(&host_token)
 		.send()
 		.await
 		.unwrap()
@@ -3857,32 +3835,29 @@ async fn try_insert_direct_thread(
 }
 
 fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
-	test_root(async |outside| {
-		Thread::build()
-			.scratch_space(scratch_space_id)
-			.created_by("alice")
-			.id(Uuid::new_v4())
-			.tenant("acme")
-			.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-			.title(title)
-			.revision(0)
-			.deleted_at(None)
-			.scratch_wipe_requested(false)
-			.conducted(false)
-			.node_readable(false)
-			.card_number(Some(0))
-			.card_thread_id(None)
-			.closed_at(None)
-			.root_failed_at(None)
-			.archived_at(None)
-			.incoming_admission(None)
-			.topology(outside, None)
-			.await
-	})
-	.task_plan(None)
-	.playbooks(None)
-	.reference_snapshots(None)
-	.finish()
+	Thread::build()
+		.scratch_space(scratch_space_id)
+		.created_by("alice")
+		.id(Uuid::new_v4())
+		.tenant("acme")
+		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
+		.title(title)
+		.revision(0)
+		.deleted_at(None)
+		.scratch_wipe_requested(false)
+		.conducted(false)
+		.node_readable(false)
+		.card_number(Some(0))
+		.card_thread_id(None)
+		.closed_at(None)
+		.root_failed_at(None)
+		.archived_at(None)
+		.incoming_admission(None)
+		.topology(None)
+		.task_plan(None)
+		.playbooks(None)
+		.reference_snapshots(None)
+		.finish()
 }
 
 #[rstest]

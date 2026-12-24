@@ -107,7 +107,7 @@ impl ExecutionTool for DelayedReadTool {
 
 	async fn dispatch(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_admitted: Value,
 		_key: &str,
@@ -447,7 +447,7 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 	}
 	let agent = crate::database::test_root(async |outside| {
 		f.registry
-			.get(outside, &name, "batch-drain-agent", "1.0.0")
+			.get(outside, outside, &name, "batch-drain-agent", "1.0.0")
 			.await
 	})
 	.await

@@ -848,15 +848,18 @@ async fn a_refused_start_is_a_failed_tick_with_its_reason_and_is_not_retried(
 	let thread = thread(&c).await;
 	let duty = register(&c, thread, definition("Hourly digest", 3600)).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
-	let agent =
+	let agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let model = &agent.config["model"];
 	let (model_id, model_version) = (
 		model["id"].as_str().unwrap(),
@@ -1044,11 +1047,13 @@ async fn an_agent_definition_removes_the_duty_tools(#[future] capability_fixture
 	.await;
 	// Assert: accepted, and none of the tools is bound; a repeated name is refused.
 	assert!(saved.is_ok(), "{saved:?}");
-	let stored =
+	let stored = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.2.0")
+			.get(outside, &tenant, "research", "1.2.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let normalized = serde_json::to_string(&stored.binding_normalization).unwrap();
 	for tool in tools {
 		assert!(
@@ -3817,19 +3822,23 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 ) {
 	let mut c = capability_fixture.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent =
+	let mut agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let original = agent.config["model"].clone();
 	let model: aidash_domain::registry::EntityRef =
 		serde_json::from_value(original.clone()).unwrap();
-	let mut pending =
+	let mut pending = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, &model.id, &model.version)
+			.get(outside, &tenant, &model.id, &model.version)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	pending.id = "task-model-awaiting-approval".into();
 	aidash_server::database::test_root(async |outside| {
 		c.f.registry.register(outside, &tenant, pending).await
@@ -4761,10 +4770,13 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	}))
 	.await
 	.unwrap();
-	let Actor::Subject(identity) = (Authorization {
-		pool: c.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: c.f.store.pool.clone(),
+		})
+		.authenticate(outside, &c.token)
+		.await
 	})
-	.authenticate(&c.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");

@@ -45,7 +45,7 @@ impl Store for Gated {
 	}
 	async fn create(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
@@ -56,7 +56,7 @@ impl Store for Gated {
 	}
 	async fn create_secret(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
@@ -64,7 +64,7 @@ impl Store for Gated {
 	}
 	async fn create_oauth_client(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> StoreResult<()> {
@@ -72,7 +72,7 @@ impl Store for Gated {
 	}
 	async fn add_version(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		key: &secrecy::SecretString,
@@ -91,11 +91,11 @@ impl Store for Gated {
 		tenant: &str,
 		resource: &str,
 	) -> StoreResult<Vec<String>> {
-		self.store.versions(tenant, resource).await
+		self.store.versions(outside, tenant, resource).await
 	}
 	async fn disable(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> StoreResult<()> {
@@ -107,11 +107,11 @@ impl Store for Gated {
 		tenant: &str,
 		version: &str,
 	) -> StoreResult<()> {
-		self.store.destroy(tenant, version).await
+		self.store.destroy(outside, tenant, version).await
 	}
 	async fn delete(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> StoreResult<()> {
@@ -261,10 +261,13 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 		test_root(async |outside| remote.create_oauth_client(outside, "alpha", id).await)
 			.await
 			.unwrap();
-		remote
-			.add_version("alpha", &resource, &"late-client-secret".into())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			remote
+				.add_version(outside, "alpha", &resource, &"late-client-secret".into())
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(sweep().await, 0);
 		assert_eq!(
 			remote.0.lock().unwrap().len(),
@@ -367,10 +370,13 @@ async fn an_interrupted_secret_change_is_finished_by_the_sweep(
 	let resource = |row: usize| clients[row].secret_resource.clone().unwrap();
 	// Alice's change stopped between its write and its pin; Bob's deletion
 	// stopped before it reached the Store.
-	store
-		.add_version("alpha", &resource(0), &"unpinned-canary".into())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(outside, "alpha", &resource(0), &"unpinned-canary".into())
+			.await
+	})
+	.await
+	.unwrap();
 	sqlx::query("UPDATE oauth_clients SET retiring = true, pinned_version = NULL WHERE id = $1")
 		.bind(clients[1].id)
 		.execute(f.runtime.store.pool.fixture_driver())
@@ -391,15 +397,20 @@ async fn an_interrupted_secret_change_is_finished_by_the_sweep(
 
 	assert_eq!((page.cleaned, page.failed, page.next), (2, 0, None));
 	assert_eq!(
-		store.versions("alpha", &resource(0)).await.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource(0))
+			.await)
+		.await
+		.unwrap(),
 		[clients[0].pinned_version.clone().unwrap()]
 	);
 	assert!(
-		store
-			.versions("alpha", &resource(1))
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource(1))
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM oauth_clients")
 		.fetch_all(f.runtime.store.pool.fixture_driver())
@@ -530,19 +541,22 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		}))
 		.await
 		.unwrap();
-	let payload = f
-		.runtime
-		.store
-		.provider_key_material_reader
-		.as_ref()
-		.unwrap()
-		.read(
-			"alpha",
-			row.secret_resource.as_deref().unwrap(),
-			row.pinned_version.as_deref().unwrap(),
-		)
-		.await
-		.unwrap();
+	let payload = aidash_server::database::test_root(async |outside| {
+		f.runtime
+			.store
+			.provider_key_material_reader
+			.as_ref()
+			.unwrap()
+			.read(
+				outside,
+				"alpha",
+				row.secret_resource.as_deref().unwrap(),
+				row.pinned_version.as_deref().unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(payload.expose_secret(), "alice-canary");
 	let resource = row.secret_resource.unwrap();
 	let mut rotation = input(Ownership::Me, Some("new-canary"));
@@ -556,7 +570,15 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		.await
 		.unwrap();
 	assert_eq!(rotated.revision, alice.revision + 1);
-	assert_eq!(store.versions("alpha", &resource).await.unwrap().len(), 1);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap()
+		.len(),
+		1
+	);
 	// The pinned version is sealed with its client_id; a new ID needs a new secret.
 	let mut renamed = input(Ownership::Me, None);
 	renamed.client_id = "other-client-id".into();
@@ -585,7 +607,14 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 	}))
 	.await
 	.unwrap();
-	assert!(store.versions("alpha", &resource).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	let (personal, tenant) = test_root(async |outside| {
 		policy
 			.registered_clients(
@@ -724,11 +753,12 @@ async fn registered_clients_are_private_issuer_bound_and_destroyed_on_retirement
 		.is_empty()
 	);
 	assert!(
-		store
-			.versions("alpha", &store.oauth_client_resource(shared.id))
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &store.oauth_client_resource(shared.id))
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 }
 
@@ -798,7 +828,11 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 		.await
 		.unwrap();
 	let resource = original.secret_resource.as_deref().unwrap();
-	let versions = store.versions("alpha", resource).await.unwrap();
+	let versions = aidash_server::database::test_root(async |outside| {
+		store.versions(outside, "alpha", resource).await
+	})
+	.await
+	.unwrap();
 	for replacement in [None, Some("replacement-canary")] {
 		let rejected = client.put(format!("{url}/{id}"))
 			.bearer_auth(&alice)
@@ -819,20 +853,30 @@ async fn oauth_client_http_checks_personal_and_tenant_actions_and_ceiling_encodi
 		assert_eq!(unchanged.revision, original.revision);
 		assert_eq!(unchanged.secret_resource, original.secret_resource);
 		assert_eq!(unchanged.pinned_version, original.pinned_version);
-		assert_eq!(store.versions("alpha", resource).await.unwrap(), versions);
-		let payload = f
-			.runtime
-			.store
-			.provider_key_material_reader
-			.as_ref()
-			.unwrap()
-			.read(
-				"alpha",
-				resource,
-				original.pinned_version.as_deref().unwrap(),
-			)
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| store
+				.versions(outside, "alpha", resource)
+				.await)
 			.await
-			.unwrap();
+			.unwrap(),
+			versions
+		);
+		let payload = aidash_server::database::test_root(async |outside| {
+			f.runtime
+				.store
+				.provider_key_material_reader
+				.as_ref()
+				.unwrap()
+				.read(
+					outside,
+					"alpha",
+					resource,
+					original.pinned_version.as_deref().unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(payload.expose_secret(), "http-client-canary");
 	}
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -1078,7 +1122,11 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 		.await
 		.unwrap();
 	let resource = original.secret_resource.as_deref().unwrap();
-	let versions = store.versions("alpha", resource).await.unwrap();
+	let versions = aidash_server::database::test_root(async |outside| {
+		store.versions(outside, "alpha", resource).await
+	})
+	.await
+	.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.runtime.store.pool.clone(),
 	};
@@ -1147,20 +1195,30 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 	assert_eq!(unchanged.revision, original.revision);
 	assert_eq!(unchanged.secret_resource, original.secret_resource);
 	assert_eq!(unchanged.pinned_version, original.pinned_version);
-	assert_eq!(store.versions("alpha", resource).await.unwrap(), versions);
-	let payload = f
-		.runtime
-		.store
-		.provider_key_material_reader
-		.as_ref()
-		.unwrap()
-		.read(
-			"alpha",
-			resource,
-			original.pinned_version.as_deref().unwrap(),
-		)
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", resource)
+			.await)
 		.await
-		.unwrap();
+		.unwrap(),
+		versions
+	);
+	let payload = aidash_server::database::test_root(async |outside| {
+		f.runtime
+			.store
+			.provider_key_material_reader
+			.as_ref()
+			.unwrap()
+			.read(
+				outside,
+				"alpha",
+				resource,
+				original.pinned_version.as_deref().unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(payload.expose_secret(), "blocked-client-canary");
 }
 
@@ -1258,7 +1316,11 @@ async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_auth
 	};
 	let saved = read().await;
 	assert_eq!(
-		store.versions("alpha", &resource).await.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap(),
 		vec![saved.pinned_version.clone().unwrap()],
 		"the pinned version is the only one left"
 	);
@@ -1274,7 +1336,11 @@ async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_auth
 	assert_eq!(unchanged.pinned_version, saved.pinned_version);
 	assert_eq!(unchanged.revision, revision);
 	assert_eq!(
-		store.versions("alpha", &resource).await.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap(),
 		vec![saved.pinned_version.unwrap()],
 		"the refused version is destroyed"
 	);
@@ -1395,7 +1461,11 @@ async fn a_replaced_secret_needs_the_authority_it_commits_under(
 	} else {
 		store.resource(id.parse().unwrap())
 	};
-	let versions = store.versions("alpha", &resource).await.unwrap();
+	let versions = aidash_server::database::test_root(async |outside| {
+		store.versions(outside, "alpha", &resource).await
+	})
+	.await
+	.unwrap();
 
 	let held = gate.clone().lock_owned().await;
 	let replacement = tokio::spawn(write(Some(&id), "second-replaced-secret-canary", revision));
@@ -1405,7 +1475,11 @@ async fn a_replaced_secret_needs_the_authority_it_commits_under(
 	assert_eq!(replacement.await.unwrap().unwrap().status(), 403);
 
 	assert_eq!(
-		store.versions("alpha", &resource).await.unwrap(),
+		aidash_server::database::test_root(async |outside| store
+			.versions(outside, "alpha", &resource)
+			.await)
+		.await
+		.unwrap(),
 		versions,
 		"the refused version is destroyed"
 	);

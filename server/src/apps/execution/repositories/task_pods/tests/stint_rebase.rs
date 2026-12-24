@@ -687,13 +687,16 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 		("shared/copy.txt", &x, false),
 	] {
 		let found = crate::database::test_root(async |outside| {
-			unchanged(
-				outside,
-				&rig.store,
-				"acme",
-				rig.task,
-				BTreeMap::from([(path, content.as_str())]),
-			)
+			crate::database::test_root(outside, async |outside| {
+				unchanged(
+					outside,
+					&rig.store,
+					"acme",
+					rig.task,
+					BTreeMap::from([(path, content.as_str())]),
+				)
+				.await
+			})
 			.await
 		})
 		.await

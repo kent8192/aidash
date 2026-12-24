@@ -278,10 +278,14 @@ async fn world(provider: Provider) -> World {
 		.thread_id;
 		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
 		// its own model through the service, as the semantic tests do.
-		let actor = aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.authenticate(&common::tenant_token(&f.store, "acme").await)
+		let token = common::tenant_token(&f.store, "acme").await;
+		let actor = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.authenticate(outside, &token)
+			.await
+		})
 		.await
 		.unwrap();
 		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
@@ -335,7 +339,11 @@ async fn world(provider: Provider) -> World {
 	// An Agent that only the second Node offers. The Tenant approves it, and
 	// everything it depends on, there.
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = "sibling-agent".into();
 	entry.capabilities = vec!["sibling.discovery".into()];
 	entry.binding_normalization = None;

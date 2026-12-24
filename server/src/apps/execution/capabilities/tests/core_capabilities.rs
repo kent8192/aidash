@@ -30,15 +30,18 @@ async fn working_files_require_explicit_agent_settings(
 	let app = application.application;
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let mut stripped = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut stripped = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	stripped.version = "1.0.1".into();
 	stripped.binding_normalization = None;
 	for name in ["file_read", "file_search"] {
@@ -389,7 +392,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let mut entry = f.registry.get(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await).await.unwrap();
 	entry.version = "1.1.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);

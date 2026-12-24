@@ -202,19 +202,23 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 	f.runtime.registry = f.runtime.registry.clone().with_tenant_secrets(true);
 	f.context.set_singleton(f.runtime.clone());
 
-	let author = service
-		.put(
-			"author",
-			"publisher-key",
-			Put {
-				expected_revision: 0,
-				value: Some("author-secret-never-reused".into()),
-				hosts: Some(vec!["production.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let author = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"author",
+				"publisher-key",
+				Put {
+					expected_revision: 0,
+					value: Some("author-secret-never-reused".into()),
+					hosts: Some(vec!["production.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let node = f.runtime.store.deployment.to_string();
 	test_root(async |outside| {
@@ -280,33 +284,41 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		assert!(!disclosure.contains("recipient-key"));
 	};
 	readiness("secret_missing", "manage_secret").await;
-	service
-		.put(
-			"recipient",
-			"unrelated-key",
-			Put {
-				expected_revision: 0,
-				value: Some("unrelated-secret-canary".into()),
-				hosts: Some(vec!["elsewhere.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"recipient",
+				"unrelated-key",
+				Put {
+					expected_revision: 0,
+					value: Some("unrelated-secret-canary".into()),
+					hosts: Some(vec!["elsewhere.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	readiness("secret_hosts_mismatch", "manage_secret").await;
-	let recipient = service
-		.put(
-			"recipient",
-			"recipient-key",
-			Put {
-				expected_revision: 0,
-				value: Some("recipient-own-secret-canary".into()),
-				hosts: Some(vec!["production.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let recipient = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"recipient",
+				"recipient-key",
+				Put {
+					expected_revision: 0,
+					value: Some("recipient-own-secret-canary".into()),
+					hosts: Some(vec!["production.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_ne!(author.id, recipient.id);
 	readiness("ready", "none").await;
 

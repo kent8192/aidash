@@ -57,7 +57,11 @@ async fn register_remote_discovery_peer(
 	b_token: &str,
 ) -> (NodeAddress, NodeAddress) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = b.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		b.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = "remote-only".into();
 	entry.binding_normalization = None;
 	entry
@@ -170,11 +174,13 @@ async fn attach_remote_registry_read_to_run(
 	b_node: &NodeAddress,
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let remote_entry = b
-		.registry
-		.get(&tenant, "remote-only", "1.0.0")
-		.await
-		.unwrap();
+	let remote_entry = aidash_server::database::test_root(async |outside| {
+		b.registry
+			.get(outside, &tenant, "remote-only", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	let metadata = serde_json::to_value(&remote_entry).unwrap();
 	let hash = aidash_domain::registry::rules::digest(&metadata);
 	sqlx::query(

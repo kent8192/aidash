@@ -909,7 +909,11 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	);
 	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
 	if large_documents {
-		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+		let mut model = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "model", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		model.id = "small-model".into();
 		// The default tools include the Schedule tools (#557), the Tenant
 		// Configurator's tools (#1155) and the Drive and browser tools (#1176,
