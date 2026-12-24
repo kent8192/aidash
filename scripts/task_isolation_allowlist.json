@@ -655,8 +655,8 @@
       "site": "impl WorkerAuthority::retake",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 8f-3c",
-      "reason": "Returns the open transaction through a port that has no lifetime for the token; PR 8f-3c gives the port one."
+      "stage": "permanent",
+      "reason": "Takes the lease of a step's tool calls again; ToolBatchLease owns it to its end (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/execution/testing.rs",
