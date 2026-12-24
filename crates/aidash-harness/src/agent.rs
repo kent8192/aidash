@@ -6885,8 +6885,9 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 }
 
 /// A bound Authority Change needs the Run's lease to validate and narrow
-/// the call. Dispatch then needs that lease released to change policy. A
-/// Journal Query needs it released to wait for the Runner.
+/// the call. Dispatch then needs that lease released to change policy. A call
+/// that waits for a service or the Runner needs it released for the wait
+/// ([`dispatches_without_lease`]).
 #[allow(clippy::too_many_arguments)]
 async fn invoke_sequential(
 	outside: &mut aidash_application::OutsideTx,
@@ -6910,7 +6911,7 @@ async fn invoke_sequential(
 	let Some(guard) = guard else {
 		return Ok(invoke().await);
 	};
-	let outcome = if contract.dispatches_without_lease() {
+	let outcome = if dispatches_without_lease(run, contract) {
 		let (admitted, note) =
 			refusal_note::scoped(tool.admit(outside, run, call.arguments.clone())).await;
 		let admitted = match admitted {
@@ -6984,6 +6985,39 @@ fn validate_call_arguments(
 			})?;
 	}
 	Ok(())
+}
+
+/// Whether an admitted call runs without the step's authority lease. An
+/// Authority Change would wait for that lease itself. The others send their
+/// request to a service or a Pod from this step, which no transaction may stay
+/// open around, and prove the Run's authority again in each transaction of
+/// their own (ADR 0224, ADR 0234).
+///
+/// A bound tool's contract carries its Binding's descriptor identity, so a core
+/// tool is recognised by the operation of that Binding. Web requests, Pod file
+/// calls and the operations a worker sends later give the lease up themselves
+/// and are not named here.
+fn dispatches_without_lease(run: &Run, contract: &aidash_domain::tool::ToolContract) -> bool {
+	use aidash_domain::tool::{DisclosureBoundary, ToolReach};
+	if contract.behavior.authority_change || page_reading(run, &contract.identity) {
+		return true;
+	}
+	match core_operation(&run.context, &contract.identity) {
+		Some(operation) => {
+			operation == "journal_query" || aidash_domain::browser::is_browser_tool(operation)
+		}
+		None => match &contract.identity {
+			// A tool of a plugin's server, over HTTP or in the Execution Pod.
+			ToolIdentity::AgentPlugin(_) => true,
+			// A registered HTTP or MCP tool, or the native `http_get`. Work for
+			// another Agent goes through the Home and stays under the lease.
+			ToolIdentity::Registry(_) | ToolIdentity::Descriptor(_) => {
+				contract.reach == ToolReach::ExternalServices
+					&& contract.disclosure == DisclosureBoundary::External
+			}
+			ToolIdentity::Builtin(_) => false,
+		},
+	}
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
