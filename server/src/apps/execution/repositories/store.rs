@@ -2090,10 +2090,15 @@ impl Store {
 			let new_run_id = Uuid::new_v4();
 			let address_str = address.to_string();
 			let context_json = serde_json::to_value(&context)?;
-			crate::database::lock_order::execute_checked_insert_for(
+			// A Run is unique for its Task, and every claim holds the Task.
+			crate::database::lock_order::execute_checked_child_insert_for(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::TaskExecutions,
 				crate::database::lock_order::LockKey::Uuid(new_run_id),
+				(
+					crate::database::lock_order::LockResource::Tasks,
+					crate::database::lock_order::LockKey::Uuid(id),
+				),
 				|insert| {
 					insert
 						.columns([
@@ -2436,10 +2441,15 @@ impl Store {
 		context.role_prompt = parked_role_prompt;
 		let run_uuid = Uuid::new_v4();
 		let context = serde_json::to_value(&context)?;
-		crate::database::lock_order::execute_checked_insert_for(
+		// A Run is unique for its Task, and every claim holds the Task.
+		crate::database::lock_order::execute_checked_child_insert_for(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::TaskExecutions,
 			crate::database::lock_order::LockKey::Uuid(run_uuid),
+			(
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(id),
+			),
 			|insert| {
 				insert
 					.columns([

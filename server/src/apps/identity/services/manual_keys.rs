@@ -6,9 +6,7 @@ use super::tenant_administration::TenantAdministrations;
 use crate::apps::identity::{
 	models::{AdministrationActor, AdministrationEvent},
 	oidc::BrowserOrigin,
-	repositories::{
-		manual_keys as records, node_recovery, node_registrations, nodes, receiving_keys,
-	},
+	repositories::{manual_keys as records, node_recovery, node_registrations, nodes},
 	serializers::manual_keys::{KeyChange, ReceivingKeyStatus},
 };
 use crate::authorization::identity::Actor;
@@ -20,7 +18,7 @@ use aidash_domain::{
 	nodes::{DeploymentId, NodeAddress, NodeName},
 	tenancy::TenantName,
 };
-use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::{Row, TransactionExecutor};
 use serde_json::json;
 
 pub struct ManualKeys {
@@ -59,9 +57,9 @@ impl ManualKeys {
 					let snapshot = administrator.lock_policy(tx, false).await?;
 					nodes::lock_tenant(tx, &tenant).await?;
 					node_recovery::hold_name(tx, &tenant, node.as_str()).await?;
-					if change.is_some() {
-						receiving_keys::get_locked(tx, &owner).await?;
-					}
+					let locked = if change.is_some() {
+						Some(records::record(tx, &owner, true).await?)
+					} else { None };
 					let snapshot = administrator.hold(tx, snapshot).await?;
 					let writing = change.is_some();
 					let resource = if writing { source.to_string() } else { node.to_string() };
@@ -72,7 +70,7 @@ impl ManualKeys {
 						if writing { rules::NODE_REGISTRATION_UPDATE } else { rules::NODE_REGISTRATION_READ },
 						&resource, attributes)?;
 					registration_owner(tx, &f.config.deployment, &tenant, &node, &source).await?;
-					let status = apply(tx, &owner, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await?;
+					let status = apply(tx, &owner, locked, change.as_ref(), &AdministrationActor::TenantAdministrator(administrator.clone())).await?;
 					administrator.append(tx, vec![audit]).await?;
 					Ok(status)
 				}).await
@@ -115,10 +113,15 @@ async fn registration_owner(
 async fn apply(
 	tx: &mut dyn TransactionExecutor,
 	owner: &ReceivingKeyOwner,
+	locked: Option<Option<Row>>,
 	change: Option<&KeyChange>,
 	by: &AdministrationActor,
 ) -> Result<ReceivingKeyStatus> {
-	let status = records::control(tx, owner, change).await?;
+	let record = match locked {
+		Some(record) => record,
+		None => records::record(tx, owner, false).await?,
+	};
+	let status = records::control(tx, owner, record, change).await?;
 	if let Some(change) = change {
 		let ReceivingKeyOwner::Registration {
 			tenant,

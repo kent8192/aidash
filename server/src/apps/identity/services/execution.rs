@@ -517,7 +517,7 @@ pub async fn claim(
 ) -> Result<Task> {
 	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &f.store, identity, async |access| {
-			hold_admission(access, task, agent).await?;
+			hold_before_admission(access, task, agent).await?;
 			admit(f, access, task, Some(revision), agent, false).await
 		})
 		.await
@@ -555,7 +555,7 @@ pub async fn delegate_with_model(
 	}
 	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Access::scoped(outside, &f.store, identity, async |access| {
-			hold_admission(access, task, agent).await?;
+			hold_before_admission(access, task, agent).await?;
 			let current = access.task_read(task).await?;
 			let home = access.thread_node(current.thread_id).await?;
 			if target.as_ref().is_none_or(|target| target.node == home) {
@@ -603,6 +603,29 @@ pub(crate) async fn set_task_model(
 	Ok(())
 }
 
+/// Takes what [`delegate_in`] waits for that ranks before the Task, for a caller
+/// that locks the Task before it knows the Agent (ADR 0256).
+pub(crate) async fn hold_for_delegation(access: &mut Access, task: Uuid) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	crate::marketplace::lock_catalog(&mut access.tx, false).await?;
+	let thread: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	if let Some(thread) = thread {
+		crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **access.tx, thread)
+			.await?;
+	}
+	Ok(())
+}
+
 /// The Task's Thread, and whether handing the Task to `agent` closes that Card
 /// to new requests: it is a Root Task and the Conductor has no `request_reply`.
 async fn admission_thread(
@@ -633,7 +656,7 @@ async fn admission_thread(
 /// Thread (ADR 0256). It answers nothing, so it may run before the caller is
 /// authorized. An admission that starts later in its transaction takes only
 /// what is free and is refused otherwise.
-async fn hold_admission(access: &mut Access, task: Uuid, agent: &EntityRef) -> Result<()> {
+async fn hold_before_admission(access: &mut Access, task: Uuid, agent: &EntityRef) -> Result<()> {
 	crate::marketplace::lock_catalog(&mut access.tx, false).await?;
 	let Some((thread, card)) = admission_thread(access, task, agent).await? else {
 		return Ok(());
@@ -650,7 +673,7 @@ pub(crate) async fn delegate_in(
 	task: Uuid,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
-	hold_admission(access, task, agent).await?;
+	hold_before_admission(access, task, agent).await?;
 	refuse_legacy_conductor_handover(access, task, agent).await?;
 	aidash_application::authorization::execution::admission::delegate(
 		&mut crate::bootstrap::execution_admission_scope(f, access),
@@ -868,7 +891,7 @@ pub(crate) async fn delegate_external_in(
 	task: Uuid,
 	seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
 ) -> Result<Delegation> {
-	hold_admission(access, task, &seat.entry).await?;
+	hold_before_admission(access, task, &seat.entry).await?;
 	aidash_application::authorization::execution::admission::delegate_external_seat(
 		&mut crate::bootstrap::execution_admission_scope(f, access),
 		task,
@@ -4267,7 +4290,7 @@ impl WorkerAuthority {
 		let result = async {
 			memory_run_check(&mut access, &run.metadata()).await?;
 			access
-				.ensure_thread_writable(run.thread_id, "memory.write")
+				.ensure_thread_writable(run.thread_id, "memory.write", None)
 				.await?;
 			crate::apps::knowledge::services::memory_edit::local(store, &mut access, run, edit)
 				.await

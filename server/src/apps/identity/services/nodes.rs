@@ -2,15 +2,20 @@
 //! relabeling (#241). Members list them; Tenant Administrators create,
 //! relabel, delete and restore them. A Deployment Administrator only lists
 //! deleted Nodes and purges one immediately (ADR 0083, ADR 0102).
-use crate::apps::identity::models::{AdministrationActor, AdministrationEvent, NodeDeletion};
+use crate::apps::identity::models::{
+	AdministrationActor, AdministrationEvent, NodeDeletion, deferred,
+};
 use crate::apps::identity::oidc::BrowserOrigin;
-use crate::apps::identity::repositories::{node_deletions, nodes, tenants::Creator};
+use crate::apps::identity::repositories::{
+	node_deletions, nodes, standing_instructions, tenants::Creator,
+};
 use crate::apps::identity::serializers::nodes::{
 	NodeCreation, NodeDeletionRecord, NodeDeletionRequest, NodeLabelUpdate, NodeList, NodeRecord,
 	NodeState,
 };
 use crate::apps::identity::services::tenant_administration::TenantAdministrations;
 use crate::authorization::identity::Actor;
+use crate::database::lock_order::LockMode;
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
@@ -235,25 +240,37 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
-						let snapshot = administrator.lock(tx, false).await?;
-						let current = nodes::get_live(tx, &tenant, name.as_str()).await?;
-						administrator
-							.require(
+						// The Node ranks before the administrator's own rows, and
+						// the audit after everything (ADR 0256).
+						let snapshot = administrator.lock_policy(tx, false).await?;
+						let held = deferred(
+							standing_instructions::lock_owner(
 								tx,
-								&snapshot,
-								rules::NODE_UPDATE,
-								name.as_str(),
-								nodes::policy_attributes(&current.label, current.default),
+								&tenant,
+								standing_instructions::Target::Node(name.as_str()),
+								LockMode::NoKeyUpdate,
 							)
-							.await?;
-						relabel_in(
+							.await,
+						)?;
+						let snapshot = administrator.hold(tx, snapshot).await?;
+						held?;
+						let current = nodes::get_live(tx, &tenant, name.as_str()).await?;
+						let audit = administrator.authorize(
+							&snapshot,
+							rules::NODE_UPDATE,
+							name.as_str(),
+							nodes::policy_attributes(&current.label, current.default),
+						)?;
+						let node = relabel_in(
 							tx,
 							&tenant,
 							name.as_str(),
 							&label,
 							&AdministrationActor::TenantAdministrator(administrator.clone()),
 						)
-						.await
+						.await?;
+						administrator.append(tx, vec![audit]).await?;
+						Ok(node)
 					})
 					.await
 			})

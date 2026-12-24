@@ -66,21 +66,44 @@ pub fn own_task_refused(task: Uuid, refusal: &OwnTaskRefusal) -> Error {
 		"task {task} was created by this Run, but {what}. Retrying will not change this"
 	))
 }
+fn require_member(members: Option<&[EntityRef]>, run: &RunMetadata) -> Result<()> {
+	let caller = EntityRef {
+		id: run.agent_id.clone(),
+		version: run.agent_version.clone(),
+	};
+	if members.is_some_and(|members| !members.contains(&caller)) {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
+}
+
 async fn subnode_members(
 	scope: &mut dyn WorkerTaskScope,
 	run: &RunMetadata,
 ) -> Result<Option<Vec<EntityRef>>> {
 	let members = scope.subnode_members(run.thread_id).await?;
-	if let Some(members) = &members {
-		let caller = EntityRef {
-			id: run.agent_id.clone(),
-			version: run.agent_version.clone(),
-		};
-		if !members.contains(&caller) {
-			return Err(Error::Forbidden);
-		}
-	}
+	require_member(members.as_deref(), run)?;
 	Ok(members)
+}
+
+/// Repeats the membership check of a handover with the membership held, before
+/// its output is recorded. The caller and `assignee` may have left, or the
+/// Subnode ended, since the check that began it.
+async fn hold_members(
+	scope: &mut dyn WorkerTaskScope,
+	run: &RunMetadata,
+	assignee: Option<&EntityRef>,
+) -> Result<()> {
+	let members = scope.hold_subnode_members(run.thread_id).await?;
+	require_member(members.as_deref(), run)?;
+	if let (Some(members), Some(assignee)) = (&members, assignee)
+		&& !members.contains(assignee)
+	{
+		return Err(Error::Refused(
+			"Subnode delegation target is not a member".into(),
+		));
+	}
+	Ok(())
 }
 
 pub async fn assign(
@@ -98,6 +121,16 @@ pub async fn assign(
 	let assignment = scope
 		.assign(task, policy, reason, members.as_deref(), draft)
 		.await?;
+	if members.is_some() {
+		let assignee = match &assignment {
+			Assignment::Existing { delegation } => Some(EntityRef {
+				id: delegation.agent_id.clone(),
+				version: delegation.agent_version.clone(),
+			}),
+			Assignment::Generated { .. } => None,
+		};
+		hold_members(scope, run, assignee.as_ref()).await?;
+	}
 	scope.record_output(run, "task", task).await?;
 	if let Assignment::Generated { generation } = &assignment {
 		scope
@@ -112,7 +145,7 @@ pub async fn create_task(
 	key: &str,
 	input: &NewTask,
 ) -> Result<Task> {
-	subnode_members(scope, run).await?;
+	hold_members(scope, run, None).await?;
 	let thread = scope.thread(run.thread_id).await?;
 	scope.require(&thread, "task.create").await?;
 	scope.related_tasks(run.thread_id, input).await?;
@@ -154,7 +187,8 @@ pub async fn delegate(
 		return Err(Error::Forbidden);
 	}
 	let node = run.home_node.as_str();
-	if let Some(members) = subnode_members(scope, run).await?
+	let members = subnode_members(scope, run).await?;
+	if let Some(members) = &members
 		&& !members.contains(agent)
 	{
 		return Err(Error::Refused(
@@ -197,6 +231,9 @@ pub async fn delegate(
 				"the task was already delegated under a different authority".into(),
 			));
 		}
+		if members.is_some() {
+			hold_members(scope, run, Some(agent)).await?;
+		}
 		scope.record_output(run, "delegated_task", task).await?;
 		return Ok(Delegation {
 			task_id: task,
@@ -206,6 +243,9 @@ pub async fn delegate(
 		});
 	}
 	let delegation = scope.delegate(task, agent).await?;
+	if members.is_some() {
+		hold_members(scope, run, Some(agent)).await?;
+	}
 	scope.record_output(run, "delegated_task", task).await?;
 	Ok(delegation)
 }

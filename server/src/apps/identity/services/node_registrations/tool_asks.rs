@@ -365,7 +365,9 @@ impl NodeRegistrations {
 					.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
-						require_manage(administrator, tx, registration).await?;
+						// Each answer below decides this again and audits that
+						// decision, so the lookup leaves none behind.
+						authorize_manage(administrator, tx, registration).await?;
 						if asks::admitted_from(tx, &tenant, node.as_str(), &source, id).await? {
 							return Ok(Found::Receiver(id));
 						}

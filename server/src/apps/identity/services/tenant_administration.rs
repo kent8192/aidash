@@ -78,11 +78,12 @@ impl TenantAdministrations {
 				.store
 				.pool
 				.atomic(&administrator.scope()?, async |tx| {
-					administrator.lock(tx, false).await?;
+					let snapshot = administrator.lock_policy(tx, false).await?;
 					let seconds = crate::apps::identity::models::Tenant::credential_maximum(
 						tx, &tenant, maximum, false,
 					)
 					.await?;
+					administrator.hold(tx, snapshot).await?;
 					Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
 				})
 				.await

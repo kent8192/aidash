@@ -805,6 +805,16 @@ pub(crate) async fn advisory_xact_shared_late(
 	advisory_late(tx, resource, key, LockMode::Share, args).await
 }
 
+/// [`advisory_xact_shared_late`] for the exclusive lock.
+pub(crate) async fn advisory_xact_late(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	advisory_late(tx, resource, key, LockMode::Update, args).await
+}
+
 async fn advisory_late(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
@@ -1600,6 +1610,29 @@ pub(crate) async fn execute_checked_insert_for(
 	key: LockKey,
 	build: impl FnOnce(&mut InsertStatement),
 ) -> Result<u64> {
+	execute_checked_insert_as(tx, resource, key, FreshInsert::Checked, build).await
+}
+
+/// [`execute_checked_insert_for`] for a row that only another child of `parent`
+/// could conflict with, see [`FreshInsert::CheckedChildOf`].
+pub(crate) async fn execute_checked_child_insert_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	parent: (LockResource, LockKey),
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let fresh = FreshInsert::CheckedChildOf(parent.0, parent.1);
+	execute_checked_insert_as(tx, resource, key, fresh, build).await
+}
+
+async fn execute_checked_insert_as(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	fresh: FreshInsert,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
 	let mut insert = Query::insert();
 	insert.into_table(Alias::new(table_name(resource)?));
 	build(&mut insert);
@@ -1610,7 +1643,7 @@ pub(crate) async fn execute_checked_insert_for(
 		None,
 		false,
 		true,
-		Some(FreshInsert::Checked),
+		Some(fresh),
 	);
 	super::require_tracker(tx).await?;
 	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;

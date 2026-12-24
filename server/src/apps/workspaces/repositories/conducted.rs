@@ -266,17 +266,26 @@ async fn locked_row(
 	.await
 }
 
-/// Waits for a conducted Thread before its owner is checked (ADR 0256), for a
-/// write whose [`check`] follows. It says nothing about the Thread, so it may
-/// run before the caller is authorized.
+/// Waits for the Thread of a write before its owner is checked (ADR 0256). It
+/// says nothing about the Thread, so it may run before the caller is
+/// authorized. The write locks a plain Thread too, but only after that check,
+/// so this takes both kinds. Work that already holds a later lock, such as a
+/// Run's, takes only what [`check`] needs.
 pub(crate) async fn hold(
 	tx: &mut crate::database::native::Transaction,
 	thread: Uuid,
 ) -> Result<()> {
-	locked_row(tx, thread).await.map(|_| ())
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held, late};
+	let key = LockKey::Uuid(thread);
+	if is_held(tx, LockResource::Threads, &key, LockMode::KeyShare)
+		|| late(tx, LockResource::Threads, &[key]).is_some()
+	{
+		return locked_row(tx, thread).await.map(|_| ());
+	}
+	crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **tx, thread).await
 }
 
-/// [`hold`] for the Thread that a row of `table` belongs to.
+/// Waits for the Thread that a row of `table` belongs to, if it is conducted.
 async fn hold_thread_of(
 	tx: &mut crate::database::native::Transaction,
 	table: &str,
@@ -292,7 +301,7 @@ async fn hold_thread_of(
 	.scalar_optional(&mut **tx)
 	.await?;
 	match thread {
-		Some(thread) => hold(tx, thread).await,
+		Some(thread) => locked_row(tx, thread).await.map(|_| ()),
 		None => Ok(()),
 	}
 }

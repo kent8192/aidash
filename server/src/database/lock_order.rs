@@ -8,11 +8,11 @@ mod resources;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, execute_built_row_update, execute_checked_insert_for,
-	execute_fresh_row_returning_optional, execute_insert_returning_optional,
-	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
-	execute_update_returning_optional, gateway_found_late, gateway_rows, lock_event_keys,
-	locked_ids, query_all_models, query_optional_columns,
+	GatewayLock, advisory_xact_late, execute_built_row_update, execute_checked_child_insert_for,
+	execute_checked_insert_for, execute_fresh_row_returning_optional,
+	execute_insert_returning_optional, execute_ordered_update, execute_ordered_update_ids,
+	execute_row_update, execute_table_dml, execute_update_returning_optional, gateway_found_late,
+	gateway_rows, lock_event_keys, locked_ids, query_all_models, query_optional_columns,
 };
 pub use queries::{
 	advisory_xact, advisory_xact_shared, execute_delete_for, execute_fresh_row,
@@ -452,6 +452,11 @@ pub(crate) enum FreshInsert {
 	Root,
 	ChildOf(LockResource, LockKey),
 	Checked,
+	/// [`Self::Checked`], but never late while this transaction created the
+	/// parent or holds it `FOR UPDATE`. Use it only where every transaction that
+	/// could insert a conflicting child holds that parent too: then none is in
+	/// progress, and the insert has nothing to wait for.
+	CheckedChildOf(LockResource, LockKey),
 }
 
 struct Receipt {
@@ -648,6 +653,13 @@ impl Tracker {
 			Some(FreshInsert::Root) => true,
 			Some(FreshInsert::ChildOf(parent_res, parent_key)) => {
 				created.contains(&(*parent_res, parent_key.clone()))
+			}
+			Some(FreshInsert::CheckedChildOf(parent_res, parent_key)) => {
+				let parent = (*parent_res, parent_key.clone());
+				created.contains(&parent)
+					|| held
+						.get(&parent)
+						.is_some_and(|mode| mode.covers(LockMode::Update))
 			}
 			Some(FreshInsert::Checked) | None => false,
 		};

@@ -17,7 +17,7 @@ use crate::apps::identity::serializers::invitations::{
 };
 use crate::apps::identity::serializers::oidc::{Approval, Registration};
 use crate::authorization::identity::{Actor, SubjectIdentity};
-use crate::database::lock_order::LockMode;
+use crate::database::lock_order::{GatewayLock, LockMode, gateway_found_late};
 use crate::federation::Federation;
 use crate::http::validate;
 use crate::{Error, Result};
@@ -416,11 +416,12 @@ impl Invitations {
 			.filter(DashboardMapping::field_identity_id().eq(identity))
 			.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
 			.filter(DashboardMapping::field_enabled().eq(true))
-			.order_by(&["id"])
+			// The order their credentials, and Mappings by credential, are
+			// locked in, even if links were issued from different Mappings; only
+			// the same External Identity can supply authority.
+			.order_by(&["credential_id"])
 			.all_with_db(tx)
 			.await?;
-		// Lock Mappings in ID order even if links were issued from different
-		// Mappings; only the same External Identity can supply authority.
 		let mut administrators = Vec::new();
 		for mapping in mappings {
 			let mapping_id = mapping.id;
@@ -455,6 +456,19 @@ impl Invitations {
 			],
 		)
 		.await?;
+		// Every credential ranks before the first Mapping (ADR 0256). Whether each
+		// still acts is decided under `hold_change` below.
+		for administrator in &administrators {
+			gateway_found_late(
+				tx,
+				GatewayLock::Credential {
+					id: administrator.identity.credential_id,
+					subject: administrator.identity.subject.clone(),
+					parent: false,
+				},
+			)
+			.await?;
+		}
 		let mut candidates = Vec::new();
 		for administrator in administrators {
 			let mapping_id = administrator.mapping_id;

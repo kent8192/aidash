@@ -11,21 +11,42 @@ use reinhardt::query::{Alias, Expr, ExprTrait, Order, Query};
 use serde_json::json;
 use uuid::Uuid;
 
+/// The Subnode whose Thread is `thread`. A Subnode is created with its Thread
+/// and keeps it, so this needs no lock. Every lock on the row is keyed by this
+/// ID: the lock order cannot see that two keys name one row (ADR 0256).
+pub(crate) async fn of_thread(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+) -> NativeResult<Option<Uuid>> {
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
 /// Fence a Thread effect against concurrent dissolution in the same
 /// transaction as the effect. Non-Subnode Threads are unaffected.
 pub(crate) async fn require_writable(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	thread: Uuid,
 ) -> NativeResult<()> {
+	let Some(subnode) = of_thread(&mut *tx, thread).await? else {
+		return Ok(());
+	};
 	let mut query = Query::select();
 	query
 		.column(Alias::new("state"))
 		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+		.and_where(Expr::col("id").eq(Expr::value(subnode)));
 	if let Some(row) = lock_order::query_optional(
 		tx,
 		LockResource::Subnodes,
-		vec![LockKey::Uuid(thread)],
+		vec![LockKey::Uuid(subnode)],
 		LockMode::Share,
 		None,
 		query,

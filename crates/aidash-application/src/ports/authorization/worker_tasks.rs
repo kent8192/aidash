@@ -15,9 +15,15 @@ pub trait WorkerTaskScope: Send {
 	fn node_id(&self) -> &str;
 	fn identity(&self) -> ExecutionPrincipal;
 	fn subjects(&self) -> &[String];
-	/// None for an ordinary Thread; otherwise the active Subnode members.
-	/// The Subnode membership lock is held through the delegated effect.
+	/// None for an ordinary Thread; otherwise the active Subnode members as
+	/// they are now. Nothing is held: a claim that follows locks rows that rank
+	/// before the Subnode (ADR 0256).
 	async fn subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>>;
+	/// [`Self::subnode_members`] with the membership held until the effect
+	/// commits. An effect that began with the unheld read ends with this one.
+	async fn hold_subnode_members(&mut self, thread: Uuid) -> Result<Option<Vec<EntityRef>>> {
+		self.subnode_members(thread).await
+	}
 	async fn task_thread(&mut self, task: Uuid) -> Result<Option<Uuid>>;
 	async fn assign(
 		&mut self,

@@ -92,6 +92,8 @@ impl Thread {
 		.await
 	}
 
+	/// A caller that already holds a later lock, such as the Thread's owner, is
+	/// refused instead of waiting (ADR 0256).
 	async fn lock_live_as(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -107,14 +109,12 @@ impl Thread {
 		if writable {
 			query.and_where(Expr::col("closed_at").is_null());
 		}
-		let row = crate::database::lock_order::query_optional(
+		let row = crate::database::lock_order::late::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			lock,
-			None,
 			query,
-			None,
 		)
 		.await?
 		.ok_or_else(|| Error::NotFound("thread".into()))?;

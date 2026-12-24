@@ -65,7 +65,7 @@ impl Access {
 		)
 		.await?;
 		if super::access::subnode_thread_write(action) {
-			self.ensure_thread_writable(id, action).await?;
+			self.ensure_thread_writable(id, action, None).await?;
 		}
 		Ok(())
 	}
