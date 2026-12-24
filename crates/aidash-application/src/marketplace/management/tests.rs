@@ -3,6 +3,7 @@ use crate::marketplace::installations::{
 	self,
 	tests::{entry, input, published, validation},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::marketplace::{Version, publication::initial_audience};
 use aidash_domain::registry::EntityRef;
 use rstest::rstest;
@@ -174,7 +175,10 @@ async fn nonowners_cannot_read_redistribution_audience() {
 	let mut scope = published();
 	scope.versions.get_mut("package").unwrap().owner_tenant = "other".into();
 	let result = read_consent(&mut scope, "package", "recipient").await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(
+		result,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 	assert_eq!(scope.authority.len(), 0);
 }
 #[rstest]

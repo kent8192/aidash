@@ -37,7 +37,9 @@ async fn authorize_request(
 	request_id: Uuid,
 ) -> Result<ExternalAgentSignInFacts> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	Access::scoped(outside, &runtime.store, &identity, async |access| {
 		let row = HumanRequest::read_in(access.tx.as_mut(), request_id, false)
@@ -55,7 +57,9 @@ async fn authorize_request(
 			.as_deref()
 			!= Some(identity.subject.as_str())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if row.response.is_some() {
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ANSWERED".into()));
@@ -66,7 +70,9 @@ async fn authorize_request(
 		let facts = human_interaction::external_agent_sign_in(&row.prompt)?;
 		require_sign_in_allowed(facts.harness, runtime.store.offering)?;
 		if facts.run_id != row.run_id.to_string() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let operation = CoreOperations::objects()
 			.filter(CoreOperations::field_id().eq(facts.external_agent_operation))

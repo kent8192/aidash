@@ -6,6 +6,7 @@ use crate::{
 	},
 	registry::DefinitionValidation,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	approval_rules::{
@@ -49,7 +50,12 @@ async fn require(
 	if scope.decide(resource, action).await? {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		// A refused read hides the resource, so it reads like an absent one.
+		Err(Error::ForbiddenBecause(if action.ends_with(".read") {
+			ForbiddenReason::NotVisible
+		} else {
+			ForbiddenReason::PolicyDenied
+		}))
 	}
 }
 struct CandidateSubjects<'a> {
@@ -189,7 +195,7 @@ pub async fn assign_in_drafted_with_options(
 	if !scope.inherit_task_origin(task_id).await?
 		&& (task.created_by != scope.subject() || scope.subjects().len() > 1)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	require(scope, &thread, "thread.read").await?;
 	let task_resource = scope.task_resource(&task).await?;
@@ -216,7 +222,7 @@ pub async fn assign_in_drafted_with_options(
 			));
 		}
 		if !scope.visible(&existing).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		return Ok(Assignment::Generated {
 			generation: Box::new(existing),
@@ -229,7 +235,7 @@ pub async fn assign_in_drafted_with_options(
 					.iter()
 					.any(|member| member.id == id && member.version == version)
 			}) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			let node = scope.thread_node(task.thread_id).await?;
 			let mut expected = scope.subjects().to_vec();
@@ -315,7 +321,9 @@ pub async fn assign_in_drafted_with_options(
 	// Subnode's allowance and joins it as a member; until then its Tasks go to
 	// existing members only, so the allowance cannot be escaped.
 	if members.is_some() {
-		return Err(Error::Refused("no Subnode member matches this task".into()));
+		return Err(Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused(),
+		));
 	}
 	// The exclusive policy lock serializes quota reservations.
 	let policy = scope.policy(policy_id).await?;
@@ -342,7 +350,7 @@ pub async fn assign_in_home(
 		let thread = scope.task(task_id).await?.thread_id;
 		let home = scope.thread_node(thread).await?;
 		if !aidash_domain::nodes::names_home(&delegation.node_id, &home.to_string()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 	}
 	Ok(assignment)
@@ -412,7 +420,7 @@ async fn advise(
 /// there is nothing to approve and no quota to reserve.
 fn refusal(by: RefusedBy) -> Error {
 	tracing::info!(refused_by = %by.data(), "generation request refused in advance");
-	Error::Forbidden
+	Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
 }
 pub async fn create_in(
 	scope: &mut dyn GenerationCreationScope,
@@ -460,7 +468,7 @@ async fn drafted(
 	}
 	if let Some(model) = &draft.model {
 		if !free.allows(model) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		template.config["model"] = json!({"id": model.id, "version": model.version});
 	}
@@ -468,7 +476,7 @@ async fn drafted(
 		let mut bindings = vec![];
 		for component in &draft.components {
 			if !free.allows(component) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			let entry = scope.catalog_entry(component, "registry.read").await?;
 			if !matches!(entry.kind.as_str(), "tool" | "skill") {
@@ -523,7 +531,7 @@ pub async fn create_for(
 	}
 	let search: Search = aidash_domain::deliverable::search_requirements(&task.requirements)?;
 	if !policy.spec.enabled {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let _config = super::policy::validate(validation, &policy.spec, scope.bundle())?;
 	let template = match draft {
@@ -640,7 +648,7 @@ pub async fn create_for(
 			.await?;
 	}
 	if !scope.visible(&generated).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(Assignment::Generated {
 		generation: Box::new(generated),

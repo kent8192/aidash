@@ -142,7 +142,7 @@ impl CollectionsError {
 	pub fn code(&self) -> Option<CollectionsErrorCode> {
 		match self {
 			Self::Domain { code, .. } => Some(*code),
-			Self::Server(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)
+			Self::Server(Error::ForbiddenBecause(_) | Error::Unauthorized)
 			| Self::Server(Error::AccountSuspended { .. })
 			| Self::Server(Error::CredentialForbidden(_))
 			| Self::Server(Error::CredentialUnauthorized(_)) => Some(CollectionsErrorCode::Forbidden),
@@ -168,7 +168,9 @@ impl CollectionsError {
 		match self {
 			Self::Server(err) => err,
 			Self::Domain { code, message, .. } => match code {
-				CollectionsErrorCode::Forbidden => Error::Forbidden,
+				CollectionsErrorCode::Forbidden => {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				}
 				CollectionsErrorCode::NotFound => Error::NotFound(message),
 				CollectionsErrorCode::VersionConflict
 				| CollectionsErrorCode::DuplicateKey

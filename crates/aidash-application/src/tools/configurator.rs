@@ -12,6 +12,32 @@ pub struct Route {
 	pub description: &'static str,
 }
 
+/// What a configuration call answers, given whether a change of it is unanswered or applied.
+/// An error that would then read as "nothing ran" becomes a receipt, and so does `Internal`,
+/// whose lost answer must not lead to the change being sent again.
+pub fn settle(
+	result: crate::Result<Value>,
+	unanswered: bool,
+	applied: bool,
+) -> crate::Result<Value> {
+	match result {
+		Err(error)
+			if (unanswered || applied)
+				&& (error.reads_as_nothing_ran() || matches!(error, crate::Error::Internal(_))) =>
+		{
+			let words = error.words();
+			Ok(if unanswered {
+				aidash_domain::coordination::Refusal::ConfigurationOutcomeUnknown { words }
+					.receipt("uncertain")
+			} else {
+				aidash_domain::coordination::Refusal::ConfigurationPartlyApplied { words }
+					.after_kept_part()
+			})
+		}
+		result => result,
+	}
+}
+
 pub fn route(name: &str) -> Option<Route> {
 	let (method, path, description) = match name {
 		"scratch_space_configure" => (
@@ -283,4 +309,51 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"tenant_overview"=>"Read Nodes, memberships, approved definitions, provider connections, Budgets and approval preferences.",
 			_=>route(name).expect("configurator route").description,
 		},schema:inputs(name)})
+}
+
+#[cfg(test)]
+mod settle_tests {
+	use super::settle;
+	use crate::Error;
+	use aidash_domain::agent_result::Explain;
+	use aidash_domain::tool::ReceiptRefusal;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::unanswered(true, false, "uncertain", "configuration_outcome_unknown")]
+	#[case::partly_applied(false, true, "refused", "configuration_partly_applied")]
+	fn a_failure_after_a_change_is_a_receipt(
+		#[case] unanswered: bool,
+		#[case] applied: bool,
+		#[case] status: &str,
+		#[case] code: &str,
+		#[values(
+			Error::Invalid("409 /api/x: {}".into()),
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+			Error::Internal("lost".into())
+		)]
+		error: Error,
+	) {
+		let receipt = settle(Err(error), unanswered, applied).unwrap();
+
+		assert_eq!(receipt["status"], status, "{receipt}");
+		let refusal: ReceiptRefusal = serde_json::from_value(receipt["refusal"].clone()).unwrap();
+		assert_eq!(refusal.explain().code().as_str(), code);
+	}
+
+	#[rstest]
+	fn a_failure_before_any_change_stays_the_calls_error() {
+		assert!(matches!(
+			settle(Err(Error::Invalid("409".into())), false, false),
+			Err(Error::Invalid(_))
+		));
+	}
+
+	#[rstest]
+	fn a_failure_the_call_is_not_recorded_with_stays_its_error() {
+		assert!(matches!(
+			settle(Err(Error::Unavailable("down".into())), false, true),
+			Err(Error::Unavailable(_))
+		));
+	}
 }

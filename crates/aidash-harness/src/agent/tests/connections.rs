@@ -100,7 +100,7 @@ async fn connection_wait_redispatches_the_unchanged_call_after_consent(
 	assert_ne!(keys[0], keys[1], "the saved refusal must not be reused");
 	assert!(keys[1].contains(":connection:1"));
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "original" && *result == json!({"ok":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "original" && *result == done(json!({"ok":true})))
 	);
 }
 
@@ -115,14 +115,22 @@ async fn connection_refusal_stays_a_tool_result_without_an_automatic_wait(
 	#[case] hint: bool,
 ) {
 	let tool = setup(&mut fixture, mode, false);
+	// The Run has the request tool; whether there is a person to ask decides the offer.
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"connection_request".into(),
+			Advertised::builtin("connection_request"),
+		);
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(tool.invocations(), 1);
 	assert!(fixture.backend.0.human.lock().unwrap().is_none());
 	let Some(ContextEvent::Tool { result, .. }) = fixture.run.context.events().last() else {
 		panic!("tool result")
 	};
-	assert_eq!(result["error"], "connection_required");
-	assert_eq!(result.get("hint").is_some(), hint);
+	assert_eq!(result["error"]["code"], "connection_required", "{result}");
+	assert_eq!(result["error"].get("available").is_some(), hint, "{result}");
 }
 
 #[rstest]
@@ -157,7 +165,7 @@ async fn connection_deadline_answers_false_and_retains_the_original_refusal(mut 
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(tool.invocations(), 1);
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"] == "connection_required")
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"]["code"] == "connection_required")
 	);
 }
 
@@ -229,7 +237,7 @@ async fn explicit_connection_request_waits_under_dont_ask_and_returns_the_answer
 		.response = Some(json!({"connected":true}));
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "connect" && *result == json!({"connected":true}))
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool { call, result, .. }) if call.id == "connect" && *result == done(json!({"connected":true})))
 	);
 	assert!(fixture.backend.calls().contains(&"plugins.reconnect"));
 	assert!(
@@ -295,9 +303,13 @@ async fn other_connection_failures_are_not_replayed_or_turned_into_consent(
 	*tool.outputs.lock().unwrap() = [result.clone()].into();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.backend.0.human.lock().unwrap().is_none());
-	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result:actual,..}) if *actual == result)
-	);
+	let Some(ContextEvent::Tool { result: actual, .. }) = fixture.run.context.events().last()
+	else {
+		panic!("the call is answered");
+	};
+	let typed = crate::agent::test_receipts::read(result.clone(), false);
+	assert_eq!(*actual, json!(typed));
+	assert_eq!(actual["status"], "uncertain");
 }
 
 fn unconnected_plugin() -> aidash_domain::agent_plugin::PluginTools {
@@ -349,15 +361,24 @@ async fn a_successful_connection_shaped_body_clears_a_prior_refusal_without_wait
 	let tool = setup(&mut fixture, Some(ApprovalMode::Manual), mcp);
 	tool.connection_errors.lock().unwrap().clear();
 	let body = json!({"error":"connection_required","resource":RESOURCE});
-	*tool.outputs.lock().unwrap() = [body.clone()].into();
+	// An HTTP adapter marks a service's body as from outside; an MCP result has fixed fields.
+	let receipt = if mcp {
+		json!({"content":[],"structuredContent":body})
+	} else {
+		aidash_domain::agent_result::outside_body(body)
+	};
+	*tool.outputs.lock().unwrap() = [receipt.clone()].into();
+	let shown = json!(crate::agent::test_receipts::read(receipt.clone(), false));
+	assert_eq!(shown["status"], "done");
 	seed_refusal(&mut fixture.run);
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(tool.invocations(), 1);
 	assert!(fixture.backend.0.human.lock().unwrap().is_none());
 	assert!(fixture.run.recovery.connection_refusals.is_empty());
-	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result == &body)
-	);
+	let Some(ContextEvent::Tool { result, .. }) = fixture.run.context.events().last() else {
+		panic!("the call is answered");
+	};
+	assert_eq!(*result, shown.clone());
 	assert!(
 		fixture
 			.backend
@@ -371,12 +392,12 @@ async fn a_successful_connection_shaped_body_clears_a_prior_refusal_without_wait
 					== Some(&if mcp {
 						serde_json::to_value(
 							aidash_domain::agent_plugin::interaction::ToolRound::Complete(
-								body.clone(),
+								receipt.clone(),
 							),
 						)
 						.unwrap()
 					} else {
-						body.clone()
+						shown.clone()
 					}))
 	);
 	assert!(
@@ -430,7 +451,7 @@ async fn a_rendered_invalid_error_does_not_clear_a_connection_refusal(
 	);
 	assert!(aidash_application::connection_wait::failure_need(&fixture.run).is_some());
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"] == "ordinary validation error")
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if error_words(result).as_deref() == Some("ordinary validation error"))
 	);
 }
 
@@ -457,7 +478,7 @@ async fn an_earlier_cached_success_does_not_clear_a_later_connection_refusal(
 		)
 		.unwrap()
 	} else {
-		result.clone()
+		done(result.clone())
 	};
 	fixture
 		.backend
@@ -477,7 +498,7 @@ async fn an_earlier_cached_success_does_not_clear_a_later_connection_refusal(
 		refusal.cause
 	);
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result:actual,..}) if actual == &result)
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result:actual,..}) if *actual == done(result.clone()))
 	);
 }
 

@@ -5,6 +5,7 @@ use aidash_application::{Error, tenant_secrets::CallSecret};
 use aidash_domain::oauth_connections::{
 	CONNECTION_REQUIRED, CONNECTION_SCOPE, CONNECTION_UNAVAILABLE,
 };
+use aidash_domain::tool::outside::{Ended, OutsideRefusal};
 use serde_json::{Value, json};
 
 pub(crate) fn challenge(
@@ -54,24 +55,29 @@ pub(crate) fn challenge(
 /// Store outages and a refused pasted secret are ordinary failures, never a waitable
 /// authentication refusal.
 pub(crate) fn error_value(error: &Error) -> Option<Value> {
-	let Error::Invalid(message) = error else {
+	let Error::ToolRefused(refusal) = error else {
 		return None;
 	};
-	let value: Value = serde_json::from_str(message).ok()?;
-	((value["error"] == CONNECTION_UNAVAILABLE && value["resource"].is_string())
-		|| value["error"] == aidash_domain::tenant_secrets::REJECTED)
-		.then_some(value)
-}
-
-/// The failure of a call whose server refused the pasted secret it carried.
-fn secret_rejected() -> Error {
-	Error::Invalid(
+	let refusal = OutsideRefusal::named(refusal)?;
+	let receipt = if *refusal == OutsideRefusal::SecretRejected {
 		json!({
 			"error": aidash_domain::tenant_secrets::REJECTED,
 			"hint": "The server refused the configured secret. Nothing was executed.",
 		})
-		.to_string(),
-	)
+	} else if let OutsideRefusal::ConnectionUnavailable {
+		resource: Some(resource),
+	} = refusal
+	{
+		json!({"error": CONNECTION_UNAVAILABLE, "resource": resource})
+	} else {
+		return None;
+	};
+	Some(refusal.clone().mark(Ended::Refused, receipt))
+}
+
+/// The failure of a call whose server refused the pasted secret it carried.
+fn secret_rejected() -> Error {
+	OutsideRefusal::SecretRejected.error().into()
 }
 
 /// Private transport provenance: an actual server refused a bearer. It is
@@ -100,6 +106,7 @@ pub(crate) fn repeat(error: &Error) -> Option<Error> {
 			.map(Error::from),
 		Error::Connection(cause) => Some(Error::Connection(cause.clone())),
 		Error::Invalid(message) => Some(Error::Invalid(message.clone())),
+		Error::ToolRefused(refusal) => Some(Error::ToolRefused(refusal.clone())),
 		_ => None,
 	}
 }
@@ -161,7 +168,11 @@ pub(crate) fn source_error(error: Error, endpoint: &str) -> Error {
 						scope: None,
 					},
 				),
-				_ => Error::Invalid(json!({"error":code,"resource":resource}).to_string()),
+				_ => OutsideRefusal::ConnectionUnavailable {
+					resource: Some(resource),
+				}
+				.error()
+				.into(),
 			}
 		}
 		_ => error,
@@ -179,7 +190,9 @@ pub(crate) fn validate(
 	{
 		let resource = aidash_domain::oauth_connections::canonical_resource(endpoint)?;
 		if resource != record.resource {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	Ok(())

@@ -22,14 +22,13 @@ use uuid::Uuid;
 pub fn gql_error(error: Error) -> async_graphql::Error {
 	let code = match &error {
 		Error::Unauthorized | Error::CredentialUnauthorized(_) => "UNAUTHORIZED",
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::CredentialForbidden(_)
-		| Error::AuthorityRefused(_) => "FORBIDDEN",
+		Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::AuthorityRefused(_) => {
+			"FORBIDDEN"
+		}
 		Error::NotFound(_) => "NOT_FOUND",
 		Error::Conflict(_) => "CONFLICT",
 		Error::BudgetExhausted { .. } => "BUDGET_EXHAUSTED",
-		Error::Refused(_) => "REFUSED",
+		Error::Refused(_) | Error::ToolRefused(_) => "REFUSED",
 		Error::Unprocessable(_) => "UNPROCESSABLE",
 		Error::Invalid(_) | Error::InvalidDocument(_) => "INVALID",
 		Error::Unavailable(_) => "UNAVAILABLE",

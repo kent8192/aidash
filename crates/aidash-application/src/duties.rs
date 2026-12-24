@@ -4,6 +4,7 @@
 //! an Agent calls a Duty tool. A Duty set up here acts as that person, its
 //! Requester.
 use crate::{Error, Result};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	approval_rules::ApprovalMode,
 	duties::{
@@ -586,7 +587,7 @@ pub async fn list(scope: &mut dyn DutyScope, listing: Listing) -> Result<Vec<Dut
 		Listing::Mine => {}
 		Listing::Tenant => {
 			if !scope.administers().await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 			}
 		}
 		Listing::ScratchSpace(_) => {

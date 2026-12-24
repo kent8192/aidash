@@ -72,7 +72,9 @@ impl Store {
 						"A Task can record at most 64 Outside Versions".into(),
 					));
 				}
-				let mut notes = current.ok_or(Error::Forbidden)?;
+				let mut notes = current.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				notes.insert(key.to_owned(), input.clone());
 				let value = serde_json::to_value(notes)?;
 				crate::database::lock_order::execute_update_for_mode(

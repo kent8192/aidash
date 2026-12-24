@@ -134,7 +134,9 @@ impl RunnerTransport for RunnerHttp {
 				path.split(['/', '?']).nth(2),
 				Some("operations" | "sessions")
 			) {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"a retired Runner API path was requested".into(),
+			));
 		}
 		let trace = crate::telemetry::traceparent();
 		let (status, value) = self

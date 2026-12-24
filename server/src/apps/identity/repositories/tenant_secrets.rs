@@ -204,14 +204,19 @@ async fn answer_setting_in(
 	actor: &str,
 ) -> crate::Result<()> {
 	use crate::apps::execution::models::HumanRequest;
-	let request = HumanRequest::read_in(tx, id, false)
-		.await?
-		.ok_or(crate::Error::Forbidden)?;
+	let request =
+		HumanRequest::read_in(tx, id, false)
+			.await?
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 	let request = HumanRequest::lock_setting(tx, id, request.run_id).await?;
 	let form: aidash_domain::setting_requests::Form = serde_json::from_str(&request.prompt)?;
 	if !matches!(&form, aidash_domain::setting_requests::Form::Secret{name:target,oauth_client:None,..} if target==name)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	HumanRequest::record_answer(
 		tx,
@@ -233,7 +238,9 @@ impl NativeRepository {
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
@@ -282,7 +289,9 @@ impl NativeRepository {
 		authority: Option<Authority>,
 	) -> Result<()> {
 		if value.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();

@@ -91,7 +91,11 @@ pub trait DraftRepository: Send + Sync {
 		_reference: &'o aidash_domain::registry::EntityRef,
 		_images: &'o [aidash_domain::registry::knowledge::ValidatedImage],
 	) -> BoxFuture<'o, Result<(Entry, Vec<Vec<f32>>)>> {
-		Box::pin(async { Err(crate::Error::Forbidden) })
+		Box::pin(async {
+			Err(crate::Error::Internal(
+				"this host does not implement the operation".into(),
+			))
+		})
 	}
 }
 
@@ -166,10 +170,14 @@ pub trait PublicationScope: DraftScope + DefinitionWriter {
 		Ok(None)
 	}
 	async fn insert_image_index(&mut self, _entry: &Entry, _index: Value) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn insert_image_data(&mut self, _entry: &Entry, _data: Value) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	/// Store the extracted texts the canonical records of `entry` describe.
 	async fn insert_texts(
@@ -177,7 +185,9 @@ pub trait PublicationScope: DraftScope + DefinitionWriter {
 		_entry: &Entry,
 		_texts: Vec<aidash_domain::registry::knowledge::StoredText>,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Internal(
+			"this host does not implement the operation".into(),
+		))
 	}
 	async fn validate_prepared_embedding(&mut self, entry: &Entry) -> Result<()> {
 		if self.definition(&entry.id, &entry.version).await? != *entry {

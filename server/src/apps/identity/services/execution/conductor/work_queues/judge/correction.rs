@@ -649,7 +649,7 @@ mod tests {
 			exec.pending_notices[0].recipient.as_deref(),
 			Some("reviewer")
 		);
-		let notice_text = &exec.pending_notices[0].messages[0];
+		let notice_text = exec.pending_notices[0].messages[0].render();
 		assert!(notice_text.contains(&open.request_id));
 		assert!(notice_text.contains(feedback));
 		assert!(!notice_text.contains("req-closed"));
@@ -689,7 +689,12 @@ mod tests {
 			.unwrap();
 		assert_eq!(wake_reader.len(), 1);
 		assert_eq!(wake_reader[0].recipient.as_deref(), Some("reader"));
-		assert_eq!(wake_reader[0].messages, vec!["Corrected review".to_owned()]);
+		assert_eq!(
+			wake_reader[0].messages,
+			vec![aidash_domain::agent_result::NoticeText::agent(
+				"Corrected review"
+			)]
+		);
 		let final_pass = exec
 			.work
 			.pass(&doc, "reader", "Updated reader draft", None, 4)
@@ -848,7 +853,10 @@ mod tests {
 		let wake_collector = probe.absorb(&doc, outside);
 		assert_eq!(wake_collector.len(), 1);
 		assert_eq!(wake_collector[0].recipient.as_deref(), Some("collector"));
-		assert_eq!(wake_collector[0].messages, vec!["New reader".to_owned()]);
+		assert_eq!(
+			wake_collector[0].messages,
+			vec![aidash_domain::agent_result::NoticeText::agent("New reader")]
+		);
 	}
 
 	#[test]

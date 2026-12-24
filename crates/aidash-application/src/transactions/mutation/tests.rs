@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Message, RecoveryState, RunControl, RunPhase, RunState, Task, Thread,
 	context::{Context, ContextUsage},
@@ -540,7 +541,7 @@ async fn a_share_whose_part_is_for_another_node_is_refused(mut scope: Scope) {
 	);
 	assert!(matches!(
 		apply(&mut scope, HOME, &sealed(&manifest, WORKER)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(scope.calls.is_empty());
 	assert!(scope.end_locks.is_empty());

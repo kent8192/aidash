@@ -126,12 +126,16 @@ impl Invitations {
 			(Actor::DeploymentAdministrator, Some(origin)) => {
 				Ok(Issuer::DeploymentAdministrator(origin))
 			}
-			(Actor::DeploymentAdministrator, None) => Err(Error::Forbidden),
+			(Actor::DeploymentAdministrator, None) => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 			(Actor::Subject(identity), origin) => {
 				let (identity_id, mapping) =
 					super::configurator::mapping(&identity, origin.as_ref())?;
 				if identity.tenant != tenant {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				identity.check_binding(&self.runtime.store.pool).await?;
 				Ok(Issuer::TenantAdministrator(Arc::new(
@@ -149,10 +153,8 @@ impl Invitations {
 
 	/// Audits a Tenant Administrator's denial after its transaction rolled back.
 	async fn finish<T>(&self, issuer: &Issuer, result: Result<T>) -> Result<T> {
-		if let (
-			Issuer::TenantAdministrator(administrator),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)),
-		) = (issuer, &result)
+		if let (Issuer::TenantAdministrator(administrator), Err(Error::ForbiddenBecause(_))) =
+			(issuer, &result)
 		{
 			administrator
 				.record_denial(&self.runtime.store.pool)
@@ -165,7 +167,9 @@ impl Invitations {
 		if self.runtime.config.tenancy.invitations {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 		}
 	}
 
@@ -298,7 +302,9 @@ impl Invitations {
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let identity = f
 			.store
@@ -313,7 +319,9 @@ impl Invitations {
 				.dashboard_policy()
 				.is_some_and(|policy| policy.unrestricted(&identity.issuer))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(BrowserOrigin::unmapped(config, &session))
 	}
@@ -440,7 +448,7 @@ impl Invitations {
 				self.runtime.config.dashboard_policy(),
 			) {
 				Ok(administrator) => administrators.push(Arc::new(administrator)),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -479,8 +487,7 @@ impl Invitations {
 			{
 				Ok(snapshot) => snapshot,
 				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::CredentialForbidden(_)
 					| Error::AccountSuspended { .. },
@@ -786,10 +793,10 @@ fn approval_refusal(error: &Error) -> bool {
 			| Error::Conflict(_)
 			| Error::NotFound(_)
 			| Error::Unauthorized
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unprocessable(_)
 			| Error::Refused(_)
+			| Error::ToolRefused(_)
 			| Error::TenantDeleted
 			| Error::NodeLimitReached
 			| Error::PolicyBusy { .. }

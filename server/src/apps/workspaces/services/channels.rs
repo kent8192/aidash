@@ -45,7 +45,9 @@ impl Channels {
 		use crate::apps::federation::remote::services::wire::Wire;
 
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let directory = &self.runtime.store;
 		let location = directory

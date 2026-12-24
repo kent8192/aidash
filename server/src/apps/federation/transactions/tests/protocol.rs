@@ -613,16 +613,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
 		assert!(
-			matches!(
-				participant::reserve(
+			matches!(&participant::reserve(
 					&b.f,
 					None,
 					a.address.as_str(),
 					&share_for(&a.f, &fresh, &b.address).await
 				)
-				.await,
-				Err(aidash_server::Error::Forbidden)
-			),
+				.await, Err(error) if error.is_forbidden()),
 			"retiring the queue must not restore old Run authority"
 		);
 	}

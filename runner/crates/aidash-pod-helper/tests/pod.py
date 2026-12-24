@@ -159,7 +159,7 @@ def test_files():
     folder = scratch / 'threads' / thread
     folder.mkdir(parents=True)
     (folder / 'link').symlink_to(dest)
-    assert files('clear_thread', thread_id=thread)['result']['cleared']
+    assert files('clear_thread', thread_id=thread, clears=1)['result']['cleared']
     assert not folder.exists() and dest.exists()
     # The staging mount has room, the destination mount does not.
     block = base64.b64encode(bytes(1 << 20)).decode()

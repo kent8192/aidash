@@ -54,7 +54,9 @@ impl Clients {
 		match destination {
 			Destination::Permitted => Ok(&self.permitted),
 			Destination::PublicOnly => Ok(&self.public),
-			Destination::Forbidden => Err(Error::Forbidden),
+			Destination::Forbidden => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)),
 		}
 	}
 }
@@ -91,7 +93,7 @@ pub(crate) fn public_client_timeout(
 pub(crate) fn send_error(error: reqwest::Error) -> Error {
 	if refused(&error) {
 		tracing::warn!("endpoint refused: its host resolves to a non-public address");
-		return Error::Forbidden;
+		return Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied);
 	}
 	crate::http_error(error)
 }

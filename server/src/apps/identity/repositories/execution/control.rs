@@ -160,10 +160,9 @@ impl RunControlScope for Scope<'_> {
 		// it: a dependency restricted to the Agent that uses it, or an Agent version restricted to
 		// its delegating parent, would otherwise refuse the person (ADR 0095). The grant is
 		// already locked by the resume's ownership check.
-		let grant = self
-			.lock_execution_grant(run.id)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let grant = self.lock_execution_grant(run.id).await?.ok_or_else(|| {
+			aidash_application::Error::Internal("the resumed Run has no execution grant".into())
+		})?;
 		let person = std::mem::replace(&mut self.access.subjects, grant.subject_chain);
 		let blocked = super::guard::use_block(self.access, &metadata, true).await;
 		// Who may be told its name is decided as the person, so restore their subjects first.

@@ -1,7 +1,8 @@
 //! Provider-owned operation facts. Descriptors select and constrain these facts.
 use super::{
-	AuthorizationRequirement, Concurrency, Continuation, DisclosureBoundary, ToolAuthorization,
-	ToolBehavior, ToolConfig, ToolContract, ToolEffect, ToolIdentity, ToolReach, builtin_contract,
+	AuthorizationRequirement, Concurrency, Continuation, DisclosureBoundary, Settles,
+	ToolAuthorization, ToolBehavior, ToolConfig, ToolContract, ToolEffect, ToolIdentity, ToolReach,
+	builtin_contract,
 };
 use crate::{
 	Error, Result,
@@ -373,7 +374,7 @@ impl ToolDescriptor {
 			contract.identity = ToolIdentity::Builtin(tool.id.into());
 			contract.provider_owned = true;
 			if !tool.is_read_only() {
-				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.effect = ToolEffect::Unsafe(Settles::Person);
 				contract.behavior.tool_call_approval = true;
 			}
 			contract
@@ -423,7 +424,7 @@ impl ToolDescriptor {
 			}
 			let mut contract = ToolContract::registry(identity.local(), transport);
 			if self.tier == ToolTier::Preinstalled && !matches!(transport, ToolConfig::Mcp { .. }) {
-				contract.behavior.effect = ToolEffect::Unsafe;
+				contract.behavior.effect = ToolEffect::Unsafe(Settles::Person);
 				contract.behavior.tool_call_approval = true;
 				contract.behavior.read_only_operation = false;
 			}

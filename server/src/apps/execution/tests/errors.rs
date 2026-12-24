@@ -47,15 +47,15 @@ fn credential_refusals_keep_status_and_report_the_reason() {
 }
 
 #[test]
-fn a_refusal_with_a_reason_reads_exactly_like_one_without() {
+fn a_refusal_reads_the_same_whatever_its_reason() {
 	use aidash_application::Error as ApplicationError;
 	use aidash_domain::{Error as DomainError, ForbiddenReason};
 	let reason = ForbiddenReason::PolicyDenied;
 	let lifted = ApplicationError::from(DomainError::ForbiddenBecause(reason));
 	assert!(matches!(lifted, ApplicationError::ForbiddenBecause(_)));
-	let plain = Error::Forbidden;
+	let plain = Error::ForbiddenBecause(ForbiddenReason::NotVisible);
 	assert!(plain.is_forbidden());
-	assert_eq!(plain.forbidden_reason(), None);
+	assert_eq!(plain.forbidden_reason(), Some(ForbiddenReason::NotVisible));
 	let message = plain.to_string();
 	let plain = plain.http_response();
 	assert_eq!(plain.status.as_u16(), 403);

@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	nodes::NodeAddress,
 	registry::{
@@ -179,7 +180,13 @@ async fn reading_the_impact_needs_the_right_to_withdraw() {
 	// Act
 	let result = impact(&mut fixture, &decider()).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		),
+		"{result:?}"
+	);
 	assert!(fixture.run_queries.is_empty());
 }
 

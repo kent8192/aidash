@@ -147,7 +147,9 @@ async fn lookup_parsed(
 						|| kind == RUN || kind == super::tools::script::INLINE_SCRIPT)
 			});
 		if !active {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 	}
 	if row.kind == PREPARATION {
@@ -160,7 +162,9 @@ async fn lookup_parsed(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if active.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	Ok(row)

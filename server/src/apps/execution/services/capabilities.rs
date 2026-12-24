@@ -2,6 +2,7 @@
 use crate::{
 	Result, domain::Run, federation::Home, provider::ToolSpec, registry::Entry, store::Store,
 };
+use aidash_application::ports::execution::CallRecord;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -25,6 +26,21 @@ pub trait Tool: Send + Sync {
 		input: Value,
 		key: &str,
 	) -> Result<Value>;
+	/// See `ExecutionTool::recorded`.
+	async fn recorded(
+		&self,
+		_context: &ToolContext,
+		_input: Value,
+		_key: &str,
+	) -> Result<CallRecord> {
+		Ok(CallRecord::Unknown)
+	}
+	/// See `ExecutionTool::agent_result`.
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult;
 }
 pub fn validate_config(value: &Value) -> Result<()> {
 	crate::bootstrap::registry_validation()
@@ -49,6 +65,13 @@ impl PluginTool {
 }
 #[async_trait]
 impl Tool for PluginTool {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		self.application().agent_result(receipt)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.application().contract()
 	}
@@ -79,6 +102,13 @@ impl Tool for PluginTool {
 struct Builtin(aidash_application::tools::Builtin);
 #[async_trait]
 impl Tool for Builtin {
+	fn agent_result(
+		&self,
+		receipt: Value,
+		replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::tool::builtin_result(self.0.name, receipt, replay_safe)
+	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.0.contract()
 	}
@@ -87,6 +117,20 @@ impl Tool for Builtin {
 	}
 	fn replay_safe(&self) -> bool {
 		self.0.replay_safe()
+	}
+	async fn recorded(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<CallRecord> {
+		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
+		self.0
+			.recorded(
+				&aidash_application::tools::ToolContext {
+					operations: &operations,
+					run: &ctx.run,
+				},
+				input,
+				key,
+			)
+			.await
+			.map_err(Into::into)
 	}
 	async fn invoke(
 		&self,
@@ -99,7 +143,9 @@ impl Tool for Builtin {
 		// so this does not ask for a task without a transaction. Whatever does
 		// external I/O asks for itself.
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
-		self.0
+		let name = self.0.name;
+		let result = self
+			.0
 			.invoke(
 				outside,
 				&aidash_application::tools::ToolContext {
@@ -109,8 +155,8 @@ impl Tool for Builtin {
 				input,
 				key,
 			)
-			.await
-			.map_err(Into::into)
+			.await;
+		aidash_application::tools::knowledge::settle(name, result).map_err(Into::into)
 	}
 }
 pub fn builtins() -> BTreeMap<String, Arc<dyn Tool>> {

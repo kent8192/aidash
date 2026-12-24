@@ -2692,8 +2692,8 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
 			// Catalog Approval cannot expose a Runner-only tool on a Deployment
 			// without a Runner. The batch advances after the refusal.
-			"/error",
-			json!("unavailable tool apply_patch"),
+			"/error/message",
+			json!("This Run has no tool named apply_patch."),
 		),
 		(
 			"aidash_api_catalog",
@@ -2753,7 +2753,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			.context
 			.events()
 			.find_map(|event| match event {
-				ContextEvent::Tool { call, result, .. } if call.id == name => Some(result),
+				ContextEvent::Tool { call, result, .. } if call.id == name => {
+					Some(common::tool_receipt(result))
+				}
 				_ => None,
 			})
 			.unwrap_or_else(|| {

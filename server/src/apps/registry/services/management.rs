@@ -137,7 +137,9 @@ impl RegistryManagement {
 	pub(crate) async fn registry_list(&self, actor: Actor, search: Search) -> Result<Response> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let entries =
 			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -153,7 +155,9 @@ impl RegistryManagement {
 	) -> Result<Response> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let entry = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -172,7 +176,9 @@ impl RegistryManagement {
 	) -> Result<crate::apps::registry::serializers::contracts::RegistryVersions> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -199,7 +205,9 @@ impl RegistryManagement {
 		node: aidash_domain::nodes::NodeName,
 	) -> Result<Vec<ReferenceRevocationHint>> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -260,7 +268,9 @@ impl RegistryManagement {
 		}
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let key = headers
 			.get("idempotency-key")
@@ -411,7 +421,9 @@ impl RegistryManagement {
 			topology::{Rule, Violation},
 		};
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let f = &self.runtime;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -514,7 +526,9 @@ impl RegistryManagement {
 	) -> Result<McpToolHint> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -546,7 +560,6 @@ impl RegistryManagement {
 			error @ (aidash_application::Error::Upstream(_)
 			| aidash_application::Error::Internal(_)
 			| aidash_application::Error::Unavailable(_)
-			| aidash_application::Error::Forbidden
 			| aidash_application::Error::ForbiddenBecause(_)) => {
 				tracing::debug!(%error, "MCP tool hint unavailable");
 				Error::Invalid("the MCP server could not be read".into())
@@ -565,7 +578,9 @@ impl RegistryManagement {
 	) -> Result<crate::skill_import::ImportResult> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -594,7 +609,9 @@ impl RegistryManagement {
 		request: PluginImportRequest,
 	) -> Result<AgentPluginImportResult> {
 		let Actor::Subject(ref identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let source = crate::bootstrap::agent_plugin_import(&self.runtime.config, &identity.tenant)?;
 		agent_plugin_import::import(&self.runtime, &source, actor, request).await
@@ -620,7 +637,9 @@ impl RegistryManagement {
 	) -> Result<Vec<Fact>> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -638,7 +657,9 @@ impl RegistryManagement {
 						serde_json::json!({"kind": "agent"}),
 					);
 					if !access.decide(&collection, "registry.read").await? {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					let agent = SqlScope(&mut access.tx).definition(&id, &version).await?;
 					if agent.kind != "agent" {
@@ -646,7 +667,9 @@ impl RegistryManagement {
 					}
 					let resource = catalog::resource(access, &agent);
 					if !access.decide(&resource, "registry.read").await? {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						));
 					}
 					let node = access.node_id.clone();
 					let snapshot = crate::apps::registry::repositories::bindings::snapshot(
@@ -665,7 +688,9 @@ impl RegistryManagement {
 						};
 						let resource = catalog::resource(access, &resolved.definition);
 						if !access.decide(&resource, "registry.read").await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							));
 						}
 						// A bound tool that names no shared Tenant Secret
 						// (none, or a personal-only one) has no readiness fact.

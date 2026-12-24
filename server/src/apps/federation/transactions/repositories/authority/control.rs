@@ -154,10 +154,12 @@ impl AuthorityRepository for Repository {
 		Ok(())
 	}
 	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight> {
-		let admitted = self
-			.admitted
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let admitted =
+			self.admitted
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let input: dto::Preflight = transport::remote(
 			&self.runtime,
 			aidash_domain::federation::route::Sender {

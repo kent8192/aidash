@@ -4,7 +4,8 @@ use crate::Result;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Cond, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -26,6 +27,12 @@ pub(crate) enum LostOutcome {
 	Uncertain,
 	/// Closed to replay and reconciliation: a warning goes with the work.
 	Unrecorded,
+}
+
+/// A finished row that may or may not have had its effect, whatever the reason
+/// (ADR 0258): a refusal on a retry keeps the refusal's code.
+pub(crate) fn result_uncertain() -> SimpleExpr {
+	Expr::cust("result->>'status' = 'uncertain'").into()
 }
 
 const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
@@ -59,8 +66,53 @@ impl Invocation {
 			.rows_affected
 			== 1)
 	}
+	/// Whether an earlier attempt of call `key`, or of one of its MCP rounds, may have
+	/// reached its effect. A later refusal then cannot say that nothing ran (ADR 0258).
+	/// Read before the attempt journals anything.
+	pub(crate) async fn dispatched(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<bool> {
+		// An open row proves that nothing was sent only while its delivery is pending and
+		// no attempt before that one was dispatched.
+		let open = Cond::all()
+			.add(Expr::col("status").is_in(["STARTED", "UNCERTAIN"]))
+			.add(
+				Cond::any()
+					.add(Expr::col("delivery_pending").eq(Expr::value(false)))
+					.add(Expr::col("uncertain_reason").is_not_null()),
+			);
+		// A finished round counts too: the server received the call before it asked
+		// for input.
+		let finished = Cond::all()
+			.add(Expr::col("status").eq(Expr::value("COMPLETED")))
+			.add(Expr::cust(
+				"result->'error'->>'may_have_run' IS DISTINCT FROM 'false'",
+			));
+		let sql = Query::select()
+			.column(Alias::new("idempotency_key"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.cond_where(
+				Cond::all()
+					.add(
+						Cond::any()
+							.add(Expr::col("idempotency_key").eq(Expr::value(key)))
+							.add(Expr::col("idempotency_key").like(format!("{key}:mcp:%"))),
+					)
+					.add(Cond::any().add(open).add(finished)),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		Ok(crate::database::native::query_scalar::<String>(&sql)
+			.scalar_optional(tx)
+			.await?
+			.is_some())
+	}
 	/// A `STARTED` call refused by an authority check that paused the Run. Resuming starts it
-	/// again, so only a call that proved nothing ran may end this way.
+	/// again, so only a call that proved nothing ran may end this way: a call with an earlier
+	/// attempt that was dispatched stays `STARTED`.
 	pub(crate) async fn refuse(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -75,6 +127,7 @@ impl Invocation {
 			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
+			.and_where(Expr::col("uncertain_reason").is_null())
 			.build(PostgresQueryBuilder);
 		Ok(tx
 			.execute(&sql, convert_values(values))
@@ -111,7 +164,12 @@ impl Invocation {
 			.columns(["run_id", "idempotency_key", "tool", "status"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").is_in(runs.iter().copied().map(Expr::value)))
-			.and_where(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+			.cond_where(
+				Cond::any()
+					.add(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+					// The Agent was left to check these; a successor is still warned.
+					.add(result_uncertain()),
+			)
 			.and_where(Expr::col("replay_safe").eq(Expr::value(false)))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.order_by(Alias::new("idempotency_key"), Order::Asc)

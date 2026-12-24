@@ -88,7 +88,9 @@ impl Authority {
 			.and_then(|scope| scope.tenant_name())
 			.is_none_or(|tenant| tenant.as_str() != self.identity.tenant)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let snapshot = self.identity.lock_with_mode(tx, false).await?;
 		if let Some(hold) = hold {

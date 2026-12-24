@@ -2181,7 +2181,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -2190,7 +2190,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -3204,7 +3212,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -3213,7 +3221,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -4262,7 +4278,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -4271,7 +4287,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -5227,7 +5251,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -5236,7 +5260,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -6287,7 +6319,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -6296,7 +6328,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -7705,7 +7745,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -7714,7 +7754,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -34913,7 +34961,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -34922,7 +34970,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -40284,7 +40340,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -40293,7 +40349,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -54980,7 +55044,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -54989,7 +55053,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -59731,7 +59803,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -59740,7 +59812,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -60870,7 +60950,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -60879,7 +60959,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
@@ -62421,7 +62509,7 @@
             "type": "string"
           },
           "ForbiddenReason": {
-            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nIt never reaches the caller: a refusal with a reason and one without read the same over HTTP\nand to a model (ADR 0120). A refusal whose reason is not known stays `Error::Forbidden`, so\nthere is no variant for an unspecified one.",
+            "description": "The internal reason carried by `Error::ForbiddenBecause`.\n\nHTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An\nAgent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words\nare those of a resource that does not exist. Every refusal states one, so there is no\nvariant for an unspecified reason.",
             "enum": [
               "policy_denied",
               "read_recheck_failed",
@@ -62430,7 +62518,15 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted",
+              "subnode_thread_read_only",
+              "thread_not_conducted"
             ],
             "type": "string"
           },
