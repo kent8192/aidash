@@ -317,7 +317,7 @@ pub(crate) async fn installation_executor(
 		core::exception::Error as FrameworkError,
 		query::{Alias, ColumnRef, Expr, ExprTrait, Query},
 	};
-	lock_order::advisory_xact_shared(
+	lock_order::queries::advisory_xact_shared_late(
 		tx,
 		LockResource::AdvisoryDistribution,
 		LockKey::Int(74_003_201),

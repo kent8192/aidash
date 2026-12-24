@@ -246,7 +246,7 @@ pub(crate) async fn prepare_list(
 			// Ask for the Thread permissions only when an action could follow.
 			let can_act = (ended || unsaved)
 				&& access.allowed(thread, "thread.read").await?
-				&& access.allowed(thread, "message.create").await?;
+				&& access.allowed_shown(thread, "message.create").await?;
 			let participant = ended && can_act;
 			let open = super::unsaved::discardable(&layer);
 			let may_clear = participant

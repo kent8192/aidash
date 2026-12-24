@@ -231,13 +231,8 @@ pub(crate) enum ThreadState {
 	Closed,
 }
 
-/// Lock only conducted Threads here. Existing direct writers retain their
-/// original lock modes. Archive and reopening serialize on this same row.
-pub(crate) async fn check(
-	tx: &mut crate::database::native::Transaction,
-	thread: Uuid,
-) -> Result<ThreadState> {
-	let query = Query::select()
+fn conducted_query(thread: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
 		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
@@ -246,18 +241,113 @@ pub(crate) async fn check(
 				.eq(true)
 				.or(Expr::col("card_thread_id").is_not_null()),
 		)
-		.to_owned();
-	let Some(row) = crate::database::lock_order::query_optional(
+		.to_owned()
+}
+
+/// The locked row of a conducted Thread, or none for a plain one. A caller
+/// that already checked the Thread's owner is refused instead of waiting,
+/// because the ownership row ranks after the Thread (ADR 0256).
+async fn locked_row(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<Option<crate::database::native::Row>> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, late_in, query_optional};
+	let keys = vec![LockKey::Uuid(thread)];
+	let behavior = late_in(&mut **tx, LockResource::Threads, &keys).await?;
+	query_optional(
 		&mut **tx,
-		crate::database::lock_order::LockResource::Threads,
-		vec![crate::database::lock_order::LockKey::Uuid(thread)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		None,
-		query,
+		LockResource::Threads,
+		keys,
+		LockMode::NoKeyUpdate,
+		behavior,
+		conducted_query(thread),
 		None,
 	)
-	.await?
-	else {
+	.await
+}
+
+/// Waits for the Thread of a write before its owner is checked (ADR 0256). It
+/// says nothing about the Thread, so it may run before the caller is
+/// authorized. The write locks a plain Thread too, but only after that check,
+/// so this takes both kinds. Work that already holds a later lock, such as a
+/// Run's, takes only what [`check`] needs.
+pub(crate) async fn hold(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held, late};
+	let key = LockKey::Uuid(thread);
+	if is_held(tx, LockResource::Threads, &key, LockMode::KeyShare)
+		|| late(tx, LockResource::Threads, &[key]).is_some()
+	{
+		return locked_row(tx, thread).await.map(|_| ());
+	}
+	crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **tx, thread).await
+}
+
+/// Waits for the Thread that a row of `table` belongs to, if it is conducted.
+async fn hold_thread_of(
+	tx: &mut crate::database::native::Transaction,
+	table: &str,
+	id: Uuid,
+) -> Result<()> {
+	let thread: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new(table))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	match thread {
+		Some(thread) => locked_row(tx, thread).await.map(|_| ()),
+		None => Ok(()),
+	}
+}
+
+pub(crate) async fn hold_of_task(
+	tx: &mut crate::database::native::Transaction,
+	task: Uuid,
+) -> Result<()> {
+	hold_thread_of(tx, "tasks", task).await
+}
+
+pub(crate) async fn hold_of_run(
+	tx: &mut crate::database::native::Transaction,
+	run: Uuid,
+) -> Result<()> {
+	hold_thread_of(tx, "task_executions", run).await
+}
+
+/// Lock only conducted Threads here. Existing direct writers retain their
+/// original lock modes. Archive and reopening serialize on this same row.
+pub(crate) async fn check(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<ThreadState> {
+	let row = locked_row(tx, thread).await?;
+	state(tx, thread, row).await
+}
+
+/// [`check`] for what a page shows. No write follows, so nothing is locked.
+pub(crate) async fn shown(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<ThreadState> {
+	let sql = conducted_query(thread).to_string(PostgresQueryBuilder);
+	let row = crate::database::native::query(&sql)
+		.fetch_optional(&mut **tx)
+		.await?;
+	state(tx, thread, row).await
+}
+
+async fn state(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	row: Option<crate::database::native::Row>,
+) -> Result<ThreadState> {
+	let Some(row) = row else {
 		return Ok(ThreadState::Plain);
 	};
 	type Time = Option<chrono::DateTime<chrono::Utc>>;

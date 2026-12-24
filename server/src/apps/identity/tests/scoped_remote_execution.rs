@@ -5090,6 +5090,12 @@ async fn the_home_answers_the_tool_ask_of_a_run_that_slept_past_its_grants_lifet
 	assert_eq!(ask["id"], json!(p.grant), "{listed}");
 	assert_eq!(ask["call"], json!(call), "{listed}");
 	assert_eq!(ask["key"], "task_delegate", "{listed}");
+	let audited = "SELECT count(*) FROM authorization_decisions WHERE tenant = 'acme' \
+		 AND action = 'node.federation_tools.manage' AND (decision->>'allowed')::boolean";
+	let before: i64 = sqlx::query_scalar(audited)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let (status, answered) = administrator
 		.send(
 			"POST",
@@ -5099,6 +5105,11 @@ async fn the_home_answers_the_tool_ask_of_a_run_that_slept_past_its_grants_lifet
 		.await;
 	assert_eq!(status, 200, "{answered}");
 	assert_eq!(answered["resumed"], true, "{answered}");
+	let after: i64 = sqlx::query_scalar(audited)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(after - before, 1, "one answer leaves one audit record");
 	let additions: Value = sqlx::query_scalar(
 		"SELECT tool_request_additions FROM authorization_remote_grants WHERE id = $1",
 	)

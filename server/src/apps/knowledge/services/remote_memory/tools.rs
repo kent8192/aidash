@@ -23,12 +23,11 @@ pub(crate) async fn binding(
 		.column(Alias::new("semantic"))
 		.from(Alias::new("authorization_remote_grants"))
 		.and_where(Expr::col("id").eq(Expr::value(grant)));
-	let saved: Option<serde_json::Value> = lock_order::scalar_optional(
+	let saved: Option<serde_json::Value> = lock_order::late::scalar_optional(
 		lease.tx().as_mut(),
 		LockResource::AuthorizationRemoteGrants,
 		vec![LockKey::Uuid(grant)],
 		LockMode::Share,
-		None,
 		query,
 	)
 	.await?;

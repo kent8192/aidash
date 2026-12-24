@@ -301,20 +301,27 @@ async fn ask(
 		)
 	})?;
 	if bound != run.id {
-		let active: Option<Uuid> = crate::database::lock_order::scalar_optional(
-			&mut **access.tx,
-			crate::database::lock_order::LockResource::Subnodes,
-			vec![crate::database::lock_order::LockKey::All],
-			crate::database::lock_order::LockMode::Share,
-			None,
-			Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("subnodes"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.and_where(Expr::col("state").eq("active"))
-				.to_owned(),
-		)
-		.await?;
+		let active: Option<Uuid> =
+			match subnodes::of_thread(access.tx.as_mut(), run.thread_id).await? {
+				Some(subnode) => {
+					crate::database::lock_order::scalar_optional(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::Subnodes,
+						vec![crate::database::lock_order::LockKey::Uuid(subnode)],
+						crate::database::lock_order::LockMode::Share,
+						None,
+						// orm-query-exception: `lock_order` adds the row lock to this query
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("subnodes"))
+							.and_where(Expr::col("id").eq(Expr::value(subnode)))
+							.and_where(Expr::col("state").eq("active"))
+							.to_owned(),
+					)
+					.await?
+				}
+				None => None,
+			};
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
 		let doc = super::work_queues::pinned_document_for_task(&saved, run.task_id);
 		let queue_participant =

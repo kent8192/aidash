@@ -79,12 +79,20 @@ where
 			let query_bind_1 = run.id;
 			let query_bind_2 = coordinator;
 			let query_bind_3 = run.task_id;
+			// Another target of the transaction may have been checked before.
+			let keys = vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)];
+			let behavior = crate::database::lock_order::late_in(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+				&keys,
+			)
+			.await?;
 			crate::database::lock_order::queries::query_optional_columns(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
-				vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				Query::select()
 					.columns([
 						Alias::new("tenant"),

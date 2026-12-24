@@ -35,14 +35,12 @@ async fn records(tx: &mut dyn TransactionExecutor, grant: Uuid, lock: bool) -> R
 		.from(Alias::new("authorization_remote_execution"))
 		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
 	let row = if lock {
-		crate::database::lock_order::query_optional(
+		crate::database::lock_order::late::query_optional(
 			tx,
 			crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
 			vec![crate::database::lock_order::LockKey::Uuid(grant)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
-			None,
 		)
 		.await?
 		.map(crate::database::native::Row::into_inner)

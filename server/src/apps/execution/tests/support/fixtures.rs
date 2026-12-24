@@ -11,8 +11,8 @@ use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{path::PathBuf, str::FromStr, sync::Arc};
+use sqlx::postgres::PgPoolOptions;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 /// A loaded runner stretches correct requests past the shipped 30 s budget, and
@@ -1852,19 +1852,20 @@ pub fn execution_database(
 			})
 			.await;
 		let url = logins.server_url;
-		let options = PgConnectOptions::from_str(&url)
-			.unwrap()
-			.application_name(&database);
+		// The server's own pool: it confirms that a cancelled step's transaction
+		// has ended when the connection comes back, which the step waits for.
+		let mut named = reqwest::Url::parse(&url).unwrap();
+		named
+			.query_pairs_mut()
+			.append_pair("application_name", &database);
 		let pool = environment
 			.bounded_setup(
 				format!("connect the server pool to {database}"),
-				PgPoolOptions::new()
-					.max_connections(max_connections)
-					// Match the server pool so its timeout precedes the HTTP deadline.
-					.acquire_timeout(std::time::Duration::from_secs(10))
-					.connect_with(options),
+				aidash_server::database::runtime::connect(named.as_str(), max_connections),
 			)
 			.await
+			.unwrap()
+			.into_postgres()
 			.unwrap();
 		Arc::new(ExecutionDatabase {
 			storage: tempfile::tempdir().unwrap(),

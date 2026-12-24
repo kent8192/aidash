@@ -35,6 +35,7 @@ impl AuthorizationCredential {
 			.filter(Self::field_issued_by().ne("dashboard-oidc"))
 			.filter(Self::field_revoked_at().is_null())
 			.filter(Self::field_expires_at().gt(now))
+			.order_by(&["id"])
 			.all_with_executor(tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
@@ -86,7 +87,17 @@ impl TenantAdministrator {
 			} else {
 				None
 			};
-			let held = self.lock_change(tx, may_change, action).await;
+			let held = async {
+				let snapshot = self.lock_policy(tx, may_change).await?;
+				// Locks the Tenant row against issuance under the maximum being
+				// replaced. It ranks before this administrator's own rows (ADR 0256).
+				if may_change {
+					super::super::Tenant::credential_maximum(tx, self.tenant(), deployment, true)
+						.await?;
+				}
+				self.hold_change(tx, snapshot, may_change, action).await
+			}
+			.await;
 			let snapshot = if let Some(waiting) = waiting {
 				waiting.settle(tx, held).await?
 			} else {
@@ -97,8 +108,6 @@ impl TenantAdministrator {
 			routes
 				.lock_maximum_placement(&mut cells, tx, self.tenant())
 				.await?;
-			// Locks the Tenant row against issuance under the maximum being replaced.
-			super::super::Tenant::credential_maximum(tx, self.tenant(), deployment, true).await?;
 			let assignments: Vec<FieldAssignment> = vec![
 				(
 					super::super::Tenant::field_credential_max_seconds(),
@@ -216,20 +225,30 @@ impl TenantAdministrator {
 			.store
 			.pool
 			.atomic(&self.scope()?, async |tx| {
-				let snapshot = self.lock(tx, false).await?;
+				let snapshot = self.lock_policy(tx, false).await?;
+				// The Tenant row ranks before this administrator's own rows (ADR 0256).
+				let maximum = if own {
+					None
+				} else {
+					Some(
+						super::super::Tenant::credential_maximum(
+							tx,
+							self.tenant(),
+							deployment_maximum,
+							false,
+						)
+						.await?,
+					)
+				};
+				let snapshot = self.hold(tx, snapshot).await?;
 				let (evaluation, decision) = if own {
 					credentials::validate_lifetime(lifetime)?;
 					self.authorize(&snapshot, rules::CREDENTIAL_CREATE, subject, json!({}))?
 				} else {
 					let audit = self.authorize_issuable(tx, &snapshot, subject).await?;
-					let maximum = super::super::Tenant::credential_maximum(
-						tx,
-						self.tenant(),
-						deployment_maximum,
-						false,
-					)
-					.await?;
-					credentials::validate_tenant_lifetime(lifetime, maximum)?;
+					if let Some(maximum) = maximum {
+						credentials::validate_tenant_lifetime(lifetime, maximum)?;
+					}
 					audit
 				};
 				if !crate::authorization::identity::enabled(&snapshot, subject) {
@@ -348,15 +367,39 @@ impl TenantAdministrator {
 			}
 			let waiting = crate::database::authority_change::raise(tx, self.tenant()).await?;
 			let held = async {
-				let snapshot = self.lock(tx, false).await?;
+				let snapshot = self.lock_policy(tx, false).await?;
 				let remote = routes
 					.remote_credential(tx, &snapshot, id, located.as_ref())
 					.await?;
+				// The credential to revoke ranks after this administrator's
+				// identity and before its Mapping and session, and the two
+				// credentials are taken in ID order (ADR 0256).
+				super::super::DashboardIdentity::lock_each(
+					tx,
+					[(
+						self.identity_id,
+						crate::database::lock_order::LockMode::KeyShare,
+					)],
+				)
+				.await?;
+				if remote.is_none() && self.identity.credential_id < id {
+					// [`Self::hold`] decides whether it still acts.
+					crate::database::lock_order::gateway_found_late(
+						tx,
+						crate::database::lock_order::GatewayLock::Credential {
+							id: self.identity.credential_id,
+							subject: self.identity.subject.clone(),
+							parent: false,
+						},
+					)
+					.await?;
+				}
 				let found = if remote.is_none() {
 					AuthorizationCredential::exportable(tx, self.tenant(), id).await?
 				} else {
 					None
 				};
+				let snapshot = self.hold(tx, snapshot).await?;
 				Ok((snapshot, remote, found))
 			}
 			.await;
@@ -412,6 +455,9 @@ impl TenantAdministrator {
 			} else {
 				None
 			};
+			if found.is_none() {
+				return Err(Error::NotFound("credential".into()));
+			}
 			let revoked = AuthorizationCredential::revoke_in(tx, self.tenant(), id).await?;
 			if let Some((evaluation, decision)) = audit {
 				super::super::AuthorizationDecision::append(

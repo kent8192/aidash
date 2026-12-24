@@ -190,23 +190,52 @@ impl RunControlScope for Scope<'_> {
 		.await
 		.map(Some)
 	}
-	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
+	async fn hold_own_grant(&mut self, id: Uuid) -> Result<()> {
+		// orm-query-exception: the same statement also locks the row.
 		let query = Query::select()
-			.column(Asterisk)
+			.column(Alias::new("run_id"))
 			.from(Alias::new("authorization_execution"))
 			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.and_where(
+				Expr::col(Alias::new("tenant"))
+					.eq(Expr::value(self.access.identity.tenant.clone())),
+			)
+			.and_where(
+				Expr::col(Alias::new("root_subject"))
+					.eq(Expr::value(self.access.identity.subject.clone())),
+			)
 			.to_owned();
-		crate::database::lock_order::queries::query_optional_as::<Grant>(
+		crate::database::lock_order::query_optional(
 			&mut **self.access.tx,
 			crate::database::lock_order::LockResource::AuthorizationExecution,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
 			None,
 			query,
+			None,
 		)
 		.await
-		.map(|grant| grant.map(Into::into))
+		.map(drop)
 		.map_err(Into::into)
+	}
+	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
+		let query = Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.to_owned();
+		let row = crate::database::lock_order::late::query_optional(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			query,
+		)
+		.await?;
+		row.map(|row| <Grant as crate::database::native::Decode>::decode(&row, &[]))
+			.transpose()
+			.map(|grant| grant.map(Into::into))
+			.map_err(Into::into)
 	}
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
