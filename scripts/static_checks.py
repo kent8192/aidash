@@ -1018,6 +1018,28 @@ def check_flattened_errors(root):
     return errors
 
 
+INSERT_VALUES = re.compile(r"\bvalues(?:_panic)?\(")
+INSERT_EXPRESSION = re.compile(r"\bExpr::(?!value\b|val\b)(\w+)")
+
+
+def check_insert_values(root):
+    """`values` and `values_panic` take plain values and panic on any other expression."""
+    errors = []
+    for name in tracked(root, "*.rs"):
+        code = (root / name).read_text()
+        if "values" not in code:
+            continue
+        for call in INSERT_VALUES.finditer(code):
+            end, _ = _bracketed(code, call.end() - 1)
+            for found in INSERT_EXPRESSION.finditer(code, call.end(), end):
+                number = code.count("\n", 0, found.start()) + 1
+                errors.append(
+                    f"{name}:{number}: `Expr::{found[1]}` panics as an insert value; "
+                    "select the row with `from_subquery(Query::select().expr(..))`"
+                )
+    return errors
+
+
 PROVENANCE = "server/src/apps/identity/repositories/visibility/provenance.rs"
 
 
@@ -2691,10 +2713,10 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/channels.rs", "download"): 1,
     ("server/src/apps/workspaces/services/channels.rs", "history"): 1,
     ("server/src/apps/workspaces/services/channels.rs", "post_message"): 1,
-    ("server/src/apps/workspaces/services/duties.rs", "execute"): 1,
+    ("server/src/apps/workspaces/services/duties.rs", "execute_inner"): 1,
     ("server/src/apps/workspaces/services/duties.rs", "pass"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "deliver"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "execute"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "execute_inner"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 2,
     ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
@@ -2708,7 +2730,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "set_thread_visibility"): 1,
     ("server/src/apps/workspaces/services/management.rs", "topology_history"): 1,
     ("server/src/apps/workspaces/services/management.rs", "topology_request"): 1,
-    ("server/src/apps/workspaces/services/scratch.rs", "execute"): 2,
+    ("server/src/apps/workspaces/services/scratch.rs", "execute_inner"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "reset_system"): 1,
     ("server/src/bootstrap.rs", "initialize_as"): 2,
     ("enterprise/server/src/billing/views.rs", "administrator_consent"): 1,
@@ -6714,6 +6736,7 @@ CHECKS = {
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
+    "insert-values": check_insert_values,
     "forbidden-reasons": check_forbidden_reasons,
     "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,

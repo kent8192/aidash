@@ -316,7 +316,18 @@ async fn duty_node(
 
 /// Runs one person's trigger operation. Only the Requester adds or removes a
 /// Duty's triggers; whoever sees the Duty sees them and its events.
-pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
+///
+/// One boxed future for every endpoint here, so that each handler does not
+/// carry all operations in its own type (#2245).
+pub(crate) fn execute(
+	f: &Federation,
+	actor: Actor,
+	op: Operation,
+) -> futures_util::future::BoxFuture<'_, Result<Value>> {
+	Box::pin(execute_inner(f, actor, op))
+}
+
+async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
