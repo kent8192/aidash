@@ -94,16 +94,21 @@ async fn memory_run(
 	let Actor::Subject(identity) = &actor else {
 		panic!("subject fixture");
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: agent_ref.clone(),
-		},
-	)
-	.await
-	.unwrap();
+	let participant =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			memory::create_participant(
+				outside,
+				&store,
+				&actor,
+				thread,
+				memory::CreateParticipant {
+					agent: agent_ref.clone(),
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
@@ -122,20 +127,24 @@ async fn memory_run(
 		)
 		.await
 		.unwrap();
-	memory::assign_participant(
-		&store,
-		&actor,
-		thread,
-		task.id,
-		memory::AssignmentChange {
-			task_revision: task.revision,
-			expected: None,
-			target: Some(memory::AssignedParticipant {
-				participant_id: participant.id,
-				participant_revision: participant.revision,
-			}),
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		memory::assign_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			task.id,
+			memory::AssignmentChange {
+				task_revision: task.revision,
+				expected: None,
+				target: Some(memory::AssignedParticipant {
+					participant_id: participant.id,
+					participant_revision: participant.revision,
+				}),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let f = Federation {
