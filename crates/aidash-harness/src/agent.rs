@@ -1096,9 +1096,6 @@ impl<'a> Executor<'a> {
 			// The record finished above holds the call's result alone; the warning
 			// of the Repeat Pause is added here, once, in call order.
 			let observed = boundary::observe(run, call, &output);
-			if observed.observation.is_some() {
-				repeat_observation = observed.observation;
-			}
 			let contract = called.contract();
 			let receipt = outcome.data().unwrap_or(&Value::Null);
 			if contract
@@ -1113,6 +1110,9 @@ impl<'a> Executor<'a> {
 				));
 			}
 			let event = boundary::tool_event(call, output.clone(), &observed, None);
+			if observed.observation.is_some() {
+				repeat_observation = observed.observation;
+			}
 			record_message_read_for(&mut context.message_read_coverage, &contract, &event);
 			let growth = context::tool_event_growth(&context, &event);
 			context.push(event);
@@ -1122,7 +1122,7 @@ impl<'a> Executor<'a> {
 				run.id,
 				&contract,
 				&call.arguments,
-				outcome.data().unwrap_or(&output),
+				&output,
 				result_seq,
 				u32::try_from(run.step).unwrap_or_default(),
 				policy,
@@ -5697,6 +5697,7 @@ impl<'a> Executor<'a> {
 					unreachable!("tool_event builds a Tool event");
 				};
 				let repeat_observation = observed.observation;
+				let recorded = output.clone();
 				let receipt = outcome.data().unwrap_or(output).clone();
 				let window = run.state.tool()?.request_window;
 				let first = context.journal.head.saturating_add(1);
@@ -5706,7 +5707,7 @@ impl<'a> Executor<'a> {
 				context.push(event);
 				let result_seq = context.journal.head;
 				aidash_application::context::offload::note_journal_result(
-					&mut context, run.id, &contract, &call.arguments, &receipt, result_seq,
+					&mut context, run.id, &contract, &call.arguments, &recorded, result_seq,
 					u32::try_from(run.step).unwrap_or_default(),
 					&context::policy::Effective::of(agent.context_policy.as_ref()),
 				);
