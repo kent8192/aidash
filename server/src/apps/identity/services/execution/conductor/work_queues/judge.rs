@@ -2070,7 +2070,7 @@ async fn release_unpaid_judge_lease(
 			let mut held = root.lock().await;
 			let outside: &mut aidash_application::OutsideTx = &mut held;
 			let result: Result<ReleaseApplyOutcome> = batch::retry!(outside; async {
-				let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
+				let creator_run = match f.store.run(outside, scope, candidate.creator_run_id).await {
 					Ok(run) => run,
 					Err(Error::NotFound(_)) => return Ok(ReleaseApplyOutcome::AlreadyReleased),
 					Err(err) => return Err(err),
@@ -2220,7 +2220,7 @@ async fn reserve_for_paid_judge(
 		let outside = &mut *outside;
 		async move {
 			let res: Result<Option<ItemExecution>> = batch::retry!(outside; async {
-				let creator_run = match f.store.run(scope, snapshot.creator_run_id).await {
+				let creator_run = match f.store.run(outside, scope, snapshot.creator_run_id).await {
 					Ok(run) => run,
 					Err(Error::NotFound(_)) => return Ok(None),
 					Err(err) => return Err(err),
@@ -2327,7 +2327,7 @@ async fn mirror_dispatch_authorized(
 		let outside = &mut *outside;
 		async move {
 			batch::retry!(outside; async {
-				let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
+				let creator_run = match f.store.run(outside, scope, candidate.creator_run_id).await {
 					Ok(run) => run,
 					Err(Error::NotFound(_)) => return Ok(()),
 					Err(err) => return Err(err),
@@ -2462,7 +2462,7 @@ async fn advance_under_lock_inner(
 	batch::retry!(outside; async {
 		pass.selected.clear();
 		pass.wake = false;
-		let creator_run = match f.store.run(scope, creator_run_id).await {
+		let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(None),
 			Err(err) => return Err(err),
@@ -3986,7 +3986,10 @@ async fn prepare_judge_call(
 	nonblocking_lock: bool,
 ) -> Result<Option<PreparedJudgeCall>> {
 	let manifests = evidence::prefetch(outside, f, scope, candidate).await?;
-	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
+	let judge_run = f
+		.store
+		.run(outside, scope, candidate.creator_run_id)
+		.await?;
 	// Nothing here writes the Card, so this authority does not wait for it.
 	let metadata = judge_run.metadata();
 	let prepared = Access::scoped_with_setup(
@@ -5121,7 +5124,7 @@ pub(crate) async fn apply_next_card_judge_request(
 		} else {
 			None
 		};
-		let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
+		let creator_run = match f.store.run(outside, scope, candidate.creator_run_id).await {
 			Ok(run) => run,
 			Err(err) => return Err(err),
 		};
@@ -6170,16 +6173,24 @@ mod tests {
 		saved: Saved,
 	}
 
-	async fn two_items_ready_for_judgment(database: &DatabaseFixture) -> JudgePair {
-		judge_pair(database, None).await
+	async fn two_items_ready_for_judgment(
+		outside: &mut aidash_application::OutsideTx,
+		database: &DatabaseFixture,
+	) -> JudgePair {
+		judge_pair(outside, database, None).await
 	}
 
-	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
-		judge_pair_requiring(database, goal, vec![]).await
+	async fn judge_pair(
+		outside: &mut aidash_application::OutsideTx,
+		database: &DatabaseFixture,
+		goal: Option<&str>,
+	) -> JudgePair {
+		judge_pair_requiring(outside, database, goal, vec![]).await
 	}
 
 	/// `p1` owes `evidence`, which its attempt pins when it is dispatched.
 	async fn judge_pair_requiring(
+		outside: &mut aidash_application::OutsideTx,
 		database: &DatabaseFixture,
 		goal: Option<&str>,
 		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
@@ -6199,6 +6210,7 @@ mod tests {
 
 		fed.registry
 			.register(
+				outside,
 				&acme,
 				judge_test_entry(
 					"model",
@@ -6219,6 +6231,7 @@ mod tests {
 		let agent = fed
 			.registry
 			.register(
+				outside,
 				&acme,
 				judge_test_entry(
 					"agent",
@@ -6238,7 +6251,7 @@ mod tests {
 		let authorization = crate::authorization::Authorization {
 			pool: store.pool.clone(),
 		};
-		let current = authorization.snapshot("acme").await.unwrap();
+		let current = authorization.snapshot(outside, "acme").await.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 		bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
 		authorization
@@ -6252,12 +6265,12 @@ mod tests {
 			.unwrap();
 		crate::tenant_roots::approve_agent(&fed, "acme", &agent).await;
 		let token = authorization
-			.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
 			.await
 			.unwrap()
 			.token;
 		let crate::authorization::identity::Actor::Subject(identity) =
-			authorization.authenticate(&token).await.unwrap()
+			authorization.authenticate(outside, &token).await.unwrap()
 		else {
 			panic!("expected subject credential");
 		};
@@ -6290,7 +6303,11 @@ mod tests {
 			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await
 		};
 
-		let mut access = Access::begin(&store, &identity).await.unwrap();
+		let mut access = crate::database::native::Open::with(outside, async || {
+			Access::begin(&store, &identity).await
+		})
+		.await
+		.unwrap();
 		if goal.is_none() {
 			let (exec_sql, exec_values) = Query::insert()
 				.into_table(Alias::new("authorization_execution"))
@@ -7001,6 +7018,7 @@ mod tests {
 	}
 
 	async fn insert_active_subnode(
+		outside: &mut aidash_application::OutsideTx,
 		store: &crate::store::Store,
 		scope: &TenancyScope,
 		card: Uuid,
@@ -7008,7 +7026,7 @@ mod tests {
 	) {
 		use crate::apps::execution::models::subnodes::SubnodeRecord;
 		use aidash_domain::subnodes::{State, Subnode, SubnodeId};
-		let run = store.run(scope, creator).await.unwrap();
+		let run = store.run(outside, scope, creator).await.unwrap();
 		let subnode = Subnode {
 			id: SubnodeId(card),
 			tenant: "acme".into(),
@@ -7032,8 +7050,8 @@ mod tests {
 			ended_at: None,
 			ended_reason: None,
 		};
-		let mut seed = store.pool.begin(scope).await.unwrap();
-		SubnodeRecord::insert_active(&mut *seed, &subnode, "judge-test", "judge-test")
+		let mut seed = store.pool.begin_with(outside, scope).await.unwrap();
+		SubnodeRecord::insert_active(&mut **seed, &subnode, "judge-test", "judge-test")
 			.await
 			.unwrap();
 		seed.commit().await.unwrap();
@@ -7188,6 +7206,7 @@ mod tests {
 	}
 
 	async fn bind_live_reader_participant(
+		outside: &mut aidash_application::OutsideTx,
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
@@ -7217,6 +7236,7 @@ mod tests {
 		let agent = fed
 			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"worker",
 				"1.0.0",
@@ -7225,12 +7245,12 @@ mod tests {
 			.unwrap();
 		let reader_run =
 			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
-		let mut tx = fed.store.pool.begin(scope).await.unwrap();
+		let mut tx = fed.store.pool.begin_with(outside, scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
 			.append_in(
 				&fed.store,
-				&mut *tx,
+				&mut **tx,
 				JournalChange::ItemParticipantBound {
 					queue: "pages".into(),
 					item: "p1".into(),
@@ -7265,7 +7285,7 @@ mod tests {
 			.await
 			.unwrap();
 		candidate.exec = saved.runtime.queues["pages"].executions["p1"].clone();
-		super::persist_state_in_tx(&mut *tx, card, saved)
+		super::persist_state_in_tx(&mut **tx, card, saved)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();

@@ -127,7 +127,7 @@ impl PlanConnections {
 		// Refuses a shared subject before OpenAI issues anything.
 		let saved_client = service.check(&owner, origin.identity_id).await?;
 		let pool = &self.runtime.store.pool;
-		let host = domain::host_id(PlanConnectionHost::current(pool).await?)?;
+		let host = domain::host_id(PlanConnectionHost::current(outside, pool).await?)?;
 		let key = listener_key(&origin, &owner, provider)?;
 		let dashboard = oidc::required_config(&self.runtime)?
 			.public_origin
@@ -152,7 +152,7 @@ impl PlanConnections {
 			.redirect_uri(request.redirect_uri.clone())
 			.expires_at(expires_at)
 			.finish();
-		tokio::time::timeout_at(deadline, pending.reserve(pool))
+		tokio::time::timeout_at(deadline, pending.reserve(outside, pool))
 			.await
 			.map_err(|_| PlanAuthorization::ended())??;
 		let pool = pool.clone();
@@ -166,7 +166,7 @@ impl PlanConnections {
 					listener,
 					deadline,
 					dashboard,
-					move |key, id| key.check_pending(pool.clone(), id),
+					move |key, id| key.check_pending(outside, pool.clone(), id),
 				)
 			}),
 		)
@@ -187,6 +187,7 @@ impl PlanConnections {
 	/// owner; anything else is refused before OpenAI is called.
 	pub(crate) async fn complete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -198,6 +199,7 @@ impl PlanConnections {
 		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let completed = self
 			.finish(
+				outside,
 				&owner,
 				&origin,
 				provider,
@@ -213,6 +215,7 @@ impl PlanConnections {
 	/// A receipt-free poll can only check whether this attempt is still pending.
 	pub(crate) async fn received(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -229,12 +232,19 @@ impl PlanConnections {
 			.and_then(|receipt| loopback::captured(&key, &input.attempt_id, receipt));
 		let completed = if let Some(url) = captured {
 			Some(
-				self.finish(&owner, &origin, provider, &url, Some(&input.attempt_id))
-					.await?,
+				self.finish(
+					outside,
+					&owner,
+					&origin,
+					provider,
+					&url,
+					Some(&input.attempt_id),
+				)
+				.await?,
 			)
 		} else {
 			if !key
-				.check_pending(self.runtime.store.pool.clone(), input.attempt_id)
+				.check_pending(outside, self.runtime.store.pool.clone(), input.attempt_id)
 				.await?
 			{
 				return Err(PlanAuthorization::ended());
@@ -250,6 +260,7 @@ impl PlanConnections {
 	/// its code. Only the session, owner and provider that started it may.
 	async fn finish(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		owner: &Owner,
 		origin: &BrowserOrigin,
 		provider: Provider,
@@ -268,7 +279,7 @@ impl PlanConnections {
 				"the callback belongs to another attempt".into(),
 			));
 		}
-		let pending = PlanAuthorization::consume(&self.runtime.store.pool, id).await?;
+		let pending = PlanAuthorization::consume(outside, &self.runtime.store.pool, id).await?;
 		loopback::close(
 			&loopback::Key {
 				session: pending.session_id,
@@ -289,6 +300,7 @@ impl PlanConnections {
 		let verifier = SecretString::from(pending.pkce_verifier);
 		let outcome = service
 			.complete(
+				outside,
 				owner,
 				origin.identity_id,
 				Pending {
@@ -388,14 +400,19 @@ pub(crate) async fn retire_unmapped(
 /// [`retire_unmapped`] after a Mapping was disabled. The disable already
 /// committed, so a failure is logged rather than reported as the
 /// administrator's.
-pub(crate) async fn retire_disabled_mapping(f: &Federation, mapping: uuid::Uuid, actor: &str) {
+pub(crate) async fn retire_disabled_mapping(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	mapping: uuid::Uuid,
+	actor: &str,
+) {
 	let result = async {
 		// The disabled Mapping names its Tenant only once it is read.
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityTenants);
 		let Some(mapping) = f
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				crate::apps::identity::models::DashboardMapping::find(tx, mapping).await
 			})
 			.await?

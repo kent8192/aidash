@@ -47,15 +47,19 @@ fn pinned(record: &Record, run: &RunMetadata) -> Result<Description> {
 /// The callback can itself inspect this deployment, including in process.
 /// Release the discovery read before asking. A missing or replaced admission
 /// cannot transfer this reply to another worker.
-pub(crate) async fn prepare(f: &Federation, run: &Run) -> Result<Option<Box<Prepared>>> {
+pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+) -> Result<Option<Box<Prepared>>> {
 	if !run.is_local(f.store.deployment.as_str()) {
 		return Ok(None);
 	}
-	let scope = f.store.run_tenancy(run.id).await?;
+	let scope = f.store.run_tenancy(outside, run.id).await?;
 	let candidate = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let Some((card, id)) = teams::node_input_candidate(&mut **tx, &run.metadata()).await?
 			else {
 				return Ok(None);

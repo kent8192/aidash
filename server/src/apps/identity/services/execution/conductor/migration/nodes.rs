@@ -1230,7 +1230,10 @@ async fn coordinate_for_topology_inner(
 	let Some(id) = input["migration"]["id"].as_str() else {
 		return Ok(None);
 	};
-	let mut access = required_access_for_run(&f.store, &run.metadata(), true).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		required_access_for_run(&f.store, &run.metadata(), true).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;

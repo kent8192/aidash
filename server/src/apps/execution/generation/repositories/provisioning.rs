@@ -55,10 +55,17 @@ impl GenerationProvisioning for NativeProvisioning {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn dispatch_remote(&self) -> aidash_application::Result<()> {
-		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
-		crate::authorization::execution::conductor::journal::reconcile::reconcile(&self.runtime)
+	async fn dispatch_remote(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		crate::apps::execution::repositories::node_cancellations::reconcile(outside, &self.runtime)
 			.await?;
+		crate::authorization::execution::conductor::journal::reconcile::reconcile(
+			outside,
+			&self.runtime,
+		)
+		.await?;
 		crate::generation::remote::dispatch::reconcile(&self.runtime)
 			.await
 			.map(|_| ())
@@ -83,7 +90,10 @@ impl GenerationProvisioning for NativeProvisioning {
 			.await?,
 		)
 	}
-	async fn begin_read(&self) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
+	async fn begin_read(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
 		let visibility = VisibilityEpoch::begin_for(&self.runtime.store, "provisioning").await?;
 		Ok(Box::new(Read {
 			runtime: self.runtime.clone(),
@@ -217,7 +227,10 @@ impl GenerationProvisioning for NativeProvisioning {
 
 #[async_trait]
 impl GenerationProvisionRead for Read {
-	async fn jobs(&mut self) -> aidash_application::Result<Vec<Request>> {
+	async fn jobs(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Vec<Request>> {
 		let f = &self.runtime;
 		let pending = Expr::exists(
 			Query::select()
@@ -236,7 +249,7 @@ impl GenerationProvisionRead for Read {
 		)
 		.not();
 		let jobs:Vec<Request>=crate::database::query_as(&reinhardt::query::Query::select().expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(reinhardt::query::ColumnRef::table_asterisk("g")))).from_as(reinhardt::query::Alias::new("generation_requests"), reinhardt::query::Alias::new("g")).join(reinhardt::query::JoinType::LeftJoin, reinhardt::query::TableRef::table_alias(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r")), reinhardt::query::Expr::cust("r.task_id = g.task_id AND r.agent_id = g.agent_id AND r.agent_version = g.agent_version")).and_where(pending).and_where(reinhardt::query::Expr::cust(format!("g.local_task_id IS NOT NULL AND g.status IN ('PENDING_APPROVAL', 'QUEUED', 'ACTIVE') AND (g.status = 'QUEUED' OR g.expires_at <= CLOCK_TIMESTAMP() OR (g.status = 'PENDING_APPROVAL' AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = g.local_task_id AND t.status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED'))) OR (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND NOT (g.status = 'ACTIVE' AND g.foreign_intent IS NULL AND {IN_USE})))"))).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("created_at")))), reinhardt::query::Order::Asc).order_by_expr(reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col((reinhardt::query::Alias::new("g"), reinhardt::query::Alias::new("id")))), reinhardt::query::Order::Asc).limit(32).to_string(reinhardt::query::PostgresQueryBuilder))
-        .fetch_all(f.store.pool.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile))).await?;
+        .fetch_all(f.store.pool.in_scope_with(outside, &TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile))).await?;
 		Ok(jobs)
 	}
 	fn notify(&self) {

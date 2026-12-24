@@ -153,7 +153,12 @@ impl Api<'_> {
 		Ok(out)
 	}
 
-	async fn scratch_space(&self, run: &Run, input: Value) -> Result<Value> {
+	async fn scratch_space(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		let id: uuid::Uuid = match input.get("scratch_space_id") {
 			Some(id) => serde_json::from_value(id.clone())?,
 			None => {
@@ -161,7 +166,7 @@ impl Api<'_> {
 					aidash_application::tenancy::TenancyScope::tenant(self.caller.tenant())?;
 				self.runtime
 					.store
-					.thread(&scope, run.thread_id)
+					.thread(outside, &scope, run.thread_id)
 					.await?
 					.scratch_space_id
 			}
@@ -483,7 +488,13 @@ fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 /// Run one configuration tool on a task of its own. It sends whole requests
 /// through the Deployment's routes, and each route opens the `OutsideTx` root of
 /// its task, which the tool call that waits here already holds (ADR 0234).
-pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value) -> Result<Value> {
+pub(super) async fn execute(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+	name: &str,
+	input: Value,
+) -> Result<Value> {
 	let (f, run, name) = (f.clone(), run.clone(), name.to_owned());
 	let done = crate::database::provider_io::try_isolated_task_scoped(async move {
 		perform(&f, &run, &name, input).await
@@ -494,10 +505,16 @@ pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value)
 	done.value
 }
 
-async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Result<Value> {
+async fn perform(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+	name: &str,
+	mut input: Value,
+) -> Result<Value> {
 	let api = Api {
 		runtime: f,
-		caller: Caller::from_run(f, run).await?,
+		caller: Caller::from_run(outside, f, run).await?,
 	};
 	normalize_nodes(&f.store.deployment, name, &mut input)?;
 	match name {
@@ -511,7 +528,7 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		}
 		"aidash_api_catalog" => catalog(api.caller.tenant(), input["query"].as_str().unwrap_or("")),
 		"tenant_overview" => api.overview(run).await,
-		"scratch_space_configure" => api.scratch_space(run, input).await,
+		"scratch_space_configure" => api.scratch_space(outside, run, input).await,
 		"data_protection_set" => api.set_data_protection(input).await,
 		"catalog_review_approve" => api.review_approve(serde_json::from_value(input)?).await,
 		_ => api.typed(name, input).await,

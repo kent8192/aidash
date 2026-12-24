@@ -122,7 +122,10 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 /// The native adapter retains authority and the selected Reference snapshot through all reads.
 #[async_trait]
 pub trait SelectedMediaScope: Send {
-	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
+	async fn current_files(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<Vec<aidash_domain::media::SelectedFile>>;
 	/// Resolve a single selection to a lightweight [`MediaHandle`] by validating
 	/// authority, metadata, and the first 12 header bytes only (ADR 0246).
 	async fn resolve_handle(
@@ -155,6 +158,7 @@ pub trait SelectedMediaScope: Send {
 	/// Reference Documents, and the original must be one of them.
 	async fn reference_document_readable(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		_source: &aidash_domain::media::ReferenceDocumentSource,
 		_digest: &str,
 	) -> Result<bool> {

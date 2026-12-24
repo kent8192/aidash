@@ -42,6 +42,7 @@ impl PodUsageRepository for Repository<'_> {
 			));
 		}
 		crate::apps::execution::models::runner_allocation_journal::confirm(
+			outside,
 			&self.store.pool,
 			&self.store.deployment,
 			page.instance,

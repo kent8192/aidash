@@ -14,6 +14,7 @@ use uuid::Uuid;
 /// The receiver's pinned admission Description for a remote Run.
 /// `tenancy` is the receiver's mapped Tenant of the Run.
 pub(crate) async fn admission(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &crate::domain::Run,
 	tenancy: &TenancyScope,
@@ -34,7 +35,7 @@ pub(crate) async fn admission(
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(f.store.pool.in_scope(tenancy))
+		.scalar_optional(f.store.pool.in_scope_with(outside, tenancy))
 		.await?
 	}
 	.ok_or(Error::Forbidden)?;
@@ -52,7 +53,7 @@ pub(crate) async fn context(
 	query: &str,
 	budget: usize,
 ) -> Result<Option<Value>> {
-	let description = admission(f, run, tenancy).await?;
+	let description = admission(outside, f, run, tenancy).await?;
 	if description.semantic.disabled() {
 		return Ok(None);
 	}
@@ -266,6 +267,7 @@ pub(crate) async fn persist_reply_in(
 }
 
 pub(crate) async fn verify_operation(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Operation,
@@ -287,7 +289,7 @@ pub(crate) async fn verify_operation(
 		if description.semantic.disabled() {
 			return Err(Error::RemoteSemantic(Failure::Configuration));
 		}
-		verify_in(&f, &description, &input).await?;
+		verify_in(outside, &f, &description, &input).await?;
 		Ok(true)
 	}
 	.await;
@@ -295,22 +297,23 @@ pub(crate) async fn verify_operation(
 }
 
 pub(crate) async fn verify_in(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	description: &crate::authorization::remote::Description,
 	input: &Operation,
 ) -> Result<()> {
 	// The receiver durably fixed these inputs before asking Home. Home cannot
 	// substitute a different query, step, budget, or admission in a callback.
-	let scope = f.store.run_tenancy(input.admission_id).await?;
+	let scope = f.store.run_tenancy(outside, input.admission_id).await?;
 	let record = journal::bound(&f.store, &scope, input, &description.semantic).await?;
 	if record.digest != input.digest()? {
 		return Err(Error::Forbidden);
 	}
-	let run = f.store.run(&scope, input.admission_id).await?;
+	let run = f.store.run(outside, &scope, input.admission_id).await?;
 	if run.step != input.boundary.step {
 		return Err(Error::Forbidden);
 	}
-	let inputs = f.store.run_inputs(&scope, run.id).await?;
+	let inputs = f.store.run_inputs(outside, &scope, run.id).await?;
 	for required in &input.inputs {
 		if !inputs.iter().any(|i| {
 			i.seq == required.sequence

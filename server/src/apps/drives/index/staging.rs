@@ -623,14 +623,19 @@ impl Claim {
 			== 1)
 	}
 
-	pub(super) async fn renew(&self, store: &Store, tenant: &str) -> Result<()> {
+	pub(super) async fn renew(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+	) -> Result<()> {
 		let scope = TenancyScope::tenant(tenant)?;
 		leased_settlement::retry_settlement("drive_index_renew", SETTLE_POLICY, |deadline| {
 			let scope = scope.clone();
 			async move {
 				store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						self.lock_with_deadline(tx, &deadline, "drive_index_renew", tenant)
 							.await?;
 						let deadline = now(tx).await? + LEASE;
@@ -650,14 +655,19 @@ impl Claim {
 		.map_err(SettlementError::into_error)
 	}
 
-	pub(super) async fn release(&self, store: &Store, tenant: &str) -> Result<()> {
+	pub(super) async fn release(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+	) -> Result<()> {
 		let scope = TenancyScope::tenant(tenant)?;
 		leased_settlement::retry_settlement("drive_index_release", SETTLE_POLICY, |deadline| {
 			let scope = scope.clone();
 			async move {
 				store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						let Some(build) = self
 							.lock_for_release_with_deadline(
 								tx,
@@ -688,6 +698,7 @@ impl Claim {
 	/// fence across transient `55P03` failures and takeovers.
 	pub(super) async fn reconcile_release(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		tenant: &str,
 		work_build: paid::Build,
@@ -707,7 +718,7 @@ impl Claim {
 				async move {
 					store
 						.pool
-						.atomic(&scope, async |tx| {
+						.atomic_with(outside, &scope, async |tx| {
 							let Some(build) = self
 								.lock_for_release_with_deadline(
 									tx,
@@ -750,7 +761,7 @@ impl Claim {
 					}
 					store
 						.pool
-						.atomic(&scope, async |tx| {
+						.atomic_with(outside, &scope, async |tx| {
 							let Some(build) = self
 								.lock_for_release_with_deadline(
 									tx,
@@ -808,6 +819,7 @@ enum Batch<'a> {
 impl Parts {
 	pub(super) async fn push(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		op: &Embedding<'_>,
 		passage: Option<&aidash_application::drive::OwnedPassage>,
 		vector: Vec<f32>,
@@ -824,20 +836,30 @@ impl Parts {
 		]);
 		self.count += 1;
 		if self.rows.len() >= 32 {
-			self.flush(op, Batch::Prefix).await?;
+			self.flush(outside, op, Batch::Prefix).await?;
 		}
 		Ok(())
 	}
 
-	pub(super) async fn finish(mut self, op: &Embedding<'_>, reason: Option<&str>) -> Result<()> {
+	pub(super) async fn finish(
+		mut self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &Embedding<'_>,
+		reason: Option<&str>,
+	) -> Result<()> {
 		if self.count == 0 {
 			// Empty and unsupported inputs keep the legacy empty-vector marker.
-			self.push(op, None, vec![]).await?;
+			self.push(outside, op, None, vec![]).await?;
 		}
-		self.flush(op, Batch::Complete(reason)).await
+		self.flush(outside, op, Batch::Complete(reason)).await
 	}
 
-	async fn flush(&mut self, op: &Embedding<'_>, batch: Batch<'_>) -> Result<()> {
+	async fn flush(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &Embedding<'_>,
+		batch: Batch<'_>,
+	) -> Result<()> {
 		let tenant = op.tenant;
 		let first = self.count == self.rows.len() as i64;
 		let rows = std::mem::take(&mut self.rows);
@@ -854,7 +876,7 @@ impl Parts {
 			async move {
 				op.store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						op.claim
 							.lock_with_deadline(tx, &deadline, "drive_index_parts_flush", tenant)
 							.await?;
@@ -915,6 +937,7 @@ impl Parts {
 }
 
 pub(super) async fn waiting(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	claim: &Claim,
@@ -927,7 +950,7 @@ pub(super) async fn waiting(
 		async move {
 			store
 				.pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					claim
 						.lock_with_deadline(tx, &deadline, "drive_index_waiting", tenant)
 						.await?;

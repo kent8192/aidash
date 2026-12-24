@@ -16,7 +16,11 @@ use uuid::Uuid;
 /// unfinished work; completion preserves the native denial audit semantics.
 #[async_trait]
 pub trait GenerationProtocolReservation: Send {
-	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
+	async fn reserve(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		usage: &Usage,
+	) -> Result<Vec<Reserved>>;
 	async fn finish_reservations(
 		self: Box<Self>,
 		result: Result<Vec<Reserved>>,
@@ -53,17 +57,42 @@ pub trait GenerationProtocolAuthority: Send + Sync {
 	) -> Result<Box<dyn GenerationProtocolLease>>;
 	async fn grant(&self, source: &str, grant: Uuid) -> Result<Box<dyn GenerationProtocolLease>>;
 	async fn worker(&self, run: &Run) -> Result<Option<Box<dyn GenerationProtocolReservation>>>;
-	async fn verify_semantic(&self, description: &Description, operation: &Operation)
-	-> Result<()>;
-	async fn verify_peer(&self, source: &str, input: &Input) -> Result<bool>;
-	async fn reserve_peer(&self, home: &str, input: &Input) -> Result<Vec<Reserved>>;
+	async fn verify_semantic(
+		&self,
+		outside: &mut crate::OutsideTx,
+		description: &Description,
+		operation: &Operation,
+	) -> Result<()>;
+	async fn verify_peer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &str,
+		input: &Input,
+	) -> Result<bool>;
+	async fn reserve_peer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		home: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>>;
 }
 
 #[async_trait]
 pub trait GenerationProtocolRepository: Send + Sync {
 	/// Match both the admission ID and the Run's pinned Home node.
-	async fn description(&self, run: Uuid, home: &str) -> Result<Description>;
-	async fn run(&self, admission: Uuid) -> Result<Run>;
+	async fn description(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: Uuid,
+		home: &str,
+	) -> Result<Description>;
+	async fn run(&self, outside: &mut crate::OutsideTx, admission: Uuid) -> Result<Run>;
 	/// Preserve the existing admission, grant, READY state and exact step predicate.
-	async fn semantic_ready(&self, admission: Uuid, grant: Uuid, step: i32) -> Result<bool>;
+	async fn semantic_ready(
+		&self,
+		outside: &mut crate::OutsideTx,
+		admission: Uuid,
+		grant: Uuid,
+		step: i32,
+	) -> Result<bool>;
 }

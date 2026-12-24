@@ -246,11 +246,16 @@ pub trait ScopeAuthority: Send + Sync {
 /// an implementation that opens a transaction opens it on a task of its own.
 #[async_trait]
 pub trait EgressScopes: Send + Sync {
-	async fn resolve(&self, credential: &str) -> Result<ScopeSettings>;
+	async fn resolve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		credential: &str,
+	) -> Result<ScopeSettings>;
 	/// Admit an External service made available to this scope. Implementations
 	/// recheck the scope, service and daily limits before attaching any secret.
 	async fn admit_external(
 		&self,
+		outside: &mut crate::OutsideTx,
 		credential: &str,
 		service: &str,
 		method: &str,

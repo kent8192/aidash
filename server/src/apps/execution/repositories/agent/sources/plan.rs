@@ -279,7 +279,7 @@ impl Environment<'_> {
 				}
 				.await
 			}
-			Slot::References => self.documents(frame.entry).await.map(Some),
+			Slot::References => self.documents(outside, frame.entry).await.map(Some),
 			Slot::ReferenceImages => {
 				async {
 					let authority = self

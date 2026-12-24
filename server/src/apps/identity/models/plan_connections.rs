@@ -187,6 +187,7 @@ impl PlanAuthorization {
 
 	/// Polls and loopback listeners read the same committed attempt, without consuming it.
 	pub(crate) async fn is_pending(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		state_hash: String,
 		session: Uuid,
@@ -194,7 +195,7 @@ impl PlanAuthorization {
 		subject: String,
 		provider: String,
 	) -> Result<bool> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			let count = Self::objects()
 				.filter(Self::field_state_hash().eq(state_hash))
@@ -213,8 +214,12 @@ impl PlanAuthorization {
 	/// Stores this pending authorization. It supersedes any earlier pending
 	/// authorization of the same session, Tenant, subject and provider, so
 	/// only the latest attempt's callback URL completes.
-	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+	) -> Result<()> {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			crate::database::lock_order::advisory_xact(
 				tx,
 				crate::database::lock_order::LockResource::AdvisoryPlanPending,
@@ -251,8 +256,12 @@ impl PlanAuthorization {
 	/// Deletes and returns the pending row for `state_hash`. Consumption
 	/// commits even when the caller then rejects the row, so a `state` never
 	/// works twice.
-	pub(crate) async fn consume(db: &Pool, state_hash: String) -> Result<Self> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn consume(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		state_hash: String,
+	) -> Result<Self> {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::PlanAuthorizations,
@@ -292,8 +301,11 @@ impl PlanAuthorization {
 impl PlanConnectionHost {
 	/// This Deployment's host ID, created on first use. Concurrent first uses
 	/// agree on one row.
-	pub(crate) async fn current(db: &Pool) -> Result<Uuid> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn current(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+	) -> Result<Uuid> {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			let (sql, values) = Query::insert()
 				.into_table(Alias::new(Self::table_name()))

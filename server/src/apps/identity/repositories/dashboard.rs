@@ -33,19 +33,24 @@ pub(crate) struct Login(
 );
 #[async_trait]
 impl aidash_application::ports::authorization::dashboard::LoginAccounts for Login {
-	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
+	async fn fulfil_demo_reservations(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+		email: &str,
+	) -> Result<()> {
 		let policy = self.2.clone();
 		// Reservations are Tenant-owned: this Deployment-scope read only finds
 		// them, and each is spent in its own Tenant's scope and transaction, so
 		// one that cannot be spent leaves the others to be.
 		let email = email.to_lowercase();
-		for reservation in DemoReservation::unspent(&self.0, &email).await? {
+		for reservation in DemoReservation::unspent(outside, &self.0, &email).await? {
 			if reservation.source != "host_access" && !policy.as_ref().is_some_and(|p| p.demo_data)
 			{
 				continue;
 			}
 			let outcome = reservation
-				.fulfil(&self.0, policy.as_ref(), identity)
+				.fulfil(outside, &self.0, policy.as_ref(), identity)
 				.await?;
 			if let Fulfilment::Skipped(reason) = outcome {
 				tracing::debug!(%identity, tenant = %reservation.tenant, ?reason, "Demo Reservation not spent");
@@ -54,6 +59,7 @@ impl aidash_application::ports::authorization::dashboard::LoginAccounts for Logi
 		// After the Tenant reservations, so the grant follows whichever
 		// identity spent the address's Host Access Tenant reservation.
 		BootstrapDeploymentAdministratorReservation::consume(
+			outside,
 			&self.0,
 			policy.as_ref(),
 			&email,
@@ -62,8 +68,12 @@ impl aidash_application::ports::authorization::dashboard::LoginAccounts for Logi
 		.await?;
 		Ok(())
 	}
-	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
-		super::personal_tenant::provision(&self.0, &self.1, identity)
+	async fn provision_personal(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
+		super::personal_tenant::provision(outside, &self.0, &self.1, identity)
 			.await
 			.map_err(Into::into)
 	}
@@ -87,10 +97,11 @@ impl aidash_application::ports::authorization::dashboard::LoginAccounts for Logi
 
 	async fn register(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		sign_in: &aidash_domain::identity::dashboard::SignIn,
 	) -> Result<Account> {
 		Ok(account(
-			DashboardIdentity::register(&self.0, sign_in).await?,
+			DashboardIdentity::register(outside, &self.0, sign_in).await?,
 		))
 	}
 }
@@ -122,13 +133,16 @@ impl Accounts for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn identities(&self) -> Result<Vec<Account>> {
+	async fn identities(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Account>> {
 		use reinhardt::db::orm::Model;
 		let rows = self
 			.0
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				Ok(DashboardIdentity::objects()
 					.filter(DashboardIdentity::field_disabled_at().is_null())
 					.all_with_db(tx)
@@ -137,43 +151,55 @@ impl Accounts for Repository {
 			.await?;
 		Ok(rows.into_iter().map(account).collect())
 	}
-	async fn active(&self) -> Result<Vec<Account>> {
+	async fn active(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Account>> {
 		let config = self.0.config.dashboard_session().ok_or_else(|| {
 			aidash_application::Error::NotFound("dashboard sign-in is not configured".into())
 		})?;
 		let pool = &self.0.store.pool;
-		DashboardIdentity::enforce_display_retention(pool, Some(config.session_idle_seconds))
-			.await?;
-		Ok(DashboardIdentity::active(pool, config.session_idle_seconds)
-			.await?
-			.into_iter()
-			.map(account)
-			.collect())
+		DashboardIdentity::enforce_display_retention(
+			outside,
+			pool,
+			Some(config.session_idle_seconds),
+		)
+		.await?;
+		Ok(
+			DashboardIdentity::active(outside, pool, config.session_idle_seconds)
+				.await?
+				.into_iter()
+				.map(account)
+				.collect(),
+		)
 	}
 	async fn record_valid(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		identity: Uuid,
 		started: DateTime<Utc>,
 		valid_since: Option<DateTime<Utc>>,
 	) -> Result<()> {
-		DashboardIdentity::record_valid(&self.0.store.pool, identity, started, valid_since)
+		DashboardIdentity::record_valid(outside, &self.0.store.pool, identity, started, valid_since)
 			.await
 			.map_err(Into::into)
 	}
 	async fn disable_if_current(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		identity: Uuid,
 		started: Option<DateTime<Utc>>,
 	) -> Result<bool> {
-		DashboardIdentity::disable_if_current(&self.0.store.pool, identity, started)
+		DashboardIdentity::disable_if_current(outside, &self.0.store.pool, identity, started)
 			.await
 			.map_err(Into::into)
 	}
-	async fn mark_waiting_disabled(&self, identity: Uuid) -> Result<()> {
+	async fn mark_waiting_disabled(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+	) -> Result<()> {
 		self.0
 			.store
 			.pool
-			.atomic(&identity_status(), async |tx| {
+			.atomic_with(outside, &identity_status(), async |tx| {
 				let ids = DashboardExecutionOrigin::status_waiting(tx, identity).await?;
 				Run::mark_identity_disabled(tx, ids).await
 			})
@@ -190,22 +216,30 @@ impl Accounts for Repository {
 
 #[async_trait]
 impl StatusRecovery for Recovery {
-	async fn account(&mut self, identity: Uuid) -> Result<Account> {
+	async fn account(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+	) -> Result<Account> {
 		let row = self
 			.federation
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, identity).await
 			})
 			.await?;
 		Ok(account(row))
 	}
-	async fn waiting(&mut self, identity: Uuid) -> Result<Vec<Uuid>> {
+	async fn waiting(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+	) -> Result<Vec<Uuid>> {
 		self.federation
 			.store
 			.pool
-			.atomic(&identity_status(), async |tx| {
+			.atomic_with(outside, &identity_status(), async |tx| {
 				DashboardExecutionOrigin::status_waiting(tx, identity).await
 			})
 			.await
@@ -409,12 +443,17 @@ impl StatusRecovery for Recovery {
 		output.apply_refusal_note();
 		output.value.map_err(Into::into)
 	}
-	async fn restore(&mut self, identity: Uuid, started: DateTime<Utc>) -> Result<()> {
+	async fn restore(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: Uuid,
+		started: DateTime<Utc>,
+	) -> Result<()> {
 		let origin = self.origin.as_ref();
 		self.federation
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				if let Some(origin) = origin {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
@@ -448,6 +487,7 @@ impl aidash_application::ports::authorization::dashboard::BackchannelLogout for 
 	}
 	async fn revoke(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		claims: &aidash_domain::identity::dashboard::LogoutClaims,
 	) -> Result<()> {
 		use sha2::{Digest, Sha256};
@@ -455,6 +495,7 @@ impl aidash_application::ports::authorization::dashboard::BackchannelLogout for 
 			aidash_application::Error::NotFound("dashboard sign-in is not configured".into())
 		})?;
 		crate::apps::identity::models::DashboardLogoutToken::revoke_sessions(
+			outside,
 			&self.0.store.pool,
 			&config.issuer,
 			claims.subject.as_deref(),

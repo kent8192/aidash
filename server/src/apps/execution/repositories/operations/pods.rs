@@ -1149,7 +1149,11 @@ const SCAN_BATCH: usize = 16;
 static SCAN_AFTER: std::sync::Mutex<Option<Uuid>> = std::sync::Mutex::new(None);
 
 /// The next `SCAN_BATCH` active Pod operations after `after` in id order.
-async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid>> {
+async fn scan_after(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	after: Option<Uuid>,
+) -> NativeResult<Vec<Uuid>> {
 	let cancelled_runs = Query::select()
 		.column("id")
 		.from_as("task_executions", "run")
@@ -1188,19 +1192,22 @@ async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid
 		query.and_where(Expr::col(Alias::new("id")).gt(Expr::value(after)));
 	}
 	crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-		.scalar_all(store.pool.in_scope(&MAINTENANCE))
+		.scalar_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await
 }
 
 /// One sweep's batch: the rows after the cursor, wrapping to the start of the
 /// id order when fewer remain.
-pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
+pub(crate) async fn next_batch(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	let after = *SCAN_AFTER
 		.lock()
 		.unwrap_or_else(|poisoned| poisoned.into_inner());
-	let mut ids = scan_after(store, after).await?;
+	let mut ids = scan_after(outside, store, after).await?;
 	if ids.len() < SCAN_BATCH && after.is_some() {
-		for id in scan_after(store, None).await? {
+		for id in scan_after(outside, store, None).await? {
 			if ids.len() == SCAN_BATCH {
 				break;
 			}
@@ -1248,18 +1255,22 @@ async fn active_command_run(
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
-	async fn pending(&self) -> Result<Vec<Uuid>> {
-		Ok(next_batch(self.store).await?)
+	async fn pending(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Uuid>> {
+		Ok(next_batch(outside, self.store).await?)
 	}
 
-	async fn load(&self, id: Uuid) -> Result<PodOperation> {
+	async fn load(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<PodOperation> {
 		let operation: Operation = crate::database::native::query_as(
 			&crate::apps::execution::capabilities::services::sessions::select("core_operations")
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 				.and_where(Expr::cust(POD_ROWS))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.store.pool.in_scope(&MAINTENANCE))
+		.fetch_optional(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await?
 		.ok_or_else(|| NativeError::NotFound("operation unavailable".into()))?;
 		let status: Option<(String, String)> = crate::database::native::query_as(
@@ -1273,7 +1284,7 @@ impl PodOperationRepository for Repository<'_> {
 				.to_string(PostgresQueryBuilder),
 		)
 		.columns(&["phase", "control"])
-		.fetch_optional(self.store.pool.in_scope(&MAINTENANCE))
+		.fetch_optional(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		Ok(PodOperation {
 			generation: operation.generation,
@@ -1294,12 +1305,21 @@ impl PodOperationRepository for Repository<'_> {
 		})
 	}
 
-	async fn placement_ready(&self, operation: &PodOperation) -> Result<bool> {
-		Ok(placement::command_ready(self.store, operation).await?)
+	async fn placement_ready(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<bool> {
+		Ok(placement::command_ready(outside, self.store, operation).await?)
 	}
 
-	async fn defer_placement(&self, operation: &PodOperation, space: Uuid) -> Result<()> {
-		placement::defer_command(self.store, operation, space).await?;
+	async fn defer_placement(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+		space: Uuid,
+	) -> Result<()> {
+		placement::defer_command(outside, self.store, operation, space).await?;
 		Ok(())
 	}
 

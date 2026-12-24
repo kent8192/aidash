@@ -54,8 +54,12 @@ impl ProviderAuthorization {
 	/// authorization of the same browser, dashboard session and provider, so a
 	/// declined consent, which arrives without `state`, always maps to exactly
 	/// one row; the superseded flow's `state` is refused before any exchange.
-	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+	) -> Result<()> {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			crate::database::lock_order::advisory_xact(
 				tx,
 				crate::database::lock_order::LockResource::AdvisoryProviderAuthorization,
@@ -92,8 +96,12 @@ impl ProviderAuthorization {
 
 	/// Deletes and returns the pending row for `state_hash`. Consumption commits
 	/// even when the caller then rejects the row, so a `state` never works twice.
-	pub(crate) async fn consume(db: &Pool, state_hash: String) -> Result<Self> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+	pub(crate) async fn consume(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		state_hash: String,
+	) -> Result<Self> {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::ProviderAuthorizations,
@@ -134,12 +142,13 @@ impl ProviderAuthorization {
 	/// Only a declined consent uses it, because OpenRouter omits `state` from
 	/// that redirect; the row never reaches an exchange.
 	pub(crate) async fn consume_declined(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		browser_hash: String,
 		provider: &str,
 		session_id: Uuid,
 	) -> Result<Self> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let now = database_time(tx).await?;
 			let mut rows = crate::database::lock_order::queries::query_all_models::<Self>(
 				tx,

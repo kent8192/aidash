@@ -233,13 +233,16 @@ async fn collect_all_blocks(
 }
 
 pub(crate) async fn preview(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: Actor,
 	thread_id: Uuid,
 	input: PromotionPreviewRequest,
 ) -> Result<PromotionPreview> {
 	let person = require_person(actor)?;
-	let mut access = Access::begin(store, &person).await?;
+	let mut access =
+		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
+			.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
 			return Err(Error::Forbidden);
@@ -286,6 +289,7 @@ pub(crate) async fn preview(
 }
 
 pub(crate) async fn promote(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: Actor,
 	thread_id: Uuid,
@@ -293,7 +297,9 @@ pub(crate) async fn promote(
 ) -> Result<PromotionResult> {
 	let person = require_person(actor)?;
 	let (title, markdown) = validate_episode_markdown(input.title.as_deref(), &input.markdown)?;
-	let mut access = Access::begin(store, &person).await?;
+	let mut access =
+		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
+			.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
@@ -349,8 +355,12 @@ pub(crate) async fn promote(
 	}
 	.await;
 	let (outcome, target_node) = access.finish(result).await?;
-	let (synthesized_topics, synthesis_status) = match phase2::sweep_tenant(&store.pool, &tenant)
-		.await
+	let (synthesized_topics, synthesis_status) = match phase2::sweep_tenant(
+		outside,
+		&store.pool,
+		&tenant,
+	)
+	.await
 	{
 		Ok(count) => (count, "completed"),
 		Err(error) => {
@@ -376,12 +386,15 @@ pub(crate) async fn promote(
 }
 
 pub(crate) async fn list_grants(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: Actor,
 	query: ListGrantsQuery,
 ) -> Result<GrantListResponse> {
 	let person = require_person(actor)?;
-	let mut access = Access::begin(store, &person).await?;
+	let mut access =
+		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
+			.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
 			return Err(Error::Forbidden);
@@ -433,9 +446,16 @@ pub(crate) async fn list_grants(
 	access.finish(result).await
 }
 
-pub(crate) async fn unshare(store: &Store, actor: Actor, grant_id: Uuid) -> Result<UnshareResult> {
+pub(crate) async fn unshare(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: Actor,
+	grant_id: Uuid,
+) -> Result<UnshareResult> {
 	let person = require_person(actor)?;
-	let mut access = Access::begin(store, &person).await?;
+	let mut access =
+		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
+			.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
@@ -464,13 +484,14 @@ pub(crate) async fn unshare(store: &Store, actor: Actor, grant_id: Uuid) -> Resu
 	}
 	.await;
 	let (grant, revoked_at) = access.finish(result).await?;
-	let (rebuilt_topics, rebuild_status) = match phase2::sweep_tenant(&store.pool, &tenant).await {
-		Ok(count) => (count, "completed"),
-		Err(error) => {
-			tracing::warn!(%error, %tenant, %grant_id, "deferred parallel topic rebuild after Unshare");
-			(0, "scheduled")
-		}
-	};
+	let (rebuilt_topics, rebuild_status) =
+		match phase2::sweep_tenant(outside, &store.pool, &tenant).await {
+			Ok(count) => (count, "completed"),
+			Err(error) => {
+				tracing::warn!(%error, %tenant, %grant_id, "deferred parallel topic rebuild after Unshare");
+				(0, "scheduled")
+			}
+		};
 	Ok(UnshareResult {
 		grant_id: grant.id,
 		source_id: grant.source_id,

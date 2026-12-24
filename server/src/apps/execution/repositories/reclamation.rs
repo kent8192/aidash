@@ -170,7 +170,11 @@ impl ReclamationRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn retained(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result:NativeResult<Vec<Uuid>>=async {
 let ids: Vec<Uuid> = {
 			let query_bind_1 = after;
@@ -186,13 +190,17 @@ let ids: Vec<Uuid> = {
                 .add(Expr::cust("kind = 'page_images' AND state = 'ready' AND expires_at <= CURRENT_TIMESTAMP")))
             .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_1.to_owned())))
             .order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-            .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope(&MAINTENANCE)).await?
+            .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE)).await?
 		};
         Ok(ids)
     }.await;
 		result.map_err(Into::into)
 	}
-	async fn working(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn working(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			let ids: Vec<Uuid> = {
 				let query_bind_1 = after;
@@ -209,7 +217,7 @@ let ids: Vec<Uuid> = {
 						.limit(16)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+				.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(ids)
@@ -217,7 +225,7 @@ let ids: Vec<Uuid> = {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn expire_previews(&self) -> Result<()> {
+	async fn expire_previews(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let result: NativeResult<()> = async {
 			for table in ["core_preview_tickets", "core_preview_sessions"] {
 				crate::database::native::query(
@@ -226,7 +234,7 @@ let ids: Vec<Uuid> = {
 						.and_where(Expr::cust("expires_at <= CURRENT_TIMESTAMP"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?;
 			}
 			Ok(())
@@ -359,7 +367,7 @@ async fn reclaim_unreferenced_blobs(
 		&unreferenced_blobs_page_query(after, BLOB_RECLAIM_BATCH).to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "digest"])
-	.fetch_all(store.pool.in_scope(&MAINTENANCE))
+	.fetch_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	*cursor = (candidates.len() == BLOB_RECLAIM_BATCH as usize)
 		.then(|| candidates.last().cloned())
@@ -378,7 +386,7 @@ async fn reclaim_unreferenced_blobs(
 			tracing::warn!(%error, %tenant, %digest, "blob deletion pending reconciliation");
 		}
 	}
-	deletion::reconcile(&store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
+	deletion::reconcile(outside, &store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
 	Ok(())
 }
 

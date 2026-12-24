@@ -860,7 +860,14 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || Ok(Some(Self::begin_change(store, identity, actions).await?)),
+			async || {
+				Ok(Some(
+					crate::database::native::Open::with(outside, async || {
+						Self::begin_change(store, identity, actions).await
+					})
+					.await?,
+				))
+			},
 			work,
 		)
 		.await
@@ -880,7 +887,10 @@ impl Access {
 			outside,
 			async || {
 				Ok(Some(
-					Self::begin_subject(store, tenant, subject, exclusive).await?,
+					crate::database::native::Open::with(outside, async || {
+						Self::begin_subject(store, tenant, subject, exclusive).await
+					})
+					.await?,
 				))
 			},
 			work,
@@ -898,7 +908,14 @@ impl Access {
 	) -> Result<T> {
 		Self::scoped_with_setup(
 			outside,
-			async || Ok(Some(Self::begin_proof(store, identity).await?)),
+			async || {
+				Ok(Some(
+					crate::database::native::Open::with(outside, async || {
+						Self::begin_proof(store, identity).await
+					})
+					.await?,
+				))
+			},
 			work,
 		)
 		.await
@@ -918,7 +935,10 @@ impl Access {
 		let setup_identity = identity.clone();
 		let operation: BoxFuture<'o, _> = Box::pin(async move {
 			let opened = if proof {
-				Self::begin_proof(&setup_store, &setup_identity).await
+				crate::database::native::Open::with(outside, async || {
+					Self::begin_proof(&setup_store, &setup_identity).await
+				})
+				.await
 			} else {
 				Self::begin_with_lock(&setup_store, &setup_identity, false).await
 			};
@@ -1005,16 +1025,17 @@ impl Access {
 		let setup_tenant = tenant.to_owned();
 		let setup_subject = subject.to_owned();
 		let operation: BoxFuture<'o, _> = Box::pin(async move {
-			let mut access =
-				match Self::begin_subject(&setup_store, &setup_tenant, &setup_subject, exclusive)
-					.await
-				{
-					Ok(access) => access,
-					Err(error) => {
-						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
-						return (Err(error), disposed);
-					}
-				};
+			let mut access = match crate::database::native::Open::with(outside, async || {
+				Self::begin_subject(&setup_store, &setup_tenant, &setup_subject, exclusive).await
+			})
+			.await
+			{
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
 			let outcome = work(&mut access, PhantomData).await;
 			access.settle(outcome).await
 		});
@@ -1035,6 +1056,7 @@ impl Access {
 	/// Open an ordinary or exclusive `Access` transaction on a peer's mapped
 	/// credential under an already-held outer `Access` lease (ADR 0234 Under-lease).
 	pub(crate) async fn scoped_on_under_lease<T>(
+		outside: &mut aidash_application::OutsideTx,
 		lease: &mut Self,
 		store: &Store,
 		identity: &SubjectIdentity,
@@ -1042,7 +1064,7 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		identity.check_binding(&store.pool).await?;
+		identity.check_binding(outside, &store.pool).await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
@@ -1124,7 +1146,10 @@ impl Access {
 			let opened = match actions.as_deref() {
 				Some(actions) => {
 					let refs: Vec<&str> = actions.iter().map(String::as_str).collect();
-					Self::begin_change(&setup_store, &setup_identity, &refs).await
+					crate::database::native::Open::with(outside, async || {
+						Self::begin_change(&setup_store, &setup_identity, &refs).await
+					})
+					.await
 				}
 				None => Self::begin_with_lock(&setup_store, &setup_identity, false).await,
 			};
@@ -1237,7 +1262,7 @@ impl Access {
 	) -> Result<T> {
 		let (value, starts) =
 			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
-				let tx = match pool.begin(scope).await {
+				let tx = match pool.begin_with(outside, scope).await {
 					Ok(tx) => tx,
 					Err(error) => {
 						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);

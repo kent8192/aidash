@@ -51,8 +51,12 @@ impl StoreMediaOpener {
 		TenancyScope::tenant(&self.tenant).map_err(Into::into)
 	}
 
-	async fn verify_run_active(&self) -> Result<()> {
-		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+	async fn verify_run_active(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		let mut tx = self
+			.store
+			.pool
+			.begin_with(outside, &self.tenancy()?)
+			.await?;
 		let active: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
@@ -61,7 +65,7 @@ impl StoreMediaOpener {
 				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(self.tenant.clone())))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.scalar_optional(&mut **tx)
 		.await?;
 		if active.is_none() {
 			return Err(Error::Forbidden);
@@ -243,7 +247,11 @@ impl StoreMediaOpener {
 				attachment_id,
 				message_id,
 			} => {
-				let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+				let mut tx = self
+					.store
+					.pool
+					.begin_with(outside, &self.tenancy()?)
+					.await?;
 				let row: Option<(String, i64, Option<Vec<u8>>)> = native::query_as(
 					&Query::select()
 						.columns(["sha256", "size_bytes", "content"].map(Alias::new))
@@ -256,7 +264,7 @@ impl StoreMediaOpener {
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["sha256", "size_bytes", "content"])
-				.fetch_optional(&mut *tx)
+				.fetch_optional(&mut **tx)
 				.await?;
 				tx.commit().await?;
 				let Some((sha, size, Some(bytes))) = row else {
@@ -419,14 +427,17 @@ async fn copy_scratch(
 #[async_trait]
 impl MediaOpener for StoreMediaOpener {
 	async fn recheck_authority(&self, handle: &MediaHandle) -> aidash_application::Result<()> {
-		self.verify_run_active().await?;
+		self.verify_run_active(outside).await?;
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => match selection {
 				ModelMedia::PageImage(page) => {
 					if !self.run.is_local(self.store.deployment.as_str()) {
 						return Err(aidash_application::Error::Forbidden);
 					}
-					let mut access = self.begin_access().await?;
+					let mut access = crate::database::native::Open::with(outside, async || {
+						self.begin_access().await
+					})
+					.await?;
 					let out: Result<()> = async {
 						use aidash_domain::media::PageImageOrigin;
 						match &page.origin {
@@ -520,7 +531,10 @@ impl MediaOpener for StoreMediaOpener {
 					if !self.run.is_local(self.store.deployment.as_str()) {
 						return Err(aidash_application::Error::Forbidden);
 					}
-					let mut access = self.begin_access().await?;
+					let mut access = crate::database::native::Open::with(outside, async || {
+						self.begin_access().await
+					})
+					.await?;
 					let out: Result<()> = async {
 						if !crate::apps::drives::repository::source_visible(
 							&mut access,
@@ -554,7 +568,11 @@ impl MediaOpener for StoreMediaOpener {
 					access.finish(out).await?;
 				}
 				ModelMedia::File(file) => {
-					let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
+					let mut tx = self
+						.store
+						.pool
+						.begin_with(outside, &self.tenancy()?)
+						.await?;
 					let row: Option<(String, i64)> = native::query_as(
 						&Query::select()
 							.columns(["digest", "size"].map(Alias::new))
@@ -567,7 +585,7 @@ impl MediaOpener for StoreMediaOpener {
 							.to_string(PostgresQueryBuilder),
 					)
 					.columns(&["digest", "size"])
-					.fetch_optional(&mut *tx)
+					.fetch_optional(&mut **tx)
 					.await?;
 					tx.commit().await?;
 					if row != Some((handle.sha256.clone(), handle.size_bytes as i64)) {
@@ -575,7 +593,10 @@ impl MediaOpener for StoreMediaOpener {
 					}
 				}
 				ModelMedia::ThreadAttachment(att) => {
-					let mut access = self.begin_access().await?;
+					let mut access = crate::database::native::Open::with(outside, async || {
+						self.begin_access().await
+					})
+					.await?;
 					let out: Result<()> = async {
 						let resource = access.thread(self.run.thread_id).await?;
 						access.require(&resource, "thread.read").await?;
@@ -619,7 +640,10 @@ impl MediaOpener for StoreMediaOpener {
 				attachment_id,
 				message_id,
 			} => {
-				let mut access = self.begin_access().await?;
+				let mut access = crate::database::native::Open::with(outside, async || {
+					self.begin_access().await
+				})
+				.await?;
 				let out: Result<()> = async {
 					let resource = access.thread(self.run.thread_id).await?;
 					access.require(&resource, "thread.read").await?;
@@ -670,7 +694,10 @@ impl MediaOpener for StoreMediaOpener {
 					}
 					return Ok(());
 				}
-				let mut access = self.begin_access().await?;
+				let mut access = crate::database::native::Open::with(outside, async || {
+					self.begin_access().await
+				})
+				.await?;
 				let out: Result<()> = async {
 					let resource = access.thread(self.run.thread_id).await?;
 					access.require(&resource, "thread.read").await?;

@@ -124,6 +124,7 @@ async fn handed_grant(
 }
 
 pub(crate) async fn handed_to_run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	run: &Run,
@@ -133,11 +134,14 @@ pub(crate) async fn handed_to_run(
 	if !run.is_local(store.deployment.as_str()) {
 		return Ok(None);
 	}
-	let mut access = crate::apps::identity::services::execution::required_access_for_run(
-		store,
-		&run.metadata(),
-		true,
-	)
+	let mut access = crate::database::native::Open::with(outside, async || {
+		crate::apps::identity::services::execution::required_access_for_run(
+			store,
+			&run.metadata(),
+			true,
+		)
+		.await
+	})
 	.await?;
 	let result = handed_grant(scope, &mut access, run)
 		.await
@@ -149,6 +153,7 @@ pub(crate) async fn handed_to_run(
 impl aidash_application::ports::journal_export::JournalSource for Store {
 	async fn snapshot(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -160,13 +165,17 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let lines = match self.export(scope, reader_run, target_run, None).await {
+		let lines = match self
+			.export(outside, scope, reader_run, target_run, None)
+			.await
+		{
 			Ok(lines) => lines,
 			Err(
 				aidash_application::Error::Forbidden
 				| aidash_application::Error::ForbiddenBecause(_),
 			) if reader_run != target_run && range.is_some() => {
-				self.export(scope, reader_run, target_run, range).await?
+				self.export(outside, scope, reader_run, target_run, range)
+					.await?
 			}
 			Err(error) => return Err(error),
 		};
@@ -174,6 +183,7 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 	}
 	async fn export(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		reader_run: Uuid,
 		target_run: Uuid,
@@ -185,7 +195,7 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				"invalid journal range".into(),
 			));
 		}
-		let reader = self.run(scope, reader_run).await?;
+		let reader = self.run(outside, scope, reader_run).await?;
 		let archived = match self.read_journal(scope, &reader, target_run, range).await? {
 			Stored::Events(lines) => return Ok(lines),
 			Stored::Archived(archived) => archived,
@@ -264,11 +274,14 @@ impl Store {
 			.map_err(|_| Error::Conflict("node is draining".into()))?
 			.value;
 		}
-		let mut access = crate::apps::identity::services::execution::access_for_run(
-			self,
-			&reader.metadata(),
-			true,
-		)
+		let mut access = crate::database::native::Open::with_some(outside, async || {
+			crate::apps::identity::services::execution::access_for_run(
+				self,
+				&reader.metadata(),
+				true,
+			)
+			.await
+		})
 		.await?
 		.ok_or(Error::Forbidden)?;
 		let result: Result<Stored> = native::borrowed(async {
@@ -602,13 +615,14 @@ impl Store {
 	/// Original journal entries of `run` with `from <= seq <= through`, in order.
 	pub(crate) async fn context_journal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
-		let mut tx = self.pool.begin(scope).await?;
-		let entries = Self::context_journal_in(&mut *tx, run, from, through).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let entries = Self::context_journal_in(&mut **tx, run, from, through).await?;
 		tx.commit().await?;
 		Ok(entries)
 	}

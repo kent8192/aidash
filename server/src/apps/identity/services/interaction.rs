@@ -487,7 +487,7 @@ pub async fn message_keyed(
 			if !home.local() {
 				match f
 					.store
-					.run_input_sequence(&identity.tenancy()?, id, &key, content)
+					.run_input_sequence(outside, &identity.tenancy()?, id, &key, content)
 					.await
 				{
 					Ok(_) => {
@@ -651,7 +651,7 @@ async fn answer_request(
 		AnswerPlan::Done(request) => request,
 		AnswerPlan::CheckHandover { run, response } => {
 			let root = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-				&f.store, &run,
+				outside, &f.store, &run,
 			)
 			.await?;
 			if root.is_none_or(|owner| {
@@ -823,6 +823,7 @@ async fn answer_request(
 			.is_some_and(|value| value.get("outcome").and_then(Value::as_str) == Some("saved"))
 		&& let Err(error) =
 			crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+				outside,
 				&f.store,
 				&identity.tenant,
 			)
@@ -1055,7 +1056,11 @@ async fn resumable_run(
 	let Some(run) = local else {
 		return Ok(Some((run_id, None)));
 	};
-	let proven = match super::execution::proof_for_run(&f.store, &run).await {
+	let proven = match crate::database::native::Open::with_some(outside, async || {
+		super::execution::proof_for_run(&f.store, &run).await
+	})
+	.await
+	{
 		Ok(Some(proof)) => {
 			let revision = proof.snapshot.revision;
 			proof.finish(Ok(())).await?;
@@ -1131,7 +1136,7 @@ pub(crate) async fn task_goal(
 	})
 	.await?;
 	if let Some(resend) = resend {
-		send_resume(f, identity, id, resend).await?;
+		send_resume(outside, f, identity, id, resend).await?;
 	}
 	if changed {
 		f.notify.notify_waiters();
@@ -1197,6 +1202,7 @@ async fn settled_run(access: &mut Access, task: Uuid) -> Result<Option<Uuid>> {
 /// answer that got lost is repeated by the next request, and a refusal ends the
 /// Task again as it was, because no attempt started.
 async fn send_resume(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task: Uuid,
@@ -1229,7 +1235,11 @@ async fn send_resume(
 				| aidash_application::Error::Invalid(_)
 				| aidash_application::Error::NotFound(_)
 		) {
-		let mut tx = f.store.pool.begin(&identity.tenancy()?).await?;
+		let mut tx = f
+			.store
+			.pool
+			.begin_with(outside, &identity.tenancy()?)
+			.await?;
 		crate::apps::workspaces::repositories::goals::resume::withdraw_in(
 			tx.as_mut(),
 			&identity.tenant,

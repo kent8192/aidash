@@ -19,5 +19,9 @@ pub trait SkillScope: FileScopePort {
 }
 #[async_trait]
 pub trait SkillHeadroom: Send {
-	async fn pinned_data(&mut self, run: Uuid) -> Result<Option<Value>>;
+	async fn pinned_data(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		run: Uuid,
+	) -> Result<Option<Value>>;
 }

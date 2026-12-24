@@ -71,12 +71,15 @@ impl SemanticIndexingRepository for NativeIndexing {
 		super::model_results::sweep(outside, &self.store).await?;
 		Ok(())
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
+	async fn begin_visibility(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn SemanticVisibility>> {
 		Ok(Box::new(Visibility {
 			_visibility: VisibilityEpoch::begin_for(&self.store, "indexing").await?,
 		}))
 	}
-	async fn due(&self) -> Result<Vec<Uuid>> {
+	async fn due(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Uuid>> {
 		let store = &self.store;
 		let ids: Vec<Uuid> = crate::database::native::query_scalar(
 			&Query::select()
@@ -93,11 +96,15 @@ impl SemanticIndexingRepository for NativeIndexing {
 				.limit(32)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(store.pool.in_scope(&INDEXING))
+		.scalar_all(store.pool.in_scope_with(outside, &INDEXING))
 		.await?;
 		Ok(ids)
 	}
-	async fn initial(&self, id: Uuid) -> Result<Option<(Uuid, Value)>> {
+	async fn initial(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Option<(Uuid, Value)>> {
 		let store = &self.store;
 		Ok(crate::database::native::query_as::<(Uuid, Value)>(
 			&Query::select()
@@ -109,7 +116,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 		)
 		.columns(&["thread_id", "authority"])
 		.bind(id)
-		.fetch_optional(store.pool.in_scope(&INDEXING))
+		.fetch_optional(store.pool.in_scope_with(outside, &INDEXING))
 		.await?)
 	}
 	fn with_restore<'o>(
@@ -234,10 +241,13 @@ impl SemanticIndexingRepository for NativeIndexing {
 	) -> Result<Vec<u8>> {
 		attachment_bytes::read_image(&self.store, outside, image).await
 	}
-	async fn cleanup_due(&self) -> Result<CleanupBatch> {
+	async fn cleanup_due(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<CleanupBatch> {
 		self.store
 			.pool
-			.scoped(&MAINTENANCE, async |tx| {
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
 				Ok(CleanupBatch {
 					points: SemanticPoint::cleanup_due(&mut **tx).await?,
 					collections: SemanticCollection::cleanup_due(&mut **tx).await?,

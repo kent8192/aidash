@@ -29,12 +29,17 @@ pub(super) async fn on_own_task<T: Send + 'static>(
 
 #[async_trait]
 impl EgressScopes for DurableScopes {
-	async fn resolve(&self, credential: &str) -> Result<ScopeSettings> {
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		credential: &str,
+	) -> Result<ScopeSettings> {
 		let (scopes, credential) = (CallerTask(self.clone()), credential.to_owned());
-		on_own_task(async move { scopes.resolve(&credential).await }).await
+		on_own_task(async move { scopes.resolve(outside, &credential).await }).await
 	}
 	async fn admit_external(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		credential: &str,
 		service: &str,
 		method: &str,

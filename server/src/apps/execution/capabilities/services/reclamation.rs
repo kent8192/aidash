@@ -100,21 +100,24 @@ pub(super) async fn run_under(
 				.await
 			}) as IsolatedLoop,
 			Box::pin(crate::apps::drives::maintenance::run(
+				outside,
 				drives_store,
 				drives_stopping,
 			)),
 			Box::pin(crate::apps::uploads::maintenance::run(
+				outside,
 				uploads_store,
 				uploads_stopping,
 			)),
 			// Apart from the upload sweeps, which must not wait for its deletes.
 			Box::pin(crate::apps::uploads::maintenance::release(
+				outside,
 				releases_store,
 				releases_stopping,
 			)),
 			Box::pin(journals_store.run_journal_maintenance(journals_stopping)),
 			Box::pin(crate::apps::registry::services::reference_documents::run(
-				store, stopping,
+				outside, store, stopping,
 			)),
 		],
 	)

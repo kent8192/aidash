@@ -48,7 +48,7 @@ fn parse(text: &str) -> Option<Judgment> {
 	(!j.reason.trim().is_empty() && j.reason.chars().count() <= 2000).then_some(j)
 }
 
-pub async fn sweep(f: &Federation) -> Result<()> {
+pub async fn sweep(outside: &mut aidash_application::OutsideTx, f: &Federation) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ThreadReopening);
 	let until = Utc::now();
 	let mut query = Query::select();
@@ -93,7 +93,7 @@ pub async fn sweep(f: &Federation) -> Result<()> {
 			);
 		}
 		let rows = native::query(&page.to_string(PostgresQueryBuilder))
-			.fetch_all(f.store.pool.in_scope(&scope))
+			.fetch_all(f.store.pool.in_scope_with(outside, &scope))
 			.await?;
 		let more = rows.len() == 32;
 		for row in rows {
@@ -127,7 +127,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(f.store.pool.in_scope(&scope))
+	.fetch_optional(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	let Some(m) = metadata else { return Ok(()) };
 	let limit = aidash_application::execution::headroom::message_limit(
@@ -136,7 +136,10 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	)
 	.await?;
 	for index in 0..=2 {
-		let mut access = execution::required_access_for_run(&f.store, &m, true).await?;
+		let mut access = crate::database::native::Open::with(outside, async || {
+			execution::required_access_for_run(&f.store, &m, true).await
+		})
+		.await?;
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}

@@ -277,6 +277,7 @@ impl VectorIndex for Transport {
 	}
 	async fn delete_point(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		point: Uuid,
@@ -289,7 +290,7 @@ impl VectorIndex for Transport {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(self.pool.in_scope(&CLEANUP))
+		.execute(self.pool.in_scope_with(outside, &CLEANUP))
 		.await?;
 		Ok(())
 	}
@@ -332,6 +333,7 @@ impl VectorIndex for Transport {
 	}
 	async fn query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		values: &[f32],
@@ -369,12 +371,10 @@ impl VectorIndex for Transport {
 			.limit(limit as u64)
 			.to_string(PostgresQueryBuilder);
 		let rows = native::query(&sql)
-			.fetch_all(
-				self.pool
-					.in_scope(&aidash_application::tenancy::TenancyScope::tenant(
-						filter.tenant,
-					)?),
-			)
+			.fetch_all(self.pool.in_scope_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(filter.tenant)?,
+			))
 			.await
 			.map_err(lookup_failure)?;
 		rows.iter()
@@ -390,6 +390,7 @@ impl VectorIndex for Transport {
 	}
 	async fn present(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &VectorConfig,
 		collection: &str,
 		tenant: &str,
@@ -408,10 +409,10 @@ impl VectorIndex for Transport {
 				.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied().map(Expr::value)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(
-			self.pool
-				.in_scope(&aidash_application::tenancy::TenancyScope::tenant(tenant)?),
-		)
+		.scalar_one(self.pool.in_scope_with(
+			outside,
+			&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
+		))
 		.await
 		.map_err(lookup_failure)?;
 		Ok(count as usize == ids.iter().collect::<std::collections::BTreeSet<_>>().len())

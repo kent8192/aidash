@@ -48,7 +48,7 @@ pub trait ParticipantRepository: Send + Sync {
 		None
 	}
 	/// Open a native SERIALIZABLE transaction with physical connection affinity.
-	async fn begin(&self) -> Result<Box<dyn ParticipantScope>>;
+	async fn begin(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn ParticipantScope>>;
 	/// Retain current authority locks inside a closure-scoped transaction.
 	async fn with_admission(
 		&self,

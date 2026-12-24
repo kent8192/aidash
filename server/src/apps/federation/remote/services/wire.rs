@@ -74,6 +74,7 @@ impl Wire {
 
 	async fn local(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		route: &Route,
 		method: &str,
 		path: &str,
@@ -84,7 +85,7 @@ impl Wire {
 				"in-process Federation needs the runtime".into(),
 			));
 		};
-		local::call(runtime, route, method, path, body)
+		local::call(outside, runtime, route, method, path, body)
 			.await
 			.map_err(Into::into)
 	}
@@ -94,6 +95,7 @@ impl Wire {
 impl PeerTransport for Wire {
 	async fn request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		route: &Route,
 		method: &str,
 		path: &str,
@@ -101,9 +103,9 @@ impl PeerTransport for Wire {
 	) -> Result<PeerReply> {
 		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
-			return PeerTransport::request(&self.http, route, method, path, body).await;
+			return PeerTransport::request(&self.http, outside, route, method, path, body).await;
 		}
-		let outcome = self.local(route, method, path, body).await?;
+		let outcome = self.local(outside, route, method, path, body).await?;
 		Ok(PeerReply {
 			status: outcome.status,
 			status_label: outcome.status.to_string(),
@@ -116,12 +118,18 @@ impl PeerTransport for Wire {
 
 #[async_trait]
 impl Transport for Wire {
-	async fn request(&self, route: &Route, path: &str, body: &Value) -> Result<Reply> {
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		path: &str,
+		body: &Value,
+	) -> Result<Reply> {
 		crate::authorization::access::before_worker_effect().await?;
 		if !route.local() {
-			return Transport::request(&self.http, route, path, body).await;
+			return Transport::request(&self.http, outside, route, path, body).await;
 		}
-		let outcome = self.local(route, "POST", path, Some(body)).await?;
+		let outcome = self.local(outside, route, "POST", path, Some(body)).await?;
 		Ok(Reply {
 			status: outcome.status,
 			semantic_reason: outcome.semantic_reason,
@@ -147,12 +155,17 @@ impl Transport for Wire {
 
 #[async_trait]
 impl RegistryTransport for Wire {
-	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
+	async fn verify(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		references: &[Reference],
+	) -> Verification {
 		if let Err(error) = crate::authorization::access::before_worker_effect().await {
 			return unavailable(route, &error);
 		}
 		if !route.local() {
-			return self.http.verify(route, references).await;
+			return self.http.verify(outside, route, references).await;
 		}
 		if self.runtime.is_none() {
 			tracing::debug!(node = %route.target, "a Node of this Deployment was not asked");
@@ -161,7 +174,13 @@ impl RegistryTransport for Wire {
 		let body = json!({"references":references});
 		let answered = tokio::time::timeout(
 			Duration::from_secs(10),
-			self.local(route, "POST", "/scoped/registry/verify", Some(&body)),
+			self.local(
+				outside,
+				route,
+				"POST",
+				"/scoped/registry/verify",
+				Some(&body),
+			),
 		)
 		.await;
 		match answered {
@@ -188,13 +207,19 @@ fn unavailable(route: &Route, cause: &dyn std::fmt::Display) -> Verification {
 
 #[async_trait]
 impl DependencyTransport for Wire {
-	async fn check(&self, route: &Route, input: &Input, remaining: Duration) -> Check {
+	async fn check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		input: &Input,
+		remaining: Duration,
+	) -> Check {
 		if let Err(error) = crate::authorization::access::before_worker_effect().await {
 			tracing::warn!(%error, "audit failed before dependency verification");
 			return Check::Unavailable;
 		}
 		if !route.local() {
-			return self.http.check(route, input, remaining).await;
+			return self.http.check(outside, route, input, remaining).await;
 		}
 		if self.runtime.is_none() {
 			tracing::debug!(node = %route.target, "a Node of this Deployment was not asked");
@@ -203,7 +228,13 @@ impl DependencyTransport for Wire {
 		let body = json!({"reference":input.reference});
 		let answered = tokio::time::timeout(
 			remaining.min(Duration::from_secs(10)),
-			self.local(route, "POST", "/scoped/dependencies/verify", Some(&body)),
+			self.local(
+				outside,
+				route,
+				"POST",
+				"/scoped/dependencies/verify",
+				Some(&body),
+			),
 		)
 		.await;
 		let cause: &dyn std::fmt::Display = match &answered {
@@ -237,6 +268,7 @@ impl Wire {
 	/// An atomic transaction RPC, with the same ten-second deadline over either path.
 	pub(crate) async fn transaction<T: serde::de::DeserializeOwned>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		route: impl std::future::Future<Output = Result<Route>>,
 		method: &str,
 		path: &str,
@@ -253,7 +285,7 @@ impl Wire {
 		}
 		let outcome = tokio::time::timeout(
 			Duration::from_secs(10),
-			self.local(&route, method, path, value.as_ref()),
+			self.local(outside, &route, method, path, value.as_ref()),
 		)
 		.await
 		.map_err(|_| {
@@ -277,9 +309,16 @@ pub(crate) struct Reach(pub Option<Wire>, pub Hold);
 
 #[async_trait]
 impl RegistryTransport for Reach {
-	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
+	async fn verify(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		references: &[Reference],
+	) -> Verification {
 		match &self.0 {
-			Some(wire) => distribution::serving(&self.1, wire.verify(route, references)).await,
+			Some(wire) => {
+				distribution::serving(&self.1, wire.verify(outside, route, references)).await
+			}
 			None => {
 				tracing::debug!(node = %route.target, "no transport; the Node was not asked");
 				Verification::NotAsked
@@ -290,9 +329,17 @@ impl RegistryTransport for Reach {
 
 #[async_trait]
 impl DependencyTransport for Reach {
-	async fn check(&self, route: &Route, input: &Input, remaining: Duration) -> Check {
+	async fn check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		route: &Route,
+		input: &Input,
+		remaining: Duration,
+	) -> Check {
 		match &self.0 {
-			Some(wire) => distribution::serving(&self.1, wire.check(route, input, remaining)).await,
+			Some(wire) => {
+				distribution::serving(&self.1, wire.check(outside, route, input, remaining)).await
+			}
 			None => {
 				tracing::debug!(node = %route.target, "no transport; the Node was not asked");
 				Check::NotAsked

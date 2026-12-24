@@ -106,8 +106,14 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool> {
+	async fn verify_operation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+		operation: &Operation,
+	) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
+			outside,
 			&self.runtime,
 			operation.admission_id,
 			operation.grant_id,
@@ -124,8 +130,14 @@ impl SemanticSearchRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>> {
+	async fn receiver_reservations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>> {
 		let sender = crate::authorization::peer::usage_sender(
+			outside,
 			&self.runtime,
 			input.usage.admission_id,
 			input.usage.grant_id,
@@ -195,9 +207,13 @@ impl SemanticSearchScope for Scope<'_> {
 		)
 		.await
 	}
-	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
+	async fn reserve_home(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		usage: &Usage,
+	) -> Result<Vec<Reserved>> {
 		let store = self.runtime.store.clone();
-		crate::generation::remote::reserve(self.access()?, &store, usage)
+		crate::generation::remote::reserve(outside, self.access()?, &store, usage)
 			.await
 			.map_err(Into::into)
 	}

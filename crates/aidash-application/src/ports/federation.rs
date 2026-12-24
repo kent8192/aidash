@@ -23,6 +23,7 @@ pub struct PeerReply {
 pub trait PeerTransport: Send + Sync {
 	async fn request(
 		&self,
+		outside: &mut crate::OutsideTx,
 		route: &Route,
 		method: &str,
 		path: &str,
@@ -35,10 +36,10 @@ pub trait FederationRepository: Send + Sync {
 	/// The way to `node` for the sender this repository was built for: its
 	/// enabled Node Registration of the target, or the target itself when it
 	/// is another Node of the sender's own Tenant.
-	async fn route(&self, node: &str) -> Result<Route>;
+	async fn route(&self, outside: &mut crate::OutsideTx, node: &str) -> Result<Route>;
 	/// Every Node the sender addresses: the Nodes registered at it and the
 	/// other Nodes of its own Tenant.
-	async fn routes(&self) -> Result<Vec<Route>>;
+	async fn routes(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Route>>;
 }
 
 pub mod dependencies;

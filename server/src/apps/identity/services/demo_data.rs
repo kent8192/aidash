@@ -31,7 +31,11 @@ enum Outcome {
 	Loaded,
 }
 
-async fn run(structure: &Path, people: Option<&Path>) -> Result<Outcome> {
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	structure: &Path,
+	people: Option<&Path>,
+) -> Result<Outcome> {
 	let settings = crate::config::startup::load_settings()?;
 	// The guard comes first: a Deployment that has not opted in is never
 	// touched, not even to look at its schema.
@@ -53,11 +57,11 @@ async fn run(structure: &Path, people: Option<&Path>) -> Result<Outcome> {
 	// Identity is mapped at once (ADR 0079).
 	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?)
 		.with_dashboard_policy(config.dashboard_policy());
-	let outcome = if loaded(&pool, &inputs.digest).await? {
+	let outcome = if loaded(outside, &pool, &inputs.digest).await? {
 		Outcome::Unchanged
 	} else {
-		load(&pool, &config, &inputs).await?;
-		record(&pool, &inputs.digest).await?;
+		load(outside, &pool, &config, &inputs).await?;
+		record(outside, &pool, &inputs.digest).await?;
 		Outcome::Loaded
 	};
 	pool.close().await;
@@ -79,8 +83,12 @@ async fn read(structure: &Path, people: Option<&Path>) -> Result<Inputs> {
 }
 
 /// Whether these exact inputs were loaded to completion before.
-async fn loaded(pool: &Pool, digest: &str) -> Result<bool> {
-	pool.atomic(&scope(), async |tx| {
+async fn loaded(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	digest: &str,
+) -> Result<bool> {
+	pool.atomic_with(outside, &scope(), async |tx| {
 		Ok(DemoDataLoad::objects()
 			.filter(DemoDataLoad::field_digest().eq(digest.to_owned()))
 			.exists_with_db(tx)
@@ -94,19 +102,24 @@ async fn loaded(pool: &Pool, digest: &str) -> Result<bool> {
 ///
 /// A Tenant that a reviewer deleted is left deleted: it gets nothing more,
 /// and nobody is mapped into it.
-async fn load(pool: &Pool, config: &Config, inputs: &Inputs) -> Result<()> {
+async fn load(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	config: &Config,
+	inputs: &Inputs,
+) -> Result<()> {
 	let deployment = &config.deployment;
-	let named = tenants::ensure(pool, deployment.as_str(), &inputs.structure).await?;
+	let named = tenants::ensure(outside, pool, deployment.as_str(), &inputs.structure).await?;
 	let mut live = BTreeMap::new();
 	for tenant in &inputs.structure.tenants {
 		let name = &named[&tenant.key];
 		let wanted = wanted_subjects(tenant, inputs);
-		if !subjects::add(pool, name, &wanted).await? {
+		if !subjects::add(outside, pool, name, &wanted).await? {
 			tracing::warn!(key = %tenant.key, "demo-data skips a deleted Tenant");
 			continue;
 		}
 		let node = pool
-			.atomic(&TenancyScope::tenant(name)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(name)?, async |tx| {
 				crate::apps::identity::repositories::nodes::default_of(tx, name).await
 			})
 			.await?;
@@ -114,8 +127,24 @@ async fn load(pool: &Pool, config: &Config, inputs: &Inputs) -> Result<()> {
 			deployment: deployment.clone(),
 			node: node.name,
 		};
-		registry::register(pool, deployment, &tenant.key, name, &tenant.registry).await?;
-		approvals::approve(pool, &address, &tenant.key, name, &tenant.approvals).await?;
+		registry::register(
+			outside,
+			pool,
+			deployment,
+			&tenant.key,
+			name,
+			&tenant.registry,
+		)
+		.await?;
+		approvals::approve(
+			outside,
+			pool,
+			&address,
+			&tenant.key,
+			name,
+			&tenant.approvals,
+		)
+		.await?;
 		live.insert(tenant.key.clone(), name.clone());
 	}
 	let people: Vec<Person> = inputs
@@ -125,7 +154,7 @@ async fn load(pool: &Pool, config: &Config, inputs: &Inputs) -> Result<()> {
 		.filter(|person| live.contains_key(&person.tenant))
 		.cloned()
 		.collect();
-	people::load(pool, &live, &people).await
+	people::load(outside, pool, &live, &people).await
 }
 
 /// The user subjects one Tenant should hold: the structure's fictional
@@ -151,8 +180,12 @@ fn wanted_subjects(tenant: &input::StructureTenant, inputs: &Inputs) -> Vec<subj
 /// Records that the inputs with `digest` were loaded to completion. It is its
 /// own transaction, after every step: a run that stopped part-way leaves no
 /// row, so the next run repeats the steps.
-async fn record(pool: &Pool, digest: &str) -> Result<()> {
-	pool.atomic(&scope(), async |tx| {
+async fn record(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	digest: &str,
+) -> Result<()> {
+	pool.atomic_with(outside, &scope(), async |tx| {
 		let exists = DemoDataLoad::objects()
 			.filter(DemoDataLoad::field_digest().eq(digest.to_owned()))
 			.exists_with_db(tx)
@@ -203,18 +236,23 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		let result: Result<()> = async {
-			let structure = matches
-				.get_one::<PathBuf>("from")
-				.ok_or_else(|| Error::Invalid("demo-data requires --from".into()))?;
-			let people = matches.get_one::<PathBuf>("people");
-			match run(structure, people.map(PathBuf::as_path)).await? {
-				Outcome::Unchanged => println!("Demo data unchanged"),
-				Outcome::Loaded => println!("Demo data loaded"),
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let result: Result<()> = async {
+				let structure = matches
+					.get_one::<PathBuf>("from")
+					.ok_or_else(|| Error::Invalid("demo-data requires --from".into()))?;
+				let people = matches.get_one::<PathBuf>("people");
+				match run(outside, structure, people.map(PathBuf::as_path)).await? {
+					Outcome::Unchanged => println!("Demo data unchanged"),
+					Outcome::Loaded => println!("Demo data loaded"),
+				}
+				Ok(())
 			}
-			Ok(())
-		}
-		.await;
-		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
+			.await;
+			result.map_err(|error| {
+				reinhardt::commands::CommandError::ExecutionError(error.to_string())
+			})
+		}))
+		.await
 	}
 }

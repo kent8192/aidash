@@ -72,9 +72,24 @@ pub trait AuthorityRepository: Send + Sync {
 		input: &Preflight,
 		work: Box<dyn for<'s> FnOnce(&'s mut dyn ControlScope) -> BoxFuture<'s, Result<()>> + Send>,
 	) -> Result<()>;
-	async fn remote_preflight(&self, node: &str, input: &Preflight) -> Result<()>;
-	async fn remote_access(&self, node: &str, input: &Preflight) -> Result<()>;
-	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight>;
+	async fn remote_preflight(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &Preflight,
+	) -> Result<()>;
+	async fn remote_access(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &Preflight,
+	) -> Result<()>;
+	async fn remote_ticket(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		id: Uuid,
+	) -> Result<Preflight>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 	fn wake(&self);
 }

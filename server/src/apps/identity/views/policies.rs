@@ -313,7 +313,14 @@ pub async fn issue_credential(
 	Path(tenant): Path<String>,
 	Json(input): Json<CredentialInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.issue_credential(actor, origin, tenant, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.issue_credential(outside, actor, origin, tenant, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -328,7 +335,14 @@ pub async fn credentials(
 	Path(tenant): Path<String>,
 	Query(page): Query<CredentialPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.credentials(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.credentials(outside, actor, origin, tenant, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -342,10 +356,16 @@ pub async fn revoke_credential(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	match service.revoke_credential(actor, origin, (tenant, id)).await {
-		Ok((status, value)) => crate::http::json_status(Ok(value), status),
-		Err(error) => Ok(error.http_response()),
-	}
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		match service
+			.revoke_credential(outside, actor, origin, (tenant, id))
+			.await
+		{
+			Ok((status, value)) => crate::http::json_status(Ok(value), status),
+			Err(error) => Ok(error.http_response()),
+		}
+	}))
+	.await
 }
 
 #[get(
@@ -359,7 +379,10 @@ pub async fn snapshot(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.snapshot(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.snapshot(outside, actor, origin, tenant).await)
+	}))
+	.await
 }
 
 #[post(
@@ -415,7 +438,14 @@ pub async fn simulate(
 	Path(tenant): Path<String>,
 	Json(input): Json<Evaluation>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.simulate(actor, origin, tenant, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.simulate(outside, actor, origin, tenant, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -430,7 +460,14 @@ pub async fn revisions(
 	Path(tenant): Path<String>,
 	Query(page): Query<AuthorizationPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.revisions(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.revisions(outside, actor, origin, tenant, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -445,7 +482,14 @@ pub async fn decisions(
 	Path(tenant): Path<String>,
 	Query(page): Query<DecisionPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.decisions(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.decisions(outside, actor, origin, tenant, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -460,7 +504,14 @@ pub async fn safety_stops(
 	Path(tenant): Path<String>,
 	Query(page): Query<crate::apps::execution::serializers::history::HistoryPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.safety_stops(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			service
+				.safety_stops(outside, actor, origin, tenant, page)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(

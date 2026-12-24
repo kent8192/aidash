@@ -405,7 +405,7 @@ impl MarketplaceManagement {
 		)
 		.await?;
 		if let Some(ticket) = ticket
-			&& let Err(error) = super::deliver(&f.store, &ticket).await
+			&& let Err(error) = super::deliver(outside, &f.store, &ticket).await
 		{
 			tracing::info!(%error, "audience committed with a pending Marketplace delivery");
 		}

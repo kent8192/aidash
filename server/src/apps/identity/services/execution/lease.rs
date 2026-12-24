@@ -334,7 +334,9 @@ impl WorkerAuthority {
 	) -> Result<Phase<'o>> {
 		let authority = self.clone();
 		let opening: BoxFuture<'static, _> = Box::pin(async move {
-			match authority.open(&meta).await {
+			match crate::database::native::Open::with(outside, async || authority.open(&meta).await)
+				.await
+			{
 				Ok(access) => (Ok(access), true),
 				Err(error) => {
 					let disposed = !is_unconfirmed_disposal(&error);
@@ -391,13 +393,16 @@ impl WorkerAuthority {
 
 	/// The lease for work that gives it up while it waits and takes it back. A
 	/// caller that found no lease held gets one for this work only.
-	pub(crate) async fn call(&self) -> Result<CallLease> {
+	pub(crate) async fn call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<CallLease> {
 		let mut lease = self.lease.clone().write_owned().await;
 		let opened = !lease.is_held();
 		if opened {
 			crate::database::authority_change::enter(&self.store.pool, &lease.identity().tenant)
 				.await;
-			self.retake(&mut lease).await?;
+			self.retake(outside, &mut lease).await?;
 		}
 		let mut call = CallLease { lease, opened };
 		if opened {
@@ -426,7 +431,11 @@ impl WorkerAuthority {
 
 	/// Take the lease again, or refresh one that is held: the Run's current grant
 	/// for a local Run, a fresh description from its Home for any other.
-	pub(in crate::apps::identity) async fn retake(&self, lease: &mut ToolBatchLease) -> Result<()> {
+	pub(in crate::apps::identity) async fn retake(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		lease: &mut ToolBatchLease,
+	) -> Result<()> {
 		if let Some(remote) = &self.remote {
 			lease.release().await?;
 			let (fresh, _) =
@@ -438,7 +447,10 @@ impl WorkerAuthority {
 		}
 		if !lease.is_held() {
 			// The refresh below takes every lock and rechecks the sign-in, once.
-			let mut fresh = Access::begin_unproven(&self.store, lease.identity()).await?;
+			let mut fresh = crate::database::native::Open::with(outside, async || {
+				Access::begin_unproven(&self.store, lease.identity()).await
+			})
+			.await?;
 			lease.meta.restore_node(&mut fresh);
 			lease.install(fresh);
 		}
@@ -451,12 +463,15 @@ impl WorkerAuthority {
 
 	/// Ask the Home of a remote Run for its current description. Nothing for a
 	/// local Run, whose every phase checks its grant.
-	pub(crate) async fn refresh_remote(&self) -> Result<()> {
+	pub(crate) async fn refresh_remote(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		if self.remote.is_none() {
 			return Ok(());
 		}
 		let mut lease = self.lease.write().await;
-		self.retake(&mut lease).await?;
+		self.retake(outside, &mut lease).await?;
 		lease.resumed().await
 	}
 
@@ -486,14 +501,22 @@ impl WorkerAuthority {
 	}
 
 	/// Take the step's lease again, or refresh one that is held.
-	pub(in crate::apps::identity) async fn take_back(&self) -> Result<()> {
+	pub(in crate::apps::identity) async fn take_back(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		let mut lease = self.lease.write().await;
-		self.retake(&mut lease).await
+		self.retake(outside, &mut lease).await
 	}
 
 	/// Take back the lease [`Self::release`] ended, after work that had effects.
-	pub(in crate::apps::identity) async fn rejoin(&self) -> Result<()> {
-		self.take_back().await.map_err(authority_gone_after_effect)
+	pub(in crate::apps::identity) async fn rejoin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
+		self.take_back(outside)
+			.await
+			.map_err(authority_gone_after_effect)
 	}
 
 	/// End the part of a call that ran with the lease given up: `held` is what
@@ -501,11 +524,12 @@ impl WorkerAuthority {
 	/// and a caller that held no lease goes on without one.
 	pub(in crate::apps::identity) async fn restored<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		held: bool,
 		result: Result<T>,
 	) -> Result<T> {
 		let mut lease = self.lease.write().await;
-		let result = self.restore(&mut lease, result).await;
+		let result = self.restore(outside, &mut lease, result).await;
 		if held {
 			result
 		} else {
@@ -516,14 +540,18 @@ impl WorkerAuthority {
 	/// Run `work`, which may call a model or embedding provider, with no
 	/// transaction of this step open (ADR 0224). A call that held the lease holds
 	/// it again afterwards. `work` does not run if the lease cannot be ended.
-	pub(crate) async fn outside_transaction<F, T>(&self, work: F) -> Result<T>
+	pub(crate) async fn outside_transaction<F, T>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		work: F,
+	) -> Result<T>
 	where
 		F: std::future::Future<Output = T>,
 	{
 		let held = self.release().await.map_err(authority_gone_after_effect)?;
 		let output = work.await;
 		if held {
-			self.rejoin().await?;
+			self.rejoin(outside).await?;
 		}
 		Ok(output)
 	}
@@ -535,10 +563,11 @@ impl WorkerAuthority {
 	/// ask whether the Run is still valid.
 	pub(in crate::apps::identity) async fn restore<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		lease: &mut ToolBatchLease,
 		result: Result<T>,
 	) -> Result<T> {
-		self.retake(lease)
+		self.retake(outside, lease)
 			.await
 			.map_err(authority_gone_after_effect)?;
 		let access = lease.access_mut().map_err(authority_gone_after_effect)?;

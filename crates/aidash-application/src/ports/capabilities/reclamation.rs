@@ -29,8 +29,8 @@ pub trait ReclamationRepository: Send + Sync {
 		pending: &PendingReferenceRelease,
 	) -> Result<()>;
 	async fn reclaim_working(&self, outside: &mut OutsideTx, id: Uuid) -> Result<()>;
-	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>>;
-	async fn working(&self, after: Uuid) -> Result<Vec<Uuid>>;
+	async fn retained(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
+	async fn working(&self, outside: &mut crate::OutsideTx, after: Uuid) -> Result<Vec<Uuid>>;
 	/// Stops Run-owned Journal kernels after their Run ends.
 	async fn journal(&self, _cursor: &mut Uuid) -> Result<()> {
 		Ok(())
@@ -41,7 +41,7 @@ pub trait ReclamationRepository: Send + Sync {
 	/// Deletes Preview tickets and viewing sessions whose lifetime ended. A
 	/// stolen ticket or cookie can no longer be used, and the rows do not grow
 	/// without bound.
-	async fn expire_previews(&self) -> Result<()> {
+	async fn expire_previews(&self, outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }

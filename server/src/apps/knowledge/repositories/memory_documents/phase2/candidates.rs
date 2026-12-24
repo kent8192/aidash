@@ -620,9 +620,13 @@ async fn scrub_registry_definition(
 /// Tenant-scope episodes/topics, synthesizes them in parallel under optimistic
 /// locks, updates `INDEX.md`, and drafts eligible unapproved `Skill`/`Playbook`
 /// candidates into the Registry + Catalog Approval Request queue.
-pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDreamingOutcome> {
+pub(crate) async fn distill_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+) -> Result<TenantDreamingOutcome> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = pool.begin(&scope).await?;
+	let mut tx = pool.begin_with(outside, &scope).await?;
 	if !tenant_dreaming_enabled(&mut tx, tenant).await? {
 		tx.commit().await?;
 		return Ok(TenantDreamingOutcome {
@@ -642,7 +646,7 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 			.order_by("updated_at", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(&mut *tx)
+	.scalar_all(&mut **tx)
 	.await?;
 	let mut paths = BTreeSet::new();
 	for doc in documents(&mut tx, tenant, ids).await? {

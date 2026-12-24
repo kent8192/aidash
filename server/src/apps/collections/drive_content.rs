@@ -53,7 +53,10 @@ pub async fn drive_content(
 			.get::<AppCallerScope>()
 			.unwrap_or_else(AppCallerScope::browser_session);
 		let node_name = NodeName::parse(&input.node)?;
-		let mut access = open_app_access(&f.store, &identity).await?;
+		let mut access = crate::database::native::Open::with(outside, async || {
+			open_app_access(&f.store, &identity).await
+		})
+		.await?;
 		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
 		let policy_revision = access.snapshot.revision;
@@ -61,6 +64,7 @@ pub async fn drive_content(
 		if scope.require_aidash(AidashDataKind::Drive).is_err() {
 			let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 			audit_denial(
+				outside,
 				&f.store,
 				&tenant,
 				policy_revision,
@@ -76,6 +80,7 @@ pub async fn drive_content(
 		if scope.require_node(&node_name).is_err() {
 			let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 			audit_denial(
+				outside,
 				&f.store,
 				&tenant,
 				policy_revision,
@@ -157,6 +162,7 @@ pub async fn drive_content(
 			Ok(Err(reason)) => {
 				let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 				audit_denial(
+					outside,
 					&f.store,
 					&tenant,
 					policy_revision,

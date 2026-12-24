@@ -123,7 +123,10 @@ struct PendingRemoteNodeStop {
 	is_terminal: bool,
 }
 
-pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
 	let streams: Vec<(Uuid, i64)> = native::query_as(
 		&Query::select()
@@ -135,7 +138,7 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["subnode", "seq"])
-	.fetch_all(f.store.pool.in_scope(&scope))
+	.fetch_all(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 
 	let candidates: Vec<(Uuid, i64)> = {
@@ -226,7 +229,7 @@ pub(crate) async fn reconcile_subnode(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(f.store.pool.in_scope(deployment_scope))
+	.scalar_optional(f.store.pool.in_scope_with(outside, deployment_scope))
 	.await?;
 	let Some(tenant) = tenant else {
 		return Ok(());

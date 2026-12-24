@@ -271,6 +271,7 @@ pub(crate) async fn open_app_access(
 }
 
 pub async fn create_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -300,6 +301,7 @@ pub async fn create_collection<'a>(
 }
 
 pub async fn list_collections<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -318,33 +320,37 @@ pub async fn list_collections<'a>(
 }
 
 pub async fn get_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_READ).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_READ).await
 }
 
 pub async fn get_collection_for_write<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_USE).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_USE).await
 }
 
 pub async fn get_collection_for_admin<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_ADMINISTER).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_ADMINISTER).await
 }
 
 async fn get_collection_with_action<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -364,6 +370,7 @@ async fn get_collection_with_action<'a>(
 }
 
 pub async fn delete_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -390,6 +397,7 @@ pub async fn delete_collection<'a>(
 }
 
 pub async fn restore_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -413,6 +421,7 @@ pub async fn restore_collection<'a>(
 }
 
 pub async fn list_rules<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -426,6 +435,7 @@ pub async fn list_rules<'a>(
 }
 
 pub async fn set_rule<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -457,6 +467,7 @@ pub async fn set_rule<'a>(
 }
 
 pub async fn remove_rule<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -482,6 +493,7 @@ pub async fn remove_rule<'a>(
 }
 
 pub async fn list_rule_violations<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -504,6 +516,7 @@ pub async fn list_rule_violations<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -539,6 +552,7 @@ pub async fn insert_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -576,6 +590,7 @@ pub async fn update_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -611,6 +626,7 @@ pub async fn delete_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn restore_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -646,6 +662,7 @@ pub async fn restore_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn batch_write<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -689,6 +706,7 @@ pub async fn batch_write<'a>(
 }
 
 pub async fn get_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -711,6 +729,7 @@ pub async fn get_record<'a>(
 }
 
 pub async fn query_records<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -732,6 +751,7 @@ pub async fn query_records<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn list_record_versions<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -756,6 +776,7 @@ pub async fn list_record_versions<'a>(
 }
 
 pub async fn get_record_version<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -778,6 +799,7 @@ pub async fn get_record_version<'a>(
 }
 
 pub async fn aggregate_records<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,

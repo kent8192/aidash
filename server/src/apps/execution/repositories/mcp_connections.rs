@@ -62,6 +62,7 @@ impl SecretRouteSource for BrokerSource {
 }
 
 pub(crate) async fn connection(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &Run,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -70,9 +71,10 @@ pub(crate) async fn connection(
 	key: &str,
 ) -> Result<CallSecret> {
 	let required = || Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into());
-	let owner = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
-		.await?
-		.ok_or_else(required)?;
+	let owner =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
+			.await?
+			.ok_or_else(required)?;
 	if scope
 		.tenant_name()
 		.is_none_or(|tenant| tenant.as_str() != owner.tenant)
@@ -294,6 +296,7 @@ impl Sessions {
 	#[allow(clippy::too_many_arguments)] // Mirrors the pinned server and complete logical wire round.
 	async fn proxy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -335,6 +338,7 @@ impl Sessions {
 		let value: Value = self
 			.home
 			.command(
+				outside,
 				if list {
 					connections::LIST
 				} else {
@@ -367,6 +371,7 @@ impl Sessions {
 	/// header that secret replaces removed from `config`. No secret named means no credential.
 	async fn auth(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -395,7 +400,17 @@ impl Sessions {
 			aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
 		{
 			let call = call(aidash_capability::tenant_secret::Attach::Bearer)?;
-			match connection(&self.store, &self.run, &self.scope, &resource, call, key).await {
+			match connection(
+				outside,
+				&self.store,
+				&self.run,
+				&self.scope,
+				&resource,
+				call,
+				key,
+			)
+			.await
+			{
 				Ok(auth) => return Ok((Some(auth), config.clone())),
 				Err(Error::Invalid(code))
 					if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED => {}
@@ -407,6 +422,7 @@ impl Sessions {
 		};
 		let call = call(attach(&secret))?;
 		let auth = crate::apps::execution::repositories::tools::run_secret(
+			outside,
 			&self.store,
 			&self.run,
 			&self.scope,
@@ -462,6 +478,7 @@ impl PluginSessions for Sessions {
 	) -> Result<Vec<ListedTool>> {
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -485,7 +502,7 @@ impl PluginSessions for Sessions {
 			}
 			return Ok(serde_json::from_value(value)?);
 		}
-		let (auth, config) = self.auth(run, server, config, "").await?;
+		let (auth, config) = self.auth(outside, run, server, config, "").await?;
 		let sessions = self.local_sessions()?;
 		self.endpoint_call(
 			server,
@@ -511,6 +528,7 @@ impl PluginSessions for Sessions {
 	) -> Result<Value> {
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -524,7 +542,7 @@ impl PluginSessions for Sessions {
 		{
 			return Ok(value);
 		}
-		let (auth, config) = match self.auth(run, server, config, key).await {
+		let (auth, config) = match self.auth(outside, run, server, config, key).await {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error),
 		};
@@ -573,6 +591,7 @@ impl PluginSessions for Sessions {
 		}
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -586,7 +605,7 @@ impl PluginSessions for Sessions {
 		{
 			return Ok(ToolRound::Complete(value));
 		}
-		let (auth, config) = match self.auth(run, server, config, key).await {
+		let (auth, config) = match self.auth(outside, run, server, config, key).await {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error).map(ToolRound::Complete),
 		};

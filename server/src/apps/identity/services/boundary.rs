@@ -122,7 +122,12 @@ impl AccessBoundary {
 		self
 	}
 
-	async fn authorize(&self, runtime: &Federation, request: &Request) -> Result<()> {
+	async fn authorize(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		runtime: &Federation,
+		request: &Request,
+	) -> Result<()> {
 		match self.requirement {
 			Requirement::Public => return Ok(()),
 			Requirement::Peer => {
@@ -159,7 +164,7 @@ impl AccessBoundary {
 		} else if let Some(token) =
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
-			let origin = deployment_administrator_token::origin(runtime, token).await?;
+			let origin = deployment_administrator_token::origin(outside, runtime, token).await?;
 			// Preserve the former bearer route policy. The browser has its own
 			// write allowlist because it acts in an interactive context.
 			if !matches!(
@@ -175,6 +180,7 @@ impl AccessBoundary {
 				.is_none()
 		{
 			let (actor, owner) = super::credential_cells::authenticate(
+				outside,
 				&runtime.store,
 				token.ok_or(Error::Unauthorized)?,
 			)
@@ -200,7 +206,7 @@ impl AccessBoundary {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
-			identity.check_binding(&binding).await?;
+			identity.check_binding(outside, &binding).await?;
 		}
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)

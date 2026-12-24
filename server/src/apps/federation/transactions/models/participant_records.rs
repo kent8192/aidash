@@ -20,10 +20,14 @@ impl AtomicParticipant {
 	/// Participant records are cross-node transaction plumbing, which is
 	/// Deployment-wide. The same transaction applies the manifest's mutations,
 	/// which reach Tenant-owned rows such as `authorization_execution`.
-	pub(crate) async fn begin(db: &Pool) -> Result<Box<dyn TransactionExecutor>> {
-		db.begin_serializable(&TenancyScope::Deployment(
-			DeploymentScopeReason::AtomicParticipant,
-		))
+	pub(crate) async fn begin(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+	) -> Result<Box<dyn TransactionExecutor>> {
+		db.begin_serializable_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::AtomicParticipant),
+		)
 		.await?
 		.into_executor()
 		.await

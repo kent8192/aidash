@@ -183,6 +183,7 @@ impl StdioPluginHost for StdioHost {
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
 		aidash_application::usage::require(
+			outside,
 			self.store.admission.as_ref(),
 			&tenant,
 			aidash_application::usage::Work::SandboxedTool,

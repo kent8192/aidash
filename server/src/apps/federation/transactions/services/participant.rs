@@ -14,6 +14,7 @@ fn participant(
 }
 
 pub async fn reserve(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
@@ -24,7 +25,7 @@ pub async fn reserve(
 	)
 	.await?;
 	participant(f, admitted)
-		.reserve(caller, manifest)
+		.reserve(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)

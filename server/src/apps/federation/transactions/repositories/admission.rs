@@ -62,6 +62,7 @@ impl AdmissionScope for Scope<'_> {
 	}
 	async fn trusted(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		coordinator: &str,
 		node: &str,
 		origin: Option<&Origin>,
@@ -71,7 +72,11 @@ impl AdmissionScope for Scope<'_> {
 		// the Tenant of the coordinator Node.
 		let tenant = match origin {
 			Some(origin) => aidash_domain::tenancy::TenantName::new(origin.tenant.clone())?,
-			None => self.runtime.node_tenant_of(&coordinator.node).await?,
+			None => {
+				self.runtime
+					.node_tenant_of(outside, &coordinator.node)
+					.await?
+			}
 		};
 		let sender = aidash_domain::federation::route::Sender {
 			tenant,
@@ -95,7 +100,7 @@ impl AdmissionScope for Scope<'_> {
 		}
 		Ok(self
 			.runtime
-			.route(&sender, node)
+			.route(outside, &sender, node)
 			.await
 			.is_ok_and(|route| route.atomic_transactions))
 	}

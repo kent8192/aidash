@@ -23,13 +23,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub async fn transition(
+	outside: &mut aidash_application::OutsideTx,
 	connection: &Pool,
 	id: Uuid,
 	change: CoordinatorTransition,
 	detail: &str,
 ) -> Result<bool> {
 	connection
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			transition_in(tx, id, change, detail).await
 		})
 		.await
@@ -177,9 +178,13 @@ pub(crate) async fn admit_in(
 	Ok(contract(saved))
 }
 
-pub(crate) async fn touch(connection: &Pool, id: Uuid) -> Result<()> {
+pub(crate) async fn touch(
+	outside: &mut aidash_application::OutsideTx,
+	connection: &Pool,
+	id: Uuid,
+) -> Result<()> {
 	connection
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let mut state = locked(tx, id).await?;
 			state.updated_at = Utc::now();
 			AtomicCoordinator::objects()
@@ -190,9 +195,14 @@ pub(crate) async fn touch(connection: &Pool, id: Uuid) -> Result<()> {
 		.await
 }
 
-pub(crate) async fn record_error(connection: &Pool, id: Uuid, error: &str) -> Result<()> {
+pub(crate) async fn record_error(
+	outside: &mut aidash_application::OutsideTx,
+	connection: &Pool,
+	id: Uuid,
+	error: &str,
+) -> Result<()> {
 	connection
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let mut state = locked(tx, id).await?;
 			state.last_error = Some(error.to_owned());
 			AtomicCoordinator::objects()
@@ -205,13 +215,14 @@ pub(crate) async fn record_error(connection: &Pool, id: Uuid, error: &str) -> Re
 
 /// Keep the vote and clearing of its transient error in one transaction.
 pub(crate) async fn acknowledge(
+	outside: &mut aidash_application::OutsideTx,
 	connection: &Pool,
 	id: Uuid,
 	node: &str,
 	phase: AtomicVotePhase,
 ) -> Result<()> {
 	connection
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let mut state = locked(tx, id).await?;
 			let mut vote =
 				crate::database::lock_order::queries::query_optional_model::<AtomicVote>(
@@ -281,14 +292,18 @@ pub(super) fn advisory_hash(key: String) -> SimpleExpr {
 	)
 }
 
-pub(crate) async fn recovery_lease(db: &Pool, id: Uuid) -> Result<Box<dyn TransactionExecutor>> {
+pub(crate) async fn recovery_lease(
+	outside: &mut aidash_application::OutsideTx,
+	db: &Pool,
+	id: Uuid,
+) -> Result<Box<dyn TransactionExecutor>> {
 	let mut tx = db
-		.begin(&TenancyScope::NoTenant)
+		.begin_with(outside, &TenancyScope::NoTenant)
 		.await?
 		.into_executor()
 		.await?;
 	let acquired = crate::database::lock_order::try_advisory_xact(
-		&mut *tx,
+		&mut **tx,
 		crate::database::lock_order::LockResource::AdvisoryAtomic,
 		crate::database::lock_order::LockKey::Uuid(id),
 		vec![advisory_hash(format!("atomic:{id}"))],

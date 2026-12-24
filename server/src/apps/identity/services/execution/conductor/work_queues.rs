@@ -8849,7 +8849,7 @@ async fn subnode_pass_once(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<Option<(Run, BTreeMap<String, PendingNode>, bool)>> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let creator_run = match f.store.run(scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
@@ -8939,7 +8939,7 @@ async fn subnode_pass_once(
 		Ok(Some(dispatches)) => Ok(dispatches),
 		Err(error) => Err(error),
 	};
-	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
+	let dispatches = recipient::retire_bindings(outside, &f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
@@ -9083,7 +9083,7 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let due = external_agent_profiles::due_profiles(tx.as_mut(), now, after, PAGE).await?;
 		tx.commit().await?;
 		let Some((due_at, id, _)) = due.last() else {
@@ -9093,14 +9093,14 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 		for (_, id, tenant) in due {
 			report(
 				id,
-				external_agent_profiles::tick(&f.store, &tenant, id, now).await,
+				external_agent_profiles::tick(outside, &f.store, &tenant, id, now).await,
 			);
 		}
 	}
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let cards =
 			external_agent_profiles::list_ready_cards(tx.as_mut(), after.as_ref(), PAGE).await?;
 		tx.commit().await?;
@@ -9134,8 +9134,8 @@ async fn drain_card_profile_wakes(
 	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
+		let subnode = super::journal::read(&mut **tx, root_thread_id)
 			.await?
 			.and_then(|s| s.subnode);
 		let creator = match subnode {
@@ -9148,7 +9148,7 @@ async fn drain_card_profile_wakes(
 						.and_where(Expr::col("state").eq("active"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?
 			}
 			None => None,
@@ -9157,7 +9157,7 @@ async fn drain_card_profile_wakes(
 		creator
 	};
 	let Some(creator_run_id) = creator else {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
@@ -9166,7 +9166,7 @@ async fn drain_card_profile_wakes(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let creator_run = match f.store.run(&scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, &scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(e) => return Err(e),
@@ -9432,8 +9432,13 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 				evaluate_one(outside, f, &tenant, id, now).await?;
 			}
 			if !more {
-				for (id, tenant, sequence) in
-					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
+				for (id, tenant, sequence) in Box::pin(outbox::legacy_recovery_cards(
+					outside,
+					&f.store,
+					&scope,
+					&seen_cards,
+				))
+				.await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
@@ -9523,6 +9528,7 @@ async fn evaluate_card(
 	// An item that cannot settle must not stop the queue's pilot as well.
 	if gates {
 		Box::pin(pilot::verify_samples(
+			outside,
 			f,
 			&scope,
 			root_thread_id,

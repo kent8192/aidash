@@ -153,7 +153,13 @@ impl DependencyChecks {
 
 #[async_trait]
 impl DependencyTransport for DependencyChecks {
-	async fn check(&self, route: &Route, input: &Input, _: Duration) -> Check {
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		route: &Route,
+		input: &Input,
+		_: Duration,
+	) -> Check {
 		let key = (
 			self.revision.clone(),
 			route.clone(),

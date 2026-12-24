@@ -49,7 +49,10 @@ pub async fn describe(
 	#[inject] peer: InboundCall,
 	Json(input): Json<VerifyInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.describe(peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.describe(outside, peer.0, input).await)
+	}))
+	.await
 }
 
 #[post(

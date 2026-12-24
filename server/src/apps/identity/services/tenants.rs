@@ -41,9 +41,12 @@ pub async fn provide(#[inject] runtime: Federation) -> Tenants {
 
 /// Tenant identities for Deployment usage sampling, including retained roots.
 /// The usage adapter owns the exemption for deleted Tenants.
-pub(crate) async fn names_for_usage(pool: &Pool) -> Result<Vec<TenantName>> {
+pub(crate) async fn names_for_usage(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<Vec<TenantName>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::UsageSampling);
-	pool.atomic(&scope, async |tx| Tenant::names(tx).await)
+	pool.atomic_with(outside, &scope, async |tx| Tenant::names(tx).await)
 		.await
 }
 
@@ -108,18 +111,22 @@ impl Tenants {
 	/// such as a Subject Credential, is refused. A browser session's origin is
 	/// returned with it: the creation transaction rechecks the session, and a
 	/// Deployment Administrator's grant, under lock.
-	async fn creator(&self, headers: &HeaderMap) -> Result<(Creator, BrowserOrigin)> {
+	async fn creator(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: &HeaderMap,
+	) -> Result<(Creator, BrowserOrigin)> {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
 			if !super::deployment_administrator_token::recognizes(token) {
 				return Err(Error::Forbidden);
 			}
-			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			let origin = super::deployment_administrator_token::origin(outside, f, token).await?;
 			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
 		}
 		let config = required_config(f)?;
-		let session = session_from_headers(f, headers).await?;
+		let session = session_from_headers(outside, f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
@@ -141,18 +148,19 @@ impl Tenants {
 
 	pub(crate) async fn create(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		input: TenantCreation,
 	) -> Result<CreatedTenant> {
 		validate(&input)?;
 		let label = tenancy::label(&input.label)?;
-		let (creator, origin) = self.creator(&headers).await?;
+		let (creator, origin) = self.creator(outside, &headers).await?;
 		let f = self.runtime.clone();
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::TenantCreation);
 		let created = f
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				// As at the authenticated write boundary, the identity, grant and
 				// session stay share-locked until the Tenant exists: a revocation
 				// committing meanwhile waits, or is seen here.
@@ -206,7 +214,12 @@ impl Tenants {
 
 	/// One page of Tenants, newest first, only for Deployment Administrators:
 	/// a subject of one Tenant never enumerates the others.
-	pub(crate) async fn list(&self, actor: Actor, page: PageQuery) -> Result<Vec<TenantRecord>> {
+	pub(crate) async fn list(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		page: PageQuery,
+	) -> Result<Vec<TenantRecord>> {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
 			return Err(Error::Forbidden);
 		}
@@ -215,7 +228,7 @@ impl Tenants {
 			.runtime
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let tenants = tenants::list(tx, page.offset).await?;
 				let deletions = tenant_deletions::current_of(
 					tx,
@@ -237,10 +250,14 @@ impl Tenants {
 	/// Creates a new Personal Tenant for a signed-in External Identity whose
 	/// Personal Tenant was deleted, where the Tenancy Rules still provide
 	/// Personal Tenants. The dashboard first offers to restore the deleted one.
-	pub(crate) async fn recreate_personal(&self, headers: HeaderMap) -> Result<CreatedTenant> {
+	pub(crate) async fn recreate_personal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<CreatedTenant> {
 		let f = &self.runtime;
 		let config = required_config(f)?;
-		let session = session_from_headers(f, &headers).await?;
+		let session = session_from_headers(outside, f, &headers).await?;
 		// A desktop session is accepted as by ordinary Tenant creation;
 		// `csrf_allowed` requires its access token.
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
@@ -251,7 +268,7 @@ impl Tenants {
 		let account = f
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, identity).await
 			})
 			.await?;
@@ -264,6 +281,7 @@ impl Tenants {
 			return Err(Error::Forbidden);
 		}
 		Ok(personal_tenant::recreate(
+			outside,
 			&f.store.pool,
 			f.config.deployment.as_str(),
 			identity,

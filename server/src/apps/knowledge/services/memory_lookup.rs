@@ -64,12 +64,16 @@ async fn switches<'a>(
 }
 
 pub(crate) async fn local(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &Run,
 	request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
-	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		execution::required_access_for_run(store, &run.metadata(), true).await
+	})
+	.await?;
 	let result = async {
 		execution::memory_run_check(&mut access, &run.metadata()).await?;
 		if document_lookup_disabled(

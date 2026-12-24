@@ -78,6 +78,7 @@ fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 /// Persists a denial row in an isolated transaction so caller rollback never drops it (#1866 d15).
 #[allow(clippy::too_many_arguments)]
 pub async fn audit_denial(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	policy_revision: i64,
@@ -92,7 +93,7 @@ pub async fn audit_denial(
 	};
 	let _ = store
 		.pool
-		.atomic(&tenancy, async |tx| {
+		.atomic_with(outside, &tenancy, async |tx| {
 			record_app_read(
 				&mut *tx,
 				tenant,
@@ -551,6 +552,7 @@ async fn load_local_nodes(access: &mut Access) -> Result<Vec<LocalNodeInfo>> {
 }
 
 async fn run_aidash_gate<T, Fut>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -566,12 +568,13 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
-	run_aidash_gate_of(f, identity, scope, &[kind], requested_node, action).await
+	run_aidash_gate_of(outside, f, identity, scope, &[kind], requested_node, action).await
 }
 
 /// [`run_aidash_gate`] for a read that spans several kinds of data. The app must
 /// have declared every one of them, and each is audited on its own.
 async fn run_aidash_gate_of<T, Fut>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -591,7 +594,10 @@ where
 		Some(raw) => Some(NodeName::parse(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -606,6 +612,7 @@ where
 	{
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
+			outside,
 			&f.store,
 			&tenant,
 			policy_revision,
@@ -624,6 +631,7 @@ where
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
+				outside,
 				&f.store,
 				&tenant,
 				policy_revision,
@@ -685,6 +693,7 @@ where
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
+				outside,
 				&f.store,
 				&tenant,
 				policy_revision,
@@ -702,6 +711,7 @@ where
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		for kind in kinds {
 			audit_denial(
+				outside,
 				&f.store,
 				&tenant,
 				policy_revision,
@@ -769,6 +779,7 @@ async fn thread_readable_memo(
 /// Lists Tasks and Cards across readable in-scope local Nodes (`aidash:tasks`).
 /// Reuses exact `thread.read` + `task_visible` authority and `kanban::card_columns`.
 pub async fn list_tasks(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -777,6 +788,7 @@ pub async fn list_tasks(
 	let run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -1015,6 +1027,7 @@ fn build_run_item(
 /// Enforces `thread.read` + `run_visible` for metadata and `run_reads_visible`
 /// for outputs (#1866 d4).
 pub async fn list_runs(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -1023,6 +1036,7 @@ pub async fn list_runs(
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -1142,6 +1156,7 @@ pub async fn list_runs(
 /// Runs stand, so the app must have declared `aidash:tasks` and `aidash:runs`.
 /// The viewer's own rights decide every row, as in the Node's own report.
 pub async fn work_report(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -1149,6 +1164,7 @@ pub async fn work_report(
 ) -> Result<ReportSnapshot> {
 	let caller_run_id = scope.run_id;
 	run_aidash_gate_of(
+		outside,
 		f,
 		identity,
 		scope,
@@ -1325,6 +1341,7 @@ pub struct DriveSelection {
 
 /// Lists Drive file metadata and versions across readable in-scope local Nodes (`aidash:drive`).
 pub async fn list_drive(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -1335,6 +1352,7 @@ pub async fn list_drive(
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -1576,6 +1594,7 @@ fn percent_encode_query(value: &str) -> String {
 /// Lists Tenant members and approved Agents (`aidash:people`).
 /// Strictly omits email addresses, `verified_email`, `issuer`, and External Identities.
 pub async fn list_people(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -1585,6 +1604,7 @@ pub async fn list_people(
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -1745,6 +1765,7 @@ pub async fn list_people(
 /// Lists Duties, their Triggers (including time/watcher triggers), and pointer-only
 /// firings capped per Duty (`aidash:duties`). Strictly omits event payloads (#1866 d2).
 pub async fn list_duties(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -1759,6 +1780,7 @@ pub async fn list_duties(
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -2049,6 +2071,7 @@ pub async fn list_duties(
 /// Lists strictly the acting viewer's own pending decisions across all 5 sources (`aidash:decisions`).
 /// Never includes question text, prompt, or reason (#1866 d2).
 pub async fn list_decisions(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -2058,6 +2081,7 @@ pub async fn list_decisions(
 	let runtime = f.clone();
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -2653,6 +2677,7 @@ fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool 
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
 pub async fn list_spend(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -2662,6 +2687,7 @@ pub async fn list_spend(
 	let node_scoped = is_node_scoped(scope, params.node.as_deref());
 	let params = params.clone();
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -2692,6 +2718,7 @@ pub struct SettingsSelection {
 /// Returns strictly allowlisted viewer, Tenant, Node, and Budget settings (`aidash:settings`).
 /// Never exposes policies, credentials, secrets, identity settings, connections, instructions, or audit logs.
 pub async fn get_settings(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -2703,6 +2730,7 @@ pub async fn get_settings(
 	let caller_run_id = scope.run_id;
 	let node_scoped = is_node_scoped(scope, requested_node);
 	run_aidash_gate(
+		outside,
 		f,
 		identity,
 		scope,
@@ -2852,6 +2880,7 @@ pub struct AppNotificationView {
 
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
 pub async fn send_notification(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -2865,13 +2894,17 @@ pub async fn send_notification(
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_notify().is_err() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
+			outside,
 			&f.store,
 			&tenant,
 			policy_revision,
@@ -2955,6 +2988,7 @@ pub async fn send_notification(
 
 /// Ensures bell-inbox queries and mutations are restricted to interactive browser sessions.
 pub async fn require_browser_session(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -2963,7 +2997,11 @@ pub async fn require_browser_session(
 	if scope.caller_kind == AppCallerKind::BrowserSession {
 		return Ok(());
 	}
-	let policy_revision = match open_app_access(&f.store, identity).await {
+	let policy_revision = match crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await
+	{
 		Ok(access) => {
 			let rev = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -2972,6 +3010,7 @@ pub async fn require_browser_session(
 		Err(_) => 0,
 	};
 	audit_denial(
+		outside,
 		&f.store,
 		&identity.tenant,
 		policy_revision,
@@ -2987,13 +3026,17 @@ pub async fn require_browser_session(
 
 /// Lists notifications addressed strictly to the acting person, newest first.
 pub async fn list_my_notifications(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	limit: Option<usize>,
 ) -> Result<Vec<AppNotificationView>> {
-	require_browser_session(f, identity, scope, "myNotifications").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	require_browser_session(outside, f, identity, scope, "myNotifications").await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let limit = limit.unwrap_or(50).clamp(1, 100) as u64;
@@ -3042,13 +3085,17 @@ pub async fn list_my_notifications(
 
 /// Marks a notification addressed to the acting person as read.
 pub async fn mark_notification_read(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	id: Uuid,
 ) -> Result<bool> {
-	require_browser_session(f, identity, scope, "markNotificationRead").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	require_browser_session(outside, f, identity, scope, "markNotificationRead").await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let now = Utc::now();
@@ -3072,19 +3119,24 @@ pub async fn mark_notification_read(
 /// Resolves the single Run recorded in a Record Version's provenance directly by ID (#1866 d11).
 /// Refuses with `Error::Forbidden` if `aidash:runs` is undeclared (Decision 6).
 pub async fn load_run_for_version(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	run_id: Uuid,
 ) -> Result<Option<AidashRunItem>> {
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Runs).is_err() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
+			outside,
 			&f.store,
 			&tenant,
 			policy_revision,
@@ -3204,6 +3256,7 @@ pub async fn load_run_for_version(
 /// Queries `drive_versions JOIN drives` directly by ID (no 100-version cap and no cross-Drive collision).
 /// Refuses with `Error::Forbidden` if `aidash:drive` is undeclared (Decision 6).
 pub async fn load_evidence_drive_versions(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -3212,13 +3265,17 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async || {
+		open_app_access(&f.store, identity).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
 	if scope.require_aidash(AidashDataKind::Drive).is_err() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
+			outside,
 			&f.store,
 			&tenant,
 			policy_revision,
@@ -3234,6 +3291,7 @@ pub async fn load_evidence_drive_versions(
 	if scope.require_node(&node_name).is_err() {
 		let _ = access.finish::<()>(Err(Error::Forbidden)).await;
 		audit_denial(
+			outside,
 			&f.store,
 			&tenant,
 			policy_revision,

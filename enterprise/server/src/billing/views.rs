@@ -108,31 +108,37 @@ pub async fn create_account(
 	request: Request,
 	Json(input): Json<AccountInput>,
 ) -> ViewResult<Response> {
-	aidash_server::http::json_status(
-		async {
-			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-			let account = super::billing(&runtime)?
-				.create_account(owner, &input.label)
-				.await?;
-			Ok(CreatedAccount {
-				id: account.id,
-				label: account.label,
-			})
-		}
-		.await,
-		StatusCode::CREATED,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::json_status(
+			async {
+				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				let account = super::billing(&runtime)?
+					.create_account(outside, owner, &input.label)
+					.await?;
+				Ok(CreatedAccount {
+					id: account.id,
+					label: account.label,
+				})
+			}
+			.await,
+			StatusCode::CREATED,
+		)
+	}))
+	.await
 }
 
 #[get("/api/billing/accounts", name = "billing-accounts", auth = "protected")]
 pub async fn accounts(#[inject] runtime: Federation, request: Request) -> ViewResult<Response> {
-	aidash_server::http::json(
-		async {
-			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-			super::billing(&runtime)?.accounts(owner).await
-		}
-		.await,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::json(
+			async {
+				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				super::billing(&runtime)?.accounts(outside, owner).await
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -146,15 +152,18 @@ pub async fn account_usage(
 	Path(account): Path<Uuid>,
 	Query(period): Query<AccountPeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::http::json(
-		async {
-			let owner = session_identity(&runtime, &request.headers, &request.method).await?;
-			super::billing(&runtime)?
-				.account_usage(owner, account, period.starts_at, period.ends_at)
-				.await
-		}
-		.await,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::json(
+			async {
+				let owner = session_identity(&runtime, &request.headers, &request.method).await?;
+				super::billing(&runtime)?
+					.account_usage(outside, owner, account, period.starts_at, period.ends_at)
+					.await
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -253,14 +262,17 @@ pub async fn usage(
 	#[inject] runtime: Federation,
 	Query(query): Query<PeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::http::json(
-		async {
-			let (from, to) = period(query)?;
-			let rows = super::billing(&runtime)?.usage(from, to).await?;
-			Ok(UsageReport { from, to, rows })
-		}
-		.await,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::json(
+			async {
+				let (from, to) = period(query)?;
+				let rows = super::billing(&runtime)?.usage(outside, from, to).await?;
+				Ok(UsageReport { from, to, rows })
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 #[get("/api/usage.csv", name = "billing-usage-csv", auth = "protected")]
@@ -268,20 +280,23 @@ pub async fn usage_csv(
 	#[inject] runtime: Federation,
 	Query(query): Query<PeriodQuery>,
 ) -> ViewResult<Response> {
-	aidash_server::http::response(
-		async {
-			let (from, to) = period(query)?;
-			let rows = super::billing(&runtime)?.usage(from, to).await?;
-			Ok(Response::ok()
-				.with_body(csv(&rows).into_bytes())
-				.with_header("Content-Type", "text/csv; charset=utf-8")
-				.with_header(
-					"Content-Disposition",
-					&format!("attachment; filename=\"usage-{from}-{to}.csv\""),
-				))
-		}
-		.await,
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::http::response(
+			async {
+				let (from, to) = period(query)?;
+				let rows = super::billing(&runtime)?.usage(outside, from, to).await?;
+				Ok(Response::ok()
+					.with_body(csv(&rows).into_bytes())
+					.with_header("Content-Type", "text/csv; charset=utf-8")
+					.with_header(
+						"Content-Disposition",
+						&format!("attachment; filename=\"usage-{from}-{to}.csv\""),
+					))
+			}
+			.await,
+		)
+	}))
+	.await
 }
 
 /// The usage report, for Cloud and Dedicated.

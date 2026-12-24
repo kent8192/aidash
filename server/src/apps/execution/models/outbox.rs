@@ -30,8 +30,11 @@ async fn database_time(tx: &mut AtomicTransaction) -> Result<DateTime<Utc>> {
 impl Event {
 	/// Commit the retry deadline before publishing so concurrent publishers take
 	/// disjoint batches. PostgreSQL's clock controls leases across process hosts.
-	pub(crate) async fn claim_outbox(pool: &Pool) -> Result<Vec<Self>> {
-		pool.atomic(&OUTBOX, async |tx| {
+	pub(crate) async fn claim_outbox(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+	) -> Result<Vec<Self>> {
+		pool.atomic_with(outside, &OUTBOX, async |tx| {
 			let now = database_time(tx).await?;
 			let mut query = Query::select();
 			query
@@ -80,10 +83,11 @@ impl Event {
 	/// A delayed attempt must not overwrite the outcome of a newer claim.
 	pub(crate) async fn finish_publication(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
 		error: Option<String>,
 	) -> Result<bool> {
-		pool.atomic(&OUTBOX, async |tx| {
+		pool.atomic_with(outside, &OUTBOX, async |tx| {
 			let now = database_time(tx).await?;
 			let assignments: Vec<FieldAssignment> = match error {
 				None => vec![
@@ -110,9 +114,13 @@ impl Event {
 impl Inbox {
 	/// Native ORM creation has no insert-or-ignore result. Use the Query builder
 	/// for one atomic conflict-aware insert, preserving the affected-row count.
-	pub(crate) async fn receive(pool: &Pool, event: Uuid) -> Result<bool> {
+	pub(crate) async fn receive(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+		event: Uuid,
+	) -> Result<bool> {
 		// Received event ids are Deployment-wide.
-		pool.atomic(&TenancyScope::NoTenant, async |tx| {
+		pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let (sql, values) = Query::insert()
 				.into_table(Alias::new(Self::table_name()))
 				.columns([Alias::new("event_id")])

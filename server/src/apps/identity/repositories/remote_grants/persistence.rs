@@ -628,7 +628,7 @@ impl GrantRepository for Repository {
 	fn validation(&self) -> aidash_application::registry::DefinitionValidation {
 		crate::bootstrap::registry_validation_for(&self.runtime.store)
 	}
-	async fn source_begin(&self) -> Result<Scope> {
+	async fn source_begin(&self, outside: &mut aidash_application::OutsideTx) -> Result<Scope> {
 		let Some(crate::authorization::identity::Actor::Subject(identity)) = &self.actor else {
 			return Err(crate::Error::ForbiddenBecause(
 				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
@@ -636,17 +636,23 @@ impl GrantRepository for Repository {
 			.into());
 		};
 		let access = if let Some(run) = &self.worker {
-			crate::apps::identity::services::execution::access_for_run(
-				&self.runtime.store,
-				run,
-				true,
-			)
+			crate::database::native::Open::with_some(outside, async || {
+				crate::apps::identity::services::execution::access_for_run(
+					&self.runtime.store,
+					run,
+					true,
+				)
+				.await
+			})
 			.await?
 			.ok_or(crate::Error::ForbiddenBecause(
 				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
 			))?
 		} else {
-			let mut access = Access::begin(&self.runtime.store, identity).await?;
+			let mut access = crate::database::native::Open::with(outside, async || {
+				Access::begin(&self.runtime.store, identity).await
+			})
+			.await?;
 			if let Some(chain) = &self.chain {
 				if chain.len() < 2 || chain.first() != Some(&identity.subject) {
 					return match access
@@ -672,7 +678,11 @@ impl GrantRepository for Repository {
 			chain: self.chain.clone(),
 		})
 	}
-	async fn begin_grant(&self, grant: &Grant) -> Result<Scope> {
+	async fn begin_grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		grant: &Grant,
+	) -> Result<Scope> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			tenant: grant.tenant.clone(),
@@ -681,11 +691,21 @@ impl GrantRepository for Repository {
 		};
 		Ok(Scope {
 			runtime: self.runtime.clone(),
-			access: Box::new(Access::begin(&self.runtime.store, &identity).await?),
+			access: Box::new(
+				crate::database::native::Open::with(outside, async || {
+					Access::begin(&self.runtime.store, &identity).await
+				})
+				.await?,
+			),
 			chain: None,
 		})
 	}
-	async fn source_grant(&self, id: Uuid, node: &str) -> Result<Option<Grant>> {
+	async fn source_grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		node: &str,
+	) -> Result<Option<Grant>> {
 		let result: NativeResult<Option<GrantRow>> = async {
 			let f = &self.runtime;
 			Ok({
@@ -707,7 +727,7 @@ impl GrantRepository for Repository {
 						.to_string(reinhardt::query::PostgresQueryBuilder),
 				)
 				// A remote worker names the grant, not its Tenant (#241).
-				.fetch_optional(f.store.pool.in_scope(&TenancyScope::Deployment(
+				.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::Deployment(
 					DeploymentScopeReason::FederationInbound,
 				)))
 				.await?

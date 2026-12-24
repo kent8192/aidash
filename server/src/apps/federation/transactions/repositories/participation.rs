@@ -304,8 +304,11 @@ impl ParticipantRepository for Repository {
 	fn receiver(&self) -> Option<&str> {
 		self.receiver.as_deref()
 	}
-	async fn begin(&self) -> Result<Box<dyn ParticipantScope>> {
-		let tx = AtomicParticipant::begin(&self.runtime.store.control_pool).await?;
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn ParticipantScope>> {
+		let tx = AtomicParticipant::begin(outside, &self.runtime.store.control_pool).await?;
 		Ok(Box::new(Scope {
 			transaction: Transaction::Standalone(tx),
 			interruptions: Vec::new(),

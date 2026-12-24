@@ -200,6 +200,7 @@ pub async fn refresh_active(
 /// Without sign-in no session is usable or still starting, so only authority
 /// or a pending Registration Request retains Display Attributes.
 pub async fn enforce_display_retention(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -208,9 +209,10 @@ pub async fn enforce_display_retention(
 			.config
 			.dashboard_session()
 			.map(|config| config.session_idle_seconds);
-		let pass = DashboardIdentity::enforce_display_retention(&f.store.pool, idle_seconds)
-			.await
-			.err();
+		let pass =
+			DashboardIdentity::enforce_display_retention(outside, &f.store.pool, idle_seconds)
+				.await
+				.err();
 		if let Some(error) = pass {
 			tracing::warn!(%error, "display retention pass failed; retrying after interval");
 		}
@@ -226,6 +228,7 @@ pub async fn enforce_display_retention(
 pub type BrowserSession = DashboardSession;
 
 async fn session_record_from_headers(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 ) -> Result<BrowserSession> {
@@ -235,7 +238,7 @@ async fn session_record_from_headers(
 	let session = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			DashboardSession::from_token(tx, browser_session_digest(secret)).await
 		})
 		.await?;
@@ -249,8 +252,13 @@ async fn session_record_from_headers(
 	Ok(session)
 }
 
-pub async fn session_from_headers(f: &Federation, headers: &HeaderMap) -> Result<BrowserSession> {
+pub async fn session_from_headers(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	headers: &HeaderMap,
+) -> Result<BrowserSession> {
 	session_from_headers_with_recheck(
+		outside,
 		f,
 		headers,
 		aidash_application::ports::accounts::Recheck::Online,
@@ -259,32 +267,36 @@ pub async fn session_from_headers(f: &Federation, headers: &HeaderMap) -> Result
 }
 
 async fn session_from_headers_with_recheck(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	recheck: aidash_application::ports::accounts::Recheck,
 ) -> Result<BrowserSession> {
 	let session =
 		if let Some(token) = crate::apps::identity::repositories::desktop::access_token(headers) {
-			crate::apps::identity::repositories::desktop::session_record(f, token).await?
+			crate::apps::identity::repositories::desktop::session_record(outside, f, token).await?
 		} else {
-			session_record_from_headers(f, headers).await?
+			session_record_from_headers(outside, f, headers).await?
 		};
-	validate_session_identity_with_recheck(f, session, recheck).await
+	validate_session_identity_with_recheck(outside, f, session, recheck).await
 }
 
 pub(crate) async fn browser_session_from_headers(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 ) -> Result<BrowserSession> {
-	let session = session_record_from_headers(f, headers).await?;
-	validate_session_identity(f, session).await
+	let session = session_record_from_headers(outside, f, headers).await?;
+	validate_session_identity(outside, f, session).await
 }
 
 pub(crate) async fn validate_session_identity(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	session: BrowserSession,
 ) -> Result<BrowserSession> {
 	validate_session_identity_with_recheck(
+		outside,
 		f,
 		session,
 		aidash_application::ports::accounts::Recheck::Online,
@@ -293,13 +305,14 @@ pub(crate) async fn validate_session_identity(
 }
 
 async fn validate_session_identity_with_recheck(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	session: BrowserSession,
 	recheck: aidash_application::ports::accounts::Recheck,
 ) -> Result<BrowserSession> {
 	let pool = &f.store.pool;
 	let identity = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			DashboardIdentity::find(tx, session.identity_id()).await
 		})
 		.await?;
@@ -327,7 +340,7 @@ async fn validate_session_identity_with_recheck(
 	// Revalidation may revoke the session. Reread it by id: a concurrent desktop
 	// refresh rotates its access-token hash, which is not a revocation.
 	let current = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			DashboardSession::find(tx, session.id).await
 		})
 		.await?;
@@ -465,7 +478,7 @@ async fn actor_from_headers_with_recheck(
 	recheck: aidash_application::ports::accounts::Recheck,
 ) -> Result<(Actor, BrowserOrigin)> {
 	let config = required_config(f)?;
-	let session = session_from_headers_with_recheck(f, headers, recheck).await?;
+	let session = session_from_headers_with_recheck(outside, f, headers, recheck).await?;
 	let mut http_session = http_session(config, &session);
 	http_session.recheck = recheck;
 	http_session.common_authority = f.config.common_auth.as_ref().map(|authority| {
@@ -481,7 +494,7 @@ async fn actor_from_headers_with_recheck(
 	let pool = &f.store.pool;
 	if selector == "deployment_administrator" {
 		let granted = pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardDeploymentAdministratorGrant::enabled_for_identity(
 					tx,
 					session.identity_id(),
@@ -506,7 +519,7 @@ async fn actor_from_headers_with_recheck(
 	let (tenant, id) = aidash_domain::identity::credentials::parse_mapping_selector(selector)
 		.ok_or(Error::Forbidden)?;
 	let (mapping, deleted) = pool
-		.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
+		.atomic_with(outside, &TenancyScope::Tenant(tenant.clone()), async |tx| {
 			let mapping = DashboardMapping::find(tx, id).await?;
 			let deleted = crate::apps::identity::repositories::tenant_deletions::is_deleted(
 				tx,
@@ -566,12 +579,13 @@ async fn actor_from_headers_with_recheck(
 /// after the CSRF check that `method` requires. For endpoints a build adds
 /// that act for the person rather than for one of their Tenants.
 pub async fn session_identity(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	method: &Method,
 ) -> Result<Uuid> {
 	let config = required_config(f)?;
-	let session = session_from_headers(f, headers).await?;
+	let session = session_from_headers(outside, f, headers).await?;
 	if !csrf_allowed(config, headers, &session, method) {
 		return Err(Error::Forbidden);
 	}
@@ -667,10 +681,15 @@ impl DashboardSessions {
 			login_url: f.config.dashboard_session().map(|_| "/auth/login"),
 		})
 	}
-	pub(crate) async fn login(&self, headers: HeaderMap, query: LoginQuery) -> Result<Response> {
+	pub(crate) async fn login(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+		query: LoginQuery,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
 		if let Some(sign_in) = &f.config.sign_in {
-			return sign_in.login(&f, headers, query).await;
+			return sign_in.login(outside, &f, headers, query).await;
 		}
 		let config = f.config.oidc.as_ref().ok_or(Error::Unauthorized)?;
 		let destination = return_path(query.return_to.as_deref())?;
@@ -698,12 +717,12 @@ impl DashboardSessions {
 			.issuer(None)
 			.finish();
 		let pool = &f.store.pool;
-		reservation.reserve(pool).await?;
+		reservation.reserve(outside, pool).await?;
 		let metadata = match provider_metadata(config).await {
 			Ok(metadata) => metadata,
 			Err(error) => {
 				if let Err(cleanup_error) = pool
-					.atomic(&TenancyScope::NoTenant, async |tx| {
+					.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 						DashboardLoginTransaction::release(tx, state_hash).await
 					})
 					.await
@@ -734,6 +753,7 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn callback(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		query: CallbackQuery,
 	) -> Result<Response> {
@@ -742,7 +762,8 @@ impl DashboardSessions {
 		let browser = cookie_value(&headers, &cookie_name(LOGIN_COOKIE, config))
 			.ok_or(Error::Unauthorized)?;
 		let pool = &f.store.pool;
-		let transaction = DashboardLoginTransaction::consume(pool, digest(&query.state)).await?;
+		let transaction =
+			DashboardLoginTransaction::consume(outside, pool, digest(&query.state)).await?;
 		if transaction.expires_at <= Utc::now()
 			|| transaction.browser_hash != digest(browser)
 			|| transaction.callback_uri != format!("{}/auth/callback", config.public_origin)
@@ -763,8 +784,13 @@ impl DashboardSessions {
 				authority,
 			)
 			.await?;
-			let source =
-				DashboardIdentity::register_source(pool, &login.sign_in, login.identity_id).await?;
+			let source = DashboardIdentity::register_source(
+				outside,
+				pool,
+				&login.sign_in,
+				login.identity_id,
+			)
+			.await?;
 			if source.id != login.identity_id {
 				return Err(Error::Forbidden);
 			}
@@ -787,6 +813,7 @@ impl DashboardSessions {
 		let previous = cookie_value(&headers, &cookie_name(SESSION_COOKIE, config))
 			.map(browser_session_digest);
 		DashboardSession::start(
+			outside,
 			pool,
 			identity.id,
 			(browser_session_digest(&secret), digest(&csrf)),
@@ -817,9 +844,13 @@ impl DashboardSessions {
 		no_store(&mut response);
 		Ok(response)
 	}
-	pub(crate) async fn session_info(&self, headers: HeaderMap) -> Result<Response> {
+	pub(crate) async fn session_info(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
-		let session = session_from_headers(&f, &headers).await?;
+		let session = session_from_headers(outside, &f, &headers).await?;
 		let sign_in_method_prompt = if let (Some(authority), Some(config), Some(remote)) = (
 			&f.config.common_auth,
 			&f.config.oidc,
@@ -851,7 +882,7 @@ impl DashboardSessions {
 		};
 		let pool = &f.store.pool;
 		let external = pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, session.identity_id()).await
 			})
 			.await?;
@@ -863,6 +894,7 @@ impl DashboardSessions {
 			.is_some_and(|policy| policy.provisions_personal(&external.issuer))
 		{
 			crate::apps::identity::repositories::personal_tenant::provision(
+				outside,
 				pool,
 				f.config.deployment.as_str(),
 				external.id,
@@ -880,7 +912,7 @@ impl DashboardSessions {
 			deleted_tenants,
 			personal_tenant_deleted,
 		) = pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let personal =
 					crate::apps::identity::repositories::personal_tenant::of(tx, external.id)
 						.await?;
@@ -1033,19 +1065,24 @@ impl DashboardSessions {
 		no_store(&mut response);
 		Ok(response)
 	}
-	pub(crate) async fn registration_status(&self, headers: HeaderMap) -> Result<Response> {
+	pub(crate) async fn registration_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
 		let idle_seconds = required_config(&f)?.session_idle_seconds;
-		let session = session_from_headers(&f, &headers).await?;
+		let session = session_from_headers(outside, &f, &headers).await?;
 		let pool = &f.store.pool;
 		DashboardIdentity::enforce_identity_retention(
+			outside,
 			pool,
 			session.identity_id(),
 			Some(idle_seconds),
 		)
 		.await?;
 		let latest = pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardRegistrationRequest::latest(tx, session.identity_id()).await
 			})
 			.await?;
@@ -1054,10 +1091,14 @@ impl DashboardSessions {
 		no_store(&mut response);
 		Ok(response)
 	}
-	pub(crate) async fn registration_create(&self, headers: HeaderMap) -> Result<Registration> {
+	pub(crate) async fn registration_create(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<Registration> {
 		let f = &self.runtime;
 		let config = required_config(f)?;
-		let session = session_from_headers(f, &headers).await?;
+		let session = session_from_headers(outside, f, &headers).await?;
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
@@ -1065,7 +1106,7 @@ impl DashboardSessions {
 		// A restricted identity's request is addressed to its Tenant; otherwise
 		// only Deployment Administrators decide it.
 		let identity = pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, session.identity_id()).await
 			})
 			.await?;
@@ -1073,20 +1114,25 @@ impl DashboardSessions {
 			.config
 			.dashboard_policy()
 			.and_then(|policy| policy.issuers.restriction(&identity.issuer));
-		DashboardRegistrationRequest::submit(pool, session.identity_id(), tenant).await
+		DashboardRegistrationRequest::submit(outside, pool, session.identity_id(), tenant).await
 	}
 	pub(crate) async fn admin_registrations(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		page: AdminMappingPage,
 	) -> Result<Vec<crate::apps::identity::serializers::oidc::PendingRegistration>> {
-		DashboardRegistrationRequest::pending(&self.runtime.store.pool, page.offset).await
+		DashboardRegistrationRequest::pending(outside, &self.runtime.store.pool, page.offset).await
 	}
-	pub(crate) async fn admin_identity(&self, id: Uuid) -> Result<IdentityView> {
+	pub(crate) async fn admin_identity(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<IdentityView> {
 		Ok(self
 			.runtime
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::find(tx, id).await
 			})
 			.await?
@@ -1094,6 +1140,7 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn admin_restore_identity(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<http::StatusCode> {
@@ -1109,7 +1156,7 @@ impl DashboardSessions {
 			// restoration is recorded first, so that whatever ends this request,
 			// one that is not confirmed afterwards is withdrawn.
 			let (row, restoration) = pool
-				.atomic(&TenancyScope::NoTenant, async |tx| {
+				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 					origin.require_deployment_administrator(tx, true).await?;
 					let row = DashboardIdentity::find(tx, id).await?;
 					policy.require_identity(&row.issuer)?;
@@ -1130,7 +1177,7 @@ impl DashboardSessions {
 			let confirmed = match restored {
 				Ok(()) => {
 					let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
-					pool.atomic(&scope, async |tx| {
+					pool.atomic_with(outside, &scope, async |tx| {
 						origin.require_deployment_administrator(tx, true).await?;
 						IdentityRestoration::confirm(tx, id, restoration).await?;
 						if row.disabled_at.is_some() {
@@ -1142,13 +1189,13 @@ impl DashboardSessions {
 				}
 				// The service answered that it changed nothing.
 				Err(error) if error.is_forbidden() || matches!(error, Error::Unauthorized) => {
-					IdentityRestoration::withdrawn(pool, id, restoration).await?;
+					IdentityRestoration::withdrawn(outside, pool, id, restoration).await?;
 					return Err(error);
 				}
 				Err(error) => Err(error),
 			};
 			if let Err(error) = confirmed {
-				if withdraw_restoration(pool, authority, id, restoration)
+				if withdraw_restoration(outside, pool, authority, id, restoration)
 					.await
 					.is_err()
 				{
@@ -1166,28 +1213,34 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn admin_identities(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		page: AdminIdentityPage,
 	) -> Result<Vec<IdentityView>> {
 		self.runtime
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardIdentity::page(tx, page.offset).await
 			})
 			.await
 	}
-	pub(crate) async fn admin_mappings(&self, page: AdminMappingPage) -> Result<Vec<AdminMapping>> {
+	pub(crate) async fn admin_mappings(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		page: AdminMappingPage,
+	) -> Result<Vec<AdminMapping>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 		self.runtime
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				DashboardMapping::page(tx, page.offset).await
 			})
 			.await
 	}
 	pub(crate) async fn admin_approve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 		input: Approval,
@@ -1197,6 +1250,7 @@ impl DashboardSessions {
 		let actor = deployment_administrator_actor(actor)?;
 		let approve = || {
 			DashboardRegistrationRequest::approve(
+				outside,
 				&self.runtime.store.pool,
 				id,
 				Approval {
@@ -1230,6 +1284,7 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn admin_reject(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<Registration> {
@@ -1241,6 +1296,7 @@ impl DashboardSessions {
 			.map(|config| config.session_idle_seconds);
 		let origin = actor.clone();
 		DashboardRegistrationRequest::reject(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			&deployment_administrator_actor(actor)?,
@@ -1251,11 +1307,13 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn admin_erase_display(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<IdentityView> {
 		let origin = actor.clone();
 		DashboardIdentity::erase_display(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			origin.as_ref(),
@@ -1265,6 +1323,7 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn deployment_administrator_grant(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 		input: DeploymentAdministratorGrantInput,
@@ -1272,6 +1331,7 @@ impl DashboardSessions {
 		validate(&input)?;
 		let origin = crate::dashboard_auth::required_origin(actor)?;
 		DashboardDeploymentAdministratorGrant::change_enabled(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			Some(&origin),
@@ -1282,17 +1342,19 @@ impl DashboardSessions {
 	}
 	pub(crate) async fn deployment_administrator_grants(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Vec<DeploymentAdministratorGrant>> {
 		self.runtime
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				DashboardDeploymentAdministratorGrant::list(tx).await
 			})
 			.await
 	}
 	pub(crate) async fn admin_disable_mapping(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 		input: MappingRevision,
@@ -1301,6 +1363,7 @@ impl DashboardSessions {
 		let origin = actor.clone();
 		let actor = deployment_administrator_actor(actor)?;
 		DashboardMapping::disable(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			input.expected_revision,
@@ -1309,6 +1372,7 @@ impl DashboardSessions {
 		)
 		.await?;
 		crate::apps::identity::services::plan_connections::retire_disabled_mapping(
+			outside,
 			&self.runtime,
 			id,
 			&actor.decision_actor(),
@@ -1316,20 +1380,24 @@ impl DashboardSessions {
 		.await;
 		Ok(http::StatusCode::NO_CONTENT)
 	}
-	pub(crate) async fn logout(&self, headers: HeaderMap) -> Result<Response> {
+	pub(crate) async fn logout(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
 		let config = required_config(&f)?;
 		let session = if let Some(token) =
 			crate::apps::identity::repositories::desktop::access_token(&headers)
 		{
-			crate::apps::identity::repositories::desktop::session_record(&f, token).await?
+			crate::apps::identity::repositories::desktop::session_record(outside, &f, token).await?
 		} else {
-			session_record_from_headers(&f, &headers).await?
+			session_record_from_headers(outside, &f, &headers).await?
 		};
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
-		DashboardSession::revoke(&f.store.pool, session.id, false).await?;
+		DashboardSession::revoke(outside, &f.store.pool, session.id, false).await?;
 		if let Some(authority) = &f.config.common_auth
 			&& let Some(remote) = session
 				.provider_sid
@@ -1346,25 +1414,33 @@ impl DashboardSessions {
 		no_store(&mut response);
 		Ok(response)
 	}
-	pub(crate) async fn activity(&self, headers: HeaderMap) -> Result<http::StatusCode> {
+	pub(crate) async fn activity(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<http::StatusCode> {
 		let f = self.runtime.clone();
 		let config = required_config(&f)?;
-		let session = session_from_headers(&f, &headers).await?;
+		let session = session_from_headers(outside, &f, &headers).await?;
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
 		}
-		DashboardSession::record_activity(&f.store.pool, session.id).await?;
+		DashboardSession::record_activity(outside, &f.store.pool, session.id).await?;
 		Ok(http::StatusCode::NO_CONTENT)
 	}
-	pub(crate) async fn logout_all(&self, headers: HeaderMap) -> Result<Response> {
+	pub(crate) async fn logout_all(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: HeaderMap,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
 		let config = required_config(&f)?;
 		let session = if let Some(token) =
 			crate::apps::identity::repositories::desktop::access_token(&headers)
 		{
-			crate::apps::identity::repositories::desktop::session_record(&f, token).await?
+			crate::apps::identity::repositories::desktop::session_record(outside, &f, token).await?
 		} else {
-			session_record_from_headers(&f, &headers).await?
+			session_record_from_headers(outside, &f, &headers).await?
 		};
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
 			return Err(Error::Forbidden);
@@ -1377,7 +1453,7 @@ impl DashboardSessions {
 				.ok_or(Error::Unauthorized)?;
 			authority.revoke_all_sessions(remote).await?;
 		}
-		DashboardSession::revoke(&f.store.pool, session.identity_id(), true).await?;
+		DashboardSession::revoke(outside, &f.store.pool, session.identity_id(), true).await?;
 		if let Some(authority) = &f.config.common_auth {
 			authority.forget_identity(session.identity_id()).await;
 		}
@@ -1437,12 +1513,13 @@ async fn exchange_identity(
 /// Undoes a restoration that no administrator confirmed. A confirmation whose
 /// answer was lost left no record, and is kept.
 async fn withdraw_restoration(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	authority: &aidash_integrations::authentication::Client,
 	identity: Uuid,
 	restoration: Uuid,
 ) -> Result<()> {
-	if !IdentityRestoration::withdraw(pool, identity, restoration).await? {
+	if !IdentityRestoration::withdraw(outside, pool, identity, restoration).await? {
 		return Ok(());
 	}
 	authority
@@ -1452,20 +1529,29 @@ async fn withdraw_restoration(
 			"the Deployment Administrator's grant was not confirmed after the restoration".into(),
 		)
 		.await?;
-	IdentityRestoration::withdrawn(pool, identity, restoration).await
+	IdentityRestoration::withdrawn(outside, pool, identity, restoration).await
 }
 
 /// Withdraws the restorations whose request stopped before it settled them, and
 /// those whose withdrawal failed. Returns how many are left for a later pass.
-pub async fn settle_restorations(runtime: &Federation) -> Result<usize> {
+pub async fn settle_restorations(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+) -> Result<usize> {
 	let Some(authority) = &runtime.config.common_auth else {
 		return Ok(0);
 	};
 	let pool = &runtime.store.pool;
 	let mut failed = 0;
-	for row in IdentityRestoration::unsettled(pool).await? {
-		let settled =
-			withdraw_restoration(pool, authority, row.identity_id, row.restoration_id).await;
+	for row in IdentityRestoration::unsettled(outside, pool).await? {
+		let settled = withdraw_restoration(
+			outside,
+			pool,
+			authority,
+			row.identity_id,
+			row.restoration_id,
+		)
+		.await;
 		failed += usize::from(settled.is_err());
 	}
 	Ok(failed)
