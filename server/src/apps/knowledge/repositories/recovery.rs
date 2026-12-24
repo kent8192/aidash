@@ -355,7 +355,7 @@ mod tests {
 		let directory = tempfile::tempdir().unwrap();
 		let recovery =
 			FileRecovery::new(directory.path().to_owned(), "aidash://home".into()).unwrap();
-		recovery.initialize(&[]).await.unwrap();
+		recovery.initialize().await.unwrap();
 
 		// Act
 		let stale = recovery.gate(true, uuid::Uuid::new_v4());
