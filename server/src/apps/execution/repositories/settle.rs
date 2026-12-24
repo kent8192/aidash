@@ -2109,8 +2109,14 @@ pub(crate) async fn sweep(
 							if let Some(_turn) = Turn::take(card) {
 								crate::database::sweep::bounded(crate::database::run_owner(
 									crate::database::run_root(async |outside| {
-										settle_and_dispatch(outside, &federation, &scope, card)
-											.await;
+										// The turn is large, and this loop is spawned at startup.
+										Box::pin(settle_and_dispatch(
+											outside,
+											&federation,
+											&scope,
+											card,
+										))
+										.await;
 									}),
 								))
 								.await
