@@ -79,16 +79,11 @@ impl GenerationProvisioning for NativeProvisioning {
 		.map(|_| ())
 		.map_err(Into::into)
 	}
-	async fn reconcile_retirements(&self) -> aidash_application::Result<()> {
-		Ok(
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| {
-					super::lifecycle::retirement_cleanup::reconcile(outside, &self.runtime.store)
-						.await
-				},
-			))
-			.await?,
-		)
+	async fn reconcile_retirements(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		Ok(super::lifecycle::retirement_cleanup::reconcile(outside, &self.runtime.store).await?)
 	}
 	async fn begin_read(
 		&self,

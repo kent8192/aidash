@@ -230,7 +230,7 @@ impl GenerationProvisioning for Repository {
 	async fn reconcile_foreign(&self) -> Result<()> {
 		point(&self.0, "foreign").await
 	}
-	async fn reconcile_retirements(&self) -> Result<()> {
+	async fn reconcile_retirements(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 	async fn begin_read(
@@ -335,7 +335,11 @@ async fn reconcile(
 		}
 		Err(error) => Err(error),
 	};
-	let retirements = repository.reconcile_retirements().await;
+	let retirements = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| repository.reconcile_retirements(outside).await,
+	))
+	.await;
 	jobs.and_then(|count| retirements.map(|()| count))
 }
 

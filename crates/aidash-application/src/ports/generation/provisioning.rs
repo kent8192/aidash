@@ -90,7 +90,7 @@ pub trait GenerationProvisioning: Send + Sync {
 	async fn dispatch_remote(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn reconcile_foreign(&self) -> Result<()>;
 	/// Resume Subnode cleanup recorded by committed generation retirements.
-	async fn reconcile_retirements(&self) -> Result<()>;
+	async fn reconcile_retirements(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn begin_read(
 		&self,
 		outside: &mut crate::OutsideTx,

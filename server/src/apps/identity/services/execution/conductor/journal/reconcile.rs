@@ -157,7 +157,7 @@ pub(crate) async fn reconcile(
 		}
 	}
 	reconcile_cards(f, &scope).await?;
-	super::super::migration::nodes::reconcile(f, &scope).await
+	super::super::migration::nodes::reconcile(outside, f, &scope).await
 }
 
 /// Cards one page of the sweep reads. A pass visits every page.

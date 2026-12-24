@@ -249,7 +249,7 @@ pub(super) async fn tick(outside: &mut aidash_application::OutsideTx, store: &St
 		}
 	})
 	.await;
-	rebuild_pending(store).await
+	rebuild_pending(outside, store).await
 }
 
 async fn defer(
@@ -960,7 +960,7 @@ pub(crate) async fn publish_reembedding(
 	staging::switch(tx, tenant, pending, revision, true).await
 }
 
-async fn rebuild_pending(store: &Store) -> Result<()> {
+async fn rebuild_pending(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	#[derive(Deserialize)]
 	struct Generation {
 		revision: i64,
@@ -972,17 +972,12 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 		.from(Alias::new("tenant_embedding_settings"))
 		.and_where(db::col("pending").is_not_null())
 		.to_owned();
-	let generations = crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async |outside| {
-			store
-				.pool
-				.scoped_with(outside, &MAINTENANCE, async |tx| {
-					db::rows::<Generation>(tx.as_mut(), &query).await
-				})
-				.await
-		}),
-	)
-	.await?;
+	let generations = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			db::rows::<Generation>(tx.as_mut(), &query).await
+		})
+		.await?;
 	let _ = crate::database::provider_io::map_isolated_roots(generations, 2, |generation| {
 		let store = store.clone();
 		move |outside| {

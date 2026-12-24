@@ -864,7 +864,11 @@ async fn handle_reread_with(
 /// A prepared participant may miss the post-commit delivery. Read only
 /// unresolved preparations, including on a restarted server. A pending
 /// decision or a transport failure leaves the preparation unchanged.
-pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) -> Result<()> {
+pub(in super::super) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+) -> Result<()> {
 	use reinhardt::query::{IntoIden, SimpleExpr};
 	let field = |path: &[&str]| {
 		let mut args = vec![Expr::col(("prep", "event")).into()];
@@ -889,8 +893,7 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.and_where(Expr::col(("done", "subnode")).equals(("prep", "subnode")))
 		.and_where(Expr::col(("done", "dedup_key")).eq(outcome))
 		.to_owned();
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		let rows: Vec<(Uuid, String, String, String)> = native::query_as(
+	let rows: Vec<(Uuid, String, String, String)> = native::query_as(
 			&Query::select()
 				.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
 				.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
@@ -909,21 +912,18 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.columns(&["subnode", "tenant", "node", "migration_id"])
 		.fetch_all(f.store.pool.in_scope_with(outside, scope))
 		.await?;
-		for (subnode, tenant, node, id) in rows {
-			let Ok(local) = NodeName::parse(&node) else {
-				tracing::warn!(%subnode,"Invalid Node in pending migration");
-				continue;
-			};
-			if let Err(error) =
-				reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
-			{
-				tracing::warn!(%subnode, %error, "Node migration decision remains pending");
-				outside.continue_after(error)?;
-			}
+	for (subnode, tenant, node, id) in rows {
+		let Ok(local) = NodeName::parse(&node) else {
+			tracing::warn!(%subnode,"Invalid Node in pending migration");
+			continue;
+		};
+		if let Err(error) = reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
+		{
+			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+			outside.continue_after(error)?;
 		}
-		Ok(())
-	}))
-	.await
+	}
+	Ok(())
 }
 
 /// Participant recovery helper: re-read the durable decision from the

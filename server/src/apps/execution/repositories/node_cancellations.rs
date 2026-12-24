@@ -365,7 +365,7 @@ pub(crate) async fn reconcile(
 		if reserved == 0 {
 			continue;
 		}
-		match process(f, &job).await {
+		match process(outside, f, &job).await {
 			Ok(true) => {
 				crate::database::native::query(
 					&Query::delete()
@@ -383,114 +383,107 @@ pub(crate) async fn reconcile(
 	f.notify.notify_waiters();
 	Ok(())
 }
-async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		match job.kind.as_str() {
-			"admission" => {
-				let scope = TenancyScope::tenant(&job.tenant)?;
-				async {
-					f.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::Authorization::load_with_mode(
-								tx,
-								&job.tenant,
-								true,
-							)
+async fn process(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	job: &NodeCancellationJob,
+) -> Result<bool> {
+	match job.kind.as_str() {
+		"admission" => {
+			let scope = TenancyScope::tenant(&job.tenant)?;
+			async {
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true)
 							.await?;
-							crate::transactions::gate::read_in(tx).await?;
-							crate::apps::identity::repositories::peer_admission::cancel_in(
-								tx.as_mut(),
-								&job.tenant,
-								job.work_id,
-							)
-							.await?;
-							Ok(true)
-						})
-						.await
-				}
-				.await
+						crate::transactions::gate::read_in(tx).await?;
+						crate::apps::identity::repositories::peer_admission::cancel_in(
+							tx.as_mut(),
+							&job.tenant,
+							job.work_id,
+						)
+						.await?;
+						Ok(true)
+					})
+					.await
 			}
-			"run" => stop_run(outside, f, job).await,
-			"generation" => stop_generation(outside, f, job).await,
-			"grant" => {
-				crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
-					outside,
-					f,
-					&job.tenant,
-					&job.node,
-					job.work_id,
-				)
-				.await
-			}
-			"intent" => {
-				// The existing foreign maintenance owner durably reserves retries and
-				// authenticates the original exact intent before sending its cancel.
-				let scope = TenancyScope::tenant(&job.tenant)?;
-				async {
-					f.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::Authorization::load_with_mode(
-								tx,
-								&job.tenant,
-								true,
-							)
+			.await
+		}
+		"run" => stop_run(outside, f, job).await,
+		"generation" => stop_generation(outside, f, job).await,
+		"grant" => {
+			crate::apps::identity::repositories::home_execution::cancel_deleted_node_grant(
+				outside,
+				f,
+				&job.tenant,
+				&job.node,
+				job.work_id,
+			)
+			.await
+		}
+		"intent" => {
+			// The existing foreign maintenance owner durably reserves retries and
+			// authenticates the original exact intent before sending its cancel.
+			let scope = TenancyScope::tenant(&job.tenant)?;
+			async {
+				f.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true)
 							.await?;
-							crate::transactions::gate::read_in(tx).await?;
-							crate::apps::execution::generation::repositories::foreign::home::set_cancelled_in(
+						crate::transactions::gate::read_in(tx).await?;
+						crate::apps::execution::generation::repositories::foreign::home::set_cancelled_in(
 								tx.as_mut(),
 								job.work_id,
 							)
 							.await
-						})
-						.await
-				}
-				.await?;
-				let row: Option<(bool, serde_json::Value)> = crate::database::native::query_as(
-					&Query::select()
-						.columns([Alias::new("cancel_delivered"), Alias::new("binding")])
-						.from(Alias::new("generation_remote_intents"))
-						.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["cancel_delivered", "binding"])
-				.fetch_optional(f.store.pool.in_scope_with(outside, &scope))
-				.await?;
-				let Some((delivered, binding)) = row else {
-					return Err(Error::Conflict(
-						"cancellation intent owner disappeared".into(),
-					));
-				};
-				if delivered {
-					return Ok(true);
-				}
-				let intent: aidash_domain::generation::intent::Intent =
-					serde_json::from_value(binding)?;
-				aidash_application::generation::foreign::maintenance::deliver_cancel(
-					outside,
-					&crate::bootstrap::generation_foreign_maintenance(f),
-					job.work_id,
-					&intent.target_node,
-				)
-				.await?;
-				let delivered: bool = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("cancel_delivered"))
-						.from(Alias::new("generation_remote_intents"))
-						.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(f.store.pool.in_scope_with(outside, &scope))
-				.await?;
-				Ok(delivered)
+					})
+					.await
 			}
-			"operation" => stop_operation(outside, f, job).await,
-			"task" => stop_task(outside, f, job).await,
-			_ => Err(Error::Invalid("unknown Node cancellation job".into())),
+			.await?;
+			let row: Option<(bool, serde_json::Value)> = crate::database::native::query_as(
+				&Query::select()
+					.columns([Alias::new("cancel_delivered"), Alias::new("binding")])
+					.from(Alias::new("generation_remote_intents"))
+					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["cancel_delivered", "binding"])
+			.fetch_optional(f.store.pool.in_scope_with(outside, &scope))
+			.await?;
+			let Some((delivered, binding)) = row else {
+				return Err(Error::Conflict(
+					"cancellation intent owner disappeared".into(),
+				));
+			};
+			if delivered {
+				return Ok(true);
+			}
+			let intent: aidash_domain::generation::intent::Intent =
+				serde_json::from_value(binding)?;
+			aidash_application::generation::foreign::maintenance::deliver_cancel(
+				outside,
+				&crate::bootstrap::generation_foreign_maintenance(f),
+				job.work_id,
+				&intent.target_node,
+			)
+			.await?;
+			let delivered: bool = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("cancel_delivered"))
+					.from(Alias::new("generation_remote_intents"))
+					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(f.store.pool.in_scope_with(outside, &scope))
+			.await?;
+			Ok(delivered)
 		}
-	}))
-	.await
+		"operation" => stop_operation(outside, f, job).await,
+		"task" => stop_task(outside, f, job).await,
+		_ => Err(Error::Invalid("unknown Node cancellation job".into())),
+	}
 }
 async fn stop_generation(
 	outside: &mut aidash_application::OutsideTx,

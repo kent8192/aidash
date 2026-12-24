@@ -83,7 +83,6 @@ impl Attacher {
 
 	async fn handle(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
 		peer: &str,
 		cell: Option<&str>,
 		request: Request<Incoming>,
@@ -109,7 +108,10 @@ impl Attacher {
 			return denied();
 		};
 		let result = async {
-			let store = self.store(outside, cell).await?;
+			let store = crate::database::run_owner(crate::database::run_root(async |outside| {
+				self.store(outside, cell).await
+			}))
+			.await?;
 			crate::apps::execution::repositories::egress::attachment::authorize(
 				store,
 				&self.federation.config.scratch_policy,
@@ -117,7 +119,12 @@ impl Attacher {
 				request.method().as_str(),
 				path,
 				request.uri().query(),
-				async move |tenant, node| self.separate_home(outside, cell, tenant, node).await,
+				async move |tenant, node| {
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						self.separate_home(outside, cell, tenant, node).await
+					}))
+					.await
+				},
 			)
 			.await
 		}
@@ -292,14 +299,7 @@ pub async fn serve(
 			let cell = binding.and_then(|id| id.cell().map(str::to_owned));
 			let handler = service_fn(move |req| {
 				let (service, cell, name) = (service.clone(), cell.clone(), name.clone());
-				async move {
-					Ok::<_, Infallible>(
-						crate::database::run_owner(crate::database::run_root(async |outside| {
-							service.handle(outside, &name, cell.as_deref(), req).await
-						}))
-						.await,
-					)
-				}
+				async move { Ok::<_, Infallible>(service.handle(&name, cell.as_deref(), req).await) }
 			});
 			let _ = hyper::server::conn::http1::Builder::new()
 				.timer(TokioTimer::new())

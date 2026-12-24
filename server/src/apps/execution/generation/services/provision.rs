@@ -25,7 +25,7 @@ pub async fn reconcile(
 			}
 			Err(error) => Err(error),
 		};
-		let retirements = repository.reconcile_retirements().await;
+		let retirements = repository.reconcile_retirements(outside).await;
 		jobs.and_then(|count| retirements.map(|()| count))
 			.map_err(Into::into)
 	})
