@@ -72,6 +72,8 @@ pub struct OutsideTx {
 	owner: tracking::Owner,
 	check: fn(&'static str),
 	poisoned: Option<&'static str>,
+	/// An operation that may have been dropped with its cleanup under way.
+	unsettled: Option<&'static str>,
 	stage: Arc<Stage>,
 }
 
@@ -416,6 +418,7 @@ impl OutsideTx {
 			owner: root.0,
 			check,
 			poisoned: None,
+			unsettled: None,
 			stage: Default::default(),
 		};
 		token.assert_current_task("OutsideTx root");
@@ -488,6 +491,34 @@ impl OutsideTx {
 		self.poisoned = Some(operation);
 	}
 
+	/// Say that `operation` lends the token to a guard, which may be dropped
+	/// before it ended its transaction, as an early return does. The next
+	/// operation then waits for the cleanup; see [`Self::settle`].
+	pub fn may_leave(&mut self, operation: &'static str) {
+		self.unsettled = Some(operation);
+	}
+
+	/// Wait until every transaction this owner dropped is confirmed closed. An
+	/// owner whose cleanup is not confirmed in time may not go on.
+	pub async fn settle(&mut self) -> std::result::Result<(), UnconfirmedDisposal> {
+		/// A rollback takes one round trip. One that takes longer than this has
+		/// lost its connection.
+		const LIMIT: Duration = Duration::from_secs(5);
+		const RECHECK: Duration = Duration::from_millis(5);
+		if let Some(operation) = self.unsettled {
+			let end = tokio::time::Instant::now() + LIMIT;
+			while tracking::disposing(self.owner) {
+				if tokio::time::Instant::now() >= end {
+					self.poisoned = Some(operation);
+					break;
+				}
+				tokio::time::sleep(RECHECK).await;
+			}
+			self.unsettled = None;
+		}
+		self.require_disposed("the next operation")
+	}
+
 	/// Lets a loop go on with its next item after `error`, or ends it with that
 	/// error if this owner may not start another operation.
 	pub fn continue_after<E>(&self, error: E) -> std::result::Result<(), E> {
@@ -544,6 +575,8 @@ impl OutsideTx {
 		should_fence_owner: impl FnOnce() -> bool,
 		work: impl AsyncFnOnce() -> (T, bool),
 	) -> T {
+		// A refusal poisons the token, which the assertion below reports.
+		let _ = self.settle().await;
 		self.assert_current_task(operation);
 		let owner = self.owner;
 		self.stage.enter(step);
@@ -739,6 +772,14 @@ mod tracking {
 			});
 	}
 
+	/// Whether a dropped transaction of `owner` still awaits its confirmation.
+	pub(super) fn disposing(owner: Owner) -> bool {
+		lock()
+			.poisoned
+			.get(&owner)
+			.is_some_and(|entry| entry.disposals > 0)
+	}
+
 	pub(super) fn remove_disposal(owner: Owner) {
 		let mut state = lock();
 		if let Some(entry) = state.poisoned.get_mut(&owner) {
@@ -814,6 +855,50 @@ mod tracking {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A guard dropped by an early return leaves its cleanup under way. The
+	/// token stays usable, and its next operation starts after that cleanup.
+	#[tokio::test(start_paused = true)]
+	async fn the_next_operation_waits_for_a_dropped_guard() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				let cleanup = async {
+					tokio::time::sleep(Duration::from_millis(50)).await;
+					fence.confirm();
+				};
+				let started = tokio::time::Instant::now();
+				let next = async {
+					outside.exclusive(async || {}).await;
+					started.elapsed()
+				};
+				let (waited, ()) = futures_util::future::join(next, cleanup).await; // allow-same-task-mux: the cleanup is not a database exchange
+				assert!(waited >= Duration::from_millis(50), "{waited:?}");
+				assert!(outside.is_usable());
+			},
+		))
+		.await;
+	}
+
+	/// Without a confirmation the owner may not go on.
+	#[tokio::test(start_paused = true)]
+	async fn an_unconfirmed_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+				fence.confirm();
+			},
+		))
+		.await;
+	}
 	use futures_util::FutureExt;
 	use std::{panic::AssertUnwindSafe, sync::atomic::AtomicUsize};
 

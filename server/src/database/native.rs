@@ -983,7 +983,8 @@ pub(crate) async fn with_disposal_fence<T>(
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
 ) -> Result<T> {
 	outside
-		.require_disposed(operation)
+		.settle()
+		.await
 		.map_err(super::limits::refused_after_unconfirmed)?;
 	let fence = outside.disposal_fence(operation);
 	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
@@ -1299,6 +1300,8 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+mod open;
+pub use open::Open;
 /// A transaction [`beside`] a held one found no connection in time. The
 /// caller ends its own transaction before it tries again (ADR 0220).
 fn beside_admission_refused() -> Error {

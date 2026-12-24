@@ -1,0 +1,124 @@
+//! A transaction that keeps its task's token until it ends (ADR 0234).
+use super::{Pool, Result, Transaction, is_unconfirmed_disposal, with_disposal_fence};
+use aidash_application::{OutsideTx, tenancy::TenancyScope};
+use std::{
+	future::Future,
+	ops::{Deref, DerefMut},
+	panic::Location,
+};
+
+const OPEN: &str = "an open transaction";
+
+/// Work in an open transaction, with the loan of the token that opened it.
+/// While it lives, its task can neither open another transaction nor call out.
+///
+/// Dropping it rolls back, as dropping the transaction alone does. The next
+/// operation on the token waits until that rollback is confirmed, so an early
+/// return leaves a token that a loop can go on with.
+///
+/// ```compile_fail,E0499
+/// # async fn nested(
+/// #     pool: &aidash_server::database::native::Pool,
+/// #     outside: &mut aidash_application::OutsideTx,
+/// #     scope: &aidash_application::tenancy::TenancyScope,
+/// # ) -> aidash_server::Result<()> {
+/// let first = pool.begin_with(outside, scope).await?;
+/// let second = pool.begin_with(outside, scope).await?;
+/// first.commit().await?;
+/// second.commit().await
+/// # }
+/// ```
+pub struct Open<'o, T> {
+	outside: &'o mut OutsideTx,
+	work: T,
+}
+
+impl<T> Deref for Open<'_, T> {
+	type Target = T;
+	fn deref(&self) -> &T {
+		&self.work
+	}
+}
+
+impl<T> DerefMut for Open<'_, T> {
+	fn deref_mut(&mut self) -> &mut T {
+		&mut self.work
+	}
+}
+
+impl<'o, T> Open<'o, T> {
+	/// Open the transaction in `open` on the token.
+	pub(crate) async fn with(
+		outside: &'o mut OutsideTx,
+		open: impl AsyncFnOnce() -> Result<T>,
+	) -> Result<Self> {
+		outside.may_leave(OPEN);
+		let work = with_disposal_fence(outside, OPEN, async || {
+			let opened = open().await;
+			let disposed = opened
+				.as_ref()
+				.err()
+				.is_none_or(|error| !is_unconfirmed_disposal(error));
+			(opened, disposed)
+		})
+		.await?;
+		outside.may_leave(OPEN);
+		Ok(Self { outside, work })
+	}
+
+	/// End the transaction in `end`, which says whether its connection was
+	/// confirmed closed, and go on with the token.
+	pub(crate) async fn end<R>(
+		self,
+		end: impl AsyncFnOnce(T) -> (R, bool),
+	) -> (R, &'o mut OutsideTx) {
+		let Self { outside, work } = self;
+		let (ended, disposed) = end(work).await;
+		if !disposed {
+			outside.poison(OPEN);
+		}
+		(ended, outside)
+	}
+}
+
+fn ended(result: Result<()>) -> (Result<()>, bool) {
+	let disposed = result
+		.as_ref()
+		.err()
+		.is_none_or(|error| !is_unconfirmed_disposal(error));
+	(result, disposed)
+}
+
+impl Open<'_, Transaction> {
+	pub async fn commit(self) -> Result<()> {
+		self.end(async |tx| ended(tx.commit().await)).await.0
+	}
+
+	pub async fn rollback(self) -> Result<()> {
+		self.end(async |tx| ended(tx.rollback().await)).await.0
+	}
+}
+
+impl Pool {
+	/// Open a transaction in `scope` that keeps `outside` until it ends.
+	#[track_caller]
+	pub fn begin_with<'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Open<'a, Transaction>>> + use<'a> {
+		let site = Location::caller();
+		Open::with(outside, async move || self.open(scope, false, site).await)
+	}
+
+	/// Like [`Self::begin_with`], at the serializable isolation level.
+	#[track_caller]
+	pub fn begin_serializable_with<'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Open<'a, Transaction>>> + use<'a> {
+		let site = Location::caller();
+		Open::with(outside, async move || self.open(scope, true, site).await)
+	}
+}
