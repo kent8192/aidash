@@ -115,18 +115,15 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 	Ok(receipt)
 }
 
-/// [`blocked`] for an error that may follow part of the work of `tool`, so that the Agent is not
-/// told that nothing ran. A replay-safe tool failed; for any other, whether it took effect is not
-/// known.
+/// [`blocked`] for an error that may follow part of the work of `tool`, under
+/// [`aidash_domain::coordination::status_after_work`].
 fn blocked_in_work(tool: &str, key: &str, error: Error) -> Result<Value> {
 	// A `ToolRefused` ran nothing, wherever it was raised.
 	if matches!(error, Error::ToolRefused(_)) {
 		return blocked(key, error);
 	}
 	let mut receipt = blocked(key, error)?;
-	let replay_safe =
-		aidash_domain::tool::builtin_contract(tool).is_some_and(|contract| contract.replay_safe());
-	receipt["status"] = json!(if replay_safe { "failed" } else { "uncertain" });
+	receipt["status"] = json!(aidash_domain::coordination::status_after_work(tool));
 	Ok(receipt)
 }
 
@@ -364,6 +361,51 @@ pub(crate) async fn open_delivered_attachment(
 			json!(conductor::teams::delivery_proof_threads(access, source).await?);
 	}
 	Ok(source)
+}
+
+/// The attachment `run` names, as it may read it now: the Thread it was delivered from, when
+/// another team sent it, and its record. `shared` is the record a Home Node confirmed for a
+/// remote Run.
+async fn attachment_source(
+	access: &mut Access,
+	run: &Run,
+	shared: Option<&Value>,
+	attachment: Uuid,
+) -> Result<(Option<Uuid>, Value)> {
+	let delivered = open_delivered_attachment(access, run.id, attachment).await?;
+	let record = match shared {
+		Some(record) => {
+			if conductor::teams::node_input_admission(access, &run.metadata())
+				.await?
+				.is_none()
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
+			record.clone()
+		}
+		None => {
+			access
+				.tool_thread_record(
+					run.thread_id,
+					delivered.unwrap_or(run.thread_id),
+					"attachment",
+					attachment,
+				)
+				.await?
+		}
+	};
+	Ok((delivered, record))
+}
+
+/// What a repeat of a completed `attachment_copy` answers when the Run can no longer read the
+/// attachment. A missing one and a hidden one read alike.
+fn withheld_attachment_copy(operation: &str) -> Value {
+	aidash_domain::capabilities::faults::PodEnd::ResultWithheld {
+		words: "The attachment this call names cannot be read by this Run.".into(),
+	}
+	.receipt(operation)
 }
 
 pub(crate) async fn inherit_run_authority(access: &mut Access, run: &Run) -> Result<()> {
@@ -1838,34 +1880,28 @@ impl WorkerAuthority {
 			let result = async {
 				let metadata = run.metadata();
 				let access = lease.access_mut();
+				let shared = remote_attachment.as_ref().map(|(record, _)| record);
 				// A repeat of a completed copy returns its first result before any check can
-				// refuse.
+				// refuse. The result describes the attachment, so a Run that can no longer
+				// read it learns only that a copy ran (ADR 0258).
 				let call = sessions::CopyCall { run: run.id, arguments: crate::registry::digest(&input) };
 				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
-					return Ok(first);
+					return match attachment_source(access, run, shared, attachment_id).await {
+						Ok(_) => Ok(first),
+						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+							Ok(withheld_attachment_copy(&key.to_string()))
+						}
+						Err(error) => Err(error),
+					};
 				}
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active
 				{
 					return Err(PodFault::RunNotActive.into());
 				}
-				let local_input = open_delivered_attachment(access,
-					run.id,
-					attachment_id
-				)
-				.await?;
+				let (local_input, record) =
+					attachment_source(access, run, shared, attachment_id).await?;
 				let source_thread = local_input.unwrap_or(run.thread_id);
-				let record = match &remote_attachment {
-					Some((record, _)) => {
-						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
-							return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted));
-						}
-						record.clone()
-					}
-					None => access
-						.tool_thread_record(run.thread_id, source_thread, "attachment", attachment_id)
-						.await?,
-				};
 				// The recipient may require the exact bytes the sender named (#1341).
 				aidash_application::tools::attachment_copy_digest(
 					&input,
@@ -6811,51 +6847,5 @@ mod preview_tests {
 		.unwrap();
 		assert_eq!(receipt["status"], "uncertain");
 		assert!(web_request_receipt(Error::Internal("lost".into()), Ended::Uncertain).is_err());
-	}
-}
-
-#[cfg(test)]
-mod blocked_tests {
-	use super::*;
-	use aidash_domain::coordination::call::CallRefusal;
-	use rstest::rstest;
-
-	#[rstest]
-	#[case::invalid(Error::Invalid("detail".into()), "blocked_invalid_input")]
-	#[case::conflict(Error::Conflict("detail".into()), "blocked_by_state")]
-	#[case::not_found(Error::NotFound("detail".into()), "not_found")]
-	#[case::forbidden(
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-		"policy_denied"
-	)]
-	#[case::typed(Error::ToolRefused(CallRefusal::UnknownTool.refused()), "unknown_tool")]
-	fn a_blocked_call_names_its_case(#[case] error: Error, #[case] code: &str) {
-		let receipt = blocked("key", error).unwrap();
-
-		assert_eq!(receipt["status"], "blocked", "{receipt}");
-		let refusal: aidash_domain::tool::ReceiptRefusal =
-			serde_json::from_value(receipt["refusal"].clone()).unwrap();
-		let explanation = aidash_domain::agent_result::Explain::explain(&refusal);
-		assert_eq!(explanation.code().as_str(), code);
-	}
-
-	#[rstest]
-	fn another_failure_stays_the_calls_failure() {
-		assert!(matches!(
-			blocked("key", Error::Internal("broken".into())),
-			Err(Error::Internal(_))
-		));
-	}
-
-	#[rstest]
-	#[case::replay_safe("file_read", "failed")]
-	#[case::unsafe_tool("live_preview_start", "uncertain")]
-	fn an_error_after_work_does_not_claim_that_nothing_ran(
-		#[case] tool: &str,
-		#[case] status: &str,
-	) {
-		let receipt = blocked_in_work(tool, "key", Error::Conflict("detail".into())).unwrap();
-
-		assert_eq!(receipt["status"], status, "{receipt}");
 	}
 }

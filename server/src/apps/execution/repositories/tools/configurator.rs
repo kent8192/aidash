@@ -194,7 +194,7 @@ impl Api<'_> {
 			out[name] = match self.call("GET", &path, Value::Null).await {
 				Ok(v) => v,
 				Err(e) => json!({"error":
-					Refusal::ConfigurationUnread { words: e.to_string() }.explain()
+					Refusal::ConfigurationUnread { words: e.words() }.explain()
 				}),
 			};
 		}
@@ -622,7 +622,8 @@ pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value)
 		perform(&f, &run, &name, input).await
 	})
 	.await
-	.map_err(|error| Error::Conflict(error.to_string()))?;
+	// The task may have applied a change before it was lost, so its outcome is unknown.
+	.map_err(|error| Error::Internal(error.to_string()))?;
 	done.apply_refusal_note();
 	done.value
 }
@@ -658,29 +659,14 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 	)
 }
 
-/// What a configuration call answers, given whether a change of it is unanswered or applied.
+/// [`aidash_application::tools::configurator::settle`] for this adapter's errors.
 fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
-	match result {
-		// An error here would read as "nothing ran", which is untrue after a change.
-		Err(
-			error @ (Error::Invalid(_)
-			| Error::Json(_)
-			| Error::NotFound(_)
-			| Error::Conflict(_)
-			| Error::Internal(_)
-			| Error::ToolRefused(_)),
-		) => {
-			let words = error.to_string();
-			if unanswered {
-				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
-			} else if applied {
-				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
-			} else {
-				Err(error)
-			}
-		}
-		result => result,
-	}
+	aidash_application::tools::configurator::settle(
+		result.map_err(super::kept_step_error),
+		unanswered,
+		applied,
+	)
+	.map_err(Into::into)
 }
 
 fn catalog(tenant: &str, query: &str) -> Result<Value> {
@@ -755,46 +741,4 @@ fn expand(doc: &Value, schema: &Value, depth: usize) -> Value {
 		return expand(doc, value, depth + 1);
 	}
 	schema.clone()
-}
-
-#[cfg(test)]
-mod settle_tests {
-	use super::*;
-	use rstest::rstest;
-
-	fn failure() -> Result<Value> {
-		Err(Error::Invalid("409 /api/x: {}".into()))
-	}
-
-	#[rstest]
-	#[case::unanswered(true, false, "uncertain")]
-	#[case::partly_applied(false, true, "refused")]
-	fn a_failure_after_a_change_is_a_receipt(
-		#[case] unanswered: bool,
-		#[case] applied: bool,
-		#[case] status: &str,
-	) {
-		let receipt = settle(failure(), unanswered, applied).unwrap();
-
-		assert_eq!(receipt["status"], status, "{receipt}");
-		let refusal: aidash_domain::tool::ReceiptRefusal =
-			serde_json::from_value(receipt["refusal"].clone()).unwrap();
-		let explanation = refusal.explain();
-		assert_eq!(
-			explanation.code().as_str(),
-			if unanswered {
-				"configuration_outcome_unknown"
-			} else {
-				"configuration_partly_applied"
-			}
-		);
-	}
-
-	#[rstest]
-	fn a_failure_before_any_change_stays_the_calls_error() {
-		assert!(matches!(
-			settle(failure(), false, false),
-			Err(Error::Invalid(_))
-		));
-	}
 }

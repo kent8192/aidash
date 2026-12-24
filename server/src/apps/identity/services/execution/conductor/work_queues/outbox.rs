@@ -4829,7 +4829,14 @@ mod tests {
 		owner.finish(Ok(())).await.unwrap();
 		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
 		assert_eq!(inputs.len(), 2);
-		let notice: Value = serde_json::from_str(&inputs.last().unwrap().content).unwrap();
+		let content = &inputs.last().unwrap().content;
+		assert!(
+			content.starts_with("Aidash notice [delivery_updates]: "),
+			"{content}"
+		);
+		// The notice quotes its fields as one line of JSON.
+		let (_, quote) = content.split_once("\n> ").expect("quoted fields");
+		let notice: Value = serde_json::from_str(quote).unwrap();
 		assert_eq!(
 			notice["delivery_updates"],
 			json!([{
@@ -5300,7 +5307,7 @@ mod tests {
 		assert_eq!(
 			inputs
 				.iter()
-				.filter(|input| input.content == "page two")
+				.filter(|input| input.content.contains("page two"))
 				.count(),
 			1
 		);

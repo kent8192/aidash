@@ -287,6 +287,43 @@ impl Refusal {
 	}
 }
 
+/// The status of a stopped core tool whose error may follow part of its work, so that the Agent
+/// is not told that nothing ran. A replay-safe tool failed; for any other, whether it took
+/// effect is not known.
+pub fn status_after_work(tool: &str) -> &'static str {
+	if crate::tool::builtin_contract(tool).is_some_and(|contract| contract.replay_safe()) {
+		"failed"
+	} else {
+		"uncertain"
+	}
+}
+
+/// What the team tool `op` answers when it returned `answer`. A changing call whose document
+/// broke a rule answers only the violations: nothing changed, so it is refused. A `revision`
+/// says the change was applied. `topology_check` exists to list violations, and
+/// `playbook_draft` types its own answers. The stored receipt is left as it is, so a replay
+/// reads the same.
+pub fn unapplied(op: &str, answer: Value) -> Value {
+	if matches!(op, "topology_check" | "playbook_draft")
+		|| answer.get("revision").is_some()
+		|| answer.get("status").is_some()
+	{
+		return answer;
+	}
+	let Some(violations) = answer
+		.get("violations")
+		.filter(|found| found.as_array().is_some_and(|found| !found.is_empty()))
+	else {
+		return answer;
+	};
+	let mut receipt = Refusal::ChangeNotApplied {
+		words: violations.to_string(),
+	}
+	.receipt("refused");
+	receipt["violations"] = violations.clone();
+	receipt
+}
+
 /// Whether `tool` is one of these tools, whose receipts name their refusals.
 pub fn owns(tool: &str) -> bool {
 	const PREFIXES: &[&str] = &[

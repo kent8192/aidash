@@ -491,6 +491,9 @@ async fn a_write_the_runner_stopped_midway_is_not_answered_as_nothing_ran(
 fn a_refusal_after_a_whole_write_is_answered_as_uncertain() {
 	let receipt = after_write(Error::Conflict("IDEMPOTENCY_CONFLICT".into()), "key").unwrap();
 	assert_eq!(receipt["status"], "uncertain", "{receipt}");
+	// An error the harness records as `rejected`, though no repository refused it.
+	let receipt = after_write(Error::Refused("quota".into()), "key").unwrap();
+	assert_eq!(receipt["status"], "uncertain", "{receipt}");
 
 	let lost = after_write(Error::Internal("the database is gone".into()), "key");
 	assert!(matches!(lost, Err(Error::Internal(_))), "{lost:?}");

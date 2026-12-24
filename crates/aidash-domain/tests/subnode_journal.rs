@@ -18,10 +18,6 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// What a recipient reads, one string for each message.
-fn rendered(messages: &[NoticeText]) -> Vec<String> {
-	messages.iter().map(NoticeText::render).collect()
-}
-
 fn command(state: &State, change: Change) -> Command {
 	let actor = match &change {
 		Change::Routed(
@@ -882,7 +878,7 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 		panic!("completed item was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("c"));
-	assert_eq!(rendered(&notices[0].messages), ["manifest"]);
+	assert_eq!(notices[0].messages, [NoticeText::unrecorded("manifest")]);
 	s.apply(&event).unwrap();
 	events.push(event);
 	assert!(!s.work.holds_item("d", "0"));
@@ -1790,8 +1786,8 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	assert!(q.executions["0"].participants.is_empty());
 	assert!(!q.state.items["0"].awaiting_correction);
 	assert_eq!(
-		rendered(&q.executions["0"].pending_notices[0].messages),
-		["corrected"]
+		q.executions["0"].pending_notices[0].messages,
+		[NoticeText::unrecorded("corrected")]
 	);
 	assert_eq!(q.executions["0"].pinned().unwrap().item_task_id, task(0, 2));
 	assert_eq!(q.executions["0"].held_pieces[0].piece, 3);

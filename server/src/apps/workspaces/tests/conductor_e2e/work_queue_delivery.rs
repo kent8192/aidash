@@ -69,7 +69,7 @@ fn user_text_leaves(body: &Value) -> Vec<String> {
 	leaves
 }
 
-/// Extract unique `delivery_ref: <UUID>` lines from `user` notices in arrival order.
+/// The unique delivery_refs that the `user` notices name, in arrival order.
 fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
 	let mut seen = BTreeSet::new();
 	user_text_leaves(body)

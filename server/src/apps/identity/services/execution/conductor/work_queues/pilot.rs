@@ -1488,6 +1488,7 @@ pub(crate) async fn decide_as_person(
 		let result = native::borrowed(async {
 			let access = lease.access_mut();
 			crate::apps::identity::services::person::require_person(access).await?;
+			let own_words = crate::apps::identity::services::person::wrote_as_person(access).await?;
 			teams::require_open_root(access, root_thread_id).await?;
 			let mut state = super::super::saved(access, root_thread_id)
 				.await?
@@ -1526,7 +1527,11 @@ pub(crate) async fn decide_as_person(
 							exit: taken.to_owned(),
 						}
 						.into(),
-						NoticeText::unrecorded(decision.reason.as_str().to_owned()),
+						if own_words {
+							NoticeText::person(decision.reason.as_str().to_owned())
+						} else {
+							NoticeText::unrecorded(decision.reason.as_str().to_owned())
+						},
 					],
 					format!(
 						"{}wq-pilot-exit:{root_thread_id}:{queue_name}:e{expected_epoch}",

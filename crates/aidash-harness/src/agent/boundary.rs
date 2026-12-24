@@ -206,14 +206,13 @@ pub(super) fn is_external_job(contract: &aidash_domain::tool::ToolContract) -> b
 pub(super) struct Observed {
 	/// The Run pauses.
 	pub(super) observation: Option<aidash_domain::run_state::StepObservation>,
-	/// The call counts toward a pause, as its journal row records.
-	pub(super) counted: bool,
 	notice: Option<Statement>,
 }
 
 impl Observed {
-	/// Say beside the result how close the Run is to pausing.
-	pub(super) fn note(&self, envelope: &mut Value) {
+	/// Say beside the result how close the Run is to pausing. Only [`tool_event`] does, so a
+	/// result gets the warning once.
+	fn note(&self, envelope: &mut Value) {
 		if let Some(notice) = &self.notice {
 			add_notice(envelope, notice.clone());
 		}
@@ -257,6 +256,14 @@ pub(super) fn proposed_event(
 	Ok(tool_event(call, envelope, &observed, None))
 }
 
+/// Whether the call that ended with `envelope` counts toward a Repeat Pause, as
+/// its journal row records.
+pub(super) fn counted(envelope: &Value) -> bool {
+	Recorded::read(envelope)
+		.and_then(Recorded::repeat_code)
+		.is_some()
+}
+
 /// The Repeat Pause guard (#763): three rejected calls in a row with the same tool, arguments
 /// and code pause the Run, and the second one says so.
 pub(super) fn observe(
@@ -274,14 +281,12 @@ fn observe_in(
 ) -> Observed {
 	let mut observed = Observed {
 		observation: None,
-		counted: false,
 		notice: None,
 	};
 	let Some(code) = Recorded::read(envelope).and_then(Recorded::repeat_code) else {
 		recovery.repeated_refusal = None;
 		return observed;
 	};
-	observed.counted = true;
 	match recovery.record_agent_refusal(&call.name, &call.arguments, code) {
 		2 => {
 			observed.notice = Some(statement!(

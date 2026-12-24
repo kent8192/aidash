@@ -9997,6 +9997,47 @@ async fn call_after_the_subnode_ended_is_refused(
 	a_call_after_the_end_is_refused(fixture, call).await;
 }
 
+/// A repeat of a completed `attachment_copy` gets its recorded result only while the Run
+/// can read the attachment. Afterwards it gets neither that result nor a claim that nothing
+/// ran (#2199).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_read(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let mut rig =
+		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
+	let files = LateFiles::new(&mut rig).await;
+	let member = files.late.member.id;
+	let arguments =
+		json!({"id":files.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()});
+	assert!(
+		rig.script(member, "attachment_copy", arguments.clone(), "first-copy")
+			.await
+	);
+	let first = rig.result_of(member, "first-copy").await.expect("a result");
+	assert_eq!(first["status"], "completed", "copy: {first}");
+	sqlx::query("DELETE FROM channel_attachments WHERE id = $1")
+		.bind(files.attachment)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	assert!(
+		rig.script(member, "attachment_copy", arguments, "same-key")
+			.await
+	);
+	let repeated = rig.result_of(member, "same-key").await.expect("a result");
+
+	assert_eq!(repeated["status"], "uncertain", "{repeated}");
+	assert_eq!(repeated["error"]["code"], "result_withheld", "{repeated}");
+	assert_eq!(repeated.get("path"), None, "{repeated}");
+	cleanup(f, &url, &schema).await;
+}
+
 /// A member Run asks a person after its Subnode ended: the request is refused
 /// and nothing is recorded.
 #[rstest::rstest]

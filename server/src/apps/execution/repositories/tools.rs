@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
+/// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
+/// keeps its reason, which the receipt says.
+pub(crate) fn kept_step_error(error: crate::Error) -> aidash_application::Error {
+	match error {
+		crate::Error::ForbiddenBecause(reason) => {
+			aidash_application::Error::ForbiddenBecause(reason)
+		}
+		other => operation_error(other),
+	}
+}
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
 		crate::Error::NotFound(_)

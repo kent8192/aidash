@@ -70,8 +70,8 @@ fn correction_and_fresh_start_replay_across_a_window_change() {
 	assert!(!q.state.items["0"].awaiting_correction);
 	assert_eq!(q.executions["0"].phase, ItemPhase::Running);
 	assert_eq!(
-		rendered(&q.executions["0"].pending_notices[0].messages),
-		["Revise the page"]
+		q.executions["0"].pending_notices[0].messages,
+		[NoticeText::unrecorded("Revise the page")]
 	);
 	assert_eq!(q.state.items["1"].attempts, 0);
 	let mut capped = events.clone();

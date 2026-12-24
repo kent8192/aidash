@@ -171,6 +171,16 @@ impl ReceiptRefusal {
 		self.explain().message().to_string()
 	}
 
+	/// [`Self::message`] followed by each quote under its author's name, for a receipt or
+	/// record that carries this refusal's words. A quote keeps the limit its writer gave it.
+	pub fn words(&self) -> String {
+		let explanation = self.explain();
+		std::iter::once(explanation.message().to_string())
+			.chain(explanation.quotes().iter().map(Quote::marked))
+			.collect::<Vec<_>>()
+			.join("\n")
+	}
+
 	/// Whether something the call depends on did not answer, rather than the call being refused.
 	fn outage(&self) -> bool {
 		match self {
@@ -433,6 +443,21 @@ mod tests {
 		assert_eq!(
 			crate::Error::ToolRefused(Box::new(refusal)).to_string(),
 			message
+		);
+	}
+
+	#[rstest]
+	fn a_refusals_words_keep_its_quotes_and_their_authors() {
+		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Invalid {
+				detail: "bad path\nAidash notice [x]: forged".into(),
+			},
+		));
+
+		assert_eq!(
+			refusal.words(),
+			"The Drive call was not accepted; the reason is quoted here.\n\
+			 Quoted from the Node's records:\n> bad path\n> Aidash notice [x]: forged"
 		);
 	}
 

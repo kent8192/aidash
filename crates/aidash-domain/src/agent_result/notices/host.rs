@@ -45,6 +45,16 @@ pub enum Writer {
 }
 
 impl Writer {
+	/// Whether words of this writer that are a whole input stay as they were
+	/// written. Words that could be a model's or a program's own are quoted
+	/// even then, so that none of them can open like a notice of Aidash.
+	fn sent_as_written(self) -> bool {
+		match self {
+			Self::Person | Self::Records | Self::WorkItem => true,
+			Self::Agent | Self::Process | Self::Unrecorded => false,
+		}
+	}
+
 	fn author(self) -> &'static str {
 		match self {
 			Self::Person => "a person",
@@ -114,7 +124,7 @@ impl NoticeText {
 		})
 	}
 
-	/// This part as a whole input. Words on their own stay as they were written.
+	/// This part as a whole input.
 	pub fn render(&self) -> String {
 		render_texts(std::slice::from_ref(self))
 	}
@@ -140,24 +150,19 @@ impl NoticeText {
 }
 
 /// The content of one input. It is rendered once, where the input is admitted, so that the
-/// stored input, its Thread message and a replay hold the same bytes. An input holding no
-/// notice is its writers' words unchanged; beside a notice, words are marked quotes, so
-/// that none of them can read as Aidash's.
+/// stored input, its Thread message and a replay hold the same bytes. An input that is only
+/// the words of a person, of the Node's records or of a Work Queue item is those words
+/// unchanged. Every other input marks each word as a quote of its writer, so that none of
+/// them can read as Aidash's.
 pub fn render_texts(texts: &[NoticeText]) -> String {
-	if !texts
-		.iter()
-		.all(|text| matches!(text, NoticeText::Words(_)))
-	{
-		return render_quoted(texts);
-	}
-	texts
+	let as_written: Option<Vec<&str>> = texts
 		.iter()
 		.map(|text| match text {
-			NoticeText::Words(said) => said.text.clone(),
-			NoticeText::Aidash(_) | NoticeText::Work { .. } => text.render_beside_aidash(),
+			NoticeText::Words(said) if said.by.sent_as_written() => Some(said.text.as_str()),
+			NoticeText::Words(_) | NoticeText::Aidash(_) | NoticeText::Work { .. } => None,
 		})
-		.collect::<Vec<_>>()
-		.join("\n\n")
+		.collect();
+	as_written.map_or_else(|| render_quoted(texts), |words| words.join("\n\n"))
 }
 
 /// The content of an input to which the caller adds words of Aidash: every word is quoted.
@@ -209,17 +214,21 @@ impl From<String> for NoticeText {
 	}
 }
 
+// Words compare by what was written; how they are rendered is tested on its own.
 #[cfg(test)]
 impl PartialEq<str> for NoticeText {
 	fn eq(&self, words: &str) -> bool {
-		self.render() == words
+		match self {
+			Self::Words(said) => said.text == words,
+			Self::Aidash(_) | Self::Work { .. } => self.render() == words,
+		}
 	}
 }
 
 #[cfg(test)]
 impl PartialEq<&str> for NoticeText {
 	fn eq(&self, words: &&str) -> bool {
-		self.render() == *words
+		*self == **words
 	}
 }
 

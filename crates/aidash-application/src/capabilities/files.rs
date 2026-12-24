@@ -744,9 +744,9 @@ impl CompletedPodFile {
 		) || name == "process_stop";
 		let admitted = self.access.area.clone();
 		match self.disclose(scope, run, name, key).await {
-			Err(error) if acted && error.is_refusal() => {
+			Err(error) if acted && (error.is_refusal() || error.reads_as_nothing_ran()) => {
 				let end = PodEnd::ResultWithheld {
-					words: error.to_string(),
+					words: error.words(),
 				};
 				envelope(scope, &admitted, key, end.receipt(key))
 			}

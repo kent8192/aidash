@@ -46,6 +46,8 @@ struct Operations {
 	anonymous_preinstalled: bool,
 	person: bool,
 	refuse_delegation: bool,
+	/// The delegation grant is taken away after the first step of a call.
+	revoke_grant: bool,
 }
 impl Operations {
 	fn record(&self, name: &'static str) {
@@ -187,6 +189,17 @@ impl ToolOperations for Operations {
 			.push((key.to_owned(), json!(goal)));
 		Ok(())
 	}
+	async fn authorize_delegation(
+		&self,
+		_: &aidash_domain::provider::ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
+		self.record("task.authorize");
+		if self.revoke_grant {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+		}
+		Ok(())
+	}
 	async fn delegate_with_key(
 		&self,
 		key: &str,
@@ -197,6 +210,11 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.record("task.delegate");
 		assert_eq!(id, self.task.id);
+		if self.revoke_grant {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
 		if self.refuse_delegation {
 			return Err(Error::Refused("not delegable".into()));
 		}
@@ -686,6 +704,7 @@ fn fixture() -> Fixture {
 		operations: Operations {
 			proxy: None,
 			refuse_delegation: false,
+			revoke_grant: false,
 			skill_text: "界ab".into(),
 			connection: false,
 			anonymous_preinstalled: true,
@@ -1577,6 +1596,80 @@ async fn a_refused_delegation_after_the_goal_is_set_says_the_goal_was_kept(mut f
 		output["refusal"]["coordination"]["goal_set_not_delegated"]["task"],
 		json!(task_id)
 	);
+}
+
+#[rstest]
+#[case::create_then_delegate(
+	"task_create",
+	json!({"title":"Child","description":"Do the child task",
+		"assignee":{"node_id":"aidash://remote","agent":{"id":"worker","version":"1.0.0"}}}),
+	["task.create", "task.authorize"],
+	"task_created_not_delegated"
+)]
+#[case::goal_then_delegate(
+	"task_delegate",
+	json!({"goal":"Check the receipts.",
+		"node_id":"aidash://remote","agent":{"id":"worker","version":"1.0.0"}}),
+	["task.goal", "task.delegate"],
+	"goal_set_not_delegated"
+)]
+#[tokio::test]
+async fn a_grant_revoked_between_two_steps_reports_the_step_that_was_kept(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] mut input: Value,
+	#[case] steps: [&str; 2],
+	#[case] code: &str,
+) {
+	// Arrange
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	)));
+	fixture.operations.revoke_grant = true;
+	let task_id = fixture.operations.task.id;
+	if name == "task_delegate" {
+		input["task_id"] = json!(task_id);
+	}
+	let tool = builtins().remove(name).unwrap();
+	let context = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	// Act
+	let output = invoke_builtin(&tool, &context, input.clone(), "call")
+		.await
+		.unwrap();
+	let retried = invoke_builtin(&tool, &context, input, "call")
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(output, retried);
+	assert_eq!(
+		output["refusal"]["coordination"][code]["task"],
+		json!(task_id),
+		"{output}"
+	);
+	let result = aidash_domain::tool::ReceiptRefusal::result(&output).unwrap();
+	assert_eq!(
+		result.explanation().unwrap().may_have_run(),
+		Some(true),
+		"{output}"
+	);
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		[steps, steps].concat()
+	);
+	// The retry reaches the first step under the same key, so it keeps no second Task.
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs.len(), 2, "{inputs:?}");
+	assert_eq!(inputs[0].0, inputs[1].0);
 }
 
 #[rstest]

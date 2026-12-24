@@ -215,8 +215,13 @@ impl PublicationFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveRefusal {
-	/// This Node's authority refused the call.
+	/// No Drive Read Grant of this Agent covers what the call names.
 	Access,
+	/// This Node's authority refused the call on a resource the Agent can see, for a reason
+	/// other than a missing Drive Read Grant. Built by [`DriveRefusal::authority`].
+	Forbidden {
+		reason: ForbiddenReason,
+	},
 	/// What the call names is missing or hidden.
 	NotFound,
 	/// The Scratch Space the call reads or writes refused it.
@@ -251,6 +256,9 @@ pub enum DriveRefusal {
 		emptied: bool,
 		cause: Box<DriveRefusal>,
 	},
+	/// A copy is recorded under this call's key, and the call may not read its Drive file, so
+	/// the recorded result is withheld.
+	CopyWithheld,
 	/// A publication job exists, and this call could not read how it stands.
 	PublicationUnread {
 		job: Uuid,
@@ -282,6 +290,19 @@ impl DriveRefusal {
 				| "drive_publication_failed"
 		)
 	}
+
+	/// The refusal of an authority check that answered `reason`. What is hidden from the
+	/// Agent reads as what is not there, and only a missing Drive Read Grant is
+	/// [`Self::Access`].
+	pub fn authority(reason: ForbiddenReason) -> Self {
+		if reason == ForbiddenReason::DriveAccessDenied {
+			Self::Access
+		} else if reason.explain() == crate::forbidden::not_found() {
+			Self::NotFound
+		} else {
+			Self::Forbidden { reason }
+		}
+	}
 }
 
 impl Explain for DriveRefusal {
@@ -292,6 +313,7 @@ impl Explain for DriveRefusal {
 		};
 		match self {
 			Self::Access => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Forbidden { reason } => reason.explain(),
 			Self::NotFound => crate::forbidden::not_found(),
 			Self::ScratchAccess => Explanation::new(
 				agent_code!("scratch_access_denied"),
@@ -382,6 +404,13 @@ impl Explain for DriveRefusal {
 					.cloned()
 					.fold(explanation, Explanation::quoting)
 			}
+			Self::CopyWithheld => Explanation::new(
+				agent_code!("drive_copy_result_withheld"),
+				statement!(
+					"A result is recorded under this key for an earlier copy of a Drive file into the Scratch Space. This call cannot read that file, so the recorded result is not given."
+				),
+				Unknown,
+			),
 			Self::PublicationUnread { job, detail } => quoting(
 				Explanation::new(
 					agent_code!("drive_publication_unread"),
@@ -484,10 +513,11 @@ impl DataRefusal {
 	fn status(&self) -> &'static str {
 		match self {
 			Self::Drive(refusal) => match refusal {
-				DriveRefusal::PublicationUnread { .. } => "uncertain",
+				DriveRefusal::PublicationUnread { .. } | DriveRefusal::CopyWithheld => "uncertain",
 				DriveRefusal::PublicationFailed { .. } => "failed",
 				DriveRefusal::PublicationConflict { .. } => "conflict",
 				DriveRefusal::Access
+				| DriveRefusal::Forbidden { .. }
 				| DriveRefusal::NotFound
 				| DriveRefusal::ScratchAccess
 				| DriveRefusal::PatternInvalid { .. }

@@ -148,7 +148,8 @@ pub(crate) async fn request(
 	}
 	let notice: [NoticeText; 2] = [
 		TeamNotice::PlaybookSaveRequested.into(),
-		NoticeText::records(
+		// The Goal and the structure hold words of a person or an Agent.
+		NoticeText::unrecorded(
 			json!({"name":name,"goal":task.goal,"structure":structure}).to_string(),
 		),
 	];

@@ -1,7 +1,9 @@
 //! What Aidash says about Work Queues and Deliverables.
 
 use super::super::{AgentNotice, Notify, Quote, QuoteAuthor, named};
+use super::NoticeText;
 use crate::lost_call::ConfirmedOutcome;
+use crate::topology::work_queue::delivery::{DecisionState, Reason};
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,9 +40,15 @@ pub enum QueueNotice {
 		queue: String,
 		wave: String,
 	},
+	/// The reason the deciding Run chose follows, when it gave one:
+	/// [`QueueNotice::with_reason`].
 	Decision {
-		/// `queue`, `wave`, `item_id`, `recipient`, `state`, `version` and `reason`.
-		fields: Value,
+		queue: String,
+		wave: String,
+		item: String,
+		recipient: String,
+		state: DecisionState,
+		version: u64,
 		plan_change_required: bool,
 	},
 	DeliveryBlocked {
@@ -136,7 +144,7 @@ pub enum QueueNotice {
 	},
 	/// Deliveries whose state a check changed.
 	DeliveryUpdates {
-		updates: Value,
+		updates: Vec<DeliveryUpdate>,
 	},
 	/// A person decided a Pilot Gate. The reason follows.
 	PilotDecided {
@@ -198,6 +206,39 @@ pub enum QueueNotice {
 	WorkArrivesAsInputs,
 }
 
+/// Why a check blocked a delivery: Aidash's own finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockCause {
+	RecipientEnded,
+	RequiredReplyAbsent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStatus {
+	VerificationAvailable,
+}
+
+/// One change a check found. It holds names, ids and Aidash's codes only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DeliveryUpdate {
+	Verification {
+		delivery_ref: Uuid,
+		status: UpdateStatus,
+		version: u64,
+	},
+	Blocked {
+		queue: String,
+		wave: String,
+		item_id: String,
+		recipient: String,
+		plan_change_required: bool,
+		reason: BlockCause,
+	},
+}
+
 /// Who may resume a queue in a Breaker Hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -212,6 +253,15 @@ pub enum BreakerResume {
 }
 
 impl QueueNotice {
+	/// What tells a reader of a delivery decision: this notice, then the reason
+	/// as the words of the Run that decided.
+	pub fn with_reason(self, reason: Option<Reason>) -> Vec<NoticeText> {
+		let reason = reason.map(|reason| NoticeText::agent(reason.as_str()));
+		std::iter::once(NoticeText::from(self))
+			.chain(reason)
+			.collect()
+	}
+
 	pub fn lost_call(seat: &str, tool: &str, key: &str, outcome: &ConfirmedOutcome) -> Self {
 		let (outcome, said) = match outcome {
 			ConfirmedOutcome::Happened { note } => (ReconciledCall::Happened, note.clone()),
@@ -247,7 +297,12 @@ impl Notify for QueueNotice {
 				json!({"queue": queue, "wave": wave}),
 			),
 			Self::Decision {
-				fields,
+				queue,
+				wave,
+				item,
+				recipient,
+				state,
+				version,
 				plan_change_required,
 			} => about(
 				agent_code!("work_queue_decision"),
@@ -258,7 +313,7 @@ impl Notify for QueueNotice {
 				} else {
 					statement!("A delivery decision was recorded.")
 				},
-				fields.clone(),
+				json!({"queue": queue, "wave": wave, "item_id": item, "recipient": recipient, "state": state, "version": version}),
 			),
 			Self::DeliveryBlocked {
 				queue,

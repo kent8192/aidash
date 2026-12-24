@@ -395,8 +395,12 @@ impl FakeRunner {
 				state.script.pop_front()
 			} else {
 				// As in conductor_e2e, the participant's own id precedes any quoted ones.
-				let messages = body["messages"].to_string();
-				let seat = ["Your Participant id is ", "Participant ID: "]
+				// A request body may nest the text in several layers of JSON strings.
+				let mut messages = body["messages"].to_string();
+				while messages.contains("\\\"") {
+					messages = messages.replace("\\\"", "\"");
+				}
+				let seat = [r#"{"participant_id":""#, "Participant ID: "]
 					.into_iter()
 					.filter_map(|marker| messages.split_once(marker))
 					.min_by_key(|(prefix, _)| prefix.len())

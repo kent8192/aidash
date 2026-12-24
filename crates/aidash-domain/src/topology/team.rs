@@ -152,13 +152,11 @@ impl Piece {
 				}
 			}
 		}
-		// Words that no notice labels are one writer's, or the writer is left unsaid.
-		let text = if aidash.is_empty() {
-			let by = words
-				.first()
-				.map(|first| first.by)
-				.filter(|by| words.iter().all(|said| said.by == *by))
-				.unwrap_or(Writer::Unrecorded);
+		// Words that no notice labels stay one text while one writer wrote them
+		// all; otherwise each keeps its own writer.
+		let mixed = words.windows(2).any(|pair| pair[0].by != pair[1].by);
+		let text = if aidash.is_empty() && !mixed {
+			let by = words.first().map_or(Writer::Unrecorded, |first| first.by);
 			let text = words
 				.into_iter()
 				.map(|said| said.text)

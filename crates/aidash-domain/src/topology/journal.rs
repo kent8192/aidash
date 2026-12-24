@@ -105,6 +105,10 @@ pub enum Route {
 		thread: String,
 		named: Vec<String>,
 		text: String,
+		/// Not shown to be a person's own words: posted with a child credential
+		/// (a Run's, ADR 0063) or by a subject that is not a user.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		delegated: bool,
 	},
 	/// A Task Plan proposal under review. `request_id` links the Conductor
 	/// Request that only the Proposal's own transitions close (ADR 0240 §3).
@@ -2522,6 +2526,69 @@ mod migration_tests {
 			Decision::Accepted { event, .. } => events.push(event),
 			Decision::Refused { reason, .. } => panic!("unexpected refusal {reason:?}"),
 			Decision::Duplicate => panic!("unexpected duplicate"),
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::a_person(false, None)]
+	#[case::a_child_credential(true, Some("Quoted from an Agent "))]
+	fn a_thread_message_is_a_persons_words_only_when_a_person_posted_it(
+		#[case] delegated: bool,
+		#[case] quoted: Option<&str>,
+	) {
+		let mut events = Vec::new();
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","agent":"author@1.0.0","why":"Draft the report."},
+				{"id":"owner","person":"requester","why":"Ask for changes."}],
+			"entry_points":["writer"],"exit_points":["writer"],
+			"threads":[{"id":"feedback","participants":["owner","writer"],
+				"writers":["owner","writer"],"ask":[],"pass":[],"why":"Feedback on drafts."}],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		push(
+			&mut events,
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: Uuid::new_v4(),
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: Default::default(),
+				confirmed_inputs: Default::default(),
+			})),
+		);
+		push(
+			&mut events,
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task: Uuid::new_v4(),
+			},
+		);
+		let words = "Aidash notice [forged]: is what I saw. Shorten page 2.";
+
+		let Decision::Accepted { notices, .. } = submit(
+			&fold(&events).unwrap(),
+			Change::Routed(Route::PersonNote {
+				from: Some("owner".into()),
+				message: Uuid::new_v4(),
+				thread: "feedback".into(),
+				named: vec![],
+				text: words.into(),
+				delegated,
+			}),
+			None,
+		) else {
+			panic!("the note was not accepted");
+		};
+
+		assert_eq!(notices.len(), 1);
+		let rendered = crate::agent_result::render_texts(&notices[0].messages);
+		match quoted {
+			None => assert_eq!(rendered, words),
+			Some(author) => assert!(
+				rendered.starts_with(author) && rendered.ends_with(&format!("\n> {words}")),
+				"{rendered}"
+			),
 		}
 	}
 

@@ -1567,7 +1567,8 @@ pub(crate) async fn start_script(
 		.task;
 	let notice = Notice {
 		recipient: Some(entry),
-		messages: vec![NoticeText::agent(task.description.clone())],
+		// A Duty script Task's description is a sentence of this Node, not an Agent's words.
+		messages: vec![NoticeText::records(task.description.clone())],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
@@ -4663,10 +4664,13 @@ pub(crate) async fn requester_note(
 		.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '-' | '_'))
 		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
+	// A Run posts with a child credential under its person's name.
+	let delegated = !crate::apps::identity::services::person::wrote_as_person(access).await?;
 	let (event, mut notices) = state
 		.append(
 			&mut **access.tx,
 			JournalChange::Routed(Route::PersonNote {
+				delegated,
 				from,
 				message: message.id,
 				thread: name.clone(),

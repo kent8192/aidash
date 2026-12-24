@@ -10,7 +10,6 @@ use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	Run,
-	agent_result::Explain,
 	drive::refusal::{DataRefusal, DriveReason, DriveRefusal, PublicationFailure},
 	nodes::NodeName,
 	tool::ReceiptRefusal,
@@ -35,12 +34,6 @@ pub(crate) fn handles(name: &str, input: &Value) -> bool {
 		|| name == "file_search" && input["scope"] == "drive"
 }
 
-/// Whether an authority refusal says that the caller may not know the resource exists.
-fn hidden(error: &Error) -> bool {
-	matches!(error, Error::ForbiddenBecause(reason)
-		if reason.explain().code() == aidash_domain::forbidden::not_found().code())
-}
-
 /// The Drive refusal `error` stands for, or `None` for a failure that is not the call's to
 /// answer, such as a database that does not respond.
 pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
@@ -49,9 +42,7 @@ pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
 			ReceiptRefusal::Data(DataRefusal::Drive(refusal)) => refusal.clone(),
 			_ => return None,
 		},
-		// What is hidden from the caller reads as what is not there.
-		Error::ForbiddenBecause(_) if hidden(error) => DriveRefusal::NotFound,
-		Error::ForbiddenBecause(_) => DriveRefusal::Access,
+		Error::ForbiddenBecause(reason) => DriveRefusal::authority(*reason),
 		// Raised below the tool or shared with the HTTP API: the words are quoted, not read.
 		Error::Invalid(reason) => DriveRefusal::Invalid {
 			detail: reason.clone(),
@@ -87,7 +78,7 @@ pub(crate) fn refused(key: &str, error: &Error) -> Option<Value> {
 pub(super) fn unread(job: Uuid, error: &Error) -> Value {
 	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
 		job,
-		detail: error.to_string(),
+		detail: error.words(),
 	})
 	.receipt();
 	receipt["job_id"] = json!(job);

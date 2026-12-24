@@ -3736,7 +3736,7 @@ fn finalize_items<'a>(
 						pilot: false,
 					}
 					.into(),
-					NoticeText::records(reason.to_string()),
+					NoticeText::unrecorded(reason.to_string()),
 				];
 				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
@@ -3825,7 +3825,7 @@ async fn missing_result(
 			pilot: false,
 		}
 		.into(),
-		NoticeText::records(reason.to_string()),
+		NoticeText::unrecorded(reason.to_string()),
 	];
 	for receiver in recipients {
 		notify_run_caused(
@@ -4049,6 +4049,10 @@ struct FailedItem {
 
 /// Tell everyone who waits for a failed item: its asker, the Conductor, the wave
 /// and the Card. The Journal already records the failure.
+///
+/// The reason can be an Agent's words (its `could_not` reason, its final answer,
+/// an External Agent's or the judge's account) and the stored text does not say
+/// whose, so a notice never quotes it as the Node's records.
 #[allow(clippy::too_many_arguments)]
 async fn after_item_failed_in_tx(
 	store: &Store,
@@ -4126,7 +4130,7 @@ async fn after_item_failed_in_tx(
 				pilot: is_pilot,
 			}
 			.into(),
-			NoticeText::records(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string()),
 		];
 		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
@@ -4143,7 +4147,7 @@ async fn after_item_failed_in_tx(
 				pilot: false,
 			}
 			.into(),
-			NoticeText::records(reason.to_string()),
+			NoticeText::unrecorded(reason.to_string()),
 		];
 		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
@@ -7034,7 +7038,7 @@ async fn settle_in_tx_inner(
 												profile: hold.profile.scope_key().to_string(),
 											}
 											.into(),
-											NoticeText::records(hold.reason.to_string()),
+											NoticeText::unrecorded(hold.reason.to_string()),
 										],
 										format!(
 											"{}profile-hold:{}:{}",
@@ -7159,7 +7163,7 @@ async fn settle_in_tx_inner(
 										item: item_id.to_string(),
 									}
 									.into(),
-									NoticeText::records(reason.to_string()),
+									NoticeText::unrecorded(reason.to_string()),
 								],
 								format!(
 									"{}reconcile:{}",
@@ -8195,7 +8199,7 @@ async fn settle_in_tx_inner(
 						item: item_id.to_string(),
 					}
 					.into(),
-					NoticeText::records(err.to_string()),
+					NoticeText::unrecorded(err.to_string()),
 				],
 				format!(
 					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
@@ -8484,7 +8488,7 @@ fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
 			wave: manifest.wave.to_string(),
 		}
 		.into(),
-		NoticeText::records(serde_json::to_string_pretty(manifest)?),
+		NoticeText::unrecorded(serde_json::to_string_pretty(manifest)?),
 	])
 }
 
@@ -9811,7 +9815,7 @@ async fn notify_breaker_hold(
 			resume,
 		}
 		.into(),
-		NoticeText::records(format!("{}\nFailed items:\n{failures}", hold.reason)),
+		NoticeText::unrecorded(format!("{}\nFailed items:\n{failures}", hold.reason)),
 	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(

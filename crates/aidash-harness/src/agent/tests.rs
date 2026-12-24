@@ -11288,24 +11288,30 @@ fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) 
 	};
 	let result = |status: &str, code: &str| json!({"status":status,"error":{"code":code}});
 	let rejected = result("rejected", "invalid_arguments");
+	// The warning is added where the result becomes its event.
+	let recorded = |observed: &boundary::Observed, envelope: Value| {
+		let event = boundary::tool_event(&call, envelope, observed, None);
+		let ContextEvent::Tool { result, .. } = event else {
+			panic!("a Tool event");
+		};
+		result
+	};
 	// A failure and a success each break the row.
 	for other in [
 		result("failed", "invalid_arguments"),
 		json!({"status":"done","data":{"error":"offset must be positive"}}),
 	] {
 		let first = boundary::observe(run, &call, &rejected);
-		assert!(first.counted && first.observation.is_none());
-		let mut envelope = other;
-		let observed = boundary::observe(run, &call, &envelope);
-		observed.note(&mut envelope);
-		assert!(!observed.counted && envelope.get("notice").is_none());
+		assert!(boundary::counted(&rejected) && first.observation.is_none());
+		let observed = boundary::observe(run, &call, &other);
+		let envelope = recorded(&observed, other);
+		assert!(!boundary::counted(&envelope) && envelope.get("notice").is_none());
 	}
-	let mut first = rejected.clone();
-	boundary::observe(run, &call, &first).note(&mut first);
+	let observed = boundary::observe(run, &call, &rejected);
+	let first = recorded(&observed, rejected.clone());
 	assert!(first.get("notice").is_none());
-	let mut second = rejected.clone();
-	let observed = boundary::observe(run, &call, &second);
-	observed.note(&mut second);
+	let observed = boundary::observe(run, &call, &rejected);
+	let second = recorded(&observed, rejected.clone());
 	assert!(observed.observation.is_none());
 	assert!(
 		second["notice"]

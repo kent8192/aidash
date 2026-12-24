@@ -19,10 +19,10 @@ mod transport;
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
 pub use notice::{AgentNotice, Notify, named};
 pub use notices::{
-	BreakerResume, CapabilityNotice, CompletionNotice, ConductorNotice, ConductorReply,
-	ExchangedFile, GoalNotice, HostNotice, NoticeText, PilotCause, PodNotice, QueueNotice,
-	ReconciledCall, ReplyTool, RequestAuthor, RetryBase, Said, SavedTree, TeamNotice, Writer,
-	render_quoted, render_texts,
+	BlockCause, BreakerResume, CapabilityNotice, CompletionNotice, ConductorNotice, ConductorReply,
+	DeliveryUpdate, ExchangedFile, GoalNotice, HostNotice, NoticeText, PilotCause, PodNotice,
+	QueueNotice, ReconciledCall, ReplyTool, RequestAuthor, RetryBase, Said, SavedTree, TeamNotice,
+	UpdateStatus, Writer, render_quoted, render_texts,
 };
 pub use recorded::{
 	Recorded, add_notice, has_offloaded_quote, is_error, payload, payload_mut, replace_content,

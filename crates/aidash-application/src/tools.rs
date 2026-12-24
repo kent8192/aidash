@@ -1249,22 +1249,14 @@ impl Builtin {
 		}
 	}
 }
-/// `result` of the last step of a call whose earlier step is already kept. A refusal, an
-/// `Invalid`, a `NotFound` or a `Json` would tell the Agent that nothing ran, so it becomes a
-/// receipt that says what was kept.
-fn after_kept_step(
+/// `result` of the last step of a call whose earlier step is already kept. An error that would
+/// tell the Agent that nothing ran becomes a receipt that says what was kept.
+pub fn after_kept_step(
 	result: Result<Value>,
 	refusal: impl FnOnce(String) -> coordination::Refusal,
 ) -> Result<Value> {
 	match result {
-		Err(
-			error @ (Error::Invalid(_)
-			| Error::Refused(_)
-			| Error::ToolRefused(_)
-			| Error::NotFound(_)
-			| Error::Json(_)
-			| Error::Domain(aidash_domain::Error::Invalid(_))),
-		) => Ok(refusal(error.to_string()).after_kept_part()),
+		Err(error) if error.reads_as_nothing_ran() => Ok(refusal(error.words()).after_kept_part()),
 		other => other,
 	}
 }

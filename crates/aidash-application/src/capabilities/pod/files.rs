@@ -728,9 +728,9 @@ pub async fn patch(
 	match answered {
 		// An earlier dispatch may have applied the patch, so a refusal of this one does not
 		// say that nothing ran.
-		Err(error @ Error::ToolRefused(_)) if sent_before => {
+		Err(error) if sent_before && error.reads_as_nothing_ran() => {
 			Ok(PatchOutcome::Unsettled(PodEnd::ResultWithheld {
-				words: error.to_string(),
+				words: error.words(),
 			}))
 		}
 		answered => answered,
@@ -740,11 +740,11 @@ pub async fn patch(
 /// The answer of a call that wrote its file whole, when `error` followed. A refusal says
 /// that nothing ran, so it leaves as an `uncertain` receipt instead.
 pub fn after_write(error: Error, key: &str) -> Result<Value> {
-	if !error.is_refusal() {
+	if !(error.is_refusal() || error.reads_as_nothing_ran()) {
 		return Err(error);
 	}
 	Ok(PodEnd::ResultWithheld {
-		words: error.to_string(),
+		words: error.words(),
 	}
 	.receipt(key))
 }
