@@ -118,21 +118,24 @@ async fn resolve_serving_version(
 	let Some(version_id) = serving.version_id else {
 		return Err(Error::Conflict("APP_WITHDRAWN".into()));
 	};
-	let stored = repository::get_app_version_by_id(tx, tenant, version_id)
-		.await?
-		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))?;
-	if stored.withdrawn || !stored.approved {
-		return Err(Error::Conflict("APP_WITHDRAWN".into()));
-	}
+	let stored = repository::get_app_version_by_id(tx, tenant, version_id).await?;
+	usable(stored)?.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))
+}
+
+/// A stored version that people may open: approved and not withdrawn.
+fn usable(stored: Option<StoredAppVersion>) -> Result<Option<ResolvedAppVersion>> {
+	let Some(stored) = stored.filter(|stored| stored.approved && !stored.withdrawn) else {
+		return Ok(None);
+	};
 	let effective_effects = stored.manifest.effective_declared_effects()?;
-	Ok(ResolvedAppVersion {
+	Ok(Some(ResolvedAppVersion {
 		version_id: stored.version_id,
 		version: stored.manifest.version.clone(),
 		static_dir: stored.manifest.static_dir.clone(),
 		effective_effects,
 		builtin_index: None,
 		stored_marketplace: Some(stored),
-	})
+	}))
 }
 
 async fn resolve_app_host(
@@ -158,6 +161,8 @@ struct VerifiedViewerContext {
 	subject: String,
 	placement_spec: aidash_domain::apps::PlacementSpec,
 	resolved_version: ResolvedAppVersion,
+	/// The version it replaces, which answers until this one has run once.
+	predecessor: Option<ResolvedAppVersion>,
 	always_on: bool,
 	readable_allowed_nodes: Vec<NodeName>,
 }
@@ -217,13 +222,26 @@ async fn authorize_session_and_placement(
 			&placement.spec.app_id,
 		)
 		.await?;
-		let always_on = repository::get_serving_version(
+		let serving = repository::get_serving_version(
 			&mut **access.tx,
 			&preview.tenant,
 			&placement.spec.app_id,
 		)
-		.await?
-		.is_some_and(|row| row.always_on);
+		.await?;
+		let always_on = serving.as_ref().is_some_and(|row| row.always_on);
+		let chosen = serving.filter(|_| resolved_version.builtin_index.is_none());
+		let predecessor = match chosen.as_ref().and_then(|row| row.answering_meanwhile()) {
+			Some(version) => usable(
+				repository::get_app_version(
+					access.tx.native_mut(),
+					&preview.tenant,
+					&placement.spec.app_id,
+					version,
+				)
+				.await?,
+			)?,
+			None => None,
+		};
 		let scope = placement.spec.to_placement_scope()?;
 		let readable_allowed_nodes = scope.narrow_nodes(&readable_list);
 		Ok(VerifiedViewerContext {
@@ -235,6 +253,7 @@ async fn authorize_session_and_placement(
 			subject: session.subject,
 			placement_spec: placement.spec,
 			resolved_version,
+			predecessor,
 			always_on,
 			readable_allowed_nodes,
 		})
@@ -268,6 +287,23 @@ pub async fn handle_app(
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
 	let read_only = is_read_only_method(method);
 	let mut version = ctx.resolved_version;
+	if let Some(predecessor) = ctx.predecessor
+		&& let Some(stored) = version.stored_marketplace.clone()
+	{
+		// The new Pod starts first; until it runs, the version before it answers
+		// with its own files (#1658 d12).
+		let package = AppPackage::stored(&ctx.tenant, stored)?;
+		match pod_runtime::ensure(outside, store, &package, ctx.always_on).await {
+			Ok(AppPodState::Ready { .. }) => {
+				pod_runtime::settle(outside, store, &package).await?;
+			}
+			Ok(_) => version = predecessor,
+			Err(error) => {
+				tracing::warn!(app = ctx.placement_spec.app_id, %error, "a new app version cannot start yet");
+				version = predecessor;
+			}
+		}
+	}
 	let version_id = version.version_id;
 	let target = |upstream| AppProxyTarget {
 		preview_id: ctx.preview_id,

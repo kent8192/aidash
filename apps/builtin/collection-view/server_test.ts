@@ -433,3 +433,138 @@ Deno.test(
     assert(!html.includes("0 skipped"));
   },
 );
+
+const VIEWER = { "x-aidash-viewer-token": "vt-1" };
+
+Deno.test(
+  "opening the app shows the whole document, htmx only a view",
+  async () => {
+    const mock = makeMockFetch(
+      { node: "node-a", settings: { view: "table", collection: "tasks" } },
+      () =>
+        Response.json({
+          data: { records: { records: [], total: 0, limit: 25, offset: 0 } },
+        }),
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const open = async (path: string, headers: Record<string, string>) =>
+      await (
+        await handler(
+          new Request(`http://app.local${path}`, {
+            headers: { ...VIEWER, ...headers },
+          }),
+        )
+      ).text();
+    const page = { accept: "text/html,application/xhtml+xml" };
+
+    const landing = await open("/", page);
+    assert(landing.includes("<!doctype html>"));
+    assert(landing.includes('id="drawer-slot"'));
+    assert(landing.includes("htmx.min.js"));
+    assertEquals(mock.calls.length, 0, "the document reads no data");
+
+    const second = await open("/view?offset=50", page);
+    assert(second.includes('hx-get="/view?offset=50"'));
+
+    const part = await open("/view", { "hx-request": "true", accept: "*/*" });
+    assert(!part.includes("<!doctype html>"));
+    assert(part.includes("cv-root"));
+  },
+);
+
+/** The fields a browser submits for the form in `html`, unedited. */
+function submittedFields(html: string): FormData {
+  const text = (raw: string) =>
+    raw
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#39;", "'")
+      .replaceAll("&amp;", "&");
+  const form = new FormData();
+  for (const [tag] of html.matchAll(/<input\b[^>]*>/g)) {
+    const attribute = (name: string) =>
+      new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];
+    const name = attribute("name");
+    if (!name) continue;
+    if (attribute("type") === "checkbox" && !/\schecked\b/.test(tag)) continue;
+    form.append(text(name), text(attribute("value") ?? ""));
+  }
+  for (const [, name, value] of html.matchAll(
+    /<textarea\b[^>]*\bname="(f:[^"]*)"[^>]*>\n?([^<]*)<\/textarea>/g,
+  )) {
+    form.append(text(name), text(value).replaceAll("\n", "\r\n"));
+  }
+  return form;
+}
+
+Deno.test(
+  "saving a record sends only what was edited, in its own type",
+  async () => {
+    const data = {
+      title: "Before",
+      count: 7,
+      enabled: true,
+      empty: "",
+      missing: null,
+      due: "2026-12-24T10:00:00Z",
+      notes: "one\ntwo",
+    };
+    const patches: unknown[] = [];
+    const record = {
+      id: RECORD_ID,
+      collectionId: "c-1",
+      version: 1,
+      data,
+      createdBy: "u1",
+      createdAt: "2026-12-19T00:00:00Z",
+      updatedBy: "u1",
+      updatedAt: "2026-12-19T01:00:00Z",
+    };
+    const mock = makeMockFetch(
+      // No field settings: every field and its type come from the Record.
+      { node: "node-a", settings: { view: "table", collection: "tasks" } },
+      (query, variables) => {
+        if (!query.includes("updateRecord")) {
+          return Response.json({ data: { record } });
+        }
+        patches.push(variables.patch);
+        return Response.json({
+          data: {
+            updateRecord: { record: { ...record, version: 2 }, version: 2 },
+          },
+        });
+      },
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const url = `http://app.local/records/${RECORD_ID}`;
+    const drawer = await (
+      await handler(new Request(url, { headers: VIEWER }))
+    ).text();
+    const save = async (edit: (form: FormData) => void) => {
+      const form = submittedFields(drawer);
+      edit(form);
+      return await handler(
+        new Request(url, { method: "POST", headers: VIEWER, body: form }),
+      );
+    };
+
+    await save((form) => form.set("f:title", "After"));
+    await save((form) => {
+      form.set("f:count", "2.5");
+      form.delete("f:enabled");
+    });
+    assertEquals(patches, [{ title: "After" }, { count: 2.5, enabled: false }]);
+
+    const unchanged = await save(() => {});
+    assertEquals(unchanged.status, 200);
+    assert((await unchanged.text()).includes("Nothing was changed."));
+    assertEquals(patches.length, 2);
+  },
+);

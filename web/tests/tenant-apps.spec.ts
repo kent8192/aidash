@@ -424,6 +424,33 @@ test("deep-link reload restores the same app placement and sub-path", async ({
   await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
 });
 
+test("an in-app navigation keeps its query in the dashboard address", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+  const frame = page.frameLocator('iframe[title="Invoices Queue"]');
+  await expect(frame.locator("body")).toBeVisible();
+
+  await frame
+    .locator("body")
+    .evaluate(() =>
+      window.parent.postMessage(
+        { type: "aidash:navigate", path: "/board/q4?status=open&offset=50" },
+        "*",
+      ),
+    );
+
+  await expect
+    .poll(() => {
+      const url = new URL(page.url());
+      return `${url.pathname}${url.search}`;
+    })
+    .toBe(
+      `/nodes/${defaultNode.name}/apps/plc-invoice/board/q4?status=open&offset=50`,
+    );
+});
+
 test("cookie-drop fallback displays warning and offers Open in new tab", async ({
   page,
 }) => {
