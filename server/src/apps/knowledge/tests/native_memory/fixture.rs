@@ -221,20 +221,17 @@ async fn setup_endpoint_policy_with_window(
 	// The model and embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
-	let tenant = test_root(async |outside| {
-		Tenant::build()
-			.conductor_model(None)
-			.goal_judge_model(outside, None)
-			.await
-	})
-	.name("acme".to_owned())
-	.label(Some("acme".to_owned()))
-	.personal(false)
-	.created_at(chrono::Utc::now())
-	.created_by_kind("deployment_administrator".to_owned())
-	.credential_max_seconds(None)
-	.default_time_zone(None)
-	.finish();
+	let tenant = Tenant::build()
+		.conductor_model(None)
+		.goal_judge_model(None)
+		.name("acme".to_owned())
+		.label(Some("acme".to_owned()))
+		.personal(false)
+		.created_at(chrono::Utc::now())
+		.created_by_kind("deployment_administrator".to_owned())
+		.credential_max_seconds(None)
+		.default_time_zone(None)
+		.finish();
 	store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {

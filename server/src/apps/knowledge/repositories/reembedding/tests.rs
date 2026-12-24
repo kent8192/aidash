@@ -248,12 +248,16 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 	));
 	let current = f.stage().await;
 	assert!(matches!(
-		old.activate(&f.store).await,
+		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
-	current.activate(&f.store).await.unwrap();
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| current.activate(outside, &f.store).await)
+		.await
+		.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let settings = f
 		.store
 		.pool
@@ -372,7 +376,11 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 			f.update_one(&sql).await;
 		}
 	}
-	assert!(build.activate(&f.store).await.is_err());
+	assert!(
+		crate::database::test_root(async |outside| build.activate(outside, &f.store).await)
+			.await
+			.is_err()
+	);
 	f.assert_pending().await;
 	let sql = Query::select()
 		.column(Alias::new("tenant"))
@@ -438,7 +446,8 @@ async fn activation_uses_the_current_ready_drive_set(
 	native::query(&sql).execute(&mut **access.tx).await.unwrap();
 	access.finish(Ok(())).await.unwrap();
 
-	let result = build.activate(&f.store).await;
+	let result =
+		crate::database::test_root(async |outside| build.activate(outside, &f.store).await).await;
 	if ready {
 		assert!(matches!(result, Err(Error::Conflict(_))));
 		f.assert_pending().await;
@@ -593,13 +602,17 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 	f.provider.release.notify_one();
 	f.expire().await;
 	let attempt = age_dispatch(&f).await;
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	f.assert_pending().await;
 	assert_eq!(f.calls(), 1);
 	decision(&f, attempt, paid::Decision::Approve)
 		.await
 		.unwrap();
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::get_index(outside, &f.store, &f.actor, f.thread).await
 	}))
@@ -642,7 +655,7 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 			outside,
 			&f.store,
 			Some(replacement),
-			async |_outside, paid::Attempt(dispatch)| {
+			async |_outside, dispatch: Option<paid::Attempt>| {
 				let current = f
 					.store
 					.pool
@@ -654,7 +667,7 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 					.atomic(&scope, async |tx| current.require(tx, false).await)
 					.await
 					.unwrap();
-				dispatch.unwrap().begin(None).await?;
+				dispatch.unwrap().0.begin(None).await?;
 				panic!("a superseded claim was admitted");
 			},
 		)
@@ -677,7 +690,9 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	);
 	assert_eq!(f.calls(), 0);
 	f.expire().await;
-	f.stage().await.activate(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| f.stage().await.activate(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.calls(), 1);
 }
 
@@ -692,9 +707,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)
@@ -744,7 +763,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 		f.provider.release.notify_one();
 	};
 	let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-		tokio::join!(Box::pin(sweep(&f.store)), observe)
+		tokio::join!(
+			Box::pin(crate::database::test_root(async |outside| sweep(
+				outside, &f.store
+			)
+			.await)),
+			observe
+		)
 	})
 	.await
 	.expect("a second ready Tenant must activate before the first reply");
@@ -769,9 +794,13 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		registry
 			.register(outside, &TenantName::new("other").unwrap(), target)
@@ -905,7 +934,7 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 	.unwrap();
 	assert_eq!(changed.revision, sibling.revision + 1);
 	assert!(matches!(
-		old.activate(&f.store).await,
+		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;

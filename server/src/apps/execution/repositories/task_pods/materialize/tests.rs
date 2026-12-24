@@ -785,7 +785,11 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 			.await
 			.expect_err("nothing publishes");
 	assert!(matches!(failure, Failure::Stale), "{failure:?}");
-	settle(&rig.store, &claimed, failure, FAST).await.unwrap();
+	crate::database::test_root(async |outside| {
+		settle(outside, &rig.store, &claimed, failure, FAST).await
+	})
+	.await
+	.unwrap();
 
 	assert!(materialize_commands(&rig).await.is_empty());
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -799,7 +803,9 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 			"the request ended: {status:?}"
 		);
 	}
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	for version in begun {
 		assert!(
 			!version_exists(&rig, version).await,
@@ -871,12 +877,16 @@ async fn coalesced_requests_a_crash_and_a_lost_command_converge_on_one_tree(
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	let requeued = materialize_commands(&rig).await;
 	assert_eq!(requeued.len(), 1);
 	assert_eq!(requeued[0].checkpoint_id, Some(id));
 	// Maintenance is idempotent: a second pass adds nothing.
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert_eq!(materialize_commands(&rig).await.len(), 1);
 
 	drain(&rig).await;
@@ -1400,13 +1410,17 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	assert_eq!(paused.materialization_attempts, 0);
 	assert!(materialize_commands(&rig).await.is_empty());
 	// A paused tree's half-built versions are not pending; collect them.
-	maintain(
-		&rig.store,
-		Timing {
-			quota_retry: Duration::from_secs(3600),
-			..FAST
-		},
-	)
+	crate::database::test_root(async |outside| {
+		maintain(
+			outside,
+			&rig.store,
+			Timing {
+				quota_retry: Duration::from_secs(3600),
+				..FAST
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -1421,7 +1435,9 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	);
 
 	set_retained_limit(&rig, None).await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
 	assert_eq!(materialize_commands(&rig).await.len(), 1);
 
@@ -1513,7 +1529,9 @@ async fn collection_keeps_what_trees_name_and_drops_abandoned_construction(
 		now,
 	)
 	.await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert!(!version_exists(&rig, constructing.id).await);
 	assert!(version_exists(&rig, published.effective_work.id).await);
 	assert!(version_exists(&rig, patch.id).await);

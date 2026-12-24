@@ -1493,7 +1493,9 @@ async fn a_rebase_stays_pinned_until_its_tree_is_ready(#[future] database: Datab
 	);
 
 	set_retained_limit(&rig, None).await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	drain(&rig).await;
 	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());
 	let rebased = rig.rows(layer).await.layer;
@@ -1565,7 +1567,9 @@ async fn a_stowed_task_is_judged_on_its_copy(#[future] database: DatabaseFixture
 	let Err(view::Unserved::Pending(Some(request))) = saved_tree(&rig, task).await else {
 		panic!("the tree is not built yet");
 	};
-	request.ask(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| request.ask(outside, &rig.store).await)
+		.await
+		.unwrap();
 	drain(&rig).await;
 
 	let tree = saved_tree(&rig, task).await.unwrap();

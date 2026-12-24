@@ -78,11 +78,13 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.await
 		.unwrap();
 	}
-	let agent = f
-		.registry
-		.get(&name, "recheck-agent", "1.0.0")
-		.await
-		.unwrap();
+	let agent = crate::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, "recheck-agent", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 
 	let task = f
 		.store
@@ -231,7 +233,9 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.unwrap();
 		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
-		authority.resume().await.unwrap();
+		crate::database::test_root(async |outside| authority.resume(outside).await)
+			.await
+			.unwrap();
 		provider_io::run_owner(provider_io::run_root(async |outside| {
 			authority.inference(outside).await
 		}))

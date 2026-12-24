@@ -458,7 +458,9 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	let first = f.publish("batch", 100).await;
 
 	// Act through the actual worker tick. The 39 receipts are private.
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 40);
 	let records = f.records("embedding_attempts").await;
@@ -517,7 +519,9 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	.unwrap();
 	assert_idle(&f.store).await;
 	let other = f.publish("independent", 1).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(other.version).await.state, "ready");
 	assert_eq!(f.request(first.version).await.state, "pending");
 	assert_eq!(f.records("drive_passages").await.len(), 1);
@@ -530,7 +534,9 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 		(left, right),
 		(Ok(()), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(()))
 	));
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(first.version).await.state, "ready");
 	assert!(f.prompts("alice").await.is_empty());
 	assert_eq!(f.records("drive_passages").await.len(), 101);
@@ -757,7 +763,8 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let invoke = || {
 		let (barrier, sent) = (barrier.clone(), sent.clone());
-		move |dispatch: paid::Dispatch| async move {
+		async move |_: &mut aidash_application::OutsideTx,
+		            paid::Attempt(dispatch): paid::Attempt| {
 			barrier.wait().await;
 			dispatch.begin(None).await?;
 			sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -861,10 +868,14 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 	let (provider, log) = provider_losing_reply(3).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let previous = f.publish("previous", 1).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(previous.version).await.state, "ready");
 	let request = f.publish("paused", 2).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let attempt = f.prompts("alice").await[0].retry.attempt;
 	let mut access = f.access("alice").await;
 	access.mark_peer_unavailable("aidash://test/remote");
@@ -954,7 +965,9 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 				}],
 			)
 			.await;
-		tick(&f.store).await.unwrap();
+		crate::database::test_root(async |outside| tick(outside, &f.store).await)
+			.await
+			.unwrap();
 		let prompt = f.prompts("alice").await.pop().unwrap();
 		assert_eq!(prompt.id, copy.id);
 		assert_eq!(prompt.path.as_deref(), Some("copy.txt"));
@@ -973,7 +986,9 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		)
 		.await
 		.unwrap();
-		tick(&f.store).await.unwrap();
+		crate::database::test_root(async |outside| tick(outside, &f.store).await)
+			.await
+			.unwrap();
 		assert_eq!(log.lock().unwrap().len(), 4);
 		assert_eq!(f.request(copy.version).await.state, "ready");
 		assert_eq!(f.request(request.version).await.state, "declined");
@@ -1016,7 +1031,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	let (provider, log) = provider_losing_reply(2).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let request = f.publish("original", 1).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	let target = reference("2.0.0");
 	let select = || {
@@ -1027,7 +1044,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	};
 	let first = select().await.unwrap();
 	assert_eq!(first.pending.as_ref(), Some(&target));
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let records = f.records("embedding_attempts").await;
 	let lost = records
 		.iter()
@@ -1085,7 +1104,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		.await,
 		Err(Error::Conflict(_))
 	));
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
 		.await
 		.unwrap();
@@ -1120,7 +1141,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		.unwrap()
 		.is_none()
 	);
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let records = f.records("embedding_attempts").await;
 	assert_eq!(records.len(), 3);
 	let held = records
@@ -1144,7 +1167,9 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	switch_answer(&f, second.revision, fresh, paid::Decision::Approve)
 		.await
 		.unwrap();
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	test_root(async |outside| reembedding::sweep(outside, &f.store).await)
 		.await
 		.unwrap();
@@ -1175,7 +1200,9 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 	let (provider, log) = provider_losing_reply(usize::MAX).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let request = f.publish("library", 17).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	let target = reference("2.0.0");
 	let settings = test_root(async |outside| {
@@ -1187,14 +1214,18 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 
 	// A switch processes at most 16 files a tick. Even an old reader that
 	// knows only the public cache must see no incomplete replacement.
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 33);
 	let visible = f.records("drive_passages").await;
 	assert_eq!(visible.len(), 17);
 	assert!(visible.iter().all(|row| row["embedding_key"] == TARGET));
 	assert_eq!(f.records("drive_index_files").await.len(), 17);
 
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 34);
 	assert_eq!(f.records("drive_passages").await.len(), 17);
 	assert_eq!(
@@ -1217,6 +1248,8 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 			.count(),
 		17
 	);
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 34);
 }

@@ -349,7 +349,7 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value>;
 	async fn set_child_goal(
 		&self,
-		outside: &mut crate::OutsideTx,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_task: Uuid,
 		_goal: &str,

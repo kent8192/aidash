@@ -503,10 +503,13 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	})
 	.await
 	.unwrap();
-	let viewer_actor = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.authenticate(&viewer_cred.token)
+	let viewer_actor = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.authenticate(outside, &viewer_cred.token)
+		.await
+	})
 	.await
 	.unwrap();
 	let crate::authorization::identity::Actor::Subject(viewer_id) = viewer_actor else {
@@ -725,7 +728,9 @@ async fn l0_tracks_per_delivered_entry_provenance_and_unions_later_reads(
 		json!({"scope": "tenant", "path": TENANT_INDEX_PATH}),
 	)
 	.unwrap();
-	local(outside, &f.store, &run, read_req, ere).await.unwrap();
+	test_root(async |outside| local(outside, &f.store, &run, read_req, ere).await)
+		.await
+		.unwrap();
 	sqlx::query(
 		"UPDATE memory_sources SET status='revoked', revocation_kind='deletion', do_not_relearn=true WHERE id=$1",
 	)
@@ -1056,7 +1061,7 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 	)
 	.unwrap();
 	assert!(
-		local(outside, &f.store, &active, read_req, ere)
+		test_root(async |outside| local(outside, &f.store, &active, read_req, ere).await)
 			.await
 			.is_err()
 	);

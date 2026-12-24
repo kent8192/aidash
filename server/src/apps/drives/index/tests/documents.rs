@@ -170,7 +170,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		assert!(
 			matches!(prepared, Err(Error::Conflict(ref message)) if message == "EXTRACTION_OUTPUT_CHANGED")
 		);
-		plan.claim.release(&f.store, TENANT).await.unwrap();
+		crate::database::test_root(async |outside| {
+			plan.claim.release(outside, &f.store, TENANT).await
+		})
+		.await
+		.unwrap();
 		assert!(log.lock().unwrap().is_empty());
 		assert!(f.records("embedding_attempts").await.is_empty());
 		assert!(f.records("drive_index_parts").await.is_empty());
@@ -236,7 +240,9 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	))
 	.await;
 	drop(prepared);
-	plan.claim.release(&f.store, TENANT).await.unwrap();
+	crate::database::test_root(async |outside| plan.claim.release(outside, &f.store, TENANT).await)
+		.await
+		.unwrap();
 	assert!(result.is_err());
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert!(f.records("drive_passages").await.is_empty());
@@ -274,7 +280,9 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	)
 	.await
 	.unwrap();
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(*runner.events.lock().unwrap(), one_read.repeat(2));
 	assert_eq!(

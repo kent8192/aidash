@@ -249,7 +249,11 @@ async fn png_decode_allows_credential_revocation_without_publishing(
 async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, BROKEN)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	policy.bundle.policies.push(
 		serde_json::from_value(serde_json::json!({
 			"id":"deny-attachments", "effect":"deny", "subjects":{"ids":["alice"]},
@@ -297,7 +301,11 @@ async fn an_allow_at_a_new_generation_requires_fresh_measurements(
 ) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	policy.bundle.policies[0].id = "replacement".into();
 	let paused = upload.pause().await;
 	let changed = tokio::time::timeout(
@@ -730,7 +738,11 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 async fn delegated_user_keeps_authority_through_decoding(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let subjects = &mut policy.bundle.subjects;
 	subjects.insert("parent".into(), subjects["alice"].clone());
 	subjects.get_mut("alice").unwrap().delegated_by = Some("parent".into());

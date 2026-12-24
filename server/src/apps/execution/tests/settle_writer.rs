@@ -490,7 +490,11 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	assert_eq!(threads, [thread.id; 4], "one settled request per Reader");
 
 	for (task, run) in &readers {
-		let status = first.task(&scope, *task).await.unwrap().status;
+		let status =
+			crate::database::test_root(async |outside| first.task(outside, &scope, *task).await)
+				.await
+				.unwrap()
+				.status;
 		let (phase, kind, detail): (String, Option<String>, Option<String>) = sqlx::query_as(
 			"SELECT phase::text, causes->'terminal_cause'->>'kind', causes->'terminal_cause'->>'detail' \
 			 FROM task_executions WHERE id = $1",
@@ -1326,7 +1330,10 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 			.fetch_one(&pool)
 			.await
 			.unwrap();
-	let loaded = first.run(&scope, record.id).await.unwrap();
+	let loaded =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 	assert!(matches!(
 		loaded.state.settle_wait(),
 		Some((id, ResumeState::Thinking(ThinkingState { force_thread_read_compaction: true, .. })))
@@ -1343,7 +1350,10 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 	.execute(&pool)
 	.await
 	.unwrap();
-	let loaded = first.run(&scope, record.id).await.unwrap();
+	let loaded =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 
 	// Prerequisite 3: entering Settle Wait keeps Stint open and writes no stint-end event.
 	let open_stints: i64 =
@@ -1471,7 +1481,10 @@ async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
 	let threads =
 		test_root(async |outside| settle::drain(outside, &first, &scope, card.id).await).await;
 	assert_eq!(threads, [card.id]);
-	let restored = first.run(&scope, record.id).await.unwrap();
+	let restored =
+		crate::database::test_root(async |outside| first.run(outside, &scope, record.id).await)
+			.await
+			.unwrap();
 	assert_eq!(restored.phase(), aidash_domain::RunPhase::Thinking);
 	assert!(matches!(
 		restored.state,
@@ -2081,7 +2094,11 @@ async fn the_card_writer_stores_the_final_reply_once(
 	test_root(async |outside| settle::drain(outside, &restarted, &held.scope, held.card).await)
 		.await;
 
-	let ended = restarted.run(&held.scope, held.run).await.unwrap();
+	let ended = crate::database::test_root(async |outside| {
+		restarted.run(outside, &held.scope, held.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		ended.phase(),
 		if gives_up {

@@ -88,7 +88,9 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		copy("raw.bin", "application/octet-stream"),
 	];
 	let request = f.commit_files(access, drive, grant, changes).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(log.lock().unwrap().as_slice(), &["shared"]);
 	let hits = f.hits("alice").await;
@@ -191,7 +193,10 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 		pause.resume.notify_one();
 	};
 	let (worker, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(tick(&f.store), observe)
+		tokio::join!(
+			crate::database::test_root(async |outside| tick(outside, &f.store).await),
+			observe
+		)
 	})
 	.await
 	.expect("the slow provider blocked the neighboring Tenant");
@@ -210,9 +215,13 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 	let (provider, log) = provider_losing_reply(5).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let previous = f.publish("previous", 1).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let batch = f.publish("report", 4).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let first = log.lock().unwrap().clone();
 	assert_eq!(first.len(), 5);
 	assert_eq!(f.records("drive_index_parts").await.len(), 3);
@@ -278,7 +287,9 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 6);
 	assert_eq!(calls[5], first[4]);
-	tick(&restarted).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &restarted).await)
+		.await
+		.unwrap();
 	let hits = f.hits("alice").await;
 	assert_eq!(hits.len(), 4);
 	assert!(!hits.iter().any(|hit| hit.path == path(1)));
@@ -309,7 +320,9 @@ async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
 	body.push_str(&"y".repeat(500));
 	let change = f.put(&mut access, "book.txt".into(), body.clone()).await;
 	let request = f.commit_files(access, drive, grant, vec![change]).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let first = log.lock().unwrap().clone();
 	assert_eq!(first.len(), 33);
 	assert_eq!(first[32], "y".repeat(500));
@@ -329,7 +342,9 @@ async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
 	)
 	.await
 	.unwrap();
-	tick(&restarted).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &restarted).await)
+		.await
+		.unwrap();
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 34);
 	assert_eq!(calls[33], first[32]);
@@ -487,14 +502,18 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	let (provider, log) = provider_losing_reply(usize::MAX).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let original = f.publish("library", 2).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	let target = reference("2.0.0");
 	let selection = test_root(async |outside| {
 		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
 	})
 	.await
 	.unwrap();
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 4);
 	assert_eq!(f.hits("alice").await.len(), 2);
 	assert_eq!(f.records("drive_index_parts").await.len(), 2);
@@ -502,7 +521,9 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	assert_eq!(ready.len(), 1);
 	assert!(ready[0]["owner"].is_null());
 	// Drive housekeeping continues while the Thread side is delayed.
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.records("drive_index_builds").await, ready);
 	assert_eq!(log.lock().unwrap().len(), 4);
 
@@ -555,7 +576,9 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 
 	// The new ready input belongs to the next set. Prepare it and then
 	// simulate Thread publication failing after Drive adoption.
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 6);
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
 	embedding_settings::lock_tenant(
@@ -614,7 +637,9 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	let (provider, log) = provider_losing_reply(usize::MAX).await;
 	let f = Fixture::new(database.await, &provider.url).await;
 	let previous = f.publish("private/alice/secret", 1).await;
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.hits("bob").await.len(), 1);
 	let request = f.publish("other", 1).await;
 	let plan = f.claim(&request).await;
@@ -733,7 +758,9 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 	publish_now(&f.store, &request, &first.claim).await.unwrap();
 	assert!(f.records("embedding_attempts").await.is_empty());
 	assert_eq!(f.request(request.version).await.state, "pending");
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 1);
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(
@@ -792,7 +819,9 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 	assert!(log.lock().unwrap().is_empty());
 	assert!(f.records("embedding_attempts").await.is_empty());
 	assert!(f.hits("alice").await.is_empty());
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(log.lock().unwrap().as_slice(), &["corrected"]);
 	let hits = f.hits("alice").await;
 	assert_eq!(hits.len(), 1);

@@ -10,7 +10,6 @@ use crate::{
 	Error,
 	apps::drives::{repository as drive_repo, transfer},
 	authorization::identity::Actor,
-	database::provider_io,
 	federation::Federation,
 };
 use aidash_domain::{

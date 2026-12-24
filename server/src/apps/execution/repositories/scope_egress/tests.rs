@@ -331,11 +331,13 @@ impl BudgetRig {
 			.await
 			.unwrap();
 		}
-		let agent = f
-			.registry
-			.get(&name, "traffic-agent", "1.0.0")
-			.await
-			.unwrap();
+		let agent = crate::database::test_root(async |outside| {
+			f.registry
+				.get(outside, &name, "traffic-agent", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		let new_run = async |title: &str| {
 			let task = f
 				.store

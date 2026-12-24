@@ -546,10 +546,17 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 			Err(PlacementWait::Prepare(preparation)) => {
 				tx.rollback().await.unwrap();
 				assert!(
-					attempts
-						.settle::<()>(&f.store, Ok(inherit::Attempt::Prepare(preparation)))
-						.await
-						.is_continue()
+					crate::database::test_root(async |outside| {
+						attempts
+							.settle::<()>(
+								outside,
+								&f.store,
+								Ok(inherit::Attempt::Prepare(preparation)),
+							)
+							.await
+					})
+					.await
+					.is_continue()
 				);
 			}
 			Err(_) => panic!("a recovered Layer waits for nothing else"),
@@ -1228,7 +1235,10 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 	assert!(
 		tokio::time::timeout(
 			Duration::from_secs(3),
-			crate::marketplace::deliver(&f.store, &ticket)
+			crate::database::test_root(async |outside| crate::marketplace::deliver(
+				outside, &f.store, &ticket
+			)
+			.await)
 		)
 		.await
 		.expect("pending completions must not block Marketplace")
@@ -1266,9 +1276,12 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 	assert_eq!(f.current_files().await["shared/order"], last);
 	assert_eq!(f.completions().await.len(), 3);
 	assert!(
-		!crate::marketplace::deliver(&f.store, &ticket)
-			.await
-			.unwrap()
+		!crate::database::test_root(async |outside| crate::marketplace::deliver(
+			outside, &f.store, &ticket
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 }
 

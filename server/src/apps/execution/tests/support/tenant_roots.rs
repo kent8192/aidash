@@ -27,10 +27,16 @@ pub fn fixture_node(deployment: &str, tenant: &str) -> aidash_domain::nodes::Nod
 #[allow(dead_code)]
 pub async fn tenant_root(f: &Federation, name: &str) {
 	tenant_root_in(f.store.pool.fixture_driver(), name).await;
-	f.registry
-		.seed(&aidash_domain::tenancy::TenantName::new(name).unwrap())
-		.await
-		.expect("the built-in definitions are seeded");
+	crate::database::test_root(async |outside| {
+		f.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(name).unwrap(),
+			)
+			.await
+	})
+	.await
+	.expect("the built-in definitions are seeded");
 }
 
 #[allow(dead_code)]
@@ -179,11 +185,14 @@ pub async fn tenant_scope(
 	)
 	.await
 	.expect("the Tenant policy is written");
-	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
-		.unwrap()
-		.seed(&tenant)
-		.await
-		.expect("the built-in definitions are seeded");
+	crate::database::test_root(async |outside| {
+		aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+			.unwrap()
+			.seed(outside, &tenant)
+			.await
+	})
+	.await
+	.expect("the built-in definitions are seeded");
 	scope
 }
 
@@ -481,11 +490,13 @@ pub async fn approve_agent_on(
 		{
 			continue;
 		}
-		let entry = f
-			.registry
-			.get(&name, &reference.id, &reference.version)
-			.await
-			.expect("an approved graph is registered in its Tenant");
+		let entry = crate::database::test_root(async |outside| {
+			f.registry
+				.get(outside, &name, &reference.id, &reference.version)
+				.await
+		})
+		.await
+		.expect("an approved graph is registered in its Tenant");
 		pending.extend(
 			aidash_application::authorization::catalog::approvals::dependencies(
 				&entry,

@@ -1068,7 +1068,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 			store.clone(),
 			run.metadata(),
 			None,
-			super::super::super::ToolBatchLease::of_calls(access),
+			super::super::super::ToolBatchLease::of_calls(access.detach()),
 		);
 		assert_eq!(
 			crate::database::provider_io::open(),
@@ -1202,7 +1202,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 					store.clone(),
 					reader.metadata(),
 					None,
-					super::super::super::ToolBatchLease::of_calls(access),
+					super::super::super::ToolBatchLease::of_calls(access.detach()),
 				);
 				assert_eq!(crate::database::provider_io::open(), 1);
 				let returned = Box::pin(authority.conduct(
@@ -2558,9 +2558,11 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 	let a_runs = Arc::new(AtomicUsize::new(0));
 	match a_admitted {
 		None => {
-			let vis = VisibilityEpoch::begin_for(outside, &store, "step")
-				.await
-				.unwrap();
+			let vis = crate::database::test_root(async |outside| {
+				VisibilityEpoch::begin_for(outside, &store, "step").await
+			})
+			.await
+			.unwrap();
 			let harness = crate::apps::execution::services::runtime::Harness {
 				federation: f.clone(),
 			};

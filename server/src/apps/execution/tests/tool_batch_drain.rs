@@ -155,7 +155,7 @@ struct DelayedBatchEnv<'env, 'inner> {
 impl BindingResolver for DelayedBatchEnv<'_, '_> {
 	async fn tools(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Tools> {
 		Ok(BTreeMap::from([(
@@ -253,7 +253,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn source_revision(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {
@@ -262,7 +262,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn cache_scope(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::projection::CacheScope> {
 		self.inner.cache_scope(outside, run).await
@@ -290,7 +290,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn run_message_limit(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<usize> {
 		self.inner.run_message_limit(outside, run).await
@@ -298,7 +298,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn deliver_run_messages(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
 		self.inner.deliver_run_messages(outside, run).await
@@ -306,7 +306,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn reconcile_run_messages(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
 		self.inner.reconcile_run_messages(outside, run).await
@@ -314,7 +314,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn require_terminal_safe_delivery(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<()> {
 		self.inner
@@ -445,11 +445,13 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 		.await
 		.unwrap();
 	}
-	let agent = f
-		.registry
-		.get(&name, "batch-drain-agent", "1.0.0")
-		.await
-		.unwrap();
+	let agent = crate::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, "batch-drain-agent", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	let task = f
 		.store
 		.create_task(
@@ -593,7 +595,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 				.try_spawn_root_with_context(
 					outside,
 					ChildContext::new().abort_under(sup_parent),
-					move |child| {
+					move |outside| {
 						Box::pin(disposal::run_owner(async move {
 							let guard = Guard::begin(outside, &f_parent, &leased).await.unwrap();
 							let mut visibility_epoch =
@@ -622,7 +624,7 @@ async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 									tenant: Some("acme"),
 								};
 								aidash_harness::agent::Executor::new(&env)
-									.advance(child, &mut leased, token, &mut vis)
+									.advance(outside, &mut leased, token, &mut vis)
 									.await
 							};
 							// As the worker does after every step.

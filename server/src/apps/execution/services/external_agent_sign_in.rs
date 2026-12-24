@@ -1,8 +1,7 @@
 //! Requester-only OAuth loopback relay for External Agent sign-in (ADR 0187).
 
-use aidash_application::ports::{
-	authorization::ExecutionGrantRepository as _,
-	capabilities::{execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _},
+use aidash_application::ports::capabilities::{
+	execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _,
 };
 use aidash_domain::external_agent::{
 	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,

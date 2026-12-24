@@ -1773,8 +1773,9 @@ async fn a_refused_later_chunk_abandons_the_chunks_already_reserved(
 	// The maintenance loop releases only expired rows, so an empty table proves
 	// it, and it releases the whole chunk in one pass, not one page a minute.
 	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let store = rig.store.clone();
 	let maintenance = tokio::spawn(test_root(async move |outside| {
-		crate::apps::uploads::maintenance::release(outside, rig.store.clone(), stopping).await
+		crate::apps::uploads::maintenance::release(outside, store, stopping).await
 	}));
 	timeout(Duration::from_secs(50), async {
 		while !rig.reservations("acme").await.is_empty() {

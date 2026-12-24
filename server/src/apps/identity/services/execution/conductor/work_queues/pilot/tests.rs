@@ -300,12 +300,16 @@ impl PilotCard {
 		now: DateTime<Utc>,
 		reader: &dyn ConsumerReader,
 	) -> PilotVerificationStepResult {
-		step(
-			&self.federation,
-			Host::Subject(&self.env.alice),
-			&self.at(now),
-			reader,
-		)
+		crate::database::test_root(async |outside| {
+			step(
+				outside,
+				&self.federation,
+				Host::Subject(&self.env.alice),
+				&self.at(now),
+				reader,
+			)
+			.await
+		})
 		.await
 		.unwrap()
 	}
@@ -1126,12 +1130,26 @@ fn two_hosts_that_read_together_conclude_once(
 		let card = PilotCard::new(&database, "pilot-two-hosts", 15).await;
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
-		let reader = Scripted {
+		let reader = Arc::new(Scripted {
 			meet: Some(Arc::new(tokio::sync::Barrier::new(2))),
 			..scripted(answer)
-		};
+		});
 		let now = Utc::now();
-		tokio::join!(card.step(now, &reader), card.step(now, &reader));
+		// Each host is a process of its own, so its root is on a task of its own.
+		let host = || {
+			let (federation, alice, at, reader) = (
+				card.federation.clone(),
+				card.env.alice.clone(),
+				card.at(now),
+				reader.clone(),
+			);
+			tokio::spawn(crate::database::test_root(async move |outside| {
+				step(outside, &federation, Host::Subject(&alice), &at, &*reader).await
+			}))
+		};
+		let (left, right) = tokio::join!(host(), host());
+		left.unwrap().unwrap();
+		right.unwrap().unwrap();
 		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
 		let events = card.gate_events().await;
 		let failed = events

@@ -153,10 +153,11 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 		.unwrap();
 	// Act
 	assert!(
-		first
-			.finish_publication(&pool, Some("broker unavailable".into()))
-			.await
-			.unwrap()
+		crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, Some("broker unavailable".into()))
+			.await)
+		.await
+		.unwrap()
 	);
 	assert!(
 		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
@@ -188,13 +189,26 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 		.unwrap()
 		.pop()
 		.unwrap();
-	assert!(!first.finish_publication(&pool, None).await.unwrap());
-	assert!(retry.finish_publication(&pool, None).await.unwrap());
 	assert!(
-		!first
-			.finish_publication(&pool, Some("stale failure".into()))
-			.await
-			.unwrap()
+		!crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, None)
+			.await)
+		.await
+		.unwrap()
+	);
+	assert!(
+		crate::database::test_root(async |outside| retry
+			.finish_publication(outside, &pool, None)
+			.await)
+		.await
+		.unwrap()
+	);
+	assert!(
+		!crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, Some("stale failure".into()))
+			.await)
+		.await
+		.unwrap()
 	);
 	// Assert
 	let saved = Event::objects()

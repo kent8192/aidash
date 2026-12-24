@@ -6589,7 +6589,7 @@ mod tests {
 			creator: creator_run.id,
 			first: t1.id,
 			second_task: t2.id,
-			access,
+			access: access.detach(),
 			saved,
 		}
 	}
@@ -6995,7 +6995,9 @@ mod tests {
 		);
 		tx.commit().await.unwrap();
 
-		let ledger = store.run_inputs(outside, &scope, creator).await.unwrap();
+		let ledger = rooted(async |outside| store.run_inputs(outside, &scope, creator).await)
+			.await
+			.unwrap();
 		assert!(
 			ledger
 				.iter()

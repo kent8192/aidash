@@ -2555,7 +2555,11 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let agent = crate::database::test_root(async |outside| {
+		fed.registry.get(outside, &acme, "worker", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 	assert_ne!(card_a, card_b);
@@ -3042,7 +3046,11 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let agent = crate::database::test_root(async |outside| {
+		fed.registry.get(outside, &acme, "worker", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 

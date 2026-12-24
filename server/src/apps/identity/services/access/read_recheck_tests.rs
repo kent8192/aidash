@@ -2551,6 +2551,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 				true,
 			)
 			.await
+			.map(|_| ())
 		})
 		.await,
 		Err(Error::CredentialForbidden(

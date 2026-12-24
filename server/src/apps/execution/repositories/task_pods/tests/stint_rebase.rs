@@ -686,12 +686,16 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 		("shared/notes.txt", &y, false),
 		("shared/copy.txt", &x, false),
 	] {
-		let found = unchanged(
-			&rig.store,
-			"acme",
-			rig.task,
-			BTreeMap::from([(path, content.as_str())]),
-		)
+		let found = crate::database::test_root(async |outside| {
+			unchanged(
+				outside,
+				&rig.store,
+				"acme",
+				rig.task,
+				BTreeMap::from([(path, content.as_str())]),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert_eq!(
@@ -736,12 +740,16 @@ async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: Dat
 	assert_eq!(rig.pod().await.state, "running");
 	assert!(calls.lock().unwrap().is_empty());
 	let x = Digest::from_bytes(sha2::Sha256::digest(b"x").into()).to_string();
-	let found = unchanged(
-		&rig.store,
-		"acme",
-		kept,
-		BTreeMap::from([("shared/notes.txt", x.as_str())]),
-	)
+	let found = crate::database::test_root(async |outside| {
+		unchanged(
+			outside,
+			&rig.store,
+			"acme",
+			kept,
+			BTreeMap::from([("shared/notes.txt", x.as_str())]),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(

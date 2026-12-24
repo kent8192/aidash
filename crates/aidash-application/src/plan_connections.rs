@@ -14,7 +14,7 @@
 //! reconciles any durable replacement, and otherwise requires explicit
 //! reconnection.
 use crate::{
-	Error, OutsideTx, Result,
+	Error, Result,
 	provider_access::KeyMaterialReader,
 	provider_authorization::{challenge, random_secret},
 	provider_credentials::Store,

@@ -325,19 +325,23 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.unwrap(),
 	);
 	let secrets = tenant_secrets(&f, encrypted.clone(), None);
-	secrets
-		.put(
-			"acme",
-			"image-key",
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("scratch-space-secret-canary".into()),
-				hosts: Some(vec!["secure.example.test".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				"acme",
+				"image-key",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("scratch-space-secret-canary".into()),
+					hosts: Some(vec!["secure.example.test".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.store.tenant_secrets = Some(secrets);
 	f.registry = f.registry.clone().with_tenant_secrets(true);
 	register(&f, "images", "1.0.0", "https://v1.example.test/", None).await;
@@ -700,19 +704,23 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
 	// A shared and a personal secret for alice. The owner recorded when the job
 	// was sent decides which of them every later call carries.
-	let shared = secrets
-		.put(
-			"acme",
-			CLAUDE_API_KEY_SECRET,
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("sk-ant-shared".into()),
-				hosts: Some(vec!["api.anthropic.com".into()]),
-			},
-			"admin",
-		)
-		.await
-		.unwrap();
+	let shared = crate::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				"acme",
+				CLAUDE_API_KEY_SECRET,
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("sk-ant-shared".into()),
+					hosts: Some(vec!["api.anthropic.com".into()]),
+				},
+				"admin",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let personal = test_root(async |outside| {
 		secrets
 			.put_owned(
