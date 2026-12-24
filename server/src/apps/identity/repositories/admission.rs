@@ -529,7 +529,6 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			)
 			.await
 			.map_err(aidash_application::Error::from)?;
-		super::subnodes::hold_admission(self.access, task, &EntityRef::from(entry)).await?;
 		crate::semantic::repositories::bindings::claimed(
 			&self.f.store,
 			&mut crate::semantic::service::Lease::Inherited(self.access),
@@ -556,7 +555,6 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			.claim_external_in(&mut self.access.tx, task, revision, owner, entry, seat)
 			.await
 			.map_err(aidash_application::Error::from)?;
-		super::subnodes::hold_admission(self.access, task, &EntityRef::from(entry)).await?;
 		Ok(claimed)
 	}
 	async fn admit_thread(
