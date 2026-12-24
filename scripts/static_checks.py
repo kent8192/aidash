@@ -2593,7 +2593,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
     ("server/src/apps/identity/services/plan_connections.rs", "start"): 1,
     ("server/src/apps/execution/capabilities/views/capacity.rs", "allocations"): 1,
-    ("server/src/apps/execution/repositories/journal_query.rs", "reap"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "retire_ended_background"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "stop_refused"): 1,
     ("server/src/apps/execution/repositories/task_pods/observations.rs", "poll"): 1,
