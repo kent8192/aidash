@@ -5,8 +5,6 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
@@ -1326,29 +1324,10 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		.await
 	}
 	.unwrap();
-	// Hold the child's approval so the worker has its parent lease before
+	// Pause the worker at the child's approval so it has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
-	let mut approval = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::lock_order::scalar_one::<bool>(
-		approval.as_mut(),
-		aidash_server::database::lock_order::LockResource::AuthorizationCatalog,
-		vec![aidash_server::database::lock_order::LockKey::Text(format!(
-			"{}:child@1.0.0",
-			aidash_domain::nodes::NodeName::derived("acme")
-		))],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("enabled"))
-			.from(reinhardt::query::Alias::new("authorization_catalog"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("entry_id").eq("child"))
-			.and_where(Expr::col("entry_version").eq("1.0.0"))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
+	let owner = pause_at_child_approval(f.store.pool.fixture_driver()).await;
 	let mut concurrent = tokio::task::JoinSet::new();
 	concurrent.spawn({
 		let f = f.clone();
@@ -1357,11 +1336,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			Ok::<_, aidash_server::Error>(())
 		}
 	});
-	let holder = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
-		.scalar_one(&mut *approval)
-		.await
-		.unwrap();
-	catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
+	wait_for_delegation(
+		&f.store.pool,
+		Expr::col("wait_event").eq("PgSleep"),
+		"aidash_lock_catalog_approval",
+	)
+	.await;
 	let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let writer_pid: i32 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()
@@ -1390,7 +1370,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		"pg_advisory_xact_lock",
 	)
 	.await;
-	approval.commit().await.unwrap();
+	sqlx::query("DELETE FROM public.approval_pause")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		while let Some(result) = concurrent.join_next().await {
 			result.unwrap().unwrap();
@@ -1647,7 +1631,35 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	cleanup(f, &url, &schema).await;
 }
 
+/// Makes the read of the `child` approval sleep until the row of `approval_pause`
+/// is gone. The worker asks for that approval without waiting, because it holds
+/// later locks by then (ADR 0256), so holding the row would refuse it instead.
+async fn pause_at_child_approval(driver: &sqlx::PgPool) -> sqlx::PgPool {
+	let owner = common::owner_pool(driver).await;
+	for ddl in [
+		"CREATE TABLE public.approval_pause AS SELECT true AS paused",
+		"ALTER FUNCTION public.aidash_lock_catalog_approval(text, text, text) RENAME TO unpaused_catalog_approval",
+		"CREATE FUNCTION public.aidash_lock_catalog_approval(p_node text, p_entry text, p_version text) RETURNS boolean \
+		 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+		 WHILE p_entry = 'child' AND EXISTS (SELECT 1 FROM public.approval_pause) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+		 RETURN public.unpaused_catalog_approval(p_node, p_entry, p_version); END $$",
+		"GRANT EXECUTE ON FUNCTION public.aidash_lock_catalog_approval(text, text, text) TO aidash_dml, aidash_preview",
+	] {
+		sqlx::query(ddl).execute(&owner).await.unwrap();
+	}
+	owner
+}
+
 async fn wait_for_delegation_lock(
+	pool: &aidash_server::database::native::Pool,
+	connection: SimpleExpr,
+	query_fragment: &str,
+) {
+	let waiting = connection.and(Expr::col("wait_event_type").eq("Lock"));
+	wait_for_delegation(pool, waiting, query_fragment).await;
+}
+
+async fn wait_for_delegation(
 	pool: &aidash_server::database::native::Pool,
 	connection: SimpleExpr,
 	query_fragment: &str,
@@ -1658,8 +1670,8 @@ async fn wait_for_delegation_lock(
 				.expr(Expr::cust("1"))
 				.from(reinhardt::query::Alias::new("pg_stat_activity"))
 				.and_where(connection)
-				.and_where(Expr::col("wait_event_type").eq("Lock"))
 				.and_where(Expr::col("query").like(format!("%{query_fragment}%")))
+				.and_where(Expr::cust("pid <> pg_backend_pid()"))
 				.to_owned(),
 		))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
@@ -1676,7 +1688,7 @@ async fn wait_for_delegation_lock(
 		}
 	})
 	.await
-	.unwrap_or_else(|_| panic!("delegation did not reach its {query_fragment} lock wait"));
+	.unwrap_or_else(|_| panic!("delegation did not wait at {query_fragment}"));
 }
 
 #[rstest::rstest]
