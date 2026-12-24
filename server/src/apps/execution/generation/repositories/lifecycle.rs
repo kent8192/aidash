@@ -561,27 +561,28 @@ pub(crate) async fn load(
 		.from(Alias::new("generation_requests"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if is_held(
+	let request = if is_held(
 		tx,
 		LockResource::AuthorizationBundles,
 		&LockKey::Text(tenant.to_owned()),
 		LockMode::Update,
 	) {
-		return crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+		crate::database::query_as(&query.to_string(PostgresQueryBuilder))
 			.fetch_optional(&mut **tx)
 			.await?
-			.ok_or(Error::Forbidden);
-	}
-	let row = crate::database::lock_order::query_optional(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::GenerationRequests,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		query,
-		None,
-	)
-	.await?
-	.ok_or(Error::Forbidden)?;
-	crate::database::Record::decode(&row)
+	} else {
+		crate::database::lock_order::query_optional(
+			tx.as_mut(),
+			LockResource::GenerationRequests,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(|row| crate::database::Record::decode(&row))
+		.transpose()?
+	};
+	request.ok_or(Error::Forbidden)
 }
