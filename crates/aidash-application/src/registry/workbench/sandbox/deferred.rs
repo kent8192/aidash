@@ -186,8 +186,8 @@ impl Deferred {
 			Ok(output) if operation == "capability_search" => {
 				let offset = crate::execution::capability_search_offset(call);
 				match crate::execution::fit_capability_search_page(&output, offset, |page| {
-					fits(page, 0)
-				}) {
+					Ok(fits(page, 0))
+				})? {
 					Some(page) => page,
 					None => return Ok(Some(Evaluated::NoRoom)),
 				}

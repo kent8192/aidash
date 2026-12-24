@@ -6,7 +6,8 @@
 
 use aidash_domain::agent_result::replace_content;
 pub use aidash_domain::context::offload::{
-	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker, marker,
+	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker,
+	is_offloaded_result, marker,
 };
 use aidash_domain::context::{Context, ContextEvent, HistoryEntry};
 use serde_json::Value;
@@ -167,7 +168,7 @@ fn entry_has_offloaded_marker(event: &ContextEvent) -> bool {
 					&item.content,
 				)
 		}),
-		ContextEvent::Tool { result, .. } => is_marker(result),
+		ContextEvent::Tool { result, .. } => is_offloaded_result(result),
 		_ => false,
 	}
 }
@@ -257,7 +258,7 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replaced = replace_content(result, |data| {
+	let replaced = replace_content(result, entry.seq, |data| {
 		if compact_results {
 			aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, data)
 		} else {
@@ -411,7 +412,7 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 			continue;
 		}
 		if let ContextEvent::Tool { result, .. } = &entry.event
-			&& !is_marker(result)
+			&& !is_offloaded_result(result)
 		{
 			let key = match turns[index] {
 				Some(turn) => (Some(turn), 0),
@@ -643,7 +644,7 @@ pub(super) fn newest_results(
 				return None;
 			}
 			match &entry.event {
-				ContextEvent::Tool { result, .. } if !is_marker(result) => {
+				ContextEvent::Tool { result, .. } if !is_offloaded_result(result) => {
 					Some((result.to_string().len(), index))
 				}
 				_ => None,

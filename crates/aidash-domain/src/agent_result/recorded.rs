@@ -1,9 +1,14 @@
 //! Reading a stored result back.
 
 use super::{AgentStatus, REPORTED_WAIT, Statement};
+use crate::context::offload::{MAX_MARKER_HEAD_CHARS, headless_marker};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
+
+/// The key a cut quote holds its Journal reference under. Only Aidash writes it: a quote
+/// holds an author and a text.
+const OFFLOADED: &str = "offloaded";
 
 /// What a reader may ask of a stored result. It cannot be turned back into an
 /// [`Explanation`](super::Explanation), so stored text never becomes a
@@ -97,12 +102,17 @@ pub fn is_error(value: &Value) -> bool {
 	Recorded::read(value).is_some_and(|recorded| recorded.data().is_none())
 }
 
-/// Stand a shorter `replacement` in for the content of a stored result, and say whether it
-/// did. A success keeps its status and holds the replacement in `data`. An error stays, so
-/// that the model still reads why.
-pub fn replace_content(result: &mut Value, replacement: impl FnOnce(&Value) -> Value) -> bool {
+/// Stand a shorter form in for the content of a stored result, whose original the Context
+/// Journal holds at `seq`, and say whether it did. A success keeps its status and holds
+/// `replacement` of its content in `data`. An error keeps everything Aidash says and whom it
+/// quotes, so that the model still reads why: only long quoted words are cut.
+pub fn replace_content(
+	result: &mut Value,
+	seq: u64,
+	replacement: impl FnOnce(&Value) -> Value,
+) -> bool {
 	if is_error(result) {
-		return false;
+		return shorten_quotes(result, seq);
 	}
 	let content = payload_mut(result);
 	let new = replacement(content);
@@ -111,6 +121,48 @@ pub fn replace_content(result: &mut Value, replacement: impl FnOnce(&Value) -> V
 	}
 	*content = new;
 	true
+}
+
+/// Cut each long quote of an error to a preview of its words, with the Journal reference
+/// beside it rather than inside the quoted text. A quote already cut is left as it is.
+fn shorten_quotes(result: &mut Value, seq: u64) -> bool {
+	let Some(quotes) = result
+		.pointer_mut("/error/quotes")
+		.and_then(Value::as_array_mut)
+	else {
+		return false;
+	};
+	let mut shortened = false;
+	for quote in quotes {
+		if quote.get(OFFLOADED).is_some() {
+			continue;
+		}
+		let Some(text) = quote.get("text").and_then(Value::as_str) else {
+			continue;
+		};
+		let preview: String = text.chars().take(MAX_MARKER_HEAD_CHARS).collect();
+		let mut cut = serde_json::Map::new();
+		if let Some(author) = quote.get("author") {
+			cut.insert("author".into(), author.clone());
+		}
+		cut.insert("text".into(), preview.into());
+		cut.insert(OFFLOADED.into(), headless_marker(seq));
+		let cut = Value::Object(cut);
+		if cut.to_string().len() < quote.to_string().len() {
+			*quote = cut;
+			shortened = true;
+		}
+	}
+	shortened
+}
+
+/// Whether an error quotes words the Context Journal holds in full and the result does not.
+pub fn has_offloaded_quote(value: &Value) -> bool {
+	is_error(value)
+		&& value
+			.pointer("/error/quotes")
+			.and_then(Value::as_array)
+			.is_some_and(|quotes| quotes.iter().any(|quote| quote.get(OFFLOADED).is_some()))
 }
 
 /// State again how a stored success stands: whether its call still waits, and for how long it

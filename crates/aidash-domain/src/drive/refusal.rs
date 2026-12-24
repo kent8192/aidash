@@ -267,6 +267,23 @@ pub enum DriveRefusal {
 	},
 }
 
+impl DriveRefusal {
+	/// Whether `code` is that of a refusal about a publication whose job exists, so the job
+	/// records how it ended and the Run's history does not. A stored result holds no more of
+	/// the refusal than its code.
+	pub fn is_publication_job_code(code: &str) -> bool {
+		matches!(
+			code,
+			"drive_publication_unread"
+				| "drive_publication_forbidden"
+				| "drive_publication_conflict"
+				| "drive_publication_not_found"
+				| "drive_publication_invalid"
+				| "drive_publication_failed"
+		)
+	}
+}
+
 impl Explain for DriveRefusal {
 	fn explain(&self) -> Explanation {
 		use SameCall::{FailsAgain, Unknown};

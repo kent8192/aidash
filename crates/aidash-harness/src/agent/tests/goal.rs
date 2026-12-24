@@ -621,6 +621,124 @@ fn publication_receipts_record_only_trusted_pre_job_failures() {
 	assert_eq!(failure.message, "字".repeat(300));
 }
 
+/// The receipt `drive_publish` answers a finished job with: the job's stored result, with its
+/// refusal named beside it.
+fn job_receipt(result: Value, refusal: aidash_domain::drive::refusal::DriveRefusal) -> Value {
+	use aidash_domain::drive::refusal::DataRefusal;
+	let mut result = result;
+	result["refusal"] = json!(aidash_domain::tool::ReceiptRefusal::Data(
+		DataRefusal::Drive(refusal)
+	));
+	result
+}
+
+fn failed_job() -> Value {
+	use aidash_domain::drive::refusal::{DriveRefusal, PublicationFailure};
+	job_receipt(
+		json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "stale".into(),
+			error_code: "conflict".into(),
+		}),
+		DriveRefusal::PublicationFailed {
+			job: Uuid::nil(),
+			failure: PublicationFailure::Conflict,
+			detail: "stale".into(),
+		},
+	)
+}
+
+fn conflicting_job() -> Value {
+	job_receipt(
+		json!({"status":"conflict","paths":["a.txt"]}),
+		aidash_domain::drive::refusal::DriveRefusal::PublicationConflict {
+			detail: r#"{"paths":["a.txt"]}"#.into(),
+		},
+	)
+}
+
+fn unread_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job: Uuid::nil(),
+		detail: "database".into(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(Uuid::nil());
+	receipt
+}
+
+fn refused_before_the_job() -> Value {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+	DataRefusal::Drive(DriveRefusal::Conflict {
+		detail: "stale".into(),
+	})
+	.receipt()
+}
+
+/// What a `drive_publish` call answered with `receipt` leaves as completion evidence, and
+/// with `stop` the same after the Run stopped between storing the result and saving the event.
+async fn publication_evidence(receipt: Value, stop: bool) -> Vec<(String, String, String)> {
+	let mut fixture = fixture();
+	let publish = Scripted::new(
+		ToolSpec {
+			name: "drive_publish".into(),
+			description: "Publish".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"drive_publish",
+	);
+	*publish.outputs.lock().unwrap() = [receipt].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.expect("sole owner")
+		.custom
+		.insert("drive_publish".into(), publish.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"publish",
+			"drive_publish",
+			json!({"destination":"/reports/"}),
+		)],
+	);
+	if stop {
+		let before = fixture.run.clone();
+		*fixture.backend.0.failing_save.lock().unwrap() = Some("execution.tool_recorded");
+		advance_sources(&mut fixture).await.unwrap_err();
+		fixture.run = before;
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(publish.invocations(), 1);
+	last_write(&fixture)
+		.1
+		.context
+		.publish_failures
+		.into_iter()
+		.map(|attempt| {
+			let failure = attempt.failure.expect("a recorded failure");
+			(attempt.destination, failure.code, failure.message)
+		})
+		.collect()
+}
+
+#[rstest]
+#[case::failed_job(failed_job(), None)]
+#[case::conflicting_job(conflicting_job(), None)]
+#[case::unread_job(unread_job(), None)]
+#[case::refused_before_the_job(refused_before_the_job(), Some(("drive_conflict", "stale")))]
+#[tokio::test]
+async fn a_replayed_publication_records_what_the_live_call_records(
+	#[case] receipt: Value,
+	#[case] expected: Option<(&str, &str)>,
+) {
+	let expected: Vec<_> = expected
+		.into_iter()
+		.map(|(code, message)| ("reports".to_owned(), code.to_owned(), message.to_owned()))
+		.collect();
+	assert_eq!(publication_evidence(receipt.clone(), false).await, expected);
+	assert_eq!(publication_evidence(receipt, true).await, expected);
+}
+
 #[rstest]
 #[case::core("core.drives@1", 1)]
 #[case::untrusted("integration.mcp@1", 0)]

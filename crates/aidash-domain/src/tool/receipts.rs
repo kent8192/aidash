@@ -1,5 +1,8 @@
 //! Core tool wire formats. A decoded receipt conveys no tool authority.
-use crate::{capabilities::errors::CapabilityError, goal::evidence::PublishFailure};
+use crate::{
+	capabilities::errors::CapabilityError, drive::refusal::DriveRefusal,
+	goal::evidence::PublishFailure,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -75,7 +78,9 @@ pub enum PublishJobReceipt {
 }
 
 /// Job failures are collected from the durable job by the evidence repository.
-/// Only a refusal before job creation belongs in the Run's own history.
+/// Only a refusal before job creation belongs in the Run's own history. A tool's receipt
+/// names the job beside the refusal; the typed result of that receipt names it by the
+/// refusal's code alone.
 #[derive(Deserialize)]
 pub struct PublishReceipt {
 	job_id: Option<Uuid>,
@@ -99,6 +104,12 @@ impl PublishReceipt {
 				(code.or(kind), quoted.or(message))
 			}
 		};
+		if code
+			.as_deref()
+			.is_some_and(DriveRefusal::is_publication_job_code)
+		{
+			return None;
+		}
 		Some(PublishFailure {
 			code: code.unwrap_or_else(|| "drive_publish_failed".into()),
 			message: message

@@ -8987,6 +8987,73 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	assert!(saved.state.tool().unwrap().request_tokens <= window);
 }
 
+/// The fit measures the event the Run records, envelope included, not the tool's receipt.
+#[rstest]
+#[tokio::test]
+async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture: Fixture) {
+	// Arrange
+	deferred_agent(&mut fixture);
+	let asset = Scripted::new(
+		aidash_application::tools::builtins()
+			.remove(SKILL_ASSET_READ)
+			.unwrap()
+			.specification(),
+		SKILL_ASSET_READ,
+	);
+	let content = "z".repeat(40_000);
+	*asset.outputs.lock().unwrap() = [json!({
+		"alias": "guide", "path": "guide.md", "digest": "sha256:guide", "offset": 0,
+		"content": content, "next_offset": null, "truncated": false,
+	})]
+	.into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(SKILL_ASSET_READ.into(), asset);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			SKILL_ASSET_READ,
+			json!({"alias": "guide", "digest": "sha256:guide", "path": "guide.md"}),
+		)],
+	);
+	let window = 4_000;
+	let tool_state = fixture.run.state.tool_mut().unwrap();
+	tool_state.request_window = window;
+	let used = tool_state.request_tokens;
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert: the recorded event fits, and the same event with one more character does not.
+	// Intake then puts so large a result behind a marker: the Journal holds what was recorded.
+	let (_, saved) = last_write(&fixture);
+	let mut before = saved.context.clone();
+	let seq = before.history.pop().expect("tool result").seq;
+	let recorded = fixture
+		.backend
+		.0
+		.journal
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(id, entry)| *id == saved.id && entry.seq == seq)
+		.expect("the recorded result in the Journal")
+		.1
+		.event
+		.clone();
+	let growth = |event: &ContextEvent| context::tool_event_growth(&before, event);
+	assert!(used + growth(&recorded) <= window, "{recorded:?}");
+	let mut longer = recorded;
+	let ContextEvent::Tool { call, result, .. } = &mut longer else {
+		panic!("expected a tool result");
+	};
+	let kept = result["data"]["content"].as_str().unwrap().len();
+	call.arguments["max_chars"] = json!(kept + 1);
+	result["data"]["content"] = json!("z".repeat(kept + 1));
+	result["data"]["next_offset"] = json!(kept + 1);
+	assert!(used + growth(&longer) > window, "{kept}");
+}
+
 mod answer_deadline;
 mod approvals;
 mod batch;

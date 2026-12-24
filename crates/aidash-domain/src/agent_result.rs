@@ -25,7 +25,8 @@ pub use notices::{
 	render_quoted, render_texts,
 };
 pub use recorded::{
-	Recorded, add_notice, is_error, payload, payload_mut, replace_content, restate,
+	Recorded, add_notice, has_offloaded_quote, is_error, payload, payload_mut, replace_content,
+	restate,
 };
 pub use statement::{
 	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
