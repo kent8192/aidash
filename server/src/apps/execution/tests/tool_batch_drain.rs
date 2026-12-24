@@ -345,11 +345,12 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 
 	async fn summary_dependencies_current(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
 		self.inner
-			.summary_dependencies_current(run, dependencies)
+			.summary_dependencies_current(outside, run, dependencies)
 			.await
 	}
 }

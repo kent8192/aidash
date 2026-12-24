@@ -2076,6 +2076,7 @@ impl WorkerAuthority {
 
 		let mut access = self.under_lease(outside).await?;
 		let result = async {
+			let access: &mut Access = &mut access;
 			let task = goals::task(access.tx.as_mut(), run.task_id, false).await?;
 			if task.thread_id != run.thread_id
 				|| ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
@@ -2083,7 +2084,7 @@ impl WorkerAuthority {
 			{
 				return Err(Error::Forbidden);
 			}
-			let mut report = findings_source(&mut access, run.thread_id, target).await?;
+			let mut report = findings_source(access, run.thread_id, target).await?;
 			if let Some(findings) = findings {
 				HumanRequest::require_active_run(access.tx.as_mut(), run.id).await?;
 				report.findings = Some(
@@ -3239,7 +3240,6 @@ impl WorkerAuthority {
 		outside: &mut aidash_application::OutsideTx,
 		outer: &mut ToolBatchLease,
 		store: &Store,
-		run: &Run,
 		render: crate::apps::workspaces::repositories::media::stored::Render,
 	) -> Result<()> {
 		let tenant = outer.access()?.identity.tenant.clone();
@@ -3413,7 +3413,6 @@ impl WorkerAuthority {
 							.without_pod_file_authority(
 								&mut call,
 								store,
-								run,
 								|| scratch_policy_changed(run.id, name).into(),
 								async { work.execute(store, outside).await.map_err(Into::into) },
 							)
@@ -3431,7 +3430,6 @@ impl WorkerAuthority {
 				.without_pod_file_authority(
 					&mut call,
 					store,
-					run,
 					|| scratch_policy_changed(run.id, name).into(),
 					request.execute(outside, &metadata),
 				)
@@ -5725,7 +5723,7 @@ impl Guard {
 			if let Some(render) = render {
 				let rendered = self
 					.authority
-					.render_media(outside, &mut call, store, &self.run, render)
+					.render_media(outside, &mut call, store, render)
 					.await;
 				call.end(rendered).await?;
 				continue;

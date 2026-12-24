@@ -481,7 +481,7 @@ impl WorkerAuthority {
 
 	/// End the step's lease before work that holds no transaction; whether it was
 	/// held, for [`Self::rejoin`].
-	pub(in crate::apps::identity) async fn release(&self) -> Result<bool> {
+	pub(crate) async fn release(&self) -> Result<bool> {
 		self.lease.write().await.release().await
 	}
 
