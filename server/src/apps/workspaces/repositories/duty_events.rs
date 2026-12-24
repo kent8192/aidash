@@ -638,10 +638,45 @@ pub(crate) struct DataChangeNotice {
 	pub changed_at: DateTime<Utc>,
 }
 
+/// The Duties that watch one Collection, locked before the Collection is
+/// (ADR 0256), with the Thread of each. A Duty deleted since has none.
+pub(crate) struct WatchingDuties(std::collections::BTreeMap<Uuid, Option<Uuid>>);
+
+/// Whether the writer's own Duty made the change and asked not to hear of it.
+fn is_own_change(subscriber: &DataChangeSubscriber, cause: Option<&EventCause>) -> bool {
+	!subscriber.allow_own_events
+		&& cause.and_then(|cause| cause.cause_duty_id) == Some(subscriber.duty_id)
+}
+
+/// Locks each Duty that [`enqueue_data_changes`] will tell of a change to
+/// `collection_name`, once and in ascending `duty_id` order. A writer calls
+/// this before it locks the Collection or any of its records.
+pub(crate) async fn lock_watching_duties(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_name: &str,
+	cause: Option<&EventCause>,
+) -> Result<WatchingDuties> {
+	let watching: std::collections::BTreeSet<Uuid> =
+		data_change_subscribers(&mut *tx, tenant, node, collection_name)
+			.await?
+			.iter()
+			.filter(|subscriber| !is_own_change(subscriber, cause))
+			.map(|subscriber| subscriber.duty_id)
+			.collect();
+	let mut threads = std::collections::BTreeMap::new();
+	for duty_id in watching {
+		let duty = super::duties::load(&mut *tx, tenant, duty_id, true).await?;
+		threads.insert(duty_id, duty.map(|duty| duty.thread_id));
+	}
+	Ok(WatchingDuties(threads))
+}
+
 /// Enqueues durable `data_change` events for all subscribed Duties in the
-/// writer's transaction (#1655). Locks receiving Duties once in ascending
-/// `duty_id` order and returns the deduplicated affected Duty IDs to wake
-/// after commit.
+/// writer's transaction (#1655), which holds them as `watching`. Returns the
+/// deduplicated affected Duty IDs to wake after commit. A Duty that began to
+/// watch after the writer locked is a conflict, so that no change goes unheard.
 pub(crate) async fn enqueue_data_changes(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -649,11 +684,24 @@ pub(crate) async fn enqueue_data_changes(
 	collection_name: &str,
 	changes: &[DataChangeNotice],
 	cause: Option<&EventCause>,
+	watching: &WatchingDuties,
 ) -> Result<Vec<Uuid>> {
 	if changes.is_empty() {
 		return Ok(Vec::new());
 	}
-	let subscribers = data_change_subscribers(tx, tenant, node, collection_name).await?;
+	let subscribers: Vec<_> = data_change_subscribers(tx, tenant, node, collection_name)
+		.await?
+		.into_iter()
+		.filter(|subscriber| !is_own_change(subscriber, cause))
+		.collect();
+	if subscribers
+		.iter()
+		.any(|subscriber| !watching.0.contains_key(&subscriber.duty_id))
+	{
+		return Err(Error::Conflict(
+			"a Duty began to watch this Collection during the write; try again".into(),
+		));
+	}
 	if subscribers.is_empty() {
 		return Ok(Vec::new());
 	}
@@ -662,20 +710,6 @@ pub(crate) async fn enqueue_data_changes(
 	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let cause_task_id = cause.and_then(|c| c.cause_task_id);
 	let cause_duty_id = cause.and_then(|c| c.cause_duty_id);
-
-	// Lock each live subscribed Duty once in deterministic duty_id order.
-	let mut duty_threads = std::collections::BTreeMap::<Uuid, Option<Uuid>>::new();
-	for sub in &subscribers {
-		if cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
-			continue;
-		}
-		if let std::collections::btree_map::Entry::Vacant(entry) = duty_threads.entry(sub.duty_id) {
-			let thread_id = super::duties::load(&mut *tx, tenant, sub.duty_id, true)
-				.await?
-				.map(|duty| duty.thread_id);
-			entry.insert(thread_id);
-		}
-	}
 
 	let mut affected = std::collections::BTreeSet::<Uuid>::new();
 	for change in changes {
@@ -691,10 +725,7 @@ pub(crate) async fn enqueue_data_changes(
 			"changed_at": change.changed_at,
 		});
 		for sub in &subscribers {
-			if cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
-				continue;
-			}
-			let Some(Some(thread_id)) = duty_threads.get(&sub.duty_id).copied() else {
+			let Some(Some(thread_id)) = watching.0.get(&sub.duty_id).copied() else {
 				continue;
 			};
 			// Unique event_id per (change, trigger) so multiple triggers on the

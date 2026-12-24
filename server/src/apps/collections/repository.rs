@@ -10,7 +10,9 @@ use super::models::{
 };
 use super::query_builder::{self, AggregateRowResult};
 use crate::Error;
-use crate::apps::workspaces::repositories::duty_events::{self, DataChangeNotice, EventCause};
+use crate::apps::workspaces::repositories::duty_events::{
+	self, DataChangeNotice, EventCause, WatchingDuties,
+};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use aidash_domain::collections::{
 	AggregateSpec, COLLECTION_RESTORE_DAYS, ChangeKind, CollectionName, CollectionRule,
@@ -1473,6 +1475,19 @@ async fn insert_version_row(
 	Ok(())
 }
 
+/// Locks the Duties that watch the Collection. Every record write calls this
+/// first, since Duties rank before a Collection (ADR 0256).
+async fn lock_watching_duties(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	cause: Option<&EventCause>,
+) -> CollectionsResult<WatchingDuties> {
+	let collection = get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
+	Ok(duty_events::lock_watching_duties(tx, tenant, node, &collection.name, cause).await?)
+}
+
 async fn load_collection_and_rules_locked(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1831,6 +1846,7 @@ pub(crate) async fn insert_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
+	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
 	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
@@ -1860,6 +1876,7 @@ pub(crate) async fn insert_record(
 		&collection.name,
 		&[notice],
 		cause,
+		&watching,
 	)
 	.await
 	.map_err(CollectionsError::from)?;
@@ -1881,6 +1898,7 @@ pub(crate) async fn update_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
+	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
 	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
@@ -1918,6 +1936,7 @@ pub(crate) async fn update_record(
 		&collection.name,
 		&[notice],
 		cause,
+		&watching,
 	)
 	.await
 	.map_err(CollectionsError::from)?;
@@ -1938,6 +1957,7 @@ pub(crate) async fn delete_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
+	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
 	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
@@ -1972,6 +1992,7 @@ pub(crate) async fn delete_record(
 		&collection.name,
 		&[notice],
 		cause,
+		&watching,
 	)
 	.await
 	.map_err(CollectionsError::from)?;
@@ -1991,6 +2012,7 @@ pub(crate) async fn restore_record(
 	meta: &WriteMeta,
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
+	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
 	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
 		&& let Some(outcome) = done.into_iter().next()
 	{
@@ -2026,6 +2048,7 @@ pub(crate) async fn restore_record(
 		&collection.name,
 		&[notice],
 		cause,
+		&watching,
 	)
 	.await
 	.map_err(CollectionsError::from)?;
@@ -2053,6 +2076,7 @@ pub(crate) async fn batch_write(
 			"batch write requires at least one operation",
 		));
 	}
+	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
 	if let Some(done) = keyed::earlier(
 		&mut *tx,
 		tenant,
@@ -2211,6 +2235,7 @@ pub(crate) async fn batch_write(
 		&collection.name,
 		&notices,
 		cause,
+		&watching,
 	)
 	.await
 	.map_err(CollectionsError::from)?;
