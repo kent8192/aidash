@@ -5184,7 +5184,7 @@ impl<'a> Executor<'a> {
 								};
 								let result = AgentResult::uncertain(&lost).offering([means]);
 								return self
-									.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
+									.tool_invocation_error(run, token, call, at, Some(key.as_str()), result)
 									.await;
 							}
 						}
@@ -5213,7 +5213,7 @@ impl<'a> Executor<'a> {
 									// The record speaks for the earlier attempt too.
 									let at = At { dispatched: false, ..at };
 									return self
-										.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
+										.tool_invocation_error(run, token, call, at, Some(key.as_str()), result)
 										.await;
 								}
 								// Invoking it again answers from the record.

@@ -245,14 +245,15 @@ impl CreateScope for Creation<'_> {
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)));
-		let row = lock_order::query_optional(
+		// A Participant that returns the last work of a group starts the next one
+		// for the Conductor, whose Run its own transaction has not locked. It does
+		// not wait for that Run (ADR 0256 section 1.8).
+		let row = lock_order::late::query_optional(
 			self.access.tx.native_mut(),
 			LockResource::TaskExecutions,
 			vec![LockKey::Uuid(run.id)],
 			LockMode::NoKeyUpdate,
-			None,
 			query,
-			None,
 		)
 		.await?
 		.ok_or(aidash_application::Error::ForbiddenBecause(

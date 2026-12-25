@@ -982,6 +982,19 @@ impl ExecutionStore for RunStore {
 #[async_trait]
 impl ExecutionCatalog for Registry {
 	async fn get_for_run(&self, run: &Run, id: &str, version: &str) -> Result<Entry> {
+		// An External Agent seat has no Binding snapshot. Its Run pins which
+		// definition it is, and a registered version never changes (ADR 0252).
+		if let Some(seat) = run.context.external_agent_seat() {
+			if seat.entry.id != id || seat.entry.version != version {
+				return Err(aidash_application::Error::Invalid(
+					"definition is outside the admitted Run closure".into(),
+				));
+			}
+			return self
+				.seat_definition(run.id, &seat.entry)
+				.await
+				.map_err(Into::into);
+		}
 		let snapshot = run.context.binding_snapshot.as_ref().ok_or_else(|| {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})?;
@@ -2265,15 +2278,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.map_err(Into::into);
 		}
 		authority
-			.core_tool(
-				outside,
-				&self.federation.store,
-				run,
-				operation,
-				input,
-				"",
-				false,
-			)
+			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
 	}

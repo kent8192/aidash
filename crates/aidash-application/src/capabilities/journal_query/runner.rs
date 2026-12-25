@@ -59,11 +59,18 @@ pub async fn create(
 		transport
 			.request(outside, "POST", SESSIONS, Some(&body))
 			.await?,
-	)?;
+	)
+	.map_err(|error| unreadable("journal Runner session reply", &error))?;
 	if session.run_id != run_id || session.instance.to_string() != instance {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(session.session_id)
+}
+
+/// What the Runner or the stored record says is not the Agent's input. `Error::Json`
+/// would become the receipt that calls the Agent's input unreadable.
+fn unreadable(what: &str, error: &serde_json::Error) -> Error {
+	Error::Internal(format!("{what} is unreadable: {error}"))
 }
 
 /// Whether the Runner has no record of the session or its operation.
@@ -78,8 +85,10 @@ pub async fn stop(
 	data: &Value,
 ) -> Result<bool> {
 	let body = json!(StopJournalSession {
-		run_id: serde_json::from_value(data["run"].clone())?,
-		instance: serde_json::from_value(data["runner_instance"].clone())?
+		run_id: serde_json::from_value(data["run"].clone())
+			.map_err(|error| unreadable("stored journal session Run", &error))?,
+		instance: serde_json::from_value(data["runner_instance"].clone())
+			.map_err(|error| unreadable("stored journal session Runner instance", &error))?
 	});
 	let reply = match transport
 		.request(
@@ -90,7 +99,10 @@ pub async fn stop(
 		)
 		.await
 	{
-		Ok(reply) => serde_json::from_value::<JournalStopped>(reply)?,
+		// The Runner may have closed the session, but this reply does not say so. The
+		// caller stops it again with the next call.
+		Ok(reply) => serde_json::from_value::<JournalStopped>(reply)
+			.map_err(|_| Error::Conflict(super::TERMINATION_UNCONFIRMED.into()))?,
 		// A Runner without the session runs nothing for it. A Pod left behind
 		// has no network and reads only its own copy of the export (ADR 0237).
 		Err(error) if lost(&error) => return Ok(true),
@@ -134,7 +146,8 @@ pub async fn query(
 			Some(&body),
 		)
 		.await?;
-	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
+	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())
+		.map_err(|error| unreadable("journal Runner receipt", &error))?;
 	if receipt.operation_id != cell.operation
 		|| receipt.profile != IsolatedProfile::JournalEval
 		|| receipt.acknowledged

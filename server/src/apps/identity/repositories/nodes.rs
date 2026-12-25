@@ -191,9 +191,9 @@ pub(crate) async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) 
 
 /// [`lock_tenant`] for a caller that learns only from definitions it already
 /// read that it needs every Node, after locks that rank later. It is refused
-/// like every late lock instead of waiting (ADR 0256), but only in theory:
-/// everybody who takes this lock holds the Tenant's policy, so a caller holding
-/// the policy exclusively finds it free.
+/// like every late lock instead of waiting (ADR 0256), but only in theory for
+/// a caller holding the policy exclusively: everybody who takes this lock holds
+/// the Tenant's policy, so that caller finds it free.
 pub(crate) async fn lock_tenant_late(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	let (key, name) = tenant_lock(tenant);
 	crate::database::lock_order::advisory_xact_late(
@@ -345,14 +345,13 @@ pub(crate) async fn require_live_locked(
 		.and_where(Expr::col("name").eq(Expr::value(name)))
 		.and_where(live_condition())
 		.to_owned();
-	crate::database::lock_order::query_optional(
+	// A participant holds the visibility gate already, which ranks later.
+	crate::database::lock_order::late::query_optional(
 		tx,
 		crate::database::lock_order::LockResource::Nodes,
 		vec![crate::database::lock_order::LockKey::Text(name.to_owned())],
 		crate::database::lock_order::LockMode::Share,
-		None,
 		query,
-		None,
 	)
 	.await?
 	.ok_or(Error::ForbiddenBecause(

@@ -343,6 +343,7 @@ pub(crate) async fn reconcile_subnode(
 							let current = RunInput::queue_receiver(&mut **tx, run).await?;
 							if current.phase().is_terminal()
 								|| current.control == aidash_domain::RunControl::Cancelled
+								|| super::effects::reports_ended_task(&mut **tx, &current).await?
 								|| crate::apps::execution::repositories::interventions::protected(
 									&mut **tx,
 									&current,

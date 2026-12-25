@@ -333,7 +333,7 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let pool = c.f.store.pool.fixture_driver();
 	let (thread_lock, blocker) =
 		super::lifecycle_tests::hold_thread_lock(&c.f.store.pool, thread).await;
-	// The pass gets a task of its own: this one serves the stop request (ADR 0224).
+	// The pass gets a task of its own: this one holds the Thread's lock (ADR 0224).
 	let f = c.f.clone();
 	let scheduler = tokio::spawn(async move {
 		aidash_server::apps::workspaces::services::duties::pass(&f, chrono::Utc::now()).await

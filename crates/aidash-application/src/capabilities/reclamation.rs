@@ -285,8 +285,9 @@ pub async fn sweep(
 		tracing::warn!(%error,"superseded working bytes reclamation pending");
 		outside.continue_after(error)?;
 	}
-	if let Err(error) = repository.journal(&mut cursor.journal).await {
+	if let Err(error) = repository.journal(outside, &mut cursor.journal).await {
 		tracing::warn!(%error, "Journal kernel reclamation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.orphans(outside).await {
 		tracing::warn!(%error,"object ownership reconciliation pending");
