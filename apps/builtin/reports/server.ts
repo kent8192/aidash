@@ -1359,6 +1359,14 @@ export function createHandler(
       if (method !== "GET" && method !== "POST") {
         throw new Refusal((m) => m.methodNotAllowed, "INVALID", 405);
       }
+      // The document that loads the styles and scripts, and then the Report.
+      if (method === "GET" && pathname === "/") {
+        return htmlResponse(
+          await Deno.readTextFile(
+            new URL("./static/index.html", import.meta.url),
+          ),
+        );
+      }
       const form = method === "POST" ? await readForm(request) : null;
       const page = await ReportsRequest.open(
         createAppApiClient({
@@ -1371,7 +1379,7 @@ export function createHandler(
       );
       m = page.m;
       if (form) return await page.post(parts, form);
-      if (pathname === "/" || pathname === "/view") return page.page();
+      if (pathname === "/view") return page.page();
       if (parts[0] === "forms" && (parts.length === 2 || parts.length === 3)) {
         return page.drawer(
           parts[1],
