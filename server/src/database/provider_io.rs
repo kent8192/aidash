@@ -872,7 +872,11 @@ mod counted {
 					.unwrap_or_else(|poisoned| poisoned.into_inner());
 				*nested.entry(key).or_default() += 1;
 			}
-			second(held);
+			// Work beside a held transaction is declared and bounded (ADR 0220).
+			// Naming it here would also spend its two seconds on a backtrace.
+			if !crate::database::native::ownership::is_beside() {
+				second(held);
+			}
 		}
 		Some(key)
 	}
