@@ -22,6 +22,13 @@ BEGIN
   RAISE EXCEPTION 'registry 0141_app_kind_and_tools cannot be reversed: definitions declare app tools'
    USING ERRCODE = '55000';
  END IF;
+ IF EXISTS(
+  SELECT 1 FROM public.registry
+  WHERE kind = 'tool' AND metadata #> '{config,transport}' ? 'data_flows'
+ ) THEN
+  RAISE EXCEPTION 'registry 0141_app_kind_and_tools cannot be reversed: definitions declare data flows'
+   USING ERRCODE = '55000';
+ END IF;
  original := pg_get_functiondef('public.aidash_descriptor_before_apps_0140(jsonb)'::regprocedure);
  restored := replace(original, 'FUNCTION public.aidash_descriptor_before_apps_0140(', 'FUNCTION public.aidash_descriptor_is_valid(');
  IF restored = original THEN RAISE EXCEPTION 'descriptor contract backup header missing'; END IF;

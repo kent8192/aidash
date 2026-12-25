@@ -6268,6 +6268,30 @@ def check_tenant_apps(root):
     return errors
 
 
+SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
+
+
+def check_script_descriptor(root):
+    """The Registry's PostgreSQL check refuses a Script tool with a key it does
+    not name. A built-in app's tool with one stops every Tenant's creation."""
+    path = root / SCRIPT_TRANSPORT
+    source = path.read_text(encoding="utf-8") if path.is_file() else ""
+    variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
+    if variant is None:
+        return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
+    known = set()
+    for sql in sorted((root / "server/migrations/registry/sql/forward").glob("*.sql")):
+        text = sql.read_text(encoding="utf-8")
+        if "integration.script@1" in text:
+            known |= set(re.findall(r"[a-z_]+", " ".join(re.findall(r"'[^'\n]*'", text))))
+    return [
+        f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
+        f" the Script transport key `{field}`"
+        for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
+        if field not in known
+    ]
+
+
 ORM_QUERY_BASELINE = "scripts/orm_query_baseline.json"
 ORM_QUERY_START = re.compile(r"\bQuery::(select|insert|update|delete)\s*\(\s*\)")
 ORM_MODEL_ATTRIBUTE = re.compile(r"#\[\s*(?:reinhardt::)?model\s*\(")
@@ -6802,6 +6826,7 @@ CHECKS = {
     "markers": check_markers,
     "tenant-apps": check_tenant_apps,
     "registry-policies": check_registry_policies,
+    "script-descriptor": check_script_descriptor,
 }
 
 
