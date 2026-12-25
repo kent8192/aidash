@@ -1626,16 +1626,15 @@ pub(crate) async fn set_preview_limits(
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new(CorePreviewLimits::table_name()))
 				.and_where(Expr::col("tenant").eq(Expr::value(input.tenant.clone())));
-			let stored = crate::database::lock_order::query_optional(
+			// The decision above has written its audit record, which ranks last.
+			let stored = crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::CorePreviewLimits,
 				vec![crate::database::lock_order::LockKey::Text(
 					input.tenant.clone(),
 				)],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				query,
-				None,
 			)
 			.await?
 			.map(|row| {

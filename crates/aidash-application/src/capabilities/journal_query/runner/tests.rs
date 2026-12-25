@@ -202,3 +202,65 @@ async fn only_a_session_the_runner_does_not_know_counts_as_stopped() {
 		.unwrap_err();
 	assert!(!lost(&error), "{error:?}");
 }
+
+struct Replies(Value);
+
+#[async_trait]
+impl RunnerTransport for Replies {
+	async fn request(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<&Value>,
+	) -> Result<Value> {
+		Ok(self.0.clone())
+	}
+}
+
+/// A Runner reply this server cannot read is no fault of the Agent's input, so the call
+/// must stay an error instead of a receipt that blames the input.
+#[tokio::test]
+async fn an_unreadable_runner_reply_does_not_blame_the_agents_input() {
+	let runner = Replies(json!({}));
+	let instance = Uuid::from_u128(2).to_string();
+	let record = json!({"run":Uuid::from_u128(1),"runner_instance":instance});
+	let cell = Cell {
+		operation: Uuid::from_u128(4),
+		area: Uuid::from_u128(1),
+		session: Uuid::from_u128(3),
+		runner_instance: &instance,
+		epoch: 1,
+		tenant: "acme",
+		code: "journal()",
+		seconds: 30,
+		export: b"{}",
+	};
+	let (created, stopped, queried) = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			(
+				create(outside, &runner, Uuid::from_u128(1), &instance)
+					.await
+					.unwrap_err(),
+				stop(outside, &runner, Uuid::from_u128(3), &record)
+					.await
+					.unwrap_err(),
+				query(outside, &runner, &cell.prepare(), None)
+					.await
+					.unwrap_err(),
+			)
+		},
+	))
+	.await;
+
+	assert!(
+		matches!(&stopped, Error::Conflict(message)
+			if message == crate::capabilities::journal_query::TERMINATION_UNCONFIRMED),
+		"{stopped:?}"
+	);
+	for error in [created, stopped, queried] {
+		let settled = crate::tools::knowledge::settle_cell(true, Err(error));
+		assert!(settled.is_err(), "{settled:?}");
+	}
+}
