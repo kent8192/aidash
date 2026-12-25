@@ -1541,7 +1541,9 @@ impl InferenceReservation for Reservation {
 	}
 	async fn abort(self: Box<Self>, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let Self(reservation) = *self;
-		reservation.abort(outside).await.map_err(Into::into)
+		let _ = outside;
+		// A refusal at the provider's gate takes the lease back before it aborts.
+		beside_step(move |outside| Box::pin(reservation.abort(outside))).await
 	}
 }
 pub(crate) struct Visibility<'a> {
