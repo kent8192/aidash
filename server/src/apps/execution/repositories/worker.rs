@@ -502,14 +502,17 @@ impl WorkerStep for Step {
 		{
 			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
 			let task_id = self.run.task_id;
-			let reason = self
-				.federation
-				.store
-				.pool
-				.scoped_with(outside, &scope, async move |tx| {
-					super::task_pods::waits::returned_reason(tx, task_id).await
+			let pool = self.federation.store.pool.clone();
+			// The step can hold its authority lease here (ADR 0010).
+			let reason = super::agent::beside_step(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						super::task_pods::waits::returned_reason(tx, task_id).await
+					})
+					.await
 				})
-				.await?;
+			})
+			.await?;
 			if let Some(reason) = reason {
 				return Err(Error::Conflict(format!(
 					"TASK_CAPACITY_EXHAUSTED: {reason}"

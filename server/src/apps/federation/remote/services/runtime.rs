@@ -1225,12 +1225,54 @@ impl Home {
 			&snapshot, offset, limit,
 		))
 	}
+	/// How many records of each kind to ask another Home for.
+	pub(crate) fn remote_observation_limit(limit: usize) -> usize {
+		limit.clamp(1, aidash_domain::context::observation::MAX_LIMIT)
+	}
+	/// The most of another Home's `observation` that `fits`.
+	pub(crate) fn fit_remote_observation(
+		observation: &Value,
+		offset: usize,
+		limit: usize,
+		mut fits: impl FnMut(usize, &Value) -> Result<bool>,
+	) -> Result<Option<(usize, Value)>> {
+		for candidate in (1..=limit).rev() {
+			let mut output = observation.clone();
+			for name in ["tasks", "events", "messages"] {
+				output[name]
+					.as_array_mut()
+					.ok_or_else(|| {
+						Error::upstream(
+							aidash_application::upstream::Service::Federation,
+							"read observation",
+							"invalid remote observation",
+						)
+					})?
+					.truncate(candidate);
+				let page = &mut output["pages"][name];
+				let total = page["total"].as_u64().ok_or_else(|| {
+					Error::upstream(
+						aidash_application::upstream::Service::Federation,
+						"read observation",
+						"invalid remote observation",
+					)
+				})?;
+				let end = (offset as u64).saturating_add(candidate as u64).min(total);
+				page["limit"] = json!(candidate);
+				page["next_offset"] = json!((end < total).then_some(end));
+			}
+			if fits(candidate, &output)? {
+				return Ok(Some((candidate, output)));
+			}
+		}
+		Ok(None)
+	}
 	pub async fn observation_fitted<F>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
-		mut fits: F,
+		fits: F,
 	) -> Result<Option<(usize, Value)>>
 	where
 		F: FnMut(usize, &Value) -> Result<bool>,
@@ -1241,38 +1283,9 @@ impl Home {
 				.await;
 		}
 		if !self.local() {
-			let limit = limit.clamp(1, aidash_domain::context::observation::MAX_LIMIT);
+			let limit = Self::remote_observation_limit(limit);
 			let observation = self.observation(outside, offset, limit).await?;
-			for candidate in (1..=limit).rev() {
-				let mut output = observation.clone();
-				for name in ["tasks", "events", "messages"] {
-					output[name]
-						.as_array_mut()
-						.ok_or_else(|| {
-							Error::upstream(
-								aidash_application::upstream::Service::Federation,
-								"read observation",
-								"invalid remote observation",
-							)
-						})?
-						.truncate(candidate);
-					let page = &mut output["pages"][name];
-					let total = page["total"].as_u64().ok_or_else(|| {
-						Error::upstream(
-							aidash_application::upstream::Service::Federation,
-							"read observation",
-							"invalid remote observation",
-						)
-					})?;
-					let end = (offset as u64).saturating_add(candidate as u64).min(total);
-					page["limit"] = json!(candidate);
-					page["next_offset"] = json!((end < total).then_some(end));
-				}
-				if fits(candidate, &output)? {
-					return Ok(Some((candidate, output)));
-				}
-			}
-			return Ok(None);
+			return Self::fit_remote_observation(&observation, offset, limit, fits);
 		}
 		let snapshot = self.snapshot(outside).await?;
 		crate::context::observation::fit_projection(&snapshot, offset, limit, fits)
