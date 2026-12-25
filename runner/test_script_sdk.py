@@ -1706,7 +1706,7 @@ class SkillRouterTests(unittest.TestCase):
         self.record = {
             "id": "r1",
             "version": 1,
-            "data": {"item": "INV-42", "state": "mismatch"},
+            "data": {"item": "INV-42", "state": "mismatch", "episode": 1},
         }
         self.notices: list[str] = []
 
@@ -1738,7 +1738,7 @@ class SkillRouterTests(unittest.TestCase):
         return self.router["decide"](event, kind)
 
     def test_a_fourth_piece_of_work_does_not_start_and_a_person_is_told_once(self) -> None:
-        mismatch = {"item": "INV-42", "expected": 100, "observed": 90}
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
         for attempt in range(3):
             action = self.decide(mismatch)
             self.assertEqual(action["action"], "task")
@@ -1753,6 +1753,19 @@ class SkillRouterTests(unittest.TestCase):
         self.assertEqual(self.decide(mismatch), {"action": "act"})
         self.assertEqual(self.decide(mismatch), {"action": "act"})
         self.assertEqual(len(self.notices), 1)
+
+    def test_an_observation_that_waited_starts_no_work_for_what_changed_since(self) -> None:
+        waited = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        for changed in (
+            {"state": "fine", "tried": [], "told": False},
+            {"state": "mismatch", "error": "the source did not answer"},
+            {"state": "mismatch", "error": None, "episode": 2},
+        ):
+            with self.subTest(changed):
+                self.record["data"].update(changed)
+                self.assertEqual(self.decide(waited), {"action": "drop"})
+        self.assertEqual(self.notices, [])
+        self.assertEqual(self.decide({**waited, "episode": 2})["action"], "task")
 
     def test_a_result_after_the_item_is_fine_counts_no_try(self) -> None:
         self.record["data"]["state"] = "fine"

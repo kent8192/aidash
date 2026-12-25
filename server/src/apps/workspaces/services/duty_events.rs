@@ -1384,6 +1384,7 @@ async fn fire_delayed_event(
 			else {
 				return Ok((false, false));
 			};
+			repository::lock_retained_quota_if_capped(&mut **tx, tenant).await?;
 			let delivered = repository::deliver_to(
 				&mut **tx,
 				tenant,
@@ -1405,6 +1406,12 @@ async fn fire_delayed_event(
 				},
 			)
 			.await?;
+			// The first copy takes the place of the pending one. More copies need
+			// room: without it nothing is written, and the event stays pending
+			// for a later pass.
+			if delivered.recorded > 1 {
+				repository::enforce_retained_total(&mut **tx, tenant).await?;
+			}
 			Ok((true, delivered.receivers == 0))
 		})
 		.await?;

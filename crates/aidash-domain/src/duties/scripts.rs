@@ -485,15 +485,14 @@ pub fn parse_router(stdout: &str) -> std::result::Result<RouterAction, String> {
 		} => {
 			*key = super::events::normalize_event_key(key.as_deref())
 				.map_err(|error| error.to_string())?;
-			if let Some(work) = conductor {
-				if work.goal.trim().is_empty()
+			if let Some(work) = conductor
+				&& (work.goal.trim().is_empty()
 					|| work.goal.chars().count() > MAX_ROUTED_TEXT
-					|| work.goal.contains('\0')
-				{
-					return Err(format!(
-						"a Router hands work to the Conductor with a Goal of 1 to {MAX_ROUTED_TEXT} characters without NUL"
-					));
-				}
+					|| work.goal.contains('\0'))
+			{
+				return Err(format!(
+					"a Router hands work to the Conductor with a Goal of 1 to {MAX_ROUTED_TEXT} characters without NUL"
+				));
 			}
 			let title = title.trim();
 			if title.is_empty()
