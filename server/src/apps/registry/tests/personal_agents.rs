@@ -1,11 +1,11 @@
 //! Private document admission and provider execution through native endpoints.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint;
 #[path = "../../execution/tests/support/execution.rs"]
 mod execution_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 // The adapter suite also uses delayed and unavailable provider variants.
 #[allow(dead_code)]
 #[path = "../../execution/tests/provider_fixtures.rs"]
@@ -1053,5 +1053,5 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	assert!(!instructions.contains("PRIVATE-REFERENCE-123"));
 }
 
-#[path = "../../execution/tests/support/native_request.rs"]
-mod native_request;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_request;

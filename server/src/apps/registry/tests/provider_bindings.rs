@@ -1,15 +1,15 @@
 //! Native descriptor admission and system seeding on disposable PostgreSQL.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
 use aidash_domain::{registry::bindings::QualifiedRef, tool::providers::ToolDescriptor};
 use aidash_server::{
 	apps::registry::{models::Definition, services::states::DefinitionKind},
 	registry::{Entry, Registry, Search},
 	store::Store,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use native_database::{DatabaseFixture, database};
 use reinhardt::db::orm::Model;
 use rstest::rstest;

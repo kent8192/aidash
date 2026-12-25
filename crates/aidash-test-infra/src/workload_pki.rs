@@ -6,8 +6,15 @@ use rcgen::{
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
-pub(crate) fn provision() -> TempDir {
+/// Provision a fresh temporary directory containing the 15-role test PKI.
+pub fn provision() -> TempDir {
 	let directory = tempfile::tempdir().unwrap();
+	provision_in(directory.path());
+	directory
+}
+
+/// Write the 15-role test PKI into an existing empty directory.
+pub fn provision_in(directory: &Path) {
 	let mut ca = CertificateParams::default();
 	ca.distinguished_name = DistinguishedName::new();
 	ca.distinguished_name
@@ -15,7 +22,7 @@ pub(crate) fn provision() -> TempDir {
 	ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
 	ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
 	let key = KeyPair::generate().unwrap();
-	fs::write(directory.path().join("root.key"), key.serialize_pem()).unwrap();
+	fs::write(directory.join("root.key"), key.serialize_pem()).unwrap();
 	let root = CertifiedIssuer::self_signed(ca, key).unwrap();
 	let mut issuing = CertificateParams::default();
 	issuing.distinguished_name = DistinguishedName::new();
@@ -60,18 +67,17 @@ pub(crate) fn provision() -> TempDir {
 		let key = KeyPair::generate().unwrap();
 		let cert = leaf.signed_by(&key, &issuer).unwrap();
 		let path = match cell {
-			Some(cell) if cell != "default" => directory.path().join(format!("{role}-{cell}")),
-			_ => directory.path().join(role),
+			Some(cell) if cell != "default" => directory.join(format!("{role}-{cell}")),
+			_ => directory.join(role),
 		};
 		fs::create_dir(&path).unwrap();
 		fs::write(path.join("ca.pem"), root.pem()).unwrap();
 		fs::write(path.join("tls.key"), key.serialize_pem()).unwrap();
 		fs::write(path.join("tls.crt"), cert.pem() + &issuer.pem()).unwrap();
 	}
-	directory
 }
 
-pub(super) fn database_url(mut url: reqwest::Url, directory: &Path, login: &str) -> String {
+pub fn database_url(mut url: reqwest::Url, directory: &Path, login: &str) -> String {
 	let role = match login {
 		"aidash" => "fixture-admin",
 		"aidash_server" => "server",

@@ -1,5 +1,5 @@
 //! A running production router for fixtures that customize their runtime.
-use super::{RuntimeFixture, RuntimeFuture, runtime};
+use crate::fixtures::{RuntimeFixture, RuntimeFuture, runtime};
 use aidash_server::federation::Federation;
 use futures_util::{
 	FutureExt,
@@ -15,10 +15,7 @@ use rstest::fixture;
 use std::sync::Arc;
 use std::{future::Future, pin::Pin};
 
-#[path = "settings.rs"]
-mod settings;
-#[allow(unused_imports)] // Process integration targets also serialize their fixture settings.
-pub(crate) use settings::{process_settings, settings_for};
+pub use crate::settings::{process_settings, settings_for};
 
 #[derive(Clone)]
 pub struct TestApplication {
@@ -28,10 +25,10 @@ pub struct TestApplication {
 	router: Arc<ServerRouter>,
 	#[allow(dead_code)]
 	// Only streaming request producers and raw transport cases use this client.
-	pub(crate) raw_http: reqwest::Client,
+	pub raw_http: reqwest::Client,
 	#[allow(dead_code)] // Only incremental SSE readers consume this transport.
-	pub(crate) streaming_http: reqwest::Client,
-	pub(crate) api_http: Arc<APIClient>,
+	pub streaming_http: reqwest::Client,
+	pub api_http: Arc<APIClient>,
 	_fixture_owner: Option<RuntimeFixture>,
 }
 
@@ -298,7 +295,10 @@ fn application_client(
 					"Authorization",
 					&format!(
 						"Bearer {}",
-						super::administrator_token(&runtime.await.federation.store.pool).await
+						crate::administrator::administrator_token(
+							&runtime.await.federation.store.pool
+						)
+						.await
 					),
 				)
 				.await

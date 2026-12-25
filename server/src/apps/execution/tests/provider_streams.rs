@@ -1,6 +1,6 @@
 //! Streamed OpenRouter completions against a scripted server-sent event fixture.
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::upstream_fixtures::{reply, upstream};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::upstream_fixtures::{reply, upstream};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider, NoProgress};
 use aidash_domain::{context::recovery::Failure, provider::progress::InferenceProgress};
 use aidash_server::{

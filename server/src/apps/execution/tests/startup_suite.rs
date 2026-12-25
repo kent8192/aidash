@@ -10,15 +10,15 @@ mod deployment;
 mod harness;
 #[path = "support/manage.rs"]
 mod manage;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[path = "offering.rs"]
 mod offering;
-#[path = "support/otlp.rs"]
-mod otlp;
+#[allow(unused_imports)]
+use aidash_server_test_support::otlp;
 #[path = "row_level_security.rs"]
 mod row_level_security;
 #[path = "tenancy.rs"]
 mod tenancy;
-#[path = "support/tenant_roots.rs"]
-mod tenant_roots;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_roots;

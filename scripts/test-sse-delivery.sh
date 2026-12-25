@@ -60,7 +60,7 @@ if [[ "${1:-}" == "--benchmark" ]]; then
   cargo build --locked -p aidash-server --release --bin aidash --message-format=json-render-diagnostics > "$AIDASH_SSE_EVIDENCE_DIR/candidate-release-build.jsonl"
   export AIDASH_SSE_CANDIDATE_BINARY="$AIDASH_SSE_EVIDENCE_DIR/candidate-aidash"
 fi
-cargo test --locked -p aidash-server --test sse_delivery --no-run --message-format=json-render-diagnostics > "$AIDASH_SSE_EVIDENCE_DIR/candidate-build.jsonl"
+cargo test --locked -p aidash-server --test collaboration --no-run --message-format=json-render-diagnostics > "$AIDASH_SSE_EVIDENCE_DIR/candidate-build.jsonl"
 python3 - <<'PY'
 import hashlib,json,os,pathlib,shutil,subprocess
 root=pathlib.Path(os.environ['AIDASH_SSE_EVIDENCE_DIR'])
@@ -74,8 +74,8 @@ artifacts=[json.loads(line) for line in (root/build_log).read_text().splitlines(
 binary=next(item['executable'] for item in artifacts if item.get('target',{}).get('name')=='aidash' and item.get('executable'))
 data['candidate_binary_sha256']=hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
 if os.environ['AIDASH_SSE_BENCHMARK']: shutil.copy2(binary,root/'candidate-aidash')
-data['commands']=['cargo test --locked -p aidash-server --test sse_delivery -- --nocapture --test-threads=1']
-if os.environ['AIDASH_SSE_BENCHMARK']: data['commands'].append('cargo test --locked -p aidash-server --test sse_delivery -- --ignored --nocapture --test-threads=1')
+data['commands']=['cargo test --locked -p aidash-server --test collaboration sse_delivery:: -- --nocapture --test-threads=1']
+if os.environ['AIDASH_SSE_BENCHMARK']: data['commands'].append('cargo test --locked -p aidash-server --test collaboration sse_delivery:: -- --ignored --nocapture --test-threads=1')
 data['image_metadata']=[]
 for name in data['service_images']:
     result=subprocess.run(['docker','image','inspect',name,'--format','{{json .Id}} {{json .RepoDigests}} {{json .Architecture}}'],capture_output=True,text=True)
@@ -84,10 +84,10 @@ data['docker_resources']=subprocess.check_output(['docker','info','--format','CP
 path.write_text(json.dumps(data,indent=2)+'\n')
 PY
 set +e
-cargo test --locked -p aidash-server --test sse_delivery -- --nocapture --test-threads=1 2>&1 | tee "$AIDASH_SSE_EVIDENCE_DIR/functional.log"
+cargo test --locked -p aidash-server --test collaboration sse_delivery:: -- --nocapture --test-threads=1 2>&1 | tee "$AIDASH_SSE_EVIDENCE_DIR/functional.log"
 sse_status=${PIPESTATUS[0]}
 if [[ "$sse_status" == 0 && "${1:-}" == "--benchmark" ]]; then
-  cargo test --locked -p aidash-server --test sse_delivery -- --ignored --nocapture --test-threads=1 2>&1 | tee "$AIDASH_SSE_EVIDENCE_DIR/benchmark.log"
+  cargo test --locked -p aidash-server --test collaboration sse_delivery:: -- --ignored --nocapture --test-threads=1 2>&1 | tee "$AIDASH_SSE_EVIDENCE_DIR/benchmark.log"
   sse_status=${PIPESTATUS[0]}
 fi
 set -e

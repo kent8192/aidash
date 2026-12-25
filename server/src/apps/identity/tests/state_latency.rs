@@ -11,16 +11,16 @@
 //! Statement counts come from the thread-local SQLx tracing recorder; field sizes
 //! are compact JSON values after parsing and reserializing the response.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
 use std::{
 	collections::BTreeMap,
 	time::{Duration, Instant},
 };
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 
 const THREADS: i64 = 665;
 const RUNS: i64 = 670;

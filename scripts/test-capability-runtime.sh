@@ -8,10 +8,9 @@ export RUSTC_WRAPPER=
 scripts/build-test-postgres.sh
 # Each case owns up to two independent twelve-connection pools.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
-# Scoped remote execution polls the full two-node HTTP/worker stack on each
-# integration-test thread. Give that deep async call path room beyond Rust's
-# 2 MiB default, which overflows on Linux in the lost-reply reconciliation case.
-export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+# Scoped remote execution and core capability tests poll the full two-node
+# HTTP/worker stack on each integration-test thread and exceed 8 MiB on Linux.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 exec python3 - "$@" <<'PY'
 import json, os, urllib.request, sys
 import pathlib, socket, subprocess, time
@@ -47,8 +46,18 @@ if not enterprise:
         if health.get('verified') is not True:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
-        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'core_capabilities'])
-    os.execvp('cargo', ['cargo','test','--locked','--features','capability-runtime-tests','--lib','--test','core_capabilities','--test','scoped_remote_execution','--test','migrations',*sys.argv[1:]])
+        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::'])
+    extra = sys.argv[1:]
+    for command in (
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--lib', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'identity', 'scoped_remote_execution::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'persistence', 'migrations::', *extra],
+    ):
+        result = subprocess.run(command)
+        if result.returncode != 0:
+            raise SystemExit(result.returncode)
+    raise SystemExit(0)
 
 # This opt-in gate owns the initial controller. Never attach to somebody else's
 # listener or reuse a journal from an earlier acceptance attempt.

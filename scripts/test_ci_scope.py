@@ -177,14 +177,21 @@ class CIScopeTests(unittest.TestCase):
         inventory = partitioner["inventory"](metadata, root)
         target_partitions = {item["target"]: partition for partition, items in inventory.items()
                              for item in items}
-        self.assertEqual(target_partitions["startup"], "persistence")
-        self.assertIn("startup", partitioner["command_arguments"](metadata, inventory, "persistence"))
+        self.assertEqual(target_partitions["persistence"], "persistence")
+        self.assertIn("persistence", partitioner["command_arguments"](metadata, inventory, "persistence"))
         for target in targets:
             path = "server/" + target["path"]
             with self.subTest(path=path, target=target["name"]):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
                 self.assertIn(target_partitions[target["name"]], json.loads(scope["rust_partitions"]))
+        # Every consolidated server/src/apps/** module must also select its owning partition.
+        manifest_map = partitioner["manifest_test_partitions"](root)
+        for path, expected_partitions in sorted(manifest_map.items()):
+            with self.subTest(manifest_path=path):
+                scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
+                                               base_ref="develop/0.1.0", changed_files=[path])
+                self.assertTrue(expected_partitions.issubset(set(json.loads(scope["rust_partitions"]))))
 
     def test_scope_cli_selects_persistence_for_startup_suite(self):
         root = Path(__file__).resolve().parents[1]
@@ -232,28 +239,61 @@ class CIScopeTests(unittest.TestCase):
             self.assertIn("persistence", selected_partitions)
             self.assertEqual(scope["run_rust_tests"], "true")
             # Feed selected partitions into the actual test partition argument builder
-            # and verify Cargo target `startup` is scheduled for execution.
+            # and verify the consolidated `persistence` target (which includes
+            # `startup_suite.rs` via `#[path]`) is scheduled for execution.
             executed_args = [
                 arg
                 for part in selected_partitions
                 for arg in partitioner["command_arguments"](metadata, inv, part)
             ]
-            self.assertIn("startup", executed_args)
+            self.assertIn("persistence", executed_args)
+            self.assertIn(
+                '#[path = "../src/apps/execution/tests/startup_suite.rs"]',
+                (root / "server/tests/persistence.rs").read_text(),
+            )
 
     def test_cross_app_shared_test_modules_select_all_consuming_partitions(self):
-        # federation_clock.rs is imported via #[path = "..."] by identity/tests/receiving_keys.rs
-        # and federation/transactions/tests/{node_purge.rs,protocol_acceptance/receiving_keys.rs}.
+        # Shared support migrated into aidash-server-test-support triggers full CI.
         clock_scope = ci_scope.compute_scope(
             event_name="pull_request",
             ref="refs/pull/120/merge",
             base_ref="develop/0.1.0",
-            changed_files=["server/src/apps/execution/tests/support/federation_clock.rs"],
+            changed_files=["crates/aidash-server-test-support/src/federation_clock.rs"],
         )
-        self.assertEqual(clock_scope["mode"], "scoped")
-        clock_partitions = set(json.loads(clock_scope["rust_partitions"]))
+        self.assertEqual(clock_scope["mode"], "full")
         self.assertTrue(
-            {"server-unit", "execution", "persistence", "identity", "federation"}.issubset(clock_partitions),
-            clock_partitions,
+            {"server-unit", "execution", "persistence", "identity", "federation"}.issubset(
+                set(json.loads(clock_scope["rust_partitions"]))
+            )
+        )
+
+        # provider_fixtures.rs is imported via #[path = "..."] by registry (collaboration)
+        # and federation/remote/tests/outbound_discovery.rs (federation).
+        provider_scope = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/120/merge",
+            base_ref="develop/0.1.0",
+            changed_files=["server/src/apps/execution/tests/provider_fixtures.rs"],
+        )
+        self.assertEqual(provider_scope["mode"], "scoped")
+        provider_partitions = set(json.loads(provider_scope["rust_partitions"]))
+        self.assertTrue(
+            {"server-unit", "execution", "persistence", "collaboration", "federation"}.issubset(provider_partitions),
+            provider_partitions,
+        )
+
+        # identity/tests/deployment.rs is imported via #[path = "..."] by execution/tests/startup_suite.rs (persistence).
+        deploy_scope = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/120/merge",
+            base_ref="develop/0.1.0",
+            changed_files=["server/src/apps/identity/tests/deployment.rs"],
+        )
+        self.assertEqual(deploy_scope["mode"], "scoped")
+        self.assertTrue(
+            {"server-unit", "identity", "execution", "persistence"}.issubset(
+                set(json.loads(deploy_scope["rust_partitions"]))
+            )
         )
 
         # run_fixtures.rs is imported via #[path = "..."] by collections and drives tests (collaboration).
@@ -350,7 +390,8 @@ class CIScopeTests(unittest.TestCase):
     def test_execution_production_and_shared_test_support_select_persistence(self):
         for path in (
             "server/src/apps/execution/repositories/capability_objects.rs",
-            "server/src/apps/execution/tests/support/fixtures.rs",
+            "crates/aidash-server-test-support/src/fixtures.rs",
+            "server/src/apps/execution/tests/support/worker_process.rs",
             "server/src/apps/execution/tests/postgres/typed_state.rs",
             "server/src/apps/execution/tests/gateway_row_locks.rs",
         ):

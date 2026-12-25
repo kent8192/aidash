@@ -7,11 +7,11 @@ use aidash_domain::{
 	tool::RefusalKind,
 };
 use aidash_server::{federation::Federation, harness::Harness};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 const LISTED: &str = "listed-agent";
 

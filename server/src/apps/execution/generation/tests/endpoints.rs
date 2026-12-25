@@ -1,5 +1,5 @@
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::{assert_json, endpoint, subject};
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::generation::models::{GenerationBudget, GenerationUsage};
 use aidash_server::generation::provision;

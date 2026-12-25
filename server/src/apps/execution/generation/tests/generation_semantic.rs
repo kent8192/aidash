@@ -8,9 +8,9 @@ use futures_util::{
 use upstream_fixtures::{async_upstream, reply};
 #[path = "../../tests/support/worker_process.rs"]
 mod worker_process;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use worker_process::WorkerProcess;
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
 
 use aidash_server::{federation::Federation, harness::Harness, semantic};
 

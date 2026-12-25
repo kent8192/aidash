@@ -1,11 +1,5 @@
 //! Production-router and PostgreSQL proof of Provider Credential isolation and secrecy.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/process_authority.rs"]
-mod process_authority;
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
 use aidash_application::{
 	Result,
@@ -17,6 +11,12 @@ use aidash_application::{
 };
 use aidash_domain::provider_credentials::Provider;
 use aidash_server::apps::identity::repositories::provider_credentials::NativeRepository;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::process_authority;
 use async_trait::async_trait;
 use endpoint_fixtures::{EndpointFixture, assert_json, endpoint};
 use native_database::{DatabaseFixture, database};

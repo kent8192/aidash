@@ -1,9 +1,9 @@
 //! Receiving trust is owned by actual HTTP admission and PostgreSQL CAS. Crypto
 //! details are covered by capability; this fixture owns persistence/lifecycle.
 #![allow(clippy::disallowed_methods)] // This fixture verifies persisted key transitions.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_server::federation::Federation;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::{bootstrap, cleanup};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -132,8 +132,8 @@ async fn post(app: &common::TestApplication, raw: &str, body: &Value) -> (u16, V
 	)
 }
 
-#[path = "../../execution/tests/support/federation_clock.rs"]
-mod federation_clock;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation_clock;
 use federation_clock::Clock;
 
 #[rstest::rstest]

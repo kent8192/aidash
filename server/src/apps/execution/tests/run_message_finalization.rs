@@ -1,13 +1,12 @@
-#![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
-#[path = "support/fixtures.rs"]
-mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 

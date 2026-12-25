@@ -6,9 +6,9 @@ use reinhardt::ServerRouter as Router;
 use rstest::fixture;
 use upstream::reply;
 
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_server::{domain::NewTask, registry::Entry};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;

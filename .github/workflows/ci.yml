@@ -380,11 +380,11 @@ jobs:
       - name: Repeat concurrent file calls during verification
         if: github.event_name == 'pull_request'
         env:
-          RUST_MIN_STACK: "8388608"
+          RUST_MIN_STACK: "33554432"
           AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
         run: |
           # Recheck the cross-database race when its fixture or blob writer changes.
-          if git diff --quiet HEAD^1 HEAD -- server/src/apps/execution/tests/support/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
+          if git diff --quiet HEAD^1 HEAD -- crates/aidash-server-test-support/src/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
             exit 0
           fi
           scripts/build-test-postgres.sh
@@ -394,7 +394,7 @@ jobs:
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           for attempt in {1..20}; do
             echo "Concurrent attachment copies, pass $attempt"
-            cargo test --locked --test execution_authorization subnode_end_waits_for_a_call_in_progress -- --test-threads=4
+            cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
           done
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
@@ -408,7 +408,7 @@ jobs:
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
     runs-on: ubuntu-latest
     # Compiles aidash_server once and streams per-partition archives to keep
-    # peak disk bounded by a single partition's test binaries (ADR 0264).
+    # peak disk bounded by a single partition's test binaries (ADR 0269, ADR 0264).
     timeout-minutes: 300
     env:
       CARGO_INCREMENTAL: "0"
@@ -425,8 +425,12 @@ jobs:
         run: |
           scripts/free-ci-runner-disk.sh
           scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -451,7 +455,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
           mkdir -p ci-partition-foundation
           mv rust-tests-foundation.tar.gz ci-partition-foundation/
           printf '%s\n' '${{ github.sha }}' > ci-partition-foundation/BUILD_SHA
@@ -478,7 +482,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
           mkdir -p ci-partition-server-unit
           mv rust-tests-server-unit.tar.gz ci-partition-server-unit/
           printf '%s\n' '${{ github.sha }}' > ci-partition-server-unit/BUILD_SHA
@@ -505,7 +509,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-archive --clean-test-binaries
           mkdir -p ci-partition-identity
           mv rust-tests-identity.tar.gz ci-partition-identity/
           printf '%s\n' '${{ github.sha }}' > ci-partition-identity/BUILD_SHA
@@ -532,7 +536,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
           mkdir -p ci-partition-execution
           mv rust-tests-execution.tar.gz ci-partition-execution/
           printf '%s\n' '${{ github.sha }}' > ci-partition-execution/BUILD_SHA
@@ -559,7 +563,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition persistence --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition persistence --build-archive --clean-test-binaries
           mkdir -p ci-partition-persistence
           mv rust-tests-persistence.tar.gz ci-partition-persistence/
           printf '%s\n' '${{ github.sha }}' > ci-partition-persistence/BUILD_SHA
@@ -586,7 +590,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition collaboration --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition collaboration --build-archive --clean-test-binaries
           mkdir -p ci-partition-collaboration
           mv rust-tests-collaboration.tar.gz ci-partition-collaboration/
           printf '%s\n' '${{ github.sha }}' > ci-partition-collaboration/BUILD_SHA
@@ -613,7 +617,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
           mkdir -p ci-partition-federation
           mv rust-tests-federation.tar.gz ci-partition-federation/
           printf '%s\n' '${{ github.sha }}' > ci-partition-federation/BUILD_SHA
@@ -640,7 +644,7 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition knowledge-marketplace --build-archive --clean-test-binaries
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition knowledge-marketplace --build-archive --clean-test-binaries
           mkdir -p ci-partition-knowledge-marketplace
           mv rust-tests-knowledge-marketplace.tar.gz ci-partition-knowledge-marketplace/
           printf '%s\n' '${{ github.sha }}' > ci-partition-knowledge-marketplace/BUILD_SHA
@@ -745,9 +749,24 @@ jobs:
           workspaces: "enterprise -> target"
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
+      - name: Verify swap and disk reserve after Docker cache restore
+        run: scripts/setup-ci-swap.sh --verify
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build
+        env:
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
         run: |
           scripts/build-test-postgres.sh
           profile=$(mktemp -d)
@@ -755,7 +774,7 @@ jobs:
           export AIDASH_CAPABILITY_PROFILE="$profile/profile.json"
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
-          export RUST_TEST_THREADS=2 RUST_MIN_STACK=8388608
+          export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
           cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web

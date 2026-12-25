@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Restore a streamed Rust test partition archive, verifying BUILD_SHA and
-# SHA256 checksums strictly (ADR 0264).
+# SHA-256 checksums strictly without buffering the archive into RAM
+# (ADR 0269, ADR 0264).
 #
 # - Partial downloads, truncated/malformed manifests, checksum corruption, or
 #   SHA mismatches are always fatal.
@@ -65,7 +66,9 @@ for name in expected:
     target = directory / name
     if not target.is_file() or target.is_symlink():
         raise SystemExit(f"Expected regular file missing or symlinked: {target}")
-    actual_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    # Test archives can be larger than available RAM on the shard runner.
+    with target.open("rb") as source:
+        actual_digest = hashlib.file_digest(source, "sha256").hexdigest()
     if actual_digest != seen[name]:
         raise SystemExit(
             f"SHA-256 mismatch for {name}: manifest={seen[name]} actual={actual_digest}"

@@ -1,9 +1,9 @@
 //! Route selection and settlement by the built-in Auto approval judge.
 #![allow(clippy::disallowed_methods)] // Fixture reads across Tenant boundaries.
-#[path = "support/fixtures.rs"]
-mod common;
-#[path = "support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::RunPhase, harness::Harness};

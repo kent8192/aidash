@@ -1,10 +1,10 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::StatusCode;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 use aidash_server::{config::OidcConfig, federation::Federation};
 

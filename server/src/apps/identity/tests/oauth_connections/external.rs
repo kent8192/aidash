@@ -13,8 +13,8 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[path = "../../../execution/tests/support/secret_attachment.rs"]
-mod secret_attachment;
+#[allow(unused_imports)]
+use aidash_server_test_support::secret_attachment;
 // Terminate TLS in front of the msw worker so registration exercises the production
 // HTTPS requirement and both callers reach the same protected resource.
 async fn tls_upstream(

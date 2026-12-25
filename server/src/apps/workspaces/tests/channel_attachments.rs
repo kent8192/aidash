@@ -1,11 +1,11 @@
 //! HTTP regressions using Reinhardt server, API client, DI and database fixtures.
-use crate::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
+use super::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[path = "../../execution/tests/support/tus.rs"]
-mod tus;
+#[allow(unused_imports)]
+use aidash_server_test_support::tus;
 
 pub(crate) async fn tus_upload(
 	app: &EndpointFixture,

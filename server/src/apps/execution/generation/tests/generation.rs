@@ -9,12 +9,12 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
-use upstream_fixtures::{async_upstream, reply};
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
-#[path = "../../tests/support/late_subnode.rs"]
-mod late_subnode;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 use common::*;
+use upstream_fixtures::{async_upstream, reply};
 
 use serde_json::{Value, json};
 

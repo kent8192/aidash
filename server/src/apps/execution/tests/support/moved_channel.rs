@@ -1,8 +1,5 @@
 //! HTTP probes for the two-database Node move fixture.
-#[path = "browser_context.rs"]
-mod browser_context;
-#[path = "tenant_roots.rs"]
-mod tenant_roots;
+use aidash_server_test_support::{browser_context, tus};
 
 use browser_context::BrowserMapping;
 use reinhardt::query::{
@@ -201,9 +198,6 @@ pub(super) async fn assert_active(admin: &BrowserMapping, live: Uuid, retired: U
 	assert!(rows.iter().any(|row| row["id"] == json!(live)), "{page}");
 	assert!(rows.iter().all(|row| row["id"] != json!(retired)), "{page}");
 }
-
-#[path = "tus.rs"]
-mod tus;
 
 const EVIDENCE: &[u8] = b"Evidence for the moved channel";
 

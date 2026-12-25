@@ -2,15 +2,15 @@
 //! imports against a GitHub-like fake, and Provider tool Bindings and approvals (ADR 0103).
 #![allow(clippy::disallowed_methods)] // Fixtures and assertions read rows outside a scope.
 #[path = "tool_registrations/github.rs"]
-mod github;
+pub(crate) mod github;
 #[path = "tool_registrations/imports.rs"]
 mod imports;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[path = "tool_registrations/provider_tools.rs"]
 mod provider_tools;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::endpoint as support;
 
 use aidash_domain::identity::tenancy::{ADMINISTRATORS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};

@@ -1,5 +1,5 @@
+use super::run_fixtures::run;
 use crate::native_database::{DatabaseFixture, database};
-use crate::run_fixtures::run;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{
 	apps::execution::models::{Run, RunInput, states::RunPhase},
@@ -100,7 +100,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 			updated_at: Utc::now() + Duration::seconds(index as i64),
 			..terminal_run.clone()
 		};
-		crate::run_fixtures::insert_run(&store.pool, &run).await;
+		super::run_fixtures::insert_run(&store.pool, &run).await;
 		if input {
 			let record = RunInput::build()
 				.tenant("acme")

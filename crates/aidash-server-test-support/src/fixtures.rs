@@ -7,7 +7,6 @@ use aidash_server::{
 	store::Store,
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
-use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
@@ -272,41 +271,32 @@ pub fn browser_session_digest(value: impl AsRef<[u8]>) -> Vec<u8> {
 	digest.finalize().to_vec()
 }
 
-#[path = "environment.rs"]
-mod environment;
-#[allow(unused_imports)] // Only suites whose tests have hung use the whole-test backstop.
-pub use environment::TEST_BOUND;
-#[allow(unused_imports)] // Sixteen-Node acceptance cases need a separate connection budget.
-pub use environment::isolated_test_environment;
-#[allow(unused_imports)] // Process-level SSE scenarios control a certified broker.
-pub use environment::nats::{CertifiedNats, certified_nats};
-use environment::postgres;
-#[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use environment::postgres::{admin_pool, owner_pool, with_login};
-pub use environment::{TestEnvironment, test_environment};
-#[path = "application.rs"]
-mod application;
+use crate::application;
+pub use crate::duty_tools;
+pub use crate::environment;
+pub use crate::federation as peering;
+pub use crate::nats::{CertifiedNats, certified_nats};
+use crate::peer;
+use crate::postgres;
+pub use crate::postgres::{admin_pool, owner_pool, with_login};
+pub use crate::upstream as upstream_fixtures;
 #[allow(unused_imports)] // Each binary uses only its required fixture constructors.
 pub use application::{
 	ApplicationFixture, ApplicationFuture, RouterTransform, TestApplication, application,
 	application_with, application_with_event_streams, application_with_settings,
 	direct_application, native_application, streaming_http_client,
 };
-#[path = "duty_tools.rs"]
-pub mod duty_tools;
-#[path = "peer.rs"]
-mod peer;
-#[path = "federation.rs"]
-pub mod peering;
-#[path = "upstream.rs"]
-pub mod upstream_fixtures;
 #[allow(unused_imports)] // Worker-process fixtures share this settings module.
-pub(crate) use application::{process_settings, settings_for};
+pub use application::{process_settings, settings_for};
+#[allow(unused_imports)] // Only suites whose tests have hung use the whole-test backstop.
+pub use environment::TEST_BOUND;
+#[allow(unused_imports)] // Sixteen-Node acceptance cases need a separate connection budget.
+pub use environment::isolated_test_environment;
+pub use environment::{TestEnvironment, test_environment};
 #[allow(unused_imports)] // Only federation suites consume fixed-origin application fixtures.
 pub use peer::{FixedServerGuard as PeerServerGuard, PeerFixture, PeerFuture, native_peer};
 
-#[path = "browser_context.rs"]
-mod browser_context;
+use crate::browser_context;
 
 /// A Tenant Administrator acting through a browser Mapping, in an application
 /// whose browser sign-in is on (#484). See [`browser_context::BrowserMapping`].
@@ -384,8 +374,7 @@ pub async fn set_peer_mapping(
 	}
 }
 
-#[path = "administrator.rs"]
-mod administrator;
+use crate::administrator;
 #[allow(unused_imports)] // Most suites need only the bearer token.
 pub use administrator::issued_administrator;
 #[allow(unused_imports)]
@@ -436,8 +425,7 @@ pub async fn lease_entered_run(store: &Store, worker: Uuid) -> aidash_server::do
 	run
 }
 
-#[path = "tenant_roots.rs"]
-mod tenant_roots;
+use crate::tenant_roots;
 #[allow(unused_imports)] // Only suites that issue the first Subject Credential use it.
 pub use tenant_roots::issued_credential;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
@@ -1624,8 +1612,7 @@ pub async fn bootstrap_conducted(
 	(policy, token, handoff)
 }
 
-#[path = "process_authority.rs"]
-pub mod process_authority;
+pub use crate::process_authority;
 
 /// Explicit native process settings for the fixture's isolated database.
 #[allow(dead_code)]
@@ -1714,21 +1701,22 @@ pub fn native_process_args(_f: &Federation, mode: &str) -> Vec<String> {
 }
 
 /// Every migration of the installed build: Community's, then the build's own.
+/// Cached once per process per migration-root set (ADR 0269).
 pub async fn native_migrations() -> Vec<reinhardt::db::migrations::Migration> {
-	let server = PathBuf::from(aidash_server::bootstrap::build::Build::COMMUNITY.manifest_dir);
-	let mut migrations = Vec::new();
-	for root in aidash_server::bootstrap::build::current().migration_roots(&server) {
-		migrations.extend(
-			FilesystemSource::new(root)
-				.all_migrations()
-				.await
-				.expect("load the native migration graph"),
-		);
-	}
-	migrations
+	let roots = active_migration_roots();
+	crate::migrations::load_cached_migrations(&roots)
+		.await
+		.migrations
+		.as_ref()
+		.clone()
 }
 
-pub(crate) fn fixture_cache_salt() -> aidash_integrations::inference::CacheSaltKeys {
+pub fn active_migration_roots() -> Vec<PathBuf> {
+	let server = PathBuf::from(aidash_server::bootstrap::build::Build::COMMUNITY.manifest_dir);
+	aidash_server::bootstrap::build::current().migration_roots(&server)
+}
+
+pub fn fixture_cache_salt() -> aidash_integrations::inference::CacheSaltKeys {
 	aidash_integrations::inference::CacheSaltKeys::new(
 		&[aidash_integrations::inference::CacheSaltKey {
 			version: 1,
@@ -1759,14 +1747,11 @@ pub async fn native_store(database_url: &str, node: &str) -> Store {
 	.with_cache_salt(Some(fixture_cache_salt()))
 }
 
-#[allow(dead_code)]
-#[path = "native_request.rs"]
-mod native_request;
+use crate::native_request;
 #[allow(unused_imports)]
 pub use native_request::{captured_context, chat_media_parts};
 
-#[path = "state.rs"]
-mod state;
+use crate::state;
 #[allow(unused_imports)] // Shared fixture exports vary by integration target.
 pub use state::{context, pending, tool_call, tool_pending};
 
@@ -1791,6 +1776,17 @@ pub struct ExecutionDatabase {
 	pub owner_url: String,
 	pub schema: String,
 	environment: Arc<TestEnvironment>,
+}
+
+impl Drop for ExecutionDatabase {
+	fn drop(&mut self) {
+		if !self.environment.is_isolated() {
+			postgres::schedule_database_drop(
+				self.environment.database_url.clone(),
+				self.schema.clone(),
+			);
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -1839,38 +1835,52 @@ pub fn execution_database(
 		let environment = test_environment.await;
 
 		let database = format!("{prefix}_{}", Uuid::new_v4().simple());
-		// The preserved baseline names public explicitly. Isolate databases, not
-		// search paths. TestEnvironment owns the container and every database, so
-		// unwinding also removes fixtures that never reach explicit cleanup.
-		// Each stage names the database, which the PostgreSQL snapshot of a
-		// hang lists for every session connected to it (#320).
-		let logins = environment
-			.bounded_setup(
-				format!("create the fixture database {database}"),
-				postgres::prepare_database(
-					&environment.database_url,
-					&database,
-					postgres::PgroongaRecovery::Off,
-				),
-			)
-			.await;
-		// Migrations run as the owner; everything else uses the server role.
-		environment
-			.bounded_setup(format!("migrate the fixture database {database}"), async {
-				let owner = PgPoolOptions::new()
-					.max_connections(2)
-					.connect(&logins.owner_url)
-					.await
-					.unwrap();
-				let migrations = native_migrations().await;
-				postgres::apply_migrations(
-					DatabaseConnection::new(Arc::new(PostgresBackend::new(owner.clone()))),
-					&migrations,
+		let roots = active_migration_roots();
+		let logins = if environment.is_isolated() {
+			// Isolated durable environments retain full migration execution directly on
+			// the dedicated container (ADR 0269).
+			let logins = environment
+				.bounded_setup(
+					format!("create the fixture database {database}"),
+					postgres::prepare_database(
+						&environment.database_url,
+						&database,
+						postgres::PgroongaRecovery::Off,
+					),
 				)
 				.await;
-				owner.close().await;
-			})
-			.await;
+			environment
+				.bounded_setup(format!("migrate the fixture database {database}"), async {
+					let owner = PgPoolOptions::new()
+						.max_connections(2)
+						.connect(&logins.owner_url)
+						.await
+						.unwrap();
+					let cached = crate::migrations::load_cached_migrations(&roots).await;
+					postgres::apply_migrations(
+						DatabaseConnection::new(Arc::new(PostgresBackend::new(owner.clone()))),
+						&cached.migrations,
+					)
+					.await;
+					owner.close().await;
+				})
+				.await;
+			logins
+		} else {
+			// Ordinary tests clone an on-demand migrated template database with
+			// `STRATEGY FILE_COPY` (ADR 0269).
+			environment
+				.bounded_setup(
+					format!("clone template database for {database}"),
+					crate::migrations::provision_cloned_database(
+						&environment.database_url,
+						&roots,
+						&database,
+						postgres::PgroongaRecovery::Off,
+					),
+				)
+				.await
+		};
 		let url = logins.server_url;
 		// The server's own pool: it confirms that a cancelled step's transaction
 		// has ended when the connection comes back, which the step waits for.

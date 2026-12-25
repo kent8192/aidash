@@ -7,23 +7,23 @@
 //! without asking the second Node: its silence or its deletion hides nothing.
 //! Delegation and admission still reach that Node.
 use aidash_application::tenancy::TEST_FIXTURE;
-use common::upstream_fixtures;
-use futures_util::{FutureExt, future::BoxFuture};
-use std::{
-	sync::{Arc, Mutex},
-	time::Duration,
-};
-use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_domain::nodes::{NodeAddress, NodeName};
 use aidash_server::{
 	domain::{Run, Task},
 	federation::Federation,
 	harness::Harness,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::upstream_fixtures;
 use common::*;
+use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+use upstream_fixtures::{async_upstream, reply};
 use uuid::Uuid;
 
 /// What the scripted model does, decided from the transcript it is sent so

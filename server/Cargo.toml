@@ -145,6 +145,8 @@ metrics-opentelemetry.workspace = true
 cfg_aliases = "0.2"
 
 [dev-dependencies]
+aidash-test-infra.workspace = true
+aidash-server-test-support.workspace = true
 # In-process recorder for unit tests that read counters (#1428).
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # Test OTLP receiver for process tests that check metrics (#1428).
@@ -180,374 +182,51 @@ default = []
 commands-shell = ["reinhardt/commands-shell"]
 capability-runtime-tests = []
 
-# Keep every test target with its owning application. Shared fixture modules are
-# not independent test binaries. Cargo still provides CARGO_BIN_EXE_manage.
+# Consolidated partition integration binaries + four process-isolated targets (ADR 0269).
+# Application-owned test source files remain under `server/src/apps/.../tests/`.
 
 [[test]]
-name = "receiving_keys"
-path = "src/apps/identity/tests/receiving_keys.rs"
+name = "identity"
+path = "tests/identity.rs"
 
 [[test]]
-name = "agent_plugin_runs"
-path = "src/apps/execution/tests/agent_plugin_runs.rs"
+name = "execution"
+path = "tests/execution.rs"
 
 [[test]]
-name = "agent_workbenches"
-path = "src/apps/registry/workbench/tests/agent_workbenches.rs"
+name = "persistence"
+path = "tests/persistence.rs"
 
 [[test]]
-name = "commands"
-path = "src/apps/execution/tests/commands.rs"
+name = "collaboration"
+path = "tests/collaboration.rs"
 
 [[test]]
-name = "context_journal"
-path = "src/apps/execution/tests/context_journal.rs"
+name = "federation"
+path = "tests/federation.rs"
 
 [[test]]
-name = "context_compaction"
-path = "src/apps/execution/tests/context_compaction.rs"
+name = "knowledge_marketplace"
+path = "tests/knowledge_marketplace.rs"
 
-[[test]]
-name = "approval_judge"
-path = "src/apps/execution/tests/approval_judge.rs"
-
-[[test]]
-name = "research_pdf"
-path = "src/apps/execution/tests/research_pdf.rs"
-
-[[test]]
-name = "page_reading"
-path = "src/apps/execution/tests/page_reading.rs"
-
-[[test]]
-name = "decision_journal"
-path = "src/apps/execution/tests/decision_journal.rs"
-
-[[test]]
-name = "dashboard_oidc"
-path = "src/apps/identity/tests/dashboard_oidc.rs"
+# Process-isolated integration targets that mutate process-global state (ADR 0269):
+# - `authority_changes`: sets `AIDASH_POLICY_WAIT_SECONDS`
+# - `provider_credentials`: installs a `#[ctor::ctor]` global `tracing` subscriber
+# - `execution_pods`: sets `AIDASH_CAPABILITY_PROFILE`
+# - `page_reading`: enables process-global `aidash_server::research::configure`
 
 [[test]]
 name = "authority_changes"
 path = "src/apps/identity/tests/authority_changes.rs"
 
 [[test]]
-name = "safety_stop"
-path = "src/apps/identity/tests/safety_stop.rs"
-
-[[test]]
-name = "run_control"
-path = "src/apps/identity/tests/run_control.rs"
-
-[[test]]
-name = "declined_calls"
-path = "src/apps/identity/tests/declined_calls.rs"
-
-[[test]]
-name = "decision_counts"
-path = "src/apps/identity/tests/decision_counts.rs"
-
-[[test]]
-name = "approval_governs_use"
-path = "src/apps/identity/tests/approval_governs_use.rs"
-
-[[test]]
-name = "demo_data"
-path = "src/apps/identity/tests/demo_data.rs"
-
-[[test]]
-name = "provider_authorizations"
-path = "src/apps/identity/tests/provider_authorizations.rs"
-
-[[test]]
-name = "oauth_connections"
-path = "src/apps/identity/tests/oauth_connections.rs"
-
-[[test]]
-name = "site_signins"
-path = "src/apps/identity/tests/site_signins.rs"
-
-[[test]]
-name = "plan_connections"
-path = "src/apps/identity/tests/plan_connections.rs"
-
-[[test]]
-name = "approval_preferences"
-path = "src/apps/identity/tests/approval_preferences.rs"
-
-[[test]]
-name = "conducted_scenarios"
-path = "src/apps/workspaces/tests/conductor_scenarios_suite.rs"
-
-[[test]]
-name = "endpoints"
-path = "src/apps/execution/tests/endpoint_suite.rs"
-
-[[test]]
-name = "event_bus"
-path = "src/apps/execution/tests/event_bus.rs"
-
-[[test]]
-name = "framework_regressions"
-path = "src/apps/execution/tests/framework_regressions.rs"
-
-[[test]]
-name = "execution_authorization"
-path = "src/apps/identity/tests/execution_authorization.rs"
-
-[[test]]
-name = "generation"
-path = "src/apps/execution/generation/tests/generation.rs"
-
-[[test]]
-name = "generation_semantic"
-path = "src/apps/execution/generation/tests/generation_semantic.rs"
-
-[[test]]
-name = "inference_cancellation"
-path = "src/apps/execution/tests/inference_cancellation.rs"
-
-[[test]]
-name = "inference_progress"
-path = "src/apps/execution/tests/inference_progress.rs"
-
-[[test]]
-name = "interaction_authorization"
-path = "src/apps/identity/tests/interaction_authorization.rs"
-
-[[test]]
-name = "migrations"
-path = "src/apps/execution/tests/migrations.rs"
-
-[[test]]
-name = "preview_gateway"
-path = "src/apps/execution/tests/preview_gateway.rs"
-
-[[test]]
-name = "observation"
-path = "src/apps/execution/tests/observation.rs"
-
-[[test]]
-name = "orchestration"
-path = "src/apps/operations/tests/orchestration.rs"
-
-[[test]]
-name = "outbound_discovery"
-path = "src/apps/federation/remote/tests/outbound_discovery.rs"
-
-[[test]]
-name = "peer_authorization"
-path = "src/apps/federation/peer/tests/peer_authorization.rs"
-
-[[test]]
-name = "peer_execution"
-path = "src/apps/federation/peer/tests/peer_execution.rs"
-
-[[test]]
-name = "personal_agents"
-path = "src/apps/registry/tests/personal_agents.rs"
-
-[[test]]
-name = "policy"
-path = "src/apps/identity/tests/domain_policy.rs"
-
-[[test]]
-name = "postgres"
-path = "src/apps/execution/tests/postgres.rs"
-
-[[test]]
-name = "provider_timeout_persistence"
-path = "src/apps/registry/tests/provider_timeout_persistence.rs"
-
-[[test]]
-name = "providers"
-path = "src/apps/execution/tests/provider_suite.rs"
-
-[[test]]
-name = "outage_turn_wakes"
-path = "src/apps/execution/tests/outage_turn_wakes.rs"
-
-[[test]]
-name = "record_constraints"
-path = "src/apps/execution/tests/record_constraints.rs"
-
-[[test]]
-name = "registry_and_execution_contracts"
-path = "src/apps/registry/tests/registry_and_execution_contracts.rs"
-
-[[test]]
-name = "reinhardt_persistence"
-path = "src/apps/execution/tests/persistence_suite.rs"
-
-[[test]]
-name = "remote_admission"
-path = "src/apps/federation/remote/tests/remote_admission.rs"
-
-[[test]]
-name = "remote_grants"
-path = "src/apps/federation/remote/tests/remote_grants.rs"
-
-[[test]]
-name = "remote_reads"
-path = "src/apps/federation/remote/tests/remote_reads.rs"
-
-[[test]]
-name = "resource_authorization"
-path = "src/apps/identity/tests/resource_authorization.rs"
-
-[[test]]
-name = "run_message_finalization"
-path = "src/apps/execution/tests/run_message_finalization.rs"
-
-[[test]]
-name = "run_message_remote"
-path = "src/apps/federation/remote/tests/run_message_remote.rs"
-
-[[test]]
-name = "semantic"
-path = "src/apps/knowledge/tests/semantic.rs"
-
-[[test]]
-name = "startup"
-path = "src/apps/execution/tests/startup_suite.rs"
-
-[[test]]
-name = "streaming"
-path = "src/apps/execution/tests/streaming.rs"
-
-[[test]]
-name = "tool_batches"
-path = "src/apps/execution/tests/tool_batches.rs"
-
-[[test]]
-name = "tool_dispatch"
-path = "src/apps/execution/tests/tool_dispatch.rs"
-
-[[test]]
-name = "tool_dispatch_runs"
-path = "src/apps/execution/tests/tool_dispatch_runs.rs"
-
-[[test]]
-name = "transaction_protocol"
-path = "src/apps/federation/transactions/tests/protocol_suite.rs"
-
-[[test]]
-name = "workbench_regressions"
-path = "src/apps/registry/workbench/tests/workbench_regressions.rs"
-
-[[test]]
-name = "core_capabilities"
-path = "src/apps/execution/capabilities/tests/core_capabilities.rs"
+name = "provider_credentials"
+path = "src/apps/identity/tests/provider_credentials.rs"
 
 [[test]]
 name = "execution_pods"
 path = "src/apps/execution/capabilities/tests/execution_pods.rs"
 
 [[test]]
-name = "http_protection"
-path = "src/apps/execution/tests/http_protection.rs"
-
-[[test]]
-name = "multimodal_run"
-path = "src/apps/execution/tests/multimodal_run.rs"
-
-[[test]]
-name = "other_node_reads"
-path = "src/apps/identity/tests/other_node_reads.rs"
-
-[[test]]
-name = "scoped_remote_execution"
-path = "src/apps/identity/tests/scoped_remote_execution.rs"
-
-[[test]]
-name = "sse_delivery"
-path = "src/apps/workspaces/sse/tests/sse_delivery.rs"
-
-[[test]]
-name = "worker_activation"
-path = "src/apps/execution/tests/worker_activation.rs"
-
-[[test]]
-name = "transactions"
-path = "src/apps/federation/transactions/tests/transactions.rs"
-
-[[test]]
-name = "transaction_acceptance"
-path = "src/apps/federation/transactions/tests/protocol_acceptance.rs"
-
-[[test]]
-name = "marketplace_authorization"
-path = "src/apps/marketplace/tests/marketplace_authorization.rs"
-
-[[test]]
-name = "marketplace_recipient_tenant"
-path = "src/apps/marketplace/tests/recipient_tenant.rs"
-
-[[test]]
-name = "composite_keys"
-path = "src/apps/execution/tests/composite_keys.rs"
-
-[[test]]
-name = "desktop_auth"
-path = "src/apps/identity/tests/desktop_auth.rs"
-
-[[test]]
-name = "desktop_review"
-path = "src/apps/identity/tests/desktop_review.rs"
-
-[[test]]
-name = "registry_provider_bindings"
-path = "src/apps/registry/tests/provider_bindings.rs"
-
-[[test]]
-name = "tenant_registry_acceptance"
-path = "src/apps/registry/tests/tenant_registry_acceptance.rs"
-
-[[test]]
-name = "tool_registrations"
-path = "src/apps/registry/tests/tool_registrations.rs"
-
-
-[[test]]
-name = "provider_credentials"
-path = "src/apps/identity/tests/provider_credentials.rs"
-
-[[test]]
-name = "egress_gateway"
-path = "src/apps/execution/tests/egress_gateway.rs"
-
-[[test]]
-name = "secret_readiness"
-path = "src/apps/identity/tests/secret_readiness.rs"
-
-[[test]]
-name = "oauth_clients"
-path = "src/apps/identity/tests/oauth_clients.rs"
-
-[[test]]
-name = "state_latency"
-path = "src/apps/identity/tests/state_latency.rs"
-
-[[test]]
-name = "state_statement_count"
-path = "src/apps/identity/tests/state_statement_count.rs"
-
-[[test]]
-name = "thread_statement_count"
-path = "src/apps/identity/tests/thread_statement_count.rs"
-
-[[test]]
-name = "state_light_runs"
-path = "src/apps/identity/tests/state_light_runs.rs"
-
-[[test]]
-name = "domain_definitions"
-path = "src/apps/registry/tests/domain_definitions.rs"
-
-[[test]]
-name = "domain_duties"
-path = "src/apps/workspaces/tests/domain_duties.rs"
-
-[[test]]
-name = "journal_hybrid_cache"
-path = "src/apps/workspaces/tests/journal_hybrid_cache.rs"
+name = "page_reading"
+path = "src/apps/execution/tests/page_reading.rs"

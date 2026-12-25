@@ -14,8 +14,8 @@ use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-#[path = "support/framework_serializers.rs"]
-mod serializers;
+#[allow(unused_imports)]
+use aidash_server_test_support::framework_serializers as serializers;
 use reinhardt::rest::openapi::ToSchema;
 use serializers::Metadata;
 

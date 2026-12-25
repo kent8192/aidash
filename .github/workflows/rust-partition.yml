@@ -23,6 +23,7 @@ env:
   CARGO_BUILD_JOBS: "1"
   AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
   AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
+  AIDASH_TEST_POSTGRES_PREBUILT: "1"
 jobs:
   test:
     name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
@@ -44,6 +45,19 @@ jobs:
         run: scripts/free-ci-runner-disk.sh
       - name: Add runner swap for fallback rebuilds and test spikes
         run: scripts/setup-ci-swap.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: inputs.partition != 'foundation'
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        if: inputs.partition != 'foundation'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           # An exact pattern permits zero matches after expiry. A named download
@@ -58,7 +72,9 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
-      - name: Test the selected partition with disposable services
+      - name: Verify swap and disk reserve after Docker cache and archive restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Test the selected partition with shared disposable services
         # A retry whose archive expired builds here.
         run: |
           cov_flag=()

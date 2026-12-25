@@ -2,12 +2,12 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::authorization::identity::Actor;
 use aidash_server::registry::Registry;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::mcp;
 use reinhardt::http::{Handler, Middleware, ViewResult};
 use reinhardt::{Request, Response, ServerRouter};
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../../execution/tests/support/mcp.rs"]
-mod mcp;
 
 use aidash_server::federation::Federation;
 use common::upstream_fixtures as upstream;

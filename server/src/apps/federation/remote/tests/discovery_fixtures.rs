@@ -1,6 +1,6 @@
 //! Controlled native peer responses and an observer around the production routes.
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::EndpointFixture;
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_server::{federation::Federation, registry::Entry, routes};
 use async_trait::async_trait;
 use futures_util::{
@@ -66,8 +66,8 @@ pub async fn register(app: &EndpointFixture, source_node: &str, endpoint: &str, 
 		.await
 		.send(
 			"POST",
-			&crate::peering::registration_path("acme", owner.as_str()),
-			crate::peering::registration(source_node, Some((endpoint, key_id))),
+			&super::peering::registration_path("acme", owner.as_str()),
+			super::peering::registration(source_node, Some((endpoint, key_id))),
 		)
 		.await;
 	assert_eq!(status, 200, "{response}");
@@ -167,11 +167,11 @@ pub fn discovery_pair(
 		let destination = destination_execution.await;
 		let server = server.await;
 		let destination = destination.lock().await.take().unwrap();
-		let source_runtime = crate::peering::enable(&source.app.runtime, &source.app.context);
+		let source_runtime = super::peering::enable(&source.app.runtime, &source.app.context);
 		let destination_runtime =
-			crate::peering::enable(&destination.app.runtime, &destination.app.context);
-		crate::peering::permit(&source_runtime, &server.url);
-		crate::peering::permit(&destination_runtime, &source.app.server.url);
+			super::peering::enable(&destination.app.runtime, &destination.app.context);
+		super::peering::permit(&source_runtime, &server.url);
+		super::peering::permit(&destination_runtime, &source.app.server.url);
 		let source_node = crate::endpoint::default_node(&source_runtime.store, "acme").await;
 		let destination_node =
 			crate::endpoint::default_node(&destination_runtime.store, "acme").await;
@@ -179,14 +179,14 @@ pub fn discovery_pair(
 			&source.app,
 			&destination_node.to_string(),
 			&server.url,
-			&crate::peering::key_id(&destination_runtime),
+			&super::peering::key_id(&destination_runtime),
 		)
 		.await;
 		register(
 			&destination.app,
 			&source_node.to_string(),
 			&source.app.server.url,
-			&crate::peering::key_id(&source_runtime),
+			&super::peering::key_id(&source_runtime),
 		)
 		.await;
 		DiscoveryPair {
@@ -204,7 +204,7 @@ pub fn discovery_pair(
 #[derive(Clone)]
 pub struct DiscoveryReply {
 	entry: Entry,
-	key: Arc<crate::peering::KeyFile>,
+	key: Arc<super::peering::KeyFile>,
 	mode: Arc<AtomicUsize>,
 	pause: Arc<AtomicBool>,
 	started: Arc<Notify>,
@@ -273,7 +273,7 @@ fn discovery_reply(ready_execution: ExecutionFuture) -> ReplyFuture {
 		let execution = ready_execution.await;
 		let execution = execution.lock().await;
 		DiscoveryReply {
-			key: crate::peering::KeyFile::generate(),
+			key: super::peering::KeyFile::generate(),
 			entry: execution
 				.as_ref()
 				.unwrap()
@@ -333,8 +333,8 @@ pub fn mock_discovery(
 		let state = state.await;
 		let server = server.await;
 		let execution = ready_execution.await.lock().await.take().unwrap();
-		crate::peering::enable(&execution.app.runtime, &execution.app.context);
-		crate::peering::permit(&execution.app.runtime, &server.url);
+		super::peering::enable(&execution.app.runtime, &execution.app.context);
+		super::peering::permit(&execution.app.runtime, &server.url);
 		let node = aidash_domain::nodes::NodeName::derived("untrusted");
 		register(
 			&execution.app,

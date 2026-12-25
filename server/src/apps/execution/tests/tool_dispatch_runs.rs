@@ -1,9 +1,8 @@
 //! What a Run does with each tool outcome (ADR 0106), driven by a real worker. One msw worker
 //! serves the scripted model at `/v1/chat/completions` and the fixture Agent's idempotent HTTP
 //! tool `plugin_0` at `/effect`.
-#[allow(clippy::disallowed_methods)] // Preserve the shared fixture's existing unscoped database access.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::RunPhase, harness::Harness};

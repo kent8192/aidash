@@ -32,4 +32,4 @@ jobs:
           printf '{"admission":true,"storage":"%s","outbound_origins":["https://example.com"]}\n' "$RUNNER_TEMP/aidash-live-storage" > "$RUNNER_TEMP/aidash-live-profile.json"
           echo "AIDASH_CAPABILITY_PROFILE=$RUNNER_TEMP/aidash-live-profile.json" >> "$GITHUB_ENV"
       - name: Verify image and audio Thread Attachments with OpenRouter
-        run: cargo test --locked -p aidash-server --test multimodal_run live_openrouter_thread_attachment -- --ignored --nocapture
+        run: cargo test --locked -p aidash-server --test execution multimodal_run::live_openrouter_thread_attachment -- --ignored --nocapture
