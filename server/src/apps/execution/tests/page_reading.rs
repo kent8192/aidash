@@ -75,9 +75,7 @@ impl Model {
 			}
 			Some(_) if !results.iter().any(|item| item["call"]["id"] == "load") => {
 				let description = &described.unwrap()["result"];
-				let digest = description["digest"].as_str().unwrap_or_else(|| {
-					panic!("capability_describe did not return a digest: {description}")
-				});
+				let digest = described_digest(description);
 				json!({"role":"assistant","content":null,"tool_calls":[{
 					"id":"load","type":"function","function":{"name":"capability_load","arguments":json!({"alias":alias,"digest":digest}).to_string()}
 				}]})
@@ -98,6 +96,47 @@ impl Model {
 			"usage":{"prompt_tokens":1,"completion_tokens":1}
 		}))
 	}
+}
+
+fn described_digest(description: &Value) -> &str {
+	assert_eq!(
+		description["status"], "done",
+		"capability_describe did not complete: {description}"
+	);
+	description["data"]["digest"]
+		.as_str()
+		.unwrap_or_else(|| panic!("capability_describe did not return a digest: {description}"))
+}
+
+#[test]
+fn a_described_capability_uses_its_typed_result_digest() {
+	for (alias, digest) in [
+		(
+			"research_fetch",
+			"sha256:159fd5823ed855eeb0d0d455b6831e92cfb032f9d140e2a73f3a617e501ea1dc",
+		),
+		(
+			"web_request",
+			"sha256:96498141b12eb4183395a28d6b56d79f07e2037cec0641f5a24df93f41039f2f",
+		),
+	] {
+		let description = json!({"status":"done","data":{"alias":alias,"digest":digest}});
+		assert_eq!(described_digest(&description), digest);
+	}
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not complete")]
+fn a_waiting_description_does_not_supply_a_load_digest() {
+	let description = json!({"status":"waiting","data":{"digest":"sha256:not-complete"}});
+	described_digest(&description);
+}
+
+#[test]
+#[should_panic(expected = "capability_describe did not return a digest")]
+fn a_completed_description_without_digest_is_not_loaded() {
+	let description = json!({"status":"done","data":{}});
+	described_digest(&description);
 }
 
 struct World {
