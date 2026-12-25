@@ -304,30 +304,35 @@ impl SendPhases for Local<'_> {
 	}
 
 	async fn complete(&mut self, admitted: &Admitted, staged: Vec<StagedFile>) -> Result<()> {
+		let digests = admitted
+			.files
+			.files
+			.iter()
+			.zip(&staged)
+			.map(|((file, _), staged)| (file.path.as_str(), staged.object.digest()))
+			.collect();
+		let (store, run) = (self.store, self.run);
 		// Admit again on the Run as it is now, not as it was when the files
-		// began to move.
-		let current = self
-			.store
-			.run(&TenancyScope::tenant(&admitted.tenant)?, self.run.id)
+		// began to move. The Space Base's manifest is read from storage, so the
+		// lease is still given up (ADR 0224).
+		let unchanged = self
+			.worker
+			.with_lease_released(
+				self.store,
+				self.run,
+				Box::pin(async {
+					let current = store
+						.run(&TenancyScope::tenant(&admitted.tenant)?, run.id)
+						.await?;
+					if current.metadata().phase.is_terminal()
+						|| current.control != aidash_domain::RunControl::Active
+					{
+						return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+					}
+					task_pods::unchanged(store, &admitted.tenant, run.task_id, digests).await
+				}),
+			)
 			.await?;
-		if current.metadata().phase.is_terminal()
-			|| current.control != aidash_domain::RunControl::Active
-		{
-			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
-		}
-		let unchanged = task_pods::unchanged(
-			self.store,
-			&admitted.tenant,
-			self.run.task_id,
-			admitted
-				.files
-				.files
-				.iter()
-				.zip(&staged)
-				.map(|((file, _), staged)| (file.path.as_str(), staged.object.digest()))
-				.collect(),
-		)
-		.await?;
 		let outer = self.worker.access.read().await;
 		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let checked: Result<bool> = async {
