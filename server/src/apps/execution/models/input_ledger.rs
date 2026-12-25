@@ -191,6 +191,9 @@ impl RunInput {
 		Ok((inputs, used))
 	}
 
+	/// Holds and reads a Run that comes next in the lock order. Production
+	/// callers use [`Self::hold_run`] or [`Self::late_run`].
+	#[cfg(test)]
 	pub(crate) async fn locked_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -198,8 +201,8 @@ impl RunInput {
 		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
 	}
 
-	/// Takes the lock of [`Self::locked_run`] without reading the Run, for a
-	/// caller that writes the Run after rows that follow it (ADR 0256).
+	/// Holds the Run without reading it, for a caller that writes the Run after
+	/// rows that follow it (ADR 0256).
 	pub(crate) async fn hold_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
 		lock_order::scalar_optional::<Uuid>(
 			tx,
@@ -218,8 +221,8 @@ impl RunInput {
 		.ok_or_else(|| Error::NotFound("run".into()))
 	}
 
-	/// [`Self::locked_run`] for a Run that may precede what the caller holds.
-	/// Only such a Run is refused instead of waited for (ADR 0256).
+	/// Holds and reads a Run that may precede what the caller holds. Only such
+	/// a Run is refused instead of waited for (ADR 0256).
 	pub(crate) async fn late_run(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
