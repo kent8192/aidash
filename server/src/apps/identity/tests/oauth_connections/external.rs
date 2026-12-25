@@ -328,7 +328,10 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 			},
 		))
 		.await;
-	assert_eq!(tool_result.unwrap(), json!({"ok":true}));
+	assert_eq!(
+		tool_result.unwrap(),
+		aidash_domain::agent_result::outside_body(json!({"ok":true}))
+	);
 	connection.invalidate(&owner, &resource).await.unwrap();
 	let refused = client
 		.get("http://services.aidash.internal/fixture/service")
@@ -352,7 +355,10 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		))
 		.await
 		.unwrap_err();
-	assert!(tool_error.to_string().contains(&hint), "{tool_error}");
+	// The model reads a statement of Aidash, and the resource is quoted beside it (#2199).
+	let shown = format!("{tool_error:?}");
+	assert!(shown.contains("OauthConnectionUnusable"), "{shown}");
+	assert!(shown.contains(&resource), "{shown}");
 	stop.send(true).unwrap();
 	gateway.await.unwrap().unwrap();
 	attacher.abort();
