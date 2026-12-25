@@ -199,8 +199,9 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
 		let expected = match mode {
 			"policy" | "ancestor_policy" => "federation.execute",
-			"catalog" => "Catalog Approval",
-			"unreachable" => "unreachable",
+			// An absent and a hidden target read alike (ADR 0258); the decision
+			// below still records why the unreachable one was refused.
+			"catalog" | "unreachable" => r#""code":"not_found""#,
 			_ => unreachable!(),
 		};
 		assert!(error.contains(expected), "{error}");
@@ -2498,7 +2499,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
 	let error = first_result(&context)["event"]["result"]["error"].to_string();
-	assert!(error.contains("was not found in this Thread"), "{error}");
+	assert!(error.contains(r#""code":"not_found""#), "{error}");
 	let denials: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -4252,7 +4253,7 @@ mod approval_modes {
 		let results = tool_results(&finished);
 		assert_eq!(results.len(), 1, "{results:?}");
 		assert!(
-			results[0].contains("continue on your own judgment"),
+			results[0].contains("The person asked not to be asked."),
 			"{results:?}"
 		);
 		assert_eq!(finished.phase().as_str(), "COMPLETED");
@@ -7701,12 +7702,7 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-leader@2.0.0 was not found"),
-		"{result}"
-	);
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7758,12 +7754,7 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-second@2.0.0 was not found"),
-		"{result}"
-	);
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	let added = rig
 		.inject(
 			"subnode_add_member",
@@ -7815,12 +7806,7 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 			"add-unknown-member",
 		)
 		.await;
-	assert!(
-		unknown["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("subnode-unknown")),
-		"{unknown}"
-	);
+	assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
 	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
 	assert_eq!(
 		run.control,
@@ -10164,8 +10150,11 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 	let (status, body) = end_subnode(&rig).await;
 	assert_eq!(status, 200, "end: {body}");
 	assert_eq!(subnode_state(&rig, late.subnode).await, "dissolved");
+	// Without a preview domain the start is refused before the Subnode is looked at.
+	let mut store = f.store.clone();
+	store.preview_domain = Some("localhost".into());
 	let started = authority
-		.live_preview_start(&f.store, &late.member, "python3 -m http.server 8000", 8000)
+		.live_preview_start(&store, &late.member, "python3 -m http.server 8000", 8000)
 		.await;
 	let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM core_live_previews WHERE run_id = $1")
 		.bind(late.member.id)
