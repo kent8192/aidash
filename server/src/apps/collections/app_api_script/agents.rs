@@ -1,6 +1,8 @@
 //! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
 //! of the caller's Task. It is no Participant of the Card.
-use super::{UNDECLARED, audited, node_of, record_child_read, refuse_inline, request_key};
+use super::{
+	UNDECLARED, audited, keyed_id, node_of, record_child_read, refuse_inline, request_key,
+};
 use crate::apps::collections::repository::request_keys;
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
@@ -196,6 +198,7 @@ async fn thread_of(
 		if let Some(asked) = asked {
 			return Ok(asked);
 		}
+		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
 		let id = match input.idempotency_key.as_deref() {
 			Some(key) => {

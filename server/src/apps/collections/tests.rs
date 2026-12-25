@@ -2413,7 +2413,7 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 		let rollback_id = alice.identity.clone();
 		let rollback_node = node.clone();
 		let rollback_task = tokio::spawn(async move {
-			let mut access = service::open_app_access(&rollback_f.store, &rollback_id)
+			let mut access = service::begin_app_access(&rollback_f.store, &rollback_id)
 				.await
 				.unwrap();
 			let meta = super::repository::WriteMeta {
