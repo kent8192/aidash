@@ -26,7 +26,7 @@ def notify(
 ) -> dict[str, Any]:
     """Notify the person this script acts for. No recipient parameter exists (#1866).
 
-    A repeat with the same ``idempotency_key`` sends nothing and returns the first notice. The
+    A repeat with the same ``idempotency_key`` sends nothing and returns the first notice's ID. The
     key belongs to the person and the Duty, so another firing of the Duty may repeat it.
     """
     if not title or not isinstance(title, str):

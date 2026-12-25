@@ -2962,10 +2962,12 @@ pub(crate) async fn insert_notification(
 }
 
 /// Puts `row` in its recipient's bell unless its key did so before. Of two at
-/// once the second waits for the first. Returns the notice that is in the bell.
+/// once the second waits for the first. Returns `row` under the ID and time of
+/// the notice in the bell. What that one says stays unsaid: another Run may have
+/// written it from data this caller has no record of reading.
 async fn insert_notification_once(
 	tx: &mut dyn TransactionExecutor,
-	row: AppNotificationRow,
+	mut row: AppNotificationRow,
 ) -> Result<AppNotificationRow> {
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("app_notifications"))
@@ -3016,20 +3018,21 @@ async fn insert_notification_once(
 	if sent == 1 {
 		return Ok(row);
 	}
-	AppNotificationRow::objects()
-		.filter(AppNotificationRow::field_tenant().eq(row.tenant))
-		.filter(AppNotificationRow::field_recipient().eq(row.recipient))
+	let first = AppNotificationRow::objects()
+		.filter(AppNotificationRow::field_tenant().eq(row.tenant.clone()))
+		.filter(AppNotificationRow::field_recipient().eq(row.recipient.clone()))
 		.filter(AppNotificationRow::field_id().eq(row.id))
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?
 		.pop()
-		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))
+		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))?;
+	row.created_at = first.created_at;
+	Ok(row)
 }
 
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
-/// A repeat with the same key sends nothing and returns the first notice,
-/// whatever it says now.
+/// A repeat with the same key sends nothing, whatever it says now.
 pub async fn send_notification(
 	f: &Federation,
 	identity: &SubjectIdentity,
