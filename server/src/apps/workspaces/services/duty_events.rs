@@ -419,7 +419,7 @@ fn hide_result(event: &mut DutyEvent) {
 /// Whether the person may read what `event` says the Conductor reached. True for
 /// any other event. Asked before the Duty's row is locked: the Threads a person
 /// may read come before it in the lock order.
-async fn result_readable(access: &mut Access, event: Uuid) -> Result<bool> {
+pub(super) async fn result_readable(access: &mut Access, event: Uuid) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
 	let Some(mut event) = repository::peek_event(&mut **access.tx, &tenant, event).await? else {
 		return Ok(true);

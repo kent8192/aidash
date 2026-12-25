@@ -11,7 +11,7 @@ use super::access::Lease;
 use super::duties::{Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{
 	duties as duty_repository, duty_events as event_repository, duty_scripts as repository,
-	duty_seats,
+	duty_seats, goals,
 };
 use crate::{
 	Error, Result,
@@ -396,6 +396,11 @@ async fn settle(
 		&requester(tenant, &duty),
 		async |access| {
 			authorized = true;
+			// Asked before the Duty is locked: the Threads a person may read come first.
+			let readable = match script.event {
+				Some(event) => super::duty_events::result_readable(access, event).await?,
+				None => true,
+			};
 			let mut lease = Lease::from_borrowed(access);
 			// Events of one Duty are applied one at a time, as they are delivered.
 			// The Duty and the Router's event are locked before the script's own row.
@@ -408,6 +413,39 @@ async fn settle(
 			};
 			if !repository::settle(lease.tx(), tenant, script.task, now).await? {
 				return Ok(false);
+			}
+			// The script read with the authority of whoever was the Requester when it
+			// started. What it decided or found is never used for a successor.
+			let task = goals::task(lease.tx(), script.task, false).await?;
+			if task.created_by != duty.requester {
+				match script.event {
+					// It waits again, so the successor's own Router decides.
+					Some(event) => {
+						event_repository::conclude(
+							lease.tx(),
+							tenant,
+							event,
+							(EventOutcome::Pending, None),
+							None,
+							(None, None),
+						)
+						.await?;
+					}
+					None => {
+						let reason = "Watcher: the Duty changed hands while it ran".to_owned();
+						let event = script_event(&duty, now, EventOutcome::Failed, reason);
+						event_repository::insert_event(
+							lease.tx(),
+							tenant,
+							duty.thread_id,
+							&event,
+							None,
+							event_repository::StorageCheck::Unchecked,
+						)
+						.await?;
+					}
+				}
+				return Ok(true);
 			}
 			let (stdout, error) = repository::outcome(lease.tx(), tenant, script.task).await?;
 			let output = match script.status {
@@ -423,8 +461,24 @@ async fn settle(
 						return Err(Error::Invalid("a Router run names no event".into()));
 					}
 					// An event that went with its trigger leaves nothing to decide.
-					if let Some(event) = event {
-						decide(f, &mut lease, &duty, event, output, now).await?;
+					match event {
+						// The Requester may have lost it while the Router ran.
+						Some((event, _)) if !readable => {
+							let reason = aidash_domain::duties::skip::RESULT_UNREADABLE.to_owned();
+							event_repository::conclude(
+								lease.tx(),
+								tenant,
+								event.id,
+								(EventOutcome::Failed, Some(reason)),
+								None,
+								(None, None),
+							)
+							.await?;
+						}
+						Some(event) => {
+							decide(f, &mut lease, &duty, event, output, now).await?;
+						}
+						None => {}
 					}
 				}
 				Role::Watcher => match output.and_then(|stdout| scripts::parse_watcher(&stdout)) {
@@ -572,12 +626,7 @@ async fn settle_failed(
 /// Whether `task` ended, holding its row so that it cannot end before the caller
 /// commits what it hands to it.
 async fn ended(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<bool> {
-	Ok(
-		crate::apps::workspaces::repositories::goals::task(tx, task, true)
-			.await?
-			.status
-			.is_terminal(),
-	)
+	Ok(goals::task(tx, task, true).await?.status.is_terminal())
 }
 
 /// Applies a Router's decision about one event, as the Duty's Requester, in
