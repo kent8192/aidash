@@ -9,6 +9,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("setup-ci-swap.sh").resolve()
 GIB = 1024 * 1024 * 1024
+PAGE = 4096
 
 
 def write_fake_bin(bin_dir: Path, state_file: Path) -> None:
@@ -27,11 +28,14 @@ def write_fake_bin(bin_dir: Path, state_file: Path) -> None:
     )
     install(
         "df",
-        """import json, os
+        """import json, os, sys
 from pathlib import Path
 state = json.loads(Path(os.environ["SWAP_STATE"]).read_text())
 print("Avail")
-print(f"{state['avail_gib']}G")
+if "-B1" in sys.argv:
+    print(state["avail_bytes"])
+else:
+    print(f"{(state['avail_bytes'] + 1024**3 - 1) // 1024**3}G")
 """,
     )
     install(
@@ -47,8 +51,9 @@ if any(a.startswith("--show") for a in args):
 else:
     target = args[-1]
     size = state["files"].get(target, 0)
-    state["active"][target] = size
-    state["events"].append(["swapon", target, size])
+    usable = size - 4096
+    state["active"][target] = usable
+    state["events"].append(["swapon", target, usable])
     p.write_text(json.dumps(state))
 """,
     )
@@ -72,12 +77,12 @@ p = Path(os.environ["SWAP_STATE"])
 state = json.loads(p.read_text())
 size_str = sys.argv[2]
 target = sys.argv[3]
-gib = int(size_str.rstrip("G"))
+size = int(size_str[:-1]) * 1024**3 if size_str.endswith("G") else int(size_str)
 if state.get("fail_fallocate"):
     sys.exit(1)
-state["files"][target] = gib * 1024 * 1024 * 1024
-state["avail_gib"] = max(0, state["avail_gib"] - gib)
-state["events"].append(["fallocate", target, gib])
+state["files"][target] = size
+state["avail_bytes"] -= size + state.get("allocation_overhead", 0)
+state["events"].append(["fallocate", target, size])
 p.write_text(json.dumps(state))
 """,
     )
@@ -92,8 +97,26 @@ for arg in sys.argv[1:]:
         continue
     freed = state["files"].pop(arg, 0)
     if freed:
-        state["avail_gib"] += freed // (1024 * 1024 * 1024)
+        state["avail_bytes"] += freed
         state["events"].append(["rm", arg, freed])
+p.write_text(json.dumps(state))
+""",
+    )
+    install("getconf", "print(4096)\n")
+    install(
+        "dd",
+        """import json, os, sys
+from pathlib import Path
+p = Path(os.environ["SWAP_STATE"])
+state = json.loads(p.read_text())
+args = dict(arg.split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+target = args["of"]
+size = int(args["count"])
+if args.get("iflag") != "count_bytes":
+    size *= int(args["bs"].rstrip("M")) * 1024**2
+state["files"][target] = size
+state["avail_bytes"] -= size
+state["events"].append(["dd", target, size])
 p.write_text(json.dumps(state))
 """,
     )
@@ -114,6 +137,7 @@ class SetupCISwapTests(unittest.TestCase):
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             state_file = tmp_path / "state.json"
+            state.setdefault("avail_bytes", state.get("avail_gib", 0) * GIB)
             state.setdefault("files", {})
             state.setdefault("active", {})
             state.setdefault("events", [])
@@ -123,6 +147,10 @@ class SetupCISwapTests(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 "GITHUB_ACTIONS": "true",
+                "AIDASH_CI_SWAP_FILE": "/swapfile-ci",
+                "AIDASH_CI_SWAP_GIB": "16",
+                "AIDASH_CI_SWAP_MIN_GIB": "8",
+                "AIDASH_CI_SWAP_RESERVE_GIB": "12",
                 "SWAP_STATE": str(state_file),
                 **(extra_env or {}),
             }
@@ -138,28 +166,68 @@ class SetupCISwapTests(unittest.TestCase):
                 self.assertIn("Insufficient free disk", proc.stderr)
                 self.assertEqual(state["active"], {})
 
-    def test_allows_explicit_4_gib_min_floor_when_configured(self):
-        proc, state = self.run_swap({"avail_gib": 16}, {"AIDASH_CI_SWAP_MIN_GIB": "4"})
+    def test_exact_minimum_backing_file_is_insufficient_before_activation(self):
+        for min_gib in (4, 8):
+            with self.subTest(min_gib=min_gib):
+                proc, state = self.run_swap(
+                    {"avail_gib": 12 + min_gib},
+                    {"AIDASH_CI_SWAP_MIN_GIB": str(min_gib)},
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Insufficient free disk", proc.stderr)
+                self.assertEqual(state["active"], {})
+                self.assertEqual(state["events"], [])
+
+    def test_minimum_plus_header_admits_exact_usable_floor(self):
+        proc, state = self.run_swap({"avail_bytes": 20 * GIB + PAGE})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(state["active"]["/swapfile-ci"], 4 * GIB)
-        self.assertIn("requested=16GiB min=4GiB achieved=4GiB", proc.stdout)
+        self.assertEqual(state["active"]["/swapfile-ci"], 8 * GIB)
+        self.assertEqual(state["avail_bytes"], 12 * GIB)
+
+    def test_requested_equal_to_minimum_with_room(self):
+        env = {"AIDASH_CI_SWAP_GIB": "8", "AIDASH_CI_SWAP_MIN_GIB": "8"}
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                proc, state = self.run_swap({"avail_gib": 40, "fail_fallocate": fallback}, env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(state["files"]["/swapfile-ci"], 8 * GIB + PAGE)
+                self.assertEqual(state["active"]["/swapfile-ci"], 8 * GIB)
 
     def test_clamps_between_min_and_requested_and_allocates_full_16_gib(self):
         proc12, state12 = self.run_swap({"avail_gib": 24})
         self.assertEqual(proc12.returncode, 0, proc12.stderr)
-        self.assertEqual(state12["active"]["/swapfile-ci"], 12 * GIB)
-        self.assertIn("requested=16GiB min=8GiB achieved=12GiB", proc12.stdout)
+        self.assertEqual(state12["active"]["/swapfile-ci"], 12 * GIB - PAGE)
+        self.assertEqual(state12["avail_bytes"], 12 * GIB)
 
         proc16, state16 = self.run_swap({"avail_gib": 40})
         self.assertEqual(proc16.returncode, 0, proc16.stderr)
         self.assertEqual(state16["active"]["/swapfile-ci"], 16 * GIB)
         self.assertIn("requested=16GiB min=8GiB achieved=16GiB", proc16.stdout)
 
+    def test_actual_allocation_consuming_reserve_fails_before_activation(self):
+        proc, state = self.run_swap({
+            "avail_bytes": 20 * GIB + PAGE,
+            "allocation_overhead": 1,
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Insufficient free disk", proc.stderr)
+        self.assertEqual(state["active"], {})
+
+    def test_existing_sufficient_swap_with_insufficient_reserve_fails(self):
+        proc, state = self.run_swap({
+            "avail_bytes": 12 * GIB - 1,
+            "files": {"/swapfile-ci": 16 * GIB + PAGE},
+            "active": {"/swapfile-ci": 16 * GIB},
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Insufficient free disk", proc.stderr)
+        self.assertEqual(state["events"], [])
+
     def test_idempotent_path_verifies_active_size_and_recreates_undersized_swap(self):
         # Already-active 16 GiB swap: passes without touching swapfile.
         ok_proc, ok_state = self.run_swap({
             "avail_gib": 20,
-            "files": {"/swapfile-ci": 16 * GIB},
+            "files": {"/swapfile-ci": 16 * GIB + PAGE},
             "active": {"/swapfile-ci": 16 * GIB},
         })
         self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
@@ -169,7 +237,7 @@ class SetupCISwapTests(unittest.TestCase):
         # Already-active undersized 4 GiB swap with room: recreates to 16 GiB.
         grow_proc, grow_state = self.run_swap({
             "avail_gib": 36,
-            "files": {"/swapfile-ci": 4 * GIB},
+            "files": {"/swapfile-ci": 4 * GIB + PAGE},
             "active": {"/swapfile-ci": 4 * GIB},
         })
         self.assertEqual(grow_proc.returncode, 0, grow_proc.stderr)
@@ -180,7 +248,7 @@ class SetupCISwapTests(unittest.TestCase):
         # Already-active undersized 4 GiB swap without room to hit 8 GiB min: fails closed.
         fail_proc, fail_state = self.run_swap({
             "avail_gib": 10,
-            "files": {"/swapfile-ci": 4 * GIB},
+            "files": {"/swapfile-ci": 4 * GIB + PAGE},
             "active": {"/swapfile-ci": 4 * GIB},
         })
         self.assertNotEqual(fail_proc.returncode, 0)
