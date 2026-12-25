@@ -268,12 +268,20 @@ def check_cargo_locks(root):
             [(name, data)] = found
             locked = {entry.split()[0] for entry in package.get("dependencies", [])}
             aliases = {}
-            for parent in (root / name).parent.parents:
+            directory = (root / name).parent
+            workspace = data["package"].get("workspace")
+            # Cargo uses an explicit package.workspace before walking up from
+            # the manifest's own directory (which may itself be a workspace).
+            if workspace is not None:
+                candidates = ((directory / workspace).resolve(),)
+            else:
+                candidates = (directory, *directory.parents)
+            for parent in candidates:
+                if not parent.is_relative_to(root):
+                    break
                 shared = parent / "Cargo.toml"
                 if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
                     aliases = table["workspace"].get("dependencies", {})
-                    break
-                if parent == root:
                     break
             for key, inherited, real in sorted(_manifest_dependencies(data), key=lambda entry: entry[0]):
                 if inherited and isinstance(aliases.get(key), dict):
@@ -5352,16 +5360,24 @@ def check_lock_order(root, allowlist=None):
 
 def tables_without_lock_resource(root):
     """The purges delete by table name through LockResource, so a table it misses stops every purge."""
-    classification = root / "server/src/database/classification.rs"
     resources = root / "server/src/database/lock_order/resources.rs"
-    if not classification.exists() or not resources.exists():
+    if not resources.exists():
         return []
     ranked = set(re.findall(r'=> "([^"@]+)"', resources.read_text()))
-    tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', strip_rust_comments(classification.read_text()))
+    required = []
+    for name in ("server/src/database/classification.rs", "enterprise/server/src/classification.rs"):
+        classification = root / name
+        if not classification.exists():
+            continue
+        source = strip_rust_comments(classification.read_text())
+        tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', source)
+        required.extend(table for table, owner in tables if owner != "DeploymentWide")
+        # Table::purged also includes Deployment-wide tables with names_tenant.
+        required.extend(re.findall(r'\bnamed\(\s*"\w+",\s*"(\w+)"', source))
     return [
         f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
-        for table, owner in tables
-        if owner != "DeploymentWide" and table not in ranked
+        for table in required
+        if table not in ranked
     ]
 
 
