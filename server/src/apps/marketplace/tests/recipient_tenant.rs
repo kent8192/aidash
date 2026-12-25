@@ -17,6 +17,7 @@ use aidash_domain::{registry::Entry, tenancy::TenantName};
 use aidash_server::apps::identity::repositories::secret_store::PostgresStore;
 use aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository;
 use aidash_server::authorization::{Authorization, policy::PolicyBundle};
+use aidash_server::database::test_root;
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -89,10 +90,13 @@ async fn set_policy(f: &EndpointFixture, tenant: &str) {
 }
 
 async fn token(f: &EndpointFixture, tenant: &str) -> String {
-	Authorization {
-		pool: f.runtime.store.pool.clone(),
-	}
-	.issue_credential(tenant, "viewer", 3600, "deployment_administrator")
+	test_root(async |outside| {
+		Authorization {
+			pool: f.runtime.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token
@@ -172,11 +176,15 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 	// secret under the package's slot name, which must never be read or copied.
 	let grants = Recorded::default();
 	let store = Arc::new(
-		PostgresStore::new(
-			f.runtime.store.control_pool.clone(),
-			"33".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				f.runtime.store.control_pool.clone(),
+				"33".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.expect("the fixture Secret Store"),
 	);
@@ -194,29 +202,37 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 	f.runtime.registry = f.runtime.registry.clone().with_tenant_secrets(true);
 	f.context.set_singleton(f.runtime.clone());
 
-	let author = service
-		.put(
-			"author",
-			"publisher-key",
-			Put {
-				expected_revision: 0,
-				value: Some("author-secret-never-reused".into()),
-				hosts: Some(vec!["production.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let author = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"author",
+				"publisher-key",
+				Put {
+					expected_revision: 0,
+					value: Some("author-secret-never-reused".into()),
+					hosts: Some(vec!["production.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let node = f.runtime.store.deployment.to_string();
-	f.runtime
-		.registry
-		.register(
-			&TenantName::new("author").unwrap(),
-			tool(&node, "publisher-tool", "publisher-key"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.runtime
+			.registry
+			.register(
+				outside,
+				&TenantName::new("author").unwrap(),
+				tool(&node, "publisher-tool", "publisher-key"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "author", &reference("publisher-tool")).await;
 
 	let published = request(
@@ -268,33 +284,41 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 		assert!(!disclosure.contains("recipient-key"));
 	};
 	readiness("secret_missing", "manage_secret").await;
-	service
-		.put(
-			"recipient",
-			"unrelated-key",
-			Put {
-				expected_revision: 0,
-				value: Some("unrelated-secret-canary".into()),
-				hosts: Some(vec!["elsewhere.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"recipient",
+				"unrelated-key",
+				Put {
+					expected_revision: 0,
+					value: Some("unrelated-secret-canary".into()),
+					hosts: Some(vec!["elsewhere.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	readiness("secret_hosts_mismatch", "manage_secret").await;
-	let recipient = service
-		.put(
-			"recipient",
-			"recipient-key",
-			Put {
-				expected_revision: 0,
-				value: Some("recipient-own-secret-canary".into()),
-				hosts: Some(vec!["production.example".into()]),
-			},
-			"actor",
-		)
-		.await
-		.unwrap();
+	let recipient = aidash_server::database::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"recipient",
+				"recipient-key",
+				Put {
+					expected_revision: 0,
+					value: Some("recipient-own-secret-canary".into()),
+					hosts: Some(vec!["production.example".into()]),
+				},
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_ne!(author.id, recipient.id);
 	readiness("ready", "none").await;
 
@@ -369,10 +393,19 @@ async fn a_recipient_fills_the_author_slot_with_its_own_secret_and_every_grant_n
 			.iter()
 			.all(|secret| secret.id != recipient.id)
 	);
-	service
-		.delete("recipient", "recipient-key", recipient.revision, "actor")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.delete(
+				outside,
+				"recipient",
+				"recipient-key",
+				recipient.revision,
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	readiness("secret_hosts_mismatch", "manage_secret").await;
 
 	// The same published plan is visible during a Deployment capability outage.

@@ -122,14 +122,17 @@ async fn viewer_target(
 			source_target(f, access, run_id).await
 		})
 		.await?;
-	let (lease, _) = crate::authorization::remote::description_lease(f, &node, grant)
-		.await
-		.map_err(|error| match error {
-			Error::RemoteExecutionRefused(_) | Error::Unauthorized => {
-				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
-			}
-			error => error,
-		})?;
+	let (lease, _) = crate::database::native::Open::lending(outside, async |outside| {
+		crate::authorization::remote::description_lease(outside, f, &node, grant).await
+	})
+	.await
+	.map_err(|error| match error {
+		Error::RemoteExecutionRefused(_) | Error::Unauthorized => {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+		}
+		error => error,
+	})?
+	.split();
 	lease.finish(Ok(())).await?;
 	Ok((sender, node))
 }
@@ -379,7 +382,6 @@ pub(crate) async fn issue(
 						}
 						let mut scope = crate::apps::execution::repositories::previews::Scope {
 							access,
-							store: &f.store,
 							domain: Some(preview.domain.as_str()),
 							public_port: preview.public_port,
 							origin: &pinned,

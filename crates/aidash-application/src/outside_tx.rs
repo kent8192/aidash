@@ -72,7 +72,52 @@ pub struct OutsideTx {
 	owner: tracking::Owner,
 	check: fn(&'static str),
 	poisoned: Option<&'static str>,
+	/// An operation that may have been dropped with its cleanup under way.
+	unsettled: Option<&'static str>,
 	stage: Arc<Stage>,
+}
+
+/// An open scope and the loan of the token that opened it: while it lives, its
+/// task can neither open another transaction nor call out (ADR 0234).
+///
+/// ```
+/// fn ended(outside: &mut aidash_application::OutsideTx) {
+///     drop(outside.holding("scope"));
+///     drop(outside.holding("the next one"));
+/// }
+/// ```
+/// ```compile_fail,E0499
+/// fn nested(outside: &mut aidash_application::OutsideTx) {
+///     let scope = outside.holding("scope");
+///     outside.may_leave("a call beside it");
+///     drop(scope);
+/// }
+/// ```
+pub struct Held<'o, T> {
+	_outside: &'o mut OutsideTx,
+	scope: T,
+}
+
+impl<T> Held<'_, T> {
+	/// Give the token back while the scope is still open: to end the scope, or
+	/// for an owner that holds the token for it again. `task-isolation` in
+	/// `scripts/static_checks.py` lists every caller.
+	pub fn into_unheld(self) -> T {
+		self.scope
+	}
+}
+
+impl<T> std::ops::Deref for Held<'_, T> {
+	type Target = T;
+	fn deref(&self) -> &T {
+		&self.scope
+	}
+}
+
+impl<T> std::ops::DerefMut for Held<'_, T> {
+	fn deref_mut(&mut self) -> &mut T {
+		&mut self.scope
+	}
 }
 
 /// What the loan of one token is used for right now, shared with the
@@ -420,6 +465,13 @@ impl OutsideTx {
 		}
 	}
 
+	/// Run one call of a test on a token of its own, without a database check.
+	/// `outside-tx-roots` refuses it outside tests.
+	#[doc(hidden)]
+	pub async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut Self) -> T) -> T {
+		OutsideTx::with_owner(OutsideTx::with_root(|_| {}, work)).await
+	}
+
 	/// Only task execution roots may issue a loan. Supply the backend's
 	/// strict open-transaction check, including at root issuance.
 	pub async fn with_root<T>(
@@ -432,10 +484,12 @@ impl OutsideTx {
 			owner: root.0,
 			check,
 			poisoned: None,
+			unsettled: None,
 			stage: Default::default(),
 		};
 		token.assert_current_task("OutsideTx root");
-		work(&mut token).await
+		// The wrappers of a root would each store this future again inline.
+		Box::pin(work(&mut token)).await
 	}
 
 	/// Refuse `operation` with a value when an earlier operation on this root
@@ -498,6 +552,56 @@ impl OutsideTx {
 		self.poisoned.is_none()
 	}
 
+	/// Stop this owner from starting another operation, because `operation` ended
+	/// without confirming its cleanup. For a guard that borrows the token beyond
+	/// the call that opened it; [`Self::exclusive_checked`] does this by itself.
+	pub fn poison(&mut self, operation: &'static str) {
+		self.poisoned = Some(operation);
+	}
+
+	/// Keep the token out of use while `scope` has its transaction open. For a
+	/// scope that a port opened without a lifetime for the token.
+	pub fn holding<T>(&mut self, scope: T) -> Held<'_, T> {
+		self.may_leave("a held scope");
+		Held {
+			_outside: self,
+			scope,
+		}
+	}
+
+	/// Say that `operation` lends the token to a guard, which may be dropped
+	/// before it ended its transaction, as an early return does. The next
+	/// operation then waits for the cleanup; see [`Self::settle`].
+	pub fn may_leave(&mut self, operation: &'static str) {
+		self.unsettled = Some(operation);
+	}
+
+	/// Wait until every transaction this owner dropped is confirmed closed. An
+	/// owner whose cleanup is not confirmed in time may not go on.
+	pub async fn settle(&mut self) -> std::result::Result<(), UnconfirmedDisposal> {
+		/// A rollback takes one round trip. One that takes longer than this has
+		/// lost its connection.
+		const LIMIT: Duration = Duration::from_secs(5);
+		const RECHECK: Duration = Duration::from_millis(5);
+		if let Some(operation) = self.unsettled {
+			let end = tokio::time::Instant::now() + LIMIT;
+			while tracking::disposing(self.owner) {
+				if tokio::time::Instant::now() >= end {
+					self.poisoned = Some(operation);
+					break;
+				}
+				tokio::time::sleep(RECHECK).await;
+			}
+			// A cleanup whose connection was lost is handed to the owner
+			// instead of being confirmed.
+			if tracking::owner_fenced(self.owner) {
+				self.poisoned = Some(operation);
+			}
+			self.unsettled = None;
+		}
+		self.require_disposed("the next operation")
+	}
+
 	/// Lets a loop go on with its next item after `error`, or ends it with that
 	/// error if this owner may not start another operation.
 	pub fn continue_after<E>(&self, error: E) -> std::result::Result<(), E> {
@@ -547,6 +651,21 @@ impl OutsideTx {
 			.await
 	}
 
+	/// End a transaction that a guard kept open on this token. `work` says
+	/// whether its connection was confirmed closed. Once `work` started, a
+	/// commit may have reached PostgreSQL, so dropping it here poisons this
+	/// owner, unlike a guard dropped before that; see [`Self::may_leave`].
+	pub async fn close<T>(
+		&mut self,
+		operation: &'static str,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
+		assert_eq!(self.owner, tracking::current(), "OutsideTx crossed tasks");
+		// The transaction's own fence already holds the owner.
+		self.run_held(Stage::DISPOSING, operation, || false, work)
+			.await
+	}
+
 	async fn hold<T>(
 		&mut self,
 		step: u8,
@@ -554,7 +673,20 @@ impl OutsideTx {
 		should_fence_owner: impl FnOnce() -> bool,
 		work: impl AsyncFnOnce() -> (T, bool),
 	) -> T {
+		// A refusal poisons the token, which the assertion below reports.
+		let _ = self.settle().await;
 		self.assert_current_task(operation);
+		self.run_held(step, operation, should_fence_owner, work)
+			.await
+	}
+
+	async fn run_held<T>(
+		&mut self,
+		step: u8,
+		operation: &'static str,
+		should_fence_owner: impl FnOnce() -> bool,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
 		let owner = self.owner;
 		self.stage.enter(step);
 		let mut guard = PoisonOnDrop::new(
@@ -850,6 +982,22 @@ mod tracking {
 			});
 	}
 
+	/// Whether a dropped transaction of `owner` still awaits its confirmation.
+	pub(super) fn disposing(owner: Owner) -> bool {
+		lock()
+			.poisoned
+			.get(&owner)
+			.is_some_and(|entry| entry.disposals > 0)
+	}
+
+	/// Whether a cleanup of `owner` ended without a confirmation.
+	pub(super) fn owner_fenced(owner: Owner) -> bool {
+		lock()
+			.poisoned
+			.get(&owner)
+			.is_some_and(|entry| entry.owner_fenced)
+	}
+
 	pub(super) fn remove_disposal(owner: Owner) {
 		let mut state = lock();
 		if let Some(entry) = state.poisoned.get_mut(&owner) {
@@ -925,6 +1073,102 @@ mod tracking {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Every `async fn` between a root and its spawn stores its argument more
+	/// than once, so a root that held its work inline grew at each of them.
+	#[test]
+	fn a_root_stays_small_whatever_its_work_holds() {
+		let root = OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |_outside| {
+				let held = std::hint::black_box([0_u8; 64 * 1024]);
+				tokio::task::yield_now().await;
+				std::hint::black_box(&held);
+			},
+		));
+		assert!(size_of_val(&root) < 4 * 1024, "{}", size_of_val(&root));
+	}
+
+	/// A guard dropped by an early return leaves its cleanup under way. The
+	/// token stays usable, and its next operation starts after that cleanup.
+	#[tokio::test(start_paused = true)]
+	async fn the_next_operation_waits_for_a_dropped_guard() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				let cleanup = async {
+					tokio::time::sleep(Duration::from_millis(50)).await;
+					fence.confirm();
+				};
+				let started = tokio::time::Instant::now();
+				let next = async {
+					outside.exclusive(async || {}).await;
+					started.elapsed()
+				};
+				let (waited, ()) = futures_util::future::join(next, cleanup).await; // allow-same-task-mux: the cleanup is not a database exchange
+				assert!(waited >= Duration::from_millis(50), "{waited:?}");
+				assert!(outside.is_usable());
+			},
+		))
+		.await;
+	}
+
+	/// A cleanup that lost its connection is handed to the owner, not confirmed.
+	#[tokio::test]
+	async fn a_transferred_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				fence.transfer_to_owner();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+			},
+		))
+		.await;
+	}
+
+	/// A commit that was cancelled may have reached the database.
+	#[tokio::test(start_paused = true)]
+	async fn a_cancelled_close_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				outside.may_leave("guard");
+				let close = outside.close("guard", async || {
+					std::future::pending::<()>().await;
+					((), true)
+				});
+				let cancelled = tokio::time::timeout(Duration::from_millis(1), close).await;
+				assert!(cancelled.is_err());
+				assert!(!outside.is_usable());
+				assert!(outside.settle().await.is_err());
+			},
+		))
+		.await;
+	}
+
+	/// Without a confirmation the owner may not go on.
+	#[tokio::test(start_paused = true)]
+	async fn an_unconfirmed_cleanup_ends_the_owner() {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let mut fence = outside.disposal_fence("guard");
+				outside.may_leave("guard");
+				fence.activate();
+				assert!(outside.settle().await.is_err());
+				assert!(!outside.is_usable());
+				fence.confirm();
+			},
+		))
+		.await;
+	}
 	use futures_util::FutureExt;
 	use std::{panic::AssertUnwindSafe, sync::atomic::AtomicUsize};
 

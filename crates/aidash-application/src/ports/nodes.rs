@@ -4,6 +4,8 @@ use crate::Result;
 use aidash_domain::tenancy::TenantName;
 use async_trait::async_trait;
 
+/// Callers count under the Tenant's capacity lock, so the port takes no token
+/// and an adapter reads beside their transaction, briefly.
 #[async_trait]
 pub trait TierLimits: Send + Sync {
 	/// The most Nodes `tenant`'s Tier allows, or `None` when the Tier sets no limit.

@@ -1,6 +1,7 @@
 //! Exercise the same attachment service the HTTP route calls, including
 //! credential checks, policy locks, real PNG decoding and durable publication.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::Authorization,
@@ -69,7 +70,11 @@ impl Upload {
 		let authorization = Authorization {
 			pool: runtime.store.pool.clone(),
 		};
-		let actor = authorization.authenticate(&token).await.unwrap();
+		let actor = crate::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap();
 		let thread = runtime
 			.store
 			.create_thread(&scope, "alice", "Private PNG")
@@ -109,7 +114,12 @@ impl Upload {
 	}
 
 	async fn attach(&self) -> Result<ChannelAttachment> {
-		self.channels.attach_upload(self.thread, self.input()).await
+		test_root(async |outside| {
+			self.channels
+				.attach_upload(outside, self.thread, self.input())
+				.await
+		})
+		.await
 	}
 
 	async fn pause(&self) -> Paused<'_> {
@@ -210,9 +220,12 @@ async fn png_decode_allows_credential_revocation_without_publishing(
 	let paused = upload.pause().await;
 	let revoked = tokio::time::timeout(
 		WAIT,
-		upload
-			.authorization
-			.revoke_credential("acme", identity.credential_id),
+		test_root(async |outside| {
+			upload
+				.authorization
+				.revoke_credential(outside, "acme", identity.credential_id)
+				.await
+		}),
 	)
 	.await;
 	let result = paused.resume().await;
@@ -236,7 +249,11 @@ async fn png_decode_allows_credential_revocation_without_publishing(
 async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, BROKEN)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	policy.bundle.policies.push(
 		serde_json::from_value(serde_json::json!({
 			"id":"deny-attachments", "effect":"deny", "subjects":{"ids":["alice"]},
@@ -263,11 +280,14 @@ async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: Database
 		"{result:?}"
 	);
 	upload.assert_unpublished(&db).await;
-	let decisions = upload
-		.authorization
-		.decisions("acme", 0, 200)
-		.await
-		.unwrap();
+	let decisions = test_root(async |outside| {
+		upload
+			.authorization
+			.decisions(outside, "acme", 0, 200)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(decisions.iter().any(|row| {
 		row["revision"] == changed.revision
 			&& row["subject"] == "alice"
@@ -284,7 +304,11 @@ async fn an_allow_at_a_new_generation_requires_fresh_measurements(
 ) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	policy.bundle.policies[0].id = "replacement".into();
 	let paused = upload.pause().await;
 	let changed = tokio::time::timeout(
@@ -460,7 +484,9 @@ async fn concurrent_claim_replays_the_committed_attachment_once(
 	// request runs on a task of its own, as another HTTP request does.
 	let second = {
 		let (channels, thread, input) = (upload.channels.clone(), upload.thread, upload.input());
-		tokio::spawn(async move { channels.attach_upload(thread, input).await })
+		tokio::spawn(async move {
+			test_root(async |outside| channels.attach_upload(outside, thread, input).await).await
+		})
 	};
 	let winner = second.await.unwrap().unwrap();
 	assert_eq!(request.await.unwrap().id, winner.id);
@@ -717,7 +743,11 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 async fn delegated_user_keeps_authority_through_decoding(#[future] database: DatabaseFixture) {
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
-	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let subjects = &mut policy.bundle.subjects;
 	subjects.insert("parent".into(), subjects["alice"].clone());
 	subjects.get_mut("alice").unwrap().delegated_by = Some("parent".into());

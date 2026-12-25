@@ -2,6 +2,8 @@ use super::{
 	machines::{Rig, observed, started},
 	*,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
@@ -45,7 +47,11 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 			"resources": {"kinds": ["thread"]}
 		}]
 	});
-	let current_revision = auth.snapshot("acme").await.unwrap().revision;
+	let current_revision =
+		crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap()
+			.revision;
 	auth.replace(
 		"acme",
 		current_revision,
@@ -54,14 +60,18 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 	)
 	.await
 	.unwrap();
-	let alice_cred = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = auth
-		.issue_credential("acme", "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		credential_id: alice_cred.credential.id,

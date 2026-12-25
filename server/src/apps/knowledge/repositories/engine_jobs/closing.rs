@@ -563,7 +563,7 @@ pub(super) async fn schedule_run(
 	id: Uuid,
 ) -> Result<()> {
 	use crate::authorization::{access::Access, identity::SubjectIdentity};
-	let scope = store.run_tenancy(id).await?;
+	let scope = store.run_tenancy(outside, id).await?;
 	let Some(row) = native::query(
 		&Query::select()
 			.columns([
@@ -587,7 +587,7 @@ pub(super) async fn schedule_run(
 			.and_where(Expr::col("phase").is_in(["COMPLETED", "FAILED"]))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(store.pool.in_scope(&scope))
+	.fetch_optional(store.pool.in_scope_with(outside, &scope))
 	.await?
 	else {
 		return Ok(());

@@ -17,12 +17,12 @@ fn shared_thread(
 	let capability_fixture = Box::pin(capability_fixture);
 	async move {
 		let c = capability_fixture.await;
-		let thread =
-			c.f.store
-				.task(&TEST_FIXTURE, c.task)
-				.await
-				.unwrap()
-				.thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, c.task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let (_, credential) = async {
 			(
 				200_u16,
@@ -105,16 +105,19 @@ async fn same_thread_agent_keeps_subject_run_history_private(
 #[rstest::fixture]
 async fn delegated_thread_child(#[future] shared_thread: SharedThread) -> (SharedThread, Uuid) {
 	let mut f = Box::pin(shared_thread).await;
-	let mut entry =
+	let mut entry = aidash_server::database::test_root(async |outside| {
 		f.c.f
 			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	entry.id = "reviewer".into();
 	entry.binding_normalization = None;
 	assert_eq!(
@@ -145,7 +148,11 @@ async fn delegated_thread_child(#[future] shared_thread: SharedThread) -> (Share
 		.0,
 		200
 	);
-	let parent = f.c.f.store.run(&TEST_FIXTURE, f.runs[1]).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		f.c.f.store.run(outside, &TEST_FIXTURE, f.runs[1]).await
+	})
+	.await
+	.unwrap();
 	let (status, child) = common::post(
 		&f.c.app,
 		&f.bob,

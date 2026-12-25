@@ -295,12 +295,24 @@ struct Signins {
 
 #[async_trait]
 impl SiteSignins for Signins {
-	async fn load(&self, tenant: &str, person: &str) -> Result<Option<Value>> {
+	async fn load(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		person: &str,
+	) -> Result<Option<Value>> {
 		assert_eq!((tenant, person), ("acme", "alice"));
 		*self.loads.lock().unwrap() += 1;
 		Ok(self.stored.lock().unwrap().clone())
 	}
-	async fn save(&self, _: &str, _: &str, loaded: Option<&Value>, current: &Value) -> Result<()> {
+	async fn save(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		loaded: Option<&Value>,
+		current: &Value,
+	) -> Result<()> {
 		self.baselines.lock().unwrap().push(loaded.cloned());
 		*self.stored.lock().unwrap() = Some(current.clone());
 		Ok(())
@@ -353,7 +365,7 @@ impl BrowserHost for Host {
 			browser_credential: self.credential.clone(),
 		}))
 	}
-	async fn admit_call(&self, tool: &str) -> Result<()> {
+	async fn admit_call(&self, _: &mut crate::OutsideTx, tool: &str) -> Result<()> {
 		self.admitted.lock().unwrap().push(tool.into());
 		Ok(())
 	}

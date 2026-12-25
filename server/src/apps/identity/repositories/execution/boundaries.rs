@@ -20,14 +20,23 @@ pub(crate) struct Cancellation<'a> {
 }
 #[async_trait]
 impl ScopedCancellationRepository for Cancellation<'_> {
-	async fn remote_grant(&self, run: &RunMetadata) -> Result<bool> {
-		peer::admission::run_grant(self.store, run)
+	async fn remote_grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<bool> {
+		peer::admission::run_grant(outside, self.store, run)
 			.await
 			.map(|grant| grant.is_some())
 			.map_err(Into::into)
 	}
-	async fn local_grant(&self, run: &RunMetadata) -> Result<bool> {
+	async fn local_grant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<bool> {
 		aidash_application::authorization::execution::grant(
+			outside,
 			&crate::bootstrap::execution_grants(self.store),
 			run,
 		)

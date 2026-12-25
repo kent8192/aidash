@@ -221,14 +221,18 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The Execution Pod of the Run's Scratch Space. `None` when this Deployment runs none.
 	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<StdioPod>>;
 	/// Whether the Tenant approves the built-in `mcp_stdio` group on this Node.
-	async fn approved(&self) -> Result<bool>;
+	async fn approved(&self, outside: &mut crate::OutsideTx) -> Result<bool>;
 	/// The gates a bound shell call passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on the `mcp_stdio` operation, and the
 	/// Sandboxed tool usage gate. A refusal is
 	/// [`Error::Refused`](crate::Error::Refused) or [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause).
-	async fn admit_call(&self) -> Result<()>;
+	async fn admit_call(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// The files of the Tenant's stored plugin copy.
-	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>>;
+	async fn plugin_files(
+		&self,
+		outside: &mut crate::OutsideTx,
+		digest: &str,
+	) -> Result<Vec<PluginFile>>;
 	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.
 	async fn load_data(
 		&self,
@@ -287,6 +291,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Read this Run's resolved Journal, under its execution authority.
 	async fn journal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -294,10 +299,15 @@ pub trait ToolOperations: Send + Sync {
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn subnode_command(&self, key: &str, command: &crate::subnodes::Command)
-	-> Result<Value>;
+	async fn subnode_command(
+		&self,
+		outside: &mut crate::OutsideTx,
+		key: &str,
+		command: &crate::subnodes::Command,
+	) -> Result<Value>;
 	async fn subnode_create(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: &str,
 		input: &crate::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode>;
@@ -305,6 +315,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Home has no personal authentication and the local shared/anonymous path applies.
 	async fn connection_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		Ok(None)
@@ -316,25 +327,38 @@ pub trait ToolOperations: Send + Sync {
 	}
 
 	/// Only locally owned Runs whose chain root is a person can request a connection.
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(false)
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
 	async fn skill_files(&self, reference: &EntityRef) -> Result<Vec<SkillFile>>;
 	async fn discover(
 		&self,
+		outside: &mut crate::OutsideTx,
 		search: &Search,
 		target: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value>;
-	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task>;
+	async fn create_task(
+		&self,
+		outside: &mut crate::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task>;
 	async fn assign(
 		&self,
+		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		policy: &str,
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
-	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_task: Uuid,
+		_goal: &str,
+	) -> Result<()> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
@@ -342,6 +366,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Check the separately bound delegation before a combined create and assign hands on a Task.
 	async fn authorize_delegation(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_call: &aidash_domain::provider::ToolCall,
 		_contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -351,6 +376,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn delegate_with_key(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: &str,
 		id: Uuid,
 		node: &str,
@@ -367,13 +393,14 @@ pub trait ToolOperations: Send + Sync {
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn message(&self, key: &str, content: &str) -> Result<()>;
+	async fn message(&self, outside: &mut crate::OutsideTx, key: &str, content: &str)
+	-> Result<()>;
 	/// `descriptions` holds the Image Description of each attached image, by path.
 	/// Files sent to another Home return the bytes its Tenant storage has left
 	/// after taking them, when it has a limit (#1168 decision 11).
 	async fn message_with_files(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		key: &str,
 		content: &str,
 		files: &[String],
@@ -381,14 +408,19 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Option<u64>> {
 		let _ = descriptions;
 		if files.is_empty() {
-			self.message(key, content).await.map(|()| None)
+			self.message(outside, key, content).await.map(|()| None)
 		} else {
 			Err(crate::Error::Invalid(
 				"message attachments unavailable".into(),
 			))
 		}
 	}
-	async fn attachment(&self, _id: &str, _model_input: bool) -> Result<Value> {
+	async fn attachment(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_id: &str,
+		_model_input: bool,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid("attachment reads unavailable".into()))
 	}
 	async fn attachment_copy(
@@ -400,9 +432,15 @@ pub trait ToolOperations: Send + Sync {
 			"attachment copying unavailable".into(),
 		))
 	}
-	async fn observation(&self, offset: usize, limit: usize) -> Result<Value>;
+	async fn observation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value>;
 	async fn read_record_chunk(
 		&self,
+		outside: &mut crate::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -410,6 +448,7 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value>;
 	async fn read_subnode_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_thread: Uuid,
 		_kind: &str,
 		_id: &str,
@@ -465,31 +504,50 @@ pub trait ToolOperations: Send + Sync {
 	/// [`RECORDED_CALLS`](aidash_domain::tool::conductor::RECORDED_CALLS) operation changes.
 	async fn conducted(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation: &str,
 		_input: Value,
 		_key: &str,
 	) -> Result<super::execution::CallRecord> {
 		Ok(super::execution::CallRecord::Unknown)
 	}
-	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
+	async fn configure(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn node(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
+	async fn node(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
 	/// A Versioned Collections tool call (#1655). The Home enforces Tenant/Node
 	/// scope and collection permissions for the calling Run.
-	async fn collection(&self, _key: &str, _name: &str, _input: Value) -> Result<Value> {
+	async fn collection(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_name: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Collections are unavailable to this Run".into(),
 		))
 	}
 	async fn memory_lookup(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -499,6 +557,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_amend(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -508,6 +567,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn ask_participant(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_participant: &str,
 		_kind: &str,
 		_prompt: &str,
@@ -518,18 +578,31 @@ pub trait ToolOperations: Send + Sync {
 		))
 	}
 	/// Ask a person what became of tool call `call`, whose answer was lost.
-	async fn ask_lost_call(&self, _call: &str, _prompt: &str, _key: &str) -> Result<HumanRequest> {
+	async fn ask_lost_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_call: &str,
+		_prompt: &str,
+		_key: &str,
+	) -> Result<HumanRequest> {
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::CapabilityUnapproved,
 		))
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;
+	async fn human_request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest>;
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
 	/// exactly as dispatch advertises them (`bound_specification`).
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>>;
 	/// Constrain discovery to the same Run authority as dispatch.
 	async fn filter_exposure_specifications(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_specs: &mut BTreeMap<String, ToolSpec>,
 	) -> Result<()> {
 		Ok(())
@@ -537,17 +610,21 @@ pub trait ToolOperations: Send + Sync {
 	/// Intrinsic tools present in this Run: Subnode coordination tools, and
 	/// Journal retrieval tools once the Run has offloaded material or a
 	/// handed Journal range.
-	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
+	async fn intrinsic_subnode_specifications(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<BTreeMap<String, ToolSpec>> {
 		Ok(BTreeMap::new())
 	}
 	/// Direct Skills pinned for the Run. Empty when Skills are off, nothing is
 	/// pinned, or this placement has no local authority.
-	async fn direct_skills(&self) -> Result<Vec<DirectSkill>>;
+	async fn direct_skills(&self, outside: &mut crate::OutsideTx) -> Result<Vec<DirectSkill>>;
 	/// Bytes of one file of a pinned direct Skill; `None` for a file declared
 	/// binary at pinning. A Skill digest other than the pinned one is
 	/// `Conflict("CAPABILITY_CHANGED")`.
 	async fn direct_skill_file(
 		&self,
+		outside: &mut crate::OutsideTx,
 		skill_id: Uuid,
 		digest: &str,
 		path: &str,
@@ -557,6 +634,7 @@ pub trait ToolOperations: Send + Sync {
 	/// The chain-root person's OAuth Connection, or `connection_required` when none applies.
 	async fn connection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -570,13 +648,14 @@ pub trait ToolOperations: Send + Sync {
 	/// registered key that cannot be used.
 	async fn preinstalled_secret(
 		&self,
+		outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
 		call: SecretCall,
 		key: &str,
 	) -> Result<Option<CallSecret>> {
-		self.tenant_secret_for(name, endpoint, owner, call, key)
+		self.tenant_secret_for(outside, name, endpoint, owner, call, key)
 			.await
 			.map(Some)
 	}
@@ -589,6 +668,7 @@ pub trait ToolOperations: Send + Sync {
 	/// records its Tenant Secret id, version and host on.
 	async fn tenant_secret(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_name: &str,
 		_endpoint: &str,
 		_call: SecretCall,
@@ -602,6 +682,7 @@ pub trait ToolOperations: Send + Sync {
 	/// An ownerless adapter may use shared secrets only for `Any`.
 	async fn tenant_secret_for(
 		&self,
+		outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -611,6 +692,6 @@ pub trait ToolOperations: Send + Sync {
 		if owner == aidash_domain::tool::SecretOwner::Personal {
 			return Err(crate::tenant_secrets::personal_required(name));
 		}
-		self.tenant_secret(name, endpoint, call, key).await
+		self.tenant_secret(outside, name, endpoint, call, key).await
 	}
 }

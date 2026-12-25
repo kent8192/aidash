@@ -8,7 +8,7 @@ pub async fn publish(
 	outbox: &dyn EventOutbox,
 	broker: Arc<dyn EventPublisher>,
 ) -> Result<usize> {
-	let batch: Arc<dyn EventOutboxBatch> = Arc::from(outbox.claim().await?);
+	let batch: Arc<dyn EventOutboxBatch> = Arc::from(outbox.claim(outside).await?);
 	// Leave half of the publication pool for other work.
 	let semaphore = Arc::new(Semaphore::new((batch.publication_pool_size() / 2).max(1)));
 	let context = ChildContext {
@@ -20,24 +20,27 @@ pub async fn publish(
 		let batch = Arc::clone(&batch);
 		let broker = Arc::clone(&broker);
 		let semaphore = Arc::clone(&semaphore);
-		let publication = async move {
-			let _permit = semaphore
-				.acquire_owned()
-				.await
-				.expect("event publication semaphore remains open");
-			match broker.publish(&event).await {
-				Ok(()) => {
-					Ok::<usize, crate::Error>(usize::from(batch.finish(event.id, None).await?))
-				}
-				Err(error) => {
-					batch.finish(event.id, Some(error.to_string())).await?;
-					tracing::warn!(event_id=%event.id, %error, "outbox event retained for retry");
-					Ok(0)
-				}
-			}
-		};
 		group
-			.try_spawn_with_context(outside, context.clone(), publication)
+			.try_spawn_root_with_context(outside, context.clone(), move |outside| {
+				Box::pin(async move {
+					let _permit = semaphore
+						.acquire_owned()
+						.await
+						.expect("event publication semaphore remains open");
+					match broker.publish(&event).await {
+						Ok(()) => Ok::<usize, crate::Error>(usize::from(
+							batch.finish(outside, event.id, None).await?,
+						)),
+						Err(error) => {
+							batch
+								.finish(outside, event.id, Some(error.to_string()))
+								.await?;
+							tracing::warn!(event_id=%event.id, %error, "outbox event retained for retry");
+							Ok(0)
+						}
+					}
+				})
+			})
 			.expect("a child without a supervisor of its own is never refused");
 	}
 	let mut published = 0;
@@ -65,6 +68,7 @@ pub async fn publish(
 }
 
 pub async fn receive(
+	outside: &mut crate::OutsideTx,
 	inbox: &dyn EventInbox,
 	subscription: &mut dyn EventSubscription,
 	wakeup: &dyn EventWakeup,
@@ -75,7 +79,7 @@ pub async fn receive(
 		tracing::warn!("discarded malformed broker event");
 		return Ok(());
 	};
-	if inbox.receive(id).await? {
+	if inbox.receive(outside, id).await? {
 		wakeup.wake();
 	}
 	// A crash after commit is recovered by the worker's durable scan. A replay

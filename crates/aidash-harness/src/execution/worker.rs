@@ -11,17 +11,21 @@ pub async fn advance(
 	scope: &mut dyn WorkerStep,
 	token: Uuid,
 ) -> Result<()> {
-	if scope.cancel_scoped(token).await? {
+	if scope.cancel_scoped(outside, token).await? {
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
-	scope.admit().await?;
+	scope.admit(outside).await?;
 	let result = scope.invoke(outside, token).await;
 	scope.finish_authority(result).await
 }
 
-pub async fn cancellation_requested(leases: &dyn WorkerLeases, run: Uuid) -> Result<bool> {
-	Ok(leases.control(run).await? == RunControl::Cancelled)
+pub async fn cancellation_requested(
+	outside: &mut aidash_application::OutsideTx,
+	leases: &dyn WorkerLeases,
+	run: Uuid,
+) -> Result<bool> {
+	Ok(leases.control(outside, run).await? == RunControl::Cancelled)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ mod native_database;
 
 use aidash_application::tenancy::TenancyScope;
 use aidash_server::apps::execution::models::{Event, Inbox};
+use aidash_server::database::test_root;
 use async_nats::jetstream::consumer::pull::Config as PullConfig;
 use endpoint::assert_json;
 use fixtures::{BusFixture, event_bus};
@@ -41,19 +42,32 @@ async fn oversized_payload_uses_an_http_replay_reference_without_blocking_later_
 		.await
 		.unwrap()
 		.id;
-	let large = store
-		.emit(
-			&scope,
-			Some(thread),
-			"thread.updated",
-			json!({"text":"x".repeat(2_000_000)}),
-		)
-		.await
-		.unwrap();
-	let small = store
-		.emit(&scope, Some(thread), "thread.updated", json!({"ok":true}))
-		.await
-		.unwrap();
+	let large = test_root(async |outside| {
+		store
+			.emit(
+				outside,
+				&scope,
+				Some(thread),
+				"thread.updated",
+				json!({"text":"x".repeat(2_000_000)}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let small = test_root(async |outside| {
+		store
+			.emit(
+				outside,
+				&scope,
+				Some(thread),
+				"thread.updated",
+				json!({"ok":true}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// Act
 	assert_eq!(
 		fixture
@@ -141,13 +155,16 @@ async fn consumer_commits_one_receipt_per_event_and_acknowledges_duplicates_and_
 	// Arrange
 	let fixture = event_bus.await;
 	let scope = acme(&fixture).await;
-	let event = fixture
-		.app
-		.runtime
-		.store
-		.emit(&scope, None, "wake", json!({"step":1}))
-		.await
-		.unwrap();
+	let event = test_root(async |outside| {
+		fixture
+			.app
+			.runtime
+			.store
+			.emit(outside, &scope, None, "wake", json!({"step":1}))
+			.await
+	})
+	.await
+	.unwrap();
 	let wake = fixture.app.runtime.notify.notified();
 	tokio::pin!(wake);
 	wake.as_mut().enable();

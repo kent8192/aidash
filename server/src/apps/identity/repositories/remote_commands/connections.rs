@@ -1,6 +1,7 @@
 //! Home-owned personal calls resolve only destinations pinned by the verified remote grant.
 use aidash_application::{
 	Error, Result,
+	authorization::commands::effects::ConnectionWork,
 	oauth_connections::Owner,
 	ports::tools::{ListFailure, PluginServer, PluginSessions, ToolTransport},
 	tenant_secrets::{CallSecret, SecretCall, endpoint_destination},
@@ -280,6 +281,7 @@ pub(super) fn unowned(
 	)
 }
 async fn auth(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	call: &ConnectionCall,
@@ -295,6 +297,7 @@ async fn auth(
 	} = target
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			resource,
@@ -319,6 +322,7 @@ async fn auth(
 			.any(|c| c.resource == call.resource && c.state == ConnectionState::Active)
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			&call.resource,
@@ -454,22 +458,23 @@ fn remote_refused(replay_safe: bool) -> Value {
 	)
 }
 
-pub(super) async fn execute(
+pub(crate) async fn execute(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	snapshot: &BindingSnapshot,
 	grant: Uuid,
 	admission: Uuid,
-	owner: &Owner,
-	call: &ConnectionCall,
-	list: bool,
+	work: &ConnectionWork,
 ) -> Result<Value> {
+	let ConnectionWork { owner, call, list } = work;
+	let list = *list;
 	let target = target(snapshot, call, list)?;
 	// Listing changes nothing.
 	let replay_safe = list || target.replay_safe();
 	let journal = if list {
 		None
 	} else {
-		match journal::start(store, owner, grant, admission, call).await? {
+		match journal::start(outside, store, owner, grant, admission, call).await? {
 			journal::Start::Replay(result) => {
 				return Ok(json!({"outcome":"result","result":result}));
 			}
@@ -477,83 +482,78 @@ pub(super) async fn execute(
 		}
 	};
 	let result = async {
-		let Some(auth) = auth(store, owner, call, &target, admission).await? else {
+		let Some(auth) = auth(outside, store, owner, call, &target, admission).await? else {
 			return Ok(None);
 		};
 		if let Some(id) = journal {
-			journal::authentication(store, owner, id, &auth).await?;
+			journal::authentication(outside, store, owner, id, &auth).await?;
 		}
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| match target {
-				Target::Registry {
-					config,
-					preinstalled,
-				} => {
-					crate::bootstrap::tool_transport(store)
-						.with_preinstalled(preinstalled)
-						.invoke(
+		match target {
+			Target::Registry {
+				config,
+				preinstalled,
+			} => {
+				crate::bootstrap::tool_transport(store)
+					.with_preinstalled(preinstalled)
+					.invoke(
+						outside,
+						&config,
+						call.arguments.clone(),
+						&call.idempotency_key,
+						Some(&auth),
+					)
+					.await
+			}
+			Target::Plugin {
+				server,
+				config,
+				schema_digest,
+			} => {
+				// A fresh session per call; it is always ended before returning across Nodes.
+				let sessions =
+					crate::apps::execution::repositories::mcp_connections::session_manager(store)
+						.scoped(&owner.tenant);
+				let session = Uuid::now_v7();
+				let result = if list {
+					sessions
+						.list(outside, session, &server, &config, Some(&auth))
+						.await
+						.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
+				} else {
+					let refusing = Arc::new(RefuseInput::default());
+					let result = match sessions
+						.round(
 							outside,
+							session,
+							&server,
 							&config,
+							&call.tool_name,
+							schema_digest.as_deref().unwrap_or_default(),
+							// The Home journal executes at most once. Any peer response is
+							// definitive, including an unsafe 5xx; do not retry it here.
+							false,
 							call.arguments.clone(),
 							&call.idempotency_key,
+							None,
+							Some(refusing.clone()),
 							Some(&auth),
 						)
 						.await
-				}
-				Target::Plugin {
-					server,
-					config,
-					schema_digest,
-				} => {
-					// A fresh session per call; it is always ended before returning across Nodes.
-					let sessions =
-						crate::apps::execution::repositories::mcp_connections::session_manager(
-							store,
-						)
-						.scoped(&owner.tenant);
-					let session = Uuid::now_v7();
-					let result = if list {
-						sessions
-							.list(outside, session, &server, &config, Some(&auth))
-							.await
-							.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
-					} else {
-						let refusing = Arc::new(RefuseInput::default());
-						let result = match sessions
-							.round(
-								outside,
-								session,
-								&server,
-								&config,
-								&call.tool_name,
-								schema_digest.as_deref().unwrap_or_default(),
-								// The Home journal executes at most once. Any peer response is
-								// definitive, including an unsafe 5xx; do not retry it here.
-								false,
-								call.arguments.clone(),
-								&call.idempotency_key,
-								None,
-								Some(refusing.clone()),
-								Some(&auth),
-							)
-							.await
-						{
-							Ok(ToolRound::Complete(value)) => Ok(value),
-							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
-							Err(error) => Err(error),
-						};
-						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-							Ok(remote_refused(replay_safe))
-						} else {
-							result
-						}
+					{
+						Ok(ToolRound::Complete(value)) => Ok(value),
+						Ok(ToolRound::InputRequired(_)) => Ok(remote_refused(replay_safe)),
+						Err(error) => Err(error),
 					};
-					sessions.close(outside, session).await;
-					result
-				}
-			},
-		))
-		.await
+					if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
+						Ok(remote_refused(replay_safe))
+					} else {
+						result
+					}
+				};
+				sessions.close(outside, session).await;
+				result
+			}
+		}
 		.map(Some)
 	}
 	.await;
@@ -561,7 +561,7 @@ pub(super) async fn execute(
 		Ok(Some(value)) => (value, false),
 		Ok(None) => {
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Ok(json!({"outcome":"not_personal"}));
 		}
@@ -572,7 +572,7 @@ pub(super) async fn execute(
 			) =>
 		{
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			let receipt = json!({"error":"connection_required","resource":call.resource,"hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
 			let refusal = OutsideRefusal::OauthConnectionUnusable {
@@ -582,7 +582,7 @@ pub(super) async fn execute(
 		}
 		Err(Error::Connection(cause)) => {
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Ok(json!({"outcome":"connection","cause":cause}));
 		}
@@ -590,14 +590,14 @@ pub(super) async fn execute(
 			if error.is::<aidash_application::ports::tools::McpSessionMemoryShort>() =>
 		{
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Err(Error::Port(error));
 		}
 		Err(error) => (error_value(&error, &call.resource, replay_safe), true),
 	};
 	if let Some(id) = journal {
-		journal::finish(store, owner, id, &value, failed).await?;
+		journal::finish(outside, store, owner, id, &value, failed).await?;
 	}
 	Ok(if list && !failed {
 		json!({"outcome":"tools","tools":value})

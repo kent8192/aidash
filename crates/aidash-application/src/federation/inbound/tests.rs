@@ -156,7 +156,11 @@ impl InboundRepository for World {
 	fn now(&self) -> u64 {
 		NOW
 	}
-	async fn node_tenant(&self, name: &NodeName) -> Result<Option<TenantName>> {
+	async fn node_tenant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		name: &NodeName,
+	) -> Result<Option<TenantName>> {
 		self.asked.lock().unwrap().push("node_tenant");
 		Ok(self
 			.nodes
@@ -164,14 +168,24 @@ impl InboundRepository for World {
 			.find(|(held, _)| held == name)
 			.map(|(_, tenant)| tenant.clone()))
 	}
-	async fn tenant_live(&self, tenant: &TenantName) -> Result<bool> {
+	async fn tenant_live(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+	) -> Result<bool> {
 		Ok(!self.deleted.contains(tenant))
 	}
-	async fn node_live(&self, tenant: &TenantName, node: &NodeName) -> Result<bool> {
+	async fn node_live(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &TenantName,
+		node: &NodeName,
+	) -> Result<bool> {
 		Ok(self.nodes.contains(&(node.clone(), tenant.clone())) && !self.deleted.contains(tenant))
 	}
 	async fn closed_node_request(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &TenantName,
 		_: &NodeAddress,
 		_: &NodeAddress,
@@ -183,6 +197,7 @@ impl InboundRepository for World {
 	}
 	async fn registration(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -198,6 +213,7 @@ impl InboundRepository for World {
 	}
 	async fn mapping(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &TenantName,
 		receiver: &NodeName,
 		sender: &NodeAddress,
@@ -212,11 +228,21 @@ impl InboundRepository for World {
 			})
 			.cloned())
 	}
-	async fn subject_may_use(&self, _: &TenantName, _: &NodeName, _: &str) -> Result<bool> {
+	async fn subject_may_use(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &TenantName,
+		_: &NodeName,
+		_: &str,
+	) -> Result<bool> {
 		self.asked.lock().unwrap().push("policy");
 		Ok(self.may_use)
 	}
-	async fn receiving_keys(&self, owner: &ReceivingKeyOwner) -> Result<Option<ReceivingKeys>> {
+	async fn receiving_keys(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		owner: &ReceivingKeyOwner,
+	) -> Result<Option<ReceivingKeys>> {
 		Ok(self
 			.trust
 			.lock()
@@ -227,6 +253,7 @@ impl InboundRepository for World {
 	}
 	async fn record_token(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		receiver: &NodeName,
 		sender: &DeploymentId,
@@ -254,6 +281,7 @@ impl InboundRepository for World {
 	}
 	async fn advance_recovery_keys(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &ReceivingKeyOwner,
 		_: i64,
 		_: i64,
@@ -267,6 +295,7 @@ impl InboundRepository for World {
 
 	async fn advance_keys(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		owner: &ReceivingKeyOwner,
 		expected_keys_revision: i64,
 		expected_authorization_revision: i64,
@@ -389,7 +418,10 @@ async fn a_request_for_a_node_of_another_deployment_is_refused() {
 	let mut inbound = local(address(OWN, NEIGHBOUR), "alice");
 	inbound.receiver = address("aidash://elsewhere", RECEIVING);
 	assert!(matches!(
-		accept(inbound, &digest(), &world).await,
+		crate::OutsideTx::test_root(
+			async |outside| accept(outside, inbound, &digest(), &world).await
+		)
+		.await,
 		Err(Error::Unauthorized)
 	));
 }
@@ -400,12 +432,22 @@ async fn an_unknown_receiving_node_and_a_deleted_tenant_look_alike() {
 	let mut unknown = local(address(OWN, NEIGHBOUR), "alice");
 	unknown.receiver = address(OWN, "calm-heron-zzzzzzzz");
 	assert!(matches!(
-		accept(unknown, &digest(), &world).await,
+		crate::OutsideTx::test_root(
+			async |outside| accept(outside, unknown, &digest(), &world).await
+		)
+		.await,
 		Err(Error::Unauthorized)
 	));
 	world.deleted.push(tenant(TENANT));
 	assert!(matches!(
-		accept(local(address(OWN, NEIGHBOUR), "alice"), &digest(), &world).await,
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(address(OWN, NEIGHBOUR), "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
 		Err(Error::Unauthorized)
 	));
 }
@@ -417,7 +459,14 @@ async fn a_deleted_sending_tenant_is_refused_inside_the_deployment() {
 	world.register(sender.clone(), Counterpart::SameDeployment, true);
 	world.deleted.push(tenant(NEIGHBOURS));
 	assert!(matches!(
-		accept(local(sender, ""), &digest(), &world).await,
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender, ""),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
 		Err(Error::Unauthorized)
 	));
 }
@@ -429,13 +478,20 @@ async fn a_token_never_comes_from_this_deployment_and_a_process_never_speaks_for
 	let sender = remote(&mut world, &signer);
 	let from_here = token(&signer, &address(OWN, NEIGHBOUR), "alice", |_| {}).await;
 	assert!(matches!(
-		accept(from_here, &digest(), &world).await,
+		crate::OutsideTx::test_root(
+			async |outside| accept(outside, from_here, &digest(), &world).await
+		)
+		.await,
 		Err(Error::Unauthorized)
 	));
 	let mut other = local(sender, "alice");
 	other.proof = Proof::InProcess;
 	assert!(matches!(
-		accept(other, &digest(), &world).await,
+			crate::OutsideTx::test_root(
+				async |outside|
+		accept(outside,other, &digest(), &world).await
+			)
+			.await,
 		Err(Error::Unauthorized)
 	));
 }
@@ -444,14 +500,20 @@ async fn a_token_never_comes_from_this_deployment_and_a_process_never_speaks_for
 async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping() {
 	let mut world = World::new();
 	let sender = address(OWN, NEIGHBOUR);
-	let unregistered = accept(local(sender.clone(), "alice"), &digest(), &world).await;
+	let unregistered = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await;
 	assert!(
 		matches!(unregistered, Err(Error::Unauthorized)),
 		"{unregistered:?}"
 	);
 
 	world.register(sender.clone(), Counterpart::SameDeployment, true);
-	let unmapped = accept(local(sender.clone(), "alice"), &digest(), &world).await;
+	let unmapped = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await;
 	assert!(
 		matches!(
 			unmapped,
@@ -461,7 +523,10 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 	);
 
 	world.map(sender.clone(), "alice", false);
-	let disabled = accept(local(sender.clone(), "alice"), &digest(), &world).await;
+	let disabled = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await;
 	assert!(
 		matches!(
 			disabled,
@@ -472,9 +537,11 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 
 	world.mappings.clear();
 	world.map(sender.clone(), "alice", true);
-	let admitted = accept(local(sender.clone(), "alice"), &digest(), &world)
-		.await
-		.unwrap();
+	let admitted = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		admitted,
 		Admitted {
@@ -488,14 +555,23 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 		}
 	);
 	assert_eq!(admitted.subject(), Some("alice"));
-	let node = accept(local(sender.clone(), ""), &digest(), &world)
-		.await
-		.unwrap();
+	let node = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), ""), &digest(), &world).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(node.acting, Acting::Node);
 	assert_eq!(node.subject(), None);
 	world.registrations[0].enabled = false;
 	assert!(matches!(
-		accept(local(sender, "alice"), &digest(), &world).await,
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender, "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
 		Err(Error::Unauthorized)
 	));
 }
@@ -504,9 +580,11 @@ async fn another_tenant_inside_the_deployment_needs_a_registration_and_a_mapping
 async fn within_a_tenant_the_policy_decides_and_nothing_is_registered() {
 	let mut world = World::new();
 	let sender = address(OWN, SIBLING);
-	let admitted = accept(local(sender.clone(), "alice"), &digest(), &world)
-		.await
-		.unwrap();
+	let admitted = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender.clone(), "alice"), &digest(), &world).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		admitted.acting,
 		Acting::SameTenant {
@@ -522,15 +600,28 @@ async fn within_a_tenant_the_policy_decides_and_nothing_is_registered() {
 		"no Peer Mapping is read within a Tenant"
 	);
 	assert_eq!(
-		accept(local(sender.clone(), ""), &digest(), &world)
-			.await
-			.unwrap()
-			.acting,
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender.clone(), ""),
+			&digest(),
+			&world
+		)
+		.await)
+		.await
+		.unwrap()
+		.acting,
 		Acting::Node
 	);
 	world.may_use = false;
 	assert!(matches!(
-		accept(local(sender, "alice"), &digest(), &world).await,
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(sender, "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
@@ -541,11 +632,15 @@ async fn a_token_signed_with_the_pinned_key_for_this_request_is_admitted() {
 	let signer = signer(1);
 	let sender = remote(&mut world, &signer);
 	world.map(sender.clone(), "alice", true);
-	let admitted = accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let admitted = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(admitted.sender, sender);
@@ -556,9 +651,17 @@ async fn a_token_signed_with_the_pinned_key_for_this_request_is_admitted() {
 			subject: "alice".into()
 		}
 	);
-	let node = accept(token(&signer, &sender, "", |_| {}).await, &digest(), &world)
+	let node = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "", |_| {}).await,
+			&digest(),
+			&world,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(node.acting, Acting::Node);
 }
 
@@ -628,7 +731,10 @@ async fn every_way_a_token_can_be_wrong_answers_unauthorized() {
 		),
 	];
 	for (name, inbound, request) in cases {
-		let result = accept(inbound, &request, &world).await;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			accept(outside, inbound, &request, &world).await
+		})
+		.await;
 		assert!(
 			matches!(result, Err(Error::Unauthorized)),
 			"{name}: {result:?}"
@@ -645,11 +751,15 @@ async fn the_switch_and_the_key_gate_every_token() {
 		world.map(sender.clone(), "alice", true);
 		world.enabled = enabled;
 		world.key = key;
-		let result = accept(
-			token(&signer, &sender, "alice", |_| {}).await,
-			&digest(),
-			&world,
-		)
+		let result = crate::OutsideTx::test_root(async |outside| {
+			accept(
+				outside,
+				token(&signer, &sender, "alice", |_| {}).await,
+				&digest(),
+				&world,
+			)
+			.await
+		})
 		.await;
 		assert!(
 			matches!(result, Err(Error::Unauthorized)),
@@ -663,9 +773,15 @@ async fn the_switch_and_the_key_gate_every_token() {
 	world.register(local_only.clone(), Counterpart::SameDeployment, true);
 	world.map(local_only.clone(), "alice", true);
 	assert!(
-		accept(local(local_only, "alice"), &digest(), &world)
-			.await
-			.is_ok(),
+		crate::OutsideTx::test_root(async |outside| accept(
+			outside,
+			local(local_only, "alice"),
+			&digest(),
+			&world
+		)
+		.await)
+		.await
+		.is_ok(),
 		"exchange inside the Deployment needs neither the switch nor a key"
 	);
 	let _ = sender;
@@ -676,19 +792,27 @@ async fn an_unregistered_sender_and_a_missing_mapping_differ_only_after_the_sign
 	let mut world = World::new();
 	let signer = signer(1);
 	let sender = address(OTHER, SENDING);
-	let unregistered = accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let unregistered = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(unregistered, Err(Error::Unauthorized)));
 	let _ = remote(&mut world, &signer);
-	let unmapped = accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let unmapped = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(
 		unmapped,
@@ -708,25 +832,33 @@ async fn a_successor_request_advances_receiving_trust_without_discovery() {
 	world.registrations[0].revision = 3;
 	world.trust.get_mut().unwrap()[0].1.keys_revision = 7;
 	let transition = transition(&predecessor, &successor).await;
-	let admitted = accept(
-		token(&successor, &sender, "", |claims| {
-			claims.transition = Some(transition);
-		})
-		.await,
-		&digest(),
-		&world,
-	)
+	let admitted = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&successor, &sender, "", |claims| {
+				claims.transition = Some(transition);
+			})
+			.await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(admitted.is_ok(), "{admitted:?}");
 	let stored = world.trust.lock().unwrap()[0].1.clone();
 	assert_eq!(stored.keys.current.key_id, key_id(&successor));
 	assert_eq!(stored.keys_revision, 8);
 	assert_eq!(world.registrations[0].revision, 3);
-	let retry = accept(
-		token(&successor, &sender, "", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let retry = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&successor, &sender, "", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(retry.is_ok(), "{retry:?}");
 	assert_eq!(world.trust.lock().unwrap()[0].1.keys_revision, 8);
@@ -781,7 +913,10 @@ async fn rejected_successor_requests_never_replace_receiving_trust() {
 			}
 		})
 		.await;
-		let result = accept(inbound, &digest(), &world).await;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			accept(outside, inbound, &digest(), &world).await
+		})
+		.await;
 		if refusal == "mapping" {
 			assert!(
 				matches!(
@@ -810,7 +945,9 @@ async fn a_token_is_recorded_until_thirty_seconds_after_it_expires() {
 		claims.jti = Uuid::from_u128(42);
 	})
 	.await;
-	accept(inbound, &digest(), &world).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| accept(outside, inbound, &digest(), &world).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		*world.recorded.lock().unwrap(),
 		vec![(
@@ -830,15 +967,26 @@ async fn a_token_seen_before_is_refused_with_the_uniform_unauthorized() {
 	let sender = remote(&mut world, &signer);
 	world.map(sender.clone(), "alice", true);
 	let inbound = token(&signer, &sender, "alice", |_| {}).await;
-	accept(inbound.clone(), &digest(), &world).await.unwrap();
-	let replay = accept(inbound, &digest(), &world).await;
+	crate::OutsideTx::test_root(async |outside| {
+		accept(outside, inbound.clone(), &digest(), &world).await
+	})
+	.await
+	.unwrap();
+	let replay = crate::OutsideTx::test_root(async |outside| {
+		accept(outside, inbound, &digest(), &world).await
+	})
+	.await;
 	assert!(matches!(replay, Err(Error::Unauthorized)), "{replay:?}");
 	// A new token for the same request carries a new `jti`.
-	accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(world.recorded.lock().unwrap().len(), 2);
@@ -851,11 +999,15 @@ async fn a_token_whose_jti_cannot_be_recorded_is_refused() {
 	let sender = remote(&mut world, &signer);
 	world.map(sender.clone(), "alice", true);
 	world.record_fails = true;
-	let result = accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let result = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
 	assert!(world.recorded.lock().unwrap().is_empty());
@@ -867,11 +1019,15 @@ async fn a_request_refused_for_another_reason_records_no_jti() {
 	let signer = signer(1);
 	let sender = remote(&mut world, &signer);
 	// No Peer Mapping: the signature verifies, then the mapping check refuses.
-	let unmapped = accept(
-		token(&signer, &sender, "alice", |_| {}).await,
-		&digest(),
-		&world,
-	)
+	let unmapped = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |_| {}).await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(
 		matches!(
@@ -881,14 +1037,18 @@ async fn a_request_refused_for_another_reason_records_no_jti() {
 		"{unmapped:?}"
 	);
 	// A token for another audience fails its claims binding before any record.
-	let wrong_audience = accept(
-		token(&signer, &sender, "alice", |claims| {
-			claims.aud = address(OWN, SIBLING).to_string();
-		})
-		.await,
-		&digest(),
-		&world,
-	)
+	let wrong_audience = crate::OutsideTx::test_root(async |outside| {
+		accept(
+			outside,
+			token(&signer, &sender, "alice", |claims| {
+				claims.aud = address(OWN, SIBLING).to_string();
+			})
+			.await,
+			&digest(),
+			&world,
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(wrong_audience, Err(Error::Unauthorized)));
 	assert!(world.recorded.lock().unwrap().is_empty());
@@ -900,8 +1060,10 @@ async fn a_process_inside_the_deployment_records_no_jti() {
 	let sender = address(OWN, NEIGHBOUR);
 	world.register(sender.clone(), Counterpart::SameDeployment, true);
 	world.map(sender.clone(), "alice", true);
-	accept(local(sender, "alice"), &digest(), &world)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		accept(outside, local(sender, "alice"), &digest(), &world).await
+	})
+	.await
+	.unwrap();
 	assert!(world.recorded.lock().unwrap().is_empty());
 }

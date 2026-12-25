@@ -655,6 +655,7 @@ pub(crate) async fn prepare_system_changes(
 
 /// Read what [`prepare_system_changes`] planned, with no transaction open.
 pub(crate) async fn finish_system_changes(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	plan: SystemChangesPlan,
 ) -> Result<Vec<SystemChange>> {
@@ -671,7 +672,7 @@ pub(crate) async fn finish_system_changes(
 			layer,
 			wait,
 		} => {
-			inherit::request_stowed(store, &tenant, layer, &wait).await?;
+			inherit::request_stowed(outside, store, &tenant, layer, &wait).await?;
 			Err(wait.pending())
 		}
 		SystemSource::Failed(error) => Err(error),
@@ -702,7 +703,7 @@ pub(crate) async fn finish_system_changes(
 				*binding,
 				claim_uid,
 			);
-			system_changes_of(&snapshot).await
+			system_changes_of(outside, &snapshot).await
 		}
 	}
 }
@@ -721,8 +722,11 @@ fn system_changes_in(
 		.collect()
 }
 
-async fn system_changes_of(snapshot: &super::snapshot::Snapshot) -> Result<Vec<SystemChange>> {
-	let entries = snapshot.entries().await?;
+async fn system_changes_of(
+	outside: &mut aidash_application::OutsideTx,
+	snapshot: &super::snapshot::Snapshot,
+) -> Result<Vec<SystemChange>> {
+	let entries = snapshot.entries(outside).await?;
 	Ok(entries
 		.into_iter()
 		.filter(|(p, _)| is_system_change_path(p))

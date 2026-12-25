@@ -177,7 +177,7 @@ async fn post_locked(
 			},
 		)
 		.await?;
-		let limit = f.run_message_limit(&run).await?;
+		let limit = f.message_limit_in(&mut **lease.tx(), &run).await?;
 		crate::apps::execution::models::RunInput::admit_channel_message(
 			&mut **lease.tx(),
 			f.config.deployment.as_str(),
@@ -266,7 +266,7 @@ async fn post_locked(
 	if inserted {
 		// The Card selects its own Conductor. Writing here does not grant this
 		// person permission to message a Run of their choosing or see its inputs.
-		let limit = f.run_message_limit(&run).await?;
+		let limit = f.message_limit_in(&mut **lease.tx(), &run).await?;
 		crate::apps::execution::models::RunInput::admit_topology_request(
 			&mut **lease.tx(),
 			f.config.deployment.as_str(),
@@ -844,6 +844,7 @@ mod tests {
 		super::topology::test_fixtures::{FixtureEnv, doc_agents},
 		*,
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use crate::{
 		apps::execution::test_database::{DatabaseFuture, database},
 		authorization::identity::SubjectIdentity,
@@ -1016,11 +1017,13 @@ mod tests {
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Child Run credential (parent_id IS NOT NULL) is forbidden even for alice.
-		let child_cred = env
-			.authorization
-			.issue_credential(&env.tenant, "alice", 3600, "fixture")
-			.await
-			.unwrap();
+		let child_cred = crate::database::test_root(async |outside| {
+			env.authorization
+				.issue_credential(outside, &env.tenant, "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		env.with_tx(async |tx| {
 			native::query(
 				&Query::update()

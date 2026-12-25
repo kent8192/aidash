@@ -175,20 +175,31 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/provider/{id}")
 	}
-	async fn create(&self, _: &str, _: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _: &str, _: Uuid) -> Result<()> {
 		unreachable!("Tenant Secrets never use the Provider Credential namespace")
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		let mut state = self.state.lock().await;
 		let versions = state.get_mut(resource).unwrap();
 		let name = format!("{resource}/versions/{}", versions.len() + 1);
 		versions.insert(name.clone(), (key.expose_secret().to_owned(), "enabled"));
 		Ok(name)
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
-			let version = self.add_version("alpha", resource, &value).await?;
+			let version = self.add_version(outside, "alpha", resource, &value).await?;
 			let mut data = repo.0.lock().await;
 			data.claim_lost = true;
 			for row in data.rows.values_mut() {
@@ -206,7 +217,7 @@ impl Store for FakeStore {
 			.map(|v| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _: &str, version: &str) -> Result<()> {
+	async fn disable(&self, _outside: &mut crate::OutsideTx, _: &str, version: &str) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
 			if let Some(v) = versions.get_mut(version) {
 				v.1 = "disabled";
@@ -214,7 +225,7 @@ impl Store for FakeStore {
 		}
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+	async fn destroy(&self, _outside: &mut crate::OutsideTx, _: &str, version: &str) -> Result<()> {
 		for versions in self.state.lock().await.values_mut() {
 			if let Some(v) = versions.get_mut(version) {
 				v.0.clear();
@@ -223,11 +234,16 @@ impl Store for FakeStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str, resource: &str) -> Result<()> {
 		self.state.lock().await.remove(resource);
 		Ok(())
 	}
-	async fn create_secret(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_secret(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		if self.refuse_secrets {
 			return Err(Error::Invalid(
 				"this Secret Store does not hold Tenant Secrets".into(),
@@ -244,18 +260,21 @@ impl Store for FakeStore {
 	}
 	async fn add_secret_version(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		hosts: &[String],
 		value: &SecretString,
 	) -> Result<String> {
 		if !self.seals {
-			return self.add_version(tenant, resource, value).await;
+			return self.add_version(outside, tenant, resource, value).await;
 		}
 		let sealed = aidash_capability::tenant_secret::sealed::seal(hosts, value.expose_secret())
 			.map_err(|_| Error::Invalid("invalid Tenant Secret hosts".into()))?;
 		let payload = SecretString::from(String::from_utf8_lossy(&sealed).into_owned());
-		let version = self.add_version(tenant, resource, &payload).await?;
+		let version = self
+			.add_version(outside, tenant, resource, &payload)
+			.await?;
 		self.sealed_hosts
 			.lock()
 			.await
@@ -267,7 +286,16 @@ impl Store for FakeStore {
 }
 #[async_trait]
 impl KeyMaterialReader for FakeStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		match self
 			.state
 			.lock()
@@ -355,8 +383,9 @@ const ENDPOINT: &str = "https://api.example.com/tool";
 #[tokio::test]
 async fn a_stored_secret_shows_only_a_fingerprint_and_last_four_and_resolves_to_its_hosts() {
 	let (s, _, _) = service();
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(
@@ -367,7 +396,9 @@ async fn a_stored_secret_shows_only_a_fingerprint_and_last_four_and_resolves_to_
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(created.last4, "1234");
 	assert_eq!(created.hosts, ["api.example.com"]);
 	assert_eq!(created.revision, 2);
@@ -391,24 +422,30 @@ async fn a_stored_secret_shows_only_a_fingerprint_and_last_four_and_resolves_to_
 #[tokio::test]
 async fn replacing_the_value_keeps_the_name_and_disables_the_old_version() {
 	let (s, _, store) = service();
-	let first = s
-		.put(
+	let first = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	let second = s
-		.put(
+	})
+	.await
+	.unwrap();
+	let second = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("second-value-bbbb"), None, first.revision),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(second.id, first.id);
 	assert_eq!(second.last4, "bbbb");
 	assert_ne!(second.fingerprint, first.fingerprint);
@@ -425,18 +462,29 @@ async fn replacing_the_value_keeps_the_name_and_disables_the_old_version() {
 	assert_eq!(versions.values().filter(|v| v.1 == "enabled").count(), 1);
 	drop(state);
 	// A stale revision is refused and a no-op request is invalid.
-	let stale = s
-		.put(
+	let stale = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("third-value-cccc"), None, first.revision),
 			"actor",
 		)
-		.await;
+		.await
+	})
+	.await;
 	assert!(conflict(&stale), "{stale:?}");
 	assert!(invalid(
-		&s.put("alpha", "search", put(None, None, second.revision), "actor")
-			.await
+		&crate::OutsideTx::test_root(async |outside| s
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(None, None, second.revision),
+				"actor"
+			)
+			.await)
+		.await
 	));
 }
 
@@ -450,20 +498,24 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 	let (s, repo, store) = service();
 	let mut revision = 0;
 	if exists {
-		revision = s
-			.put(
+		revision = crate::OutsideTx::test_root(async |outside| {
+			s.put(
+				outside,
 				"alpha",
 				"search",
 				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
 				"actor",
 			)
 			.await
-			.unwrap()
-			.revision;
+		})
+		.await
+		.unwrap()
+		.revision;
 	}
 	repo.0.lock().await.refuse_save = true;
-	let refused = s
-		.put(
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(
@@ -473,7 +525,9 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 			),
 			"actor",
 		)
-		.await;
+		.await
+	})
+	.await;
 	assert!(
 		matches!(
 			refused,
@@ -502,21 +556,28 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 #[tokio::test]
 async fn changing_hosts_takes_effect_at_the_next_resolution() {
 	let (s, _, _) = service();
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	s.put(
-		"alpha",
-		"search",
-		put(None, Some(&["other.example"]), created.revision),
-		"actor",
-	)
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(None, Some(&["other.example"]), created.revision),
+			"actor",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(s.resolve_value("alpha", "search", ENDPOINT).await.is_err());
@@ -529,18 +590,24 @@ async fn changing_hosts_takes_effect_at_the_next_resolution() {
 #[tokio::test]
 async fn deleting_makes_calls_fail_destroys_the_value_and_frees_the_name() {
 	let (s, repo, store) = service();
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	s.delete("alpha", "search", created.revision, "actor")
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.delete(outside, "alpha", "search", created.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(
 		s.resolve_value("alpha", "search", ENDPOINT).await,
 		Err(Error::Invalid(m)) if m == UNAVAILABLE
@@ -559,12 +626,16 @@ async fn deleting_makes_calls_fail_destroys_the_value_and_frees_the_name() {
 	);
 	assert!(s.hosts("alpha", "search").await.unwrap().is_none());
 	// The name can be used again.
-	s.put(
-		"alpha",
-		"search",
-		put(Some("again-5678"), Some(&["api.example.com"]), 0),
-		"actor",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(Some("again-5678"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(s.list("alpha").await.unwrap().len(), 1);
@@ -584,35 +655,48 @@ async fn a_new_secret_needs_a_value_hosts_a_valid_name_and_room() {
 		("search", put(Some(""), Some(&["a.example"]), 0)),
 		("search", put(Some(" padded "), Some(&["a.example"]), 0)),
 	] {
-		let result = s.put("alpha", name, input, "actor").await;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			s.put(outside, "alpha", name, input, "actor").await
+		})
+		.await;
 		assert!(invalid(&result), "{name}: {result:?}");
 	}
 	assert!(conflict(
-		&s.put(
-			"alpha",
-			"search",
-			put(Some("value-1234"), Some(&["a.example"]), 3),
-			"actor"
-		)
+		&crate::OutsideTx::test_root(async |outside| s
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("value-1234"), Some(&["a.example"]), 3),
+				"actor"
+			)
+			.await)
 		.await
 	));
 	for name in ["one", "two"] {
-		s.put(
-			"alpha",
-			name,
-			put(Some("value-1234"), Some(&["a.example"]), 0),
-			"actor",
-		)
+		crate::OutsideTx::test_root(async |outside| {
+			s.put(
+				outside,
+				"alpha",
+				name,
+				put(Some("value-1234"), Some(&["a.example"]), 0),
+				"actor",
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
 	assert!(conflict(
-		&s.put(
-			"alpha",
-			"three",
-			put(Some("value-1234"), Some(&["a.example"]), 0),
-			"actor"
-		)
+		&crate::OutsideTx::test_root(async |outside| s
+			.put(
+				outside,
+				"alpha",
+				"three",
+				put(Some("value-1234"), Some(&["a.example"]), 0),
+				"actor"
+			)
+			.await)
 		.await
 	));
 }
@@ -620,24 +704,30 @@ async fn a_new_secret_needs_a_value_hosts_a_valid_name_and_room() {
 #[tokio::test]
 async fn fingerprints_differ_between_tenants_and_events_carry_no_value() {
 	let (s, repo, _) = service();
-	let a = s
-		.put(
+	let a = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("same-value-1234"), Some(&["a.example"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	let b = s
-		.put(
+	})
+	.await
+	.unwrap();
+	let b = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"beta",
 			"search",
 			put(Some("same-value-1234"), Some(&["a.example"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_ne!(a.fingerprint, b.fingerprint);
 	assert_eq!(repo.0.lock().await.events.len(), 2);
 }
@@ -648,14 +738,17 @@ async fn a_store_that_cannot_hold_tenant_secrets_refuses_and_leaves_nothing_usab
 		refuse_secrets: true,
 		..Default::default()
 	});
-	let result = s
-		.put(
+	let result = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("value-1234"), Some(&["a.example"]), 0),
 			"actor",
 		)
-		.await;
+		.await
+	})
+	.await;
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert!(s.resolve_value("alpha", "search", ENDPOINT).await.is_err());
 	// The unfinished row expires and is cleaned up by reconciliation.
@@ -665,28 +758,40 @@ async fn a_store_that_cannot_hold_tenant_secrets_refuses_and_leaves_nothing_usab
 			row.created_at = Utc::now() - Duration::minutes(10);
 		}
 	}
-	assert_eq!(s.reconcile().await.unwrap(), 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.unwrap(),
+		1
+	);
 	assert!(s.list("alpha").await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn reconciliation_finishes_an_interrupted_delete_and_purge_removes_everything() {
 	let (s, repo, store) = service();
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("value-1234"), Some(&["a.example"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	s.put(
-		"alpha",
-		"other",
-		put(Some("value-5678"), Some(&["a.example"]), 0),
-		"actor",
-	)
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"other",
+			put(Some("value-5678"), Some(&["a.example"]), 0),
+			"actor",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// A crash after the delete committed but before the Store was cleaned.
@@ -695,7 +800,12 @@ async fn reconciliation_finishes_an_interrupted_delete_and_purge_removes_everyth
 		let row = data.rows.get_mut(&created.id).unwrap();
 		row.state = State::Deleted;
 	}
-	assert_eq!(s.reconcile().await.unwrap(), 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.unwrap(),
+		1
+	);
 	assert!(
 		!store
 			.state
@@ -703,7 +813,12 @@ async fn reconciliation_finishes_an_interrupted_delete_and_purge_removes_everyth
 			.await
 			.contains_key(&store.secret_resource(created.id))
 	);
-	assert_eq!(s.purge_tenant("alpha").await.unwrap(), 2);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, "alpha").await)
+			.await
+			.unwrap(),
+		2
+	);
 	assert!(store.state.lock().await.is_empty());
 	assert!(repo.0.lock().await.rows.is_empty());
 }
@@ -767,15 +882,18 @@ async fn a_sealing_store_refuses_a_hosts_change_without_the_value_and_seals_a_ne
 		seals: true,
 		..Default::default()
 	});
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	// The first version seals the hosts with the value.
 	let resource = store.secret_resource(created.id);
 	let first = {
@@ -793,14 +911,17 @@ async fn a_sealing_store_refuses_a_hosts_change_without_the_value_and_seals_a_ne
 	assert_eq!(opened.hosts, ["api.example.com"]);
 	assert_eq!(opened.value.expose_secret(), "first-value-aaaa");
 	// A hosts change without the value is refused and changes nothing.
-	let refused = s
-		.put(
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(None, Some(&["other.example"]), created.revision),
 			"actor",
 		)
-		.await;
+		.await
+	})
+	.await;
 	assert!(invalid(&refused), "{refused:?}");
 	assert!(
 		refused
@@ -814,8 +935,9 @@ async fn a_sealing_store_refuses_a_hosts_change_without_the_value_and_seals_a_ne
 	assert_eq!(unchanged.revision, created.revision);
 	// The value and the hosts together write one new sealed version, and the
 	// pin follows it.
-	let changed = s
-		.put(
+	let changed = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(
@@ -826,7 +948,9 @@ async fn a_sealing_store_refuses_a_hosts_change_without_the_value_and_seals_a_ne
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(changed.hosts, ["other.example"]);
 	let row = repo.0.lock().await.rows.get(&created.id).cloned().unwrap();
 	let pinned = row.pinned_version.clone().unwrap();
@@ -843,15 +967,18 @@ async fn a_sealing_store_refuses_a_hosts_change_without_the_value_and_seals_a_ne
 	assert_eq!(opened.hosts, ["other.example"]);
 	assert_eq!(opened.value.expose_secret(), "second-value-bbbb");
 	// Replacing only the value keeps the current hosts in the sealed version.
-	let replaced = s
-		.put(
+	let replaced = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("third-value-cccc"), None, changed.revision),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(replaced.hosts, ["other.example"]);
 	let row = repo.0.lock().await.rows.get(&created.id).cloned().unwrap();
 	let pinned = row.pinned_version.unwrap();
@@ -867,15 +994,18 @@ async fn brokered_resolution_returns_a_route_and_never_reads_the_value() {
 		seals: true,
 		..Default::default()
 	});
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let call = SecretCall {
 		destination: Destination {
 			origin: "https://api.example.com".into(),
@@ -947,15 +1077,19 @@ async fn corrupt_pinned_versions_are_never_sent_to_the_broker() {
 	let grants = RecordedGrant::default();
 	service.calls = Some(Arc::new(FakeCalls(grants.clone())));
 	service.reader = None;
-	let created = service
-		.put(
-			"alpha",
-			"search",
-			put(Some("canary-value"), Some(&["api.example.com"]), 0),
-			"actor",
-		)
-		.await
-		.unwrap();
+	let created = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("canary-value"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let call = SecretCall {
 		destination: endpoint_destination(ENDPOINT).unwrap(),
 		methods: vec!["POST".into()],
@@ -1021,15 +1155,18 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 		seals: true,
 		..Default::default()
 	});
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let service = Arc::new(s);
 	let secret = service
 		.call_secret(
@@ -1076,15 +1213,19 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 	assert_eq!(grants.0.lock().await.len(), 2);
 	// After a rotation the session stops instead of minting a token for a
 	// version its invocation does not record.
-	service
-		.put(
-			"alpha",
-			"search",
-			put(Some("canary-value-5678"), None, created.revision),
-			"actor",
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("canary-value-5678"), None, created.revision),
+				"actor",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(
 		source.route().await,
 		Err(Error::Invalid(message)) if message == UNAVAILABLE
@@ -1104,15 +1245,18 @@ async fn a_brokered_call_secret_records_metadata_and_refreshes_one_route() {
 #[tokio::test]
 async fn a_self_hosted_call_secret_returns_the_value_and_records_metadata() {
 	let (s, _, _) = service_with(FakeStore::default());
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let secret = Arc::new(s)
 		.call_secret(
 			"alpha",
@@ -1146,15 +1290,18 @@ async fn a_resolution_reports_the_tenant_secret_id_and_pinned_version() {
 		seals: true,
 		..Default::default()
 	});
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let call = SecretCall {
 		destination: Destination {
 			origin: "https://api.example.com".into(),
@@ -1253,12 +1400,16 @@ async fn a_stale_operation_route_is_minted_again() {
 		seals: true,
 		..Default::default()
 	});
-	s.put(
-		"alpha",
-		"search",
-		put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
-		"actor",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"search",
+			put(Some("canary-value-1234"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let call = || SecretCall {
@@ -1312,27 +1463,36 @@ async fn a_stale_operation_route_is_minted_again() {
 #[tokio::test]
 async fn active_secrets_exclude_pending_and_deleted_names() {
 	let (s, _, _) = service_with(FakeStore::default());
-	let kept = s
-		.put(
+	let kept = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"kept",
 			put(Some("canary-kept-value"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	let removed = s
-		.put(
+	})
+	.await
+	.unwrap();
+	let removed = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"removed",
 			put(Some("canary-removed-value"), Some(&["api.example.com"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
-	s.delete("alpha", "removed", removed.revision, "actor")
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.delete(outside, "alpha", "removed", removed.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	let active = s.active("alpha").await.unwrap();
 	assert_eq!(active.len(), 1);
 	assert_eq!(active[0].id, kept.id);
@@ -1345,35 +1505,47 @@ async fn active_secrets_exclude_pending_and_deleted_names() {
 async fn personal_names_are_isolated_and_retiring_one_person_preserves_shared_values() {
 	let (mut service, _, store) = service();
 	service.max_per_tenant = 8;
-	let shared = service
-		.put(
-			"alpha",
-			"api",
-			put(Some("shared-canary"), Some(&["api.example.com"]), 0),
-			"admin",
-		)
-		.await
-		.unwrap();
-	let alice = service
-		.put_owned(
-			"alpha",
-			Some("alice"),
-			"api",
-			put(Some("alice-canary"), Some(&["api.example.com"]), 0),
-			"alice",
-		)
-		.await
-		.unwrap();
-	let bob = service
-		.put_owned(
-			"alpha",
-			Some("bob"),
-			"api",
-			put(Some("bob-canary"), Some(&["api.example.com"]), 0),
-			"bob",
-		)
-		.await
-		.unwrap();
+	let shared = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"api",
+				put(Some("shared-canary"), Some(&["api.example.com"]), 0),
+				"admin",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let alice = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put_owned(
+				outside,
+				"alpha",
+				Some("alice"),
+				"api",
+				put(Some("alice-canary"), Some(&["api.example.com"]), 0),
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let bob = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put_owned(
+				outside,
+				"alpha",
+				Some("bob"),
+				"api",
+				put(Some("bob-canary"), Some(&["api.example.com"]), 0),
+				"bob",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(service.get("alpha", "api").await.unwrap().id, shared.id);
 	assert_eq!(
 		service
@@ -1397,7 +1569,14 @@ async fn personal_names_are_isolated_and_retiring_one_person_preserves_shared_va
 			.any(|row| row.id == alice.id && row.owner == Ownership::Me)
 	);
 	assert_eq!(service.active("alpha").await.unwrap().len(), 1);
-	assert_eq!(service.retire_subject("alpha", "alice").await.unwrap(), 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| service
+			.retire_subject(outside, "alpha", "alice")
+			.await)
+		.await
+		.unwrap(),
+		1
+	);
 	assert!(
 		service
 			.personal("alpha", "alice", "api")
@@ -1466,17 +1645,21 @@ async fn named_tool_secrets_obey_the_person_and_secret_owner_policy(
 	#[case] expected: Option<&str>,
 ) {
 	let (s, _, _) = service();
-	let shared = s
-		.put(
+	let shared = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"api",
 			put(Some("shared-canary"), Some(&["api.example.com"]), 0),
 			"admin",
 		)
 		.await
-		.unwrap();
-	let personal = s
-		.put_owned(
+	})
+	.await
+	.unwrap();
+	let personal = crate::OutsideTx::test_root(async |outside| {
+		s.put_owned(
+			outside,
 			"alpha",
 			Some("alice"),
 			"api",
@@ -1484,7 +1667,9 @@ async fn named_tool_secrets_obey_the_person_and_secret_owner_policy(
 			"alice",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let s = Arc::new(s);
 	let result = s
 		.call_secret_for("alpha", subject, "api", owner, ENDPOINT, tool_call())
@@ -1530,21 +1715,29 @@ async fn named_tool_secrets_obey_the_person_and_secret_owner_policy(
 #[tokio::test]
 async fn personal_dispatch_enforces_its_own_hosts_without_falling_back_to_shared() {
 	let (s, _, _) = service();
-	s.put(
-		"alpha",
-		"api",
-		put(Some("shared-canary"), Some(&["api.example.com"]), 0),
-		"admin",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"api",
+			put(Some("shared-canary"), Some(&["api.example.com"]), 0),
+			"admin",
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	s.put_owned(
-		"alpha",
-		Some("alice"),
-		"api",
-		put(Some("alice-canary"), Some(&["personal.example.com"]), 0),
-		"alice",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		s.put_owned(
+			outside,
+			"alpha",
+			Some("alice"),
+			"api",
+			put(Some("alice-canary"), Some(&["personal.example.com"]), 0),
+			"alice",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let s = Arc::new(s);
@@ -1562,16 +1755,21 @@ async fn a_personal_broker_source_keeps_its_row_and_rechecks_hosts() {
 		seals: true,
 		..Default::default()
 	});
-	s.put(
-		"alpha",
-		"api",
-		put(Some("shared-canary"), Some(&["api.example.com"]), 0),
-		"admin",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
+			"alpha",
+			"api",
+			put(Some("shared-canary"), Some(&["api.example.com"]), 0),
+			"admin",
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let personal = s
-		.put_owned(
+	let personal = crate::OutsideTx::test_root(async |outside| {
+		s.put_owned(
+			outside,
 			"alpha",
 			Some("alice"),
 			"api",
@@ -1579,7 +1777,9 @@ async fn a_personal_broker_source_keeps_its_row_and_rechecks_hosts() {
 			"alice",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let s = Arc::new(s);
 	let row = s.personal("alpha", "alice", "api").await.unwrap().unwrap();
 	let CallSecret::Brokered { record, source, .. } = s
@@ -1600,8 +1800,9 @@ async fn a_personal_broker_source_keeps_its_row_and_rechecks_hosts() {
 			.iter()
 			.all(|grant| grant.secret == personal.id)
 	);
-	let changed = s
-		.put_owned(
+	let changed = crate::OutsideTx::test_root(async |outside| {
+		s.put_owned(
+			outside,
 			"alpha",
 			Some("alice"),
 			"api",
@@ -1613,18 +1814,31 @@ async fn a_personal_broker_source_keeps_its_row_and_rechecks_hosts() {
 			"alice",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(matches!(source.route().await, Err(Error::Invalid(code)) if code == UNAVAILABLE));
 	assert_eq!(
 		grants.0.lock().await.len(),
 		2,
 		"host refusal must not mint a shared grant"
 	);
-	s.delete_owned("alpha", Some("alice"), "api", changed.revision, "alice")
+	crate::OutsideTx::test_root(async |outside| {
+		s.delete_owned(
+			outside,
+			"alpha",
+			Some("alice"),
+			"api",
+			changed.revision,
+			"alice",
+		)
 		.await
-		.unwrap();
-	let replacement = s
-		.put_owned(
+	})
+	.await
+	.unwrap();
+	let replacement = crate::OutsideTx::test_root(async |outside| {
+		s.put_owned(
+			outside,
 			"alpha",
 			Some("alice"),
 			"api",
@@ -1632,7 +1846,9 @@ async fn a_personal_broker_source_keeps_its_row_and_rechecks_hosts() {
 			"alice",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_ne!(replacement.id, personal.id);
 	assert!(matches!(source.route().await, Err(Error::Invalid(code)) if code == UNAVAILABLE));
 }
@@ -1644,14 +1860,17 @@ async fn an_aidash_subject_credential_is_never_a_tenant_secret() {
 		"aidash_subject_owner.0123456789abcdef",
 		"Bearer aidash_subject_owner.0123456789abcdef",
 	] {
-		let result = s
-			.put(
+		let result = crate::OutsideTx::test_root(async |outside| {
+			s.put(
+				outside,
 				"alpha",
 				"aidash",
 				put(Some(value), Some(&["a.example"]), 0),
 				"actor",
 			)
-			.await;
+			.await
+		})
+		.await;
 		assert!(invalid(&result), "{value}: {result:?}");
 	}
 }
@@ -1695,14 +1914,18 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 async fn a_missing_fingerprint_key_is_a_server_fault() {
 	let (mut service, _, _) = service();
 	service.fingerprint_key = None;
-	let result = service
-		.put(
-			"alpha",
-			"search",
-			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
-			"actor",
-		)
-		.await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		service
+			.put(
+				outside,
+				"alpha",
+				"search",
+				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+	})
+	.await;
 	assert!(matches!(result, Err(Error::Internal(_))));
 }
 
@@ -1711,18 +1934,23 @@ async fn a_missing_fingerprint_key_is_a_server_fault() {
 async fn a_cleanup_whose_claim_expired_keeps_the_replacement() {
 	// Arrange
 	let (s, repo, store) = service();
-	let created = s
-		.put(
+	let created = crate::OutsideTx::test_root(async |outside| {
+		s.put(
+			outside,
 			"alpha",
 			"search",
 			put(Some("value-1234"), Some(&["a.example"]), 0),
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	*store.overtaking.lock().await = Some(repo.clone());
 	// Act
-	let result = s.reconcile_page(None).await.unwrap();
+	let result = crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+		.await
+		.unwrap();
 	// Assert
 	assert_eq!(result.failed, 1);
 	let pinned = repo.0.lock().await.rows[&created.id].pinned_version.clone();

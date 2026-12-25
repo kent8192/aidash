@@ -287,17 +287,24 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 	);
 	tx.commit().await.unwrap();
 
-	let worker_run = scenario
-		.runtime
-		.store
-		.run(&scope, worker_run_id)
-		.await
-		.unwrap();
+	let worker_run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &scope, worker_run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: scenario.runtime.store.pool.clone(),
 	};
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&scenario.token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &scenario.token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("requester token authenticates a subject")
 	};
@@ -1345,12 +1352,15 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 	.await
 	.unwrap();
 	let run = || async {
-		scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, seat)
-			.await
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, seat)
+				.await
+		})
+		.await
+		.unwrap()
 	};
 	drive_until(&scenario, &acp_host, "the seat's Run ended", || async {
 		run().await.phase().is_terminal()
@@ -1582,15 +1592,15 @@ async fn another_run(s: &Scenario) -> Uuid {
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id == thread)
-		.unwrap()
-		.id
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread)
+	.unwrap()
+	.id
 }
 
 async fn sweep(s: &Scenario, after: Span) {
@@ -1809,28 +1819,34 @@ async fn a_key_saved_around_the_wait_releases_it(
 
 	let pool = s.runtime.store.control_pool.clone();
 	let store = Arc::new(
-		PostgresStore::new(pool.clone(), "33".repeat(32).into(), vec![])
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(outside, pool.clone(), "33".repeat(32).into(), vec![]).await
+		})
+		.await
+		.unwrap(),
 	);
-	Service {
-		repository: Arc::new(NativeRepository { pool }),
-		store: store.clone(),
-		reader: Some(store),
-		calls: None,
-		fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
-		max_per_tenant: 64,
-	}
-	.put(
-		"acme",
-		aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
-		Put {
-			expected_revision: 0,
-			value: Some("external-agent-account-canary".into()),
-			hosts: Some(vec!["api.anthropic.com".into()]),
-		},
-		"alice",
-	)
+	aidash_server::database::test_root(async |outside| {
+		Service {
+			repository: Arc::new(NativeRepository { pool }),
+			store: store.clone(),
+			reader: Some(store),
+			calls: None,
+			fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
+			max_per_tenant: 64,
+		}
+		.put(
+			outside,
+			"acme",
+			aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
+			Put {
+				expected_revision: 0,
+				value: Some("external-agent-account-canary".into()),
+				hosts: Some(vec!["api.anthropic.com".into()]),
+			},
+			"alice",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 

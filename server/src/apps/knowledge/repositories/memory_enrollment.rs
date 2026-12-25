@@ -252,6 +252,7 @@ mod tests {
 		knowledge::repositories::fixture::{administrator, bounds, reference, setup},
 	};
 	use crate::authorization::identity::Actor;
+	use crate::database::fixture::AccessFixture as _;
 	use aidash_domain::memory::{Bounds, enrollment::Route};
 	use rstest::rstest;
 

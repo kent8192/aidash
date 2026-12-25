@@ -361,15 +361,41 @@ impl VisibilityEpoch {
 	/// Begin a unit labelled `unit` (for `aidash_visibility_checks_total`).
 	/// Inside another unit of the same task that is looking, it fails as Stale
 	/// if an Atomic Transaction committed since that unit last looked.
-	pub async fn begin_for(store: &crate::store::Store, unit: &'static str) -> Result<Self> {
-		Self::begin_on_pool(&store.control_pool, unit).await
+	pub async fn begin_for(
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+		unit: &'static str,
+	) -> Result<Self> {
+		Self::begin_on_pool(outside, &store.control_pool, unit).await
 	}
 
 	pub(crate) async fn begin_on_pool(
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		unit: &'static str,
 	) -> Result<Self> {
-		let commit_epoch = exempt(read(pool)).await?;
+		let commit_epoch = exempt(read(outside, pool)).await?;
+		Self::begin_at(commit_epoch, unit)
+	}
+
+	/// [`Self::begin_for`] for a caller that holds its step's authority lease, an
+	/// open transaction the token cannot pass. The epoch is read on a task root of
+	/// its own beside that lease; the unit belongs to the caller's task.
+	pub(crate) async fn begin_beside(
+		store: &crate::store::Store,
+		unit: &'static str,
+	) -> Result<Self> {
+		let pool = store.control_pool.clone();
+		let read = super::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { exempt(read(outside, &pool)).await })
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		Self::begin_at(read.value?, unit)
+	}
+
+	/// Register a unit of the current task that began at `commit_epoch`.
+	fn begin_at(commit_epoch: i64, unit: &'static str) -> Result<Self> {
 		let task = tokio::task::try_id();
 		let id = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
 		if let Some(task) = task {
@@ -448,14 +474,25 @@ impl VisibilityEpoch {
 	/// unit last looked, or if one of its transactions was refused as Stale;
 	/// either way the unit then goes on from the fresh epoch. A pending commit
 	/// is waited out.
-	pub async fn resume(&mut self, store: &crate::store::Store) -> Result<()> {
+	pub async fn resume(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+	) -> Result<()> {
 		self.same_task();
-		let epoch = super::retry::until(
-			"visibility_check",
-			|error| matches!(error, Error::TransactionPending) || error.is_transient_database(),
-			|| exempt(read(&store.control_pool)),
-		)
-		.await?;
+		let mut waits = super::retry::Waits::begin("visibility_check");
+		let epoch = loop {
+			match exempt(read(outside, &store.control_pool)).await {
+				Ok(epoch) => break epoch,
+				Err(error)
+					if matches!(error, Error::TransactionPending)
+						|| error.is_transient_database() =>
+				{
+					waits.refused(&error).await;
+				}
+				Err(error) => return Err(error),
+			}
+		};
 		let remembered = self.commit_epoch;
 		let was_stale = self
 			.update(|holder| {
@@ -491,17 +528,34 @@ impl Drop for VisibilityEpoch {
 /// resuming waits for its commit rather than meeting it at its next
 /// transaction. Nothing is held once this returns.
 #[allow(clippy::disallowed_methods)] // The gate is Deployment-wide and reads no Tenant row.
-async fn read(pool: &crate::database::native::Pool) -> Result<i64> {
-	let mut tx = pool.connection().begin().await?;
-	let epoch = share_in(tx.as_mut()).await;
-	let _ = tx.rollback().await;
-	epoch?.ok_or(Error::TransactionPending)
+async fn read(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+) -> Result<i64> {
+	crate::database::native::with_disposal_fence(outside, "a visibility check", async |_| {
+		let mut tx = match pool.connection().begin().await {
+			Ok(tx) => tx,
+			Err(error) => {
+				let error = Error::from(error);
+				let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+				return (Err(error), disposed);
+			}
+		};
+		let epoch = share_in(tx.as_mut()).await;
+		let disposed = tx.rollback().await.is_ok();
+		let epoch = epoch
+			.map_err(Error::from)
+			.and_then(|epoch| epoch.ok_or(Error::TransactionPending));
+		(epoch, disposed)
+	})
+	.await
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{run_owner, run_root};
 	use aidash_application::{
 		task_group::{ExpectedVisibilityEpoch, spawn_isolated_with_epoch},
@@ -521,7 +575,9 @@ mod tests {
 		let db = database.await;
 		let _serial = crate::database::disposal::test_lock().await;
 		let pool = db.pool().await;
-		let expected = read(&pool).await.unwrap();
+		let expected = crate::database::test_root(async |outside| read(outside, &pool).await)
+			.await
+			.unwrap();
 		let child = |expected: i64| {
 			let pool = pool.clone();
 			run_owner(run_root(async move |outside| {

@@ -562,7 +562,7 @@ async fn submit(
 	let request = command_request(operation, context)?;
 	// A withdrawal or cancel may have moved the row since it was read; such a
 	// row is never sent.
-	let current = repository.load(operation.id).await?;
+	let current = repository.load(outside, operation.id).await?;
 	if current.state != operation.state
 		|| current.result["dispatch_pending"] != true
 		|| current.run_finished
@@ -693,7 +693,7 @@ async fn submit(
 							&result,
 						)
 						.await?;
-					current = repository.load(operation.id).await?;
+					current = repository.load(outside, operation.id).await?;
 				}
 				let started_at = current.result["admission_wait_since"]
 					.as_f64()
@@ -770,7 +770,7 @@ pub async fn drive(
 	repository: &dyn PodOperationRepository,
 	id: Uuid,
 ) -> Result<()> {
-	let operation = repository.load(id).await?;
+	let operation = repository.load(outside, id).await?;
 	if !active(&operation.state) {
 		if operation.run_cancelled
 			&& operation.result["left_running"].is_string()
@@ -823,7 +823,7 @@ pub async fn drive(
 		&& !operation.run_cancelled
 		&& !operation.admission_disabled
 		&& (operation.state == "prepared" || is_pre_dispatch_refused(&operation));
-	if operation.state == "prepared" && !repository.placement_ready(&operation).await? {
+	if operation.state == "prepared" && !repository.placement_ready(outside, &operation).await? {
 		return Ok(());
 	}
 	let context = match repository.context(outside, &operation).await {
@@ -831,7 +831,9 @@ pub async fn drive(
 			let busy = error
 				.placement_contention()
 				.expect("typed placement failure");
-			return repository.defer_placement(&operation, busy.space).await;
+			return repository
+				.defer_placement(outside, &operation, busy.space)
+				.await;
 		}
 		Ok(context) => context,
 		Err(Error::TaskPodCapacityPending(pending)) if defer_for_capacity => {
@@ -1278,7 +1280,7 @@ pub async fn sweep(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn PodOperationRepository,
 ) -> Result<()> {
-	for id in repository.pending().await? {
+	for id in repository.pending(outside).await? {
 		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id, %error, "pod operation pending");
 			outside.continue_after(error)?;

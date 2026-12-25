@@ -344,12 +344,19 @@ pub trait ExecutionStore: Send + Sync {
 		Ok(None)
 	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
-	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
+	async fn wait_events(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		after: i64,
+		filter: &WaitFilter,
+	) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
 	/// Whether a Run waiting on a shared Outage may take its turn now.
 	async fn outage_turn(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: Uuid,
 		_outage_id: &str,
 		_now: DateTime<Utc>,
@@ -365,6 +372,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// The store may adjust the Participant gate it saves (`pending_delivery`).
 	async fn save_gated_wait(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		event: aidash_domain::run_state::RunEventKind,
@@ -378,6 +386,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// Answering `Resume` records that the reply reached the Run's inputs.
 	async fn conductor_reply(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_request: aidash_domain::conductor_request::ConductorRequestId,
 	) -> Result<ConductorReplyGate> {
@@ -387,6 +396,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// The Card Writer checks again when the completion commits.
 	async fn conductor_completion_gate(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(None)
@@ -407,6 +417,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// the wait, so a worker that stops before that save is woken again.
 	async fn external_agent_allowance_end(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_operation: Uuid,
 	) -> Result<Option<ExternalAgentSeatHoldState>> {
@@ -546,15 +557,29 @@ pub trait ExecutionStore: Send + Sync {
 			.await?;
 		Ok(result)
 	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
+	async fn emit(
+		&self,
+		outside: &mut crate::OutsideTx,
+		thread: Option<Uuid>,
+		kind: &str,
+		data: Value,
+	) -> Result<Event>;
 	/// The Duty script this Run executes instead of asking a model (#1011,
 	/// ADR 0142). Only the Duty service records one, for a Task it started to
 	/// run its Router or Watcher, so every other Run asks a model. A Task
 	/// started for a script that went with its Duty answers `Gone`.
-	async fn duty_script(&self, _run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+	async fn duty_script(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<aidash_domain::duties::scripts::TaskScript> {
 		Ok(aidash_domain::duties::scripts::TaskScript::Model)
 	}
-	async fn run_inputs(&self, run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>>;
+	async fn run_inputs(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: Uuid,
+	) -> Result<Vec<aidash_domain::run_input::RunInput>>;
 	/// Establish the commit fence before Task completion if no newer input arrived.
 	async fn begin_final_completion(&self, run: &Run, token: Uuid) -> Result<bool>;
 	async fn human_request(
@@ -569,6 +594,7 @@ pub trait ExecutionStore: Send + Sync {
 	/// changing its journal. Verify its Run, name and exact input before reuse.
 	async fn completed_invocation(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_token: Uuid,
 		_key: &str,
@@ -592,7 +618,13 @@ pub trait ExecutionStore: Send + Sync {
 	async fn invocation_dispatched(&self, run: &Run, token: Uuid, key: &str) -> Result<bool>;
 	/// A placement attempt stopped before dispatch. Preserve that proof for
 	/// crash recovery without spending a Tool delivery retry.
-	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
+	async fn invocation_unplaced(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_token: Uuid,
+		_key: &str,
+	) -> Result<()> {
 		Err(crate::Error::Invalid(
 			"placement journal unavailable".into(),
 		))
@@ -742,10 +774,15 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<()> {
 		self.complete_usage_record(run, attempt, usage).await
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool>;
+	async fn run_message_has_media(
+		&self,
+		outside: &mut crate::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool>;
 	/// Original Context Journal entries with `from <= seq <= through`, in order.
 	async fn context_journal(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -813,6 +850,7 @@ pub enum NodeHandoffOrigin {
 pub trait ExecutionHome: Send + Sync {
 	async fn human_request(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: &Run,
 		kind: &str,
 		prompt: &str,
@@ -823,7 +861,11 @@ pub trait ExecutionHome: Send + Sync {
 			"Home human-request route is unavailable".into(),
 		))
 	}
-	async fn human_request_by_id(&self, id: Uuid) -> Result<HumanRequest> {
+	async fn human_request_by_id(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
 		let _ = id;
 		Err(crate::Error::Invalid(
 			"Home human-request route is unavailable".into(),
@@ -831,7 +873,12 @@ pub trait ExecutionHome: Send + Sync {
 	}
 	/// Answer a request on the Run's own behalf, such as one a newer input
 	/// superseded. A request a person already answered is a conflict.
-	async fn close_human_request(&self, id: Uuid, response: Value) -> Result<HumanRequest> {
+	async fn close_human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		response: Value,
+	) -> Result<HumanRequest> {
 		let _ = (id, response);
 		Err(crate::Error::Invalid(
 			"Home human-request route is unavailable".into(),
@@ -841,26 +888,43 @@ pub trait ExecutionHome: Send + Sync {
 	fn local(&self) -> bool;
 	fn has_local_authority(&self) -> bool;
 	/// Homes without a verified Node handoff report no origin.
-	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
+	async fn node_handoff_origin(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(None)
 	}
-	async fn task(&self) -> Result<Task>;
+	async fn task(&self, outside: &mut crate::OutsideTx) -> Result<Task>;
 	/// The Conductor's Task Plan with what has settled in it, both from one state
 	/// of the plan and with the authority of its Run. Work it handed out without
 	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
 	/// or when the read took too long.
-	async fn plan_wake(&self) -> Result<Option<PlanActivity>> {
+	async fn plan_wake(&self, _outside: &mut crate::OutsideTx) -> Result<Option<PlanActivity>> {
 		Ok(None)
 	}
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
-	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
+	async fn pending_playbook_omissions(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Vec<String>> {
 		Ok(Vec::new())
 	}
-	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task>;
-	async fn transition(&self, next: TaskStatus) -> Result<Task>;
-	async fn read_record(&self, kind: &str, id: &str) -> Result<Value>;
+	async fn claim(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: &Task,
+		agent: &Entry,
+	) -> Result<Task>;
+	async fn transition(&self, outside: &mut crate::OutsideTx, next: TaskStatus) -> Result<Task>;
+	async fn read_record(
+		&self,
+		outside: &mut crate::OutsideTx,
+		kind: &str,
+		id: &str,
+	) -> Result<Value>;
 	async fn read_record_chunk(
 		&self,
+		outside: &mut crate::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -869,6 +933,7 @@ pub trait ExecutionHome: Send + Sync {
 	/// Read a Thread owned by a Subnode created by this Run.
 	async fn read_subnode_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_thread: Uuid,
 		_kind: &str,
 		_id: &str,
@@ -880,19 +945,31 @@ pub trait ExecutionHome: Send + Sync {
 		))
 	}
 	/// The Thread view the model's observe tool reads: every event.
-	async fn observation(&self, offset: usize, limit: usize) -> Result<Value>;
+	async fn observation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value>;
 	/// The Thread view a step pins as evidence: `observation` without the
 	/// Run's own events, which its history already holds and every step
 	/// renews (#942).
-	async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value>;
+	async fn step_observation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value>;
 	async fn observation_fitted(
 		&self,
+		outside: &mut crate::OutsideTx,
 		offset: usize,
 		limit: usize,
 		fits: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>>;
 	async fn record_goal_verdict(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
@@ -900,15 +977,21 @@ pub trait ExecutionHome: Send + Sync {
 	/// The visible completion message from an Entry Point the Conductor started.
 	async fn handoff_answer(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_task: Uuid,
 	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		Ok(None)
 	}
-	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary>;
+	async fn child_summary(
+		&self,
+		outside: &mut crate::OutsideTx,
+		parent: Uuid,
+	) -> Result<ChildTaskSummary>;
 	/// Complete the Task, abandoning `abandon` in the same transaction: the
 	/// Unassigned children the Run created that nobody has been given.
 	async fn complete(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
@@ -916,8 +999,19 @@ pub trait ExecutionHome: Send + Sync {
 	/// Abandon those of `ids` that are still Unassigned Tasks of `parent`
 	/// created by a Run of it, without completing the parent. Returns only
 	/// the Task IDs changed by this operation.
-	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>>;
-	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
+	async fn abandon_unassigned(
+		&self,
+		outside: &mut crate::OutsideTx,
+		parent: Uuid,
+		ids: &[Uuid],
+	) -> Result<Vec<Uuid>>;
+	async fn report(
+		&self,
+		outside: &mut crate::OutsideTx,
+		key: &str,
+		kind: &str,
+		data: Value,
+	) -> Result<()>;
 	async fn response_message(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -1045,7 +1139,7 @@ pub trait InferenceReservation: Send {
 	/// usage. A local charge is refunded whole; a dispatch a remote Home
 	/// already admitted settles with unknown usage, since only a preparing
 	/// one can abort.
-	async fn abort(self: Box<Self>) -> Result<()>;
+	async fn abort(self: Box<Self>, outside: &mut crate::OutsideTx) -> Result<()>;
 }
 
 /// First delivery must match the selection. Replay can omit a replaced Scratch version.
@@ -1071,14 +1165,21 @@ pub trait ExecutionAuthority: Send + Sync {
 	/// (ADR 0010). Keep the value while such children start: it is what lets
 	/// them start beside the lease, and it covers no other transaction.
 	async fn share_lease(&self) -> crate::task_group::LentLease;
-	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()>;
-	async fn inference(&self) -> Result<()>;
+	async fn action(
+		&self,
+		outside: &mut crate::OutsideTx,
+		action: &str,
+		kind: &str,
+		id: Uuid,
+	) -> Result<()>;
+	async fn inference(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn tool(
 		&self,
+		outside: &mut crate::OutsideTx,
 		call: &ToolCall,
 		contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()>;
-	async fn human_read(&self, id: Uuid) -> Result<()>;
+	async fn human_read(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<()>;
 	/// Admit one exact call of a Tenant's HTTP or MCP tool, or open the Tool call
 	/// approval the Run then waits for (ADR 0075). Asking again with the same
 	/// request returns the same approval, and an approved one is consumed by the
@@ -1086,11 +1187,13 @@ pub trait ExecutionAuthority: Send + Sync {
 	/// Run's Working Area. A Run executing for another Node never asks here.
 	async fn tool_call_approval(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		request: crate::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<crate::ports::capabilities::approvals::ToolCallApproval>;
 	async fn sampling_approval(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_request: crate::ports::capabilities::approvals::SamplingApprovalRequest,
 	) -> Result<crate::ports::capabilities::approvals::ToolCallApproval> {
@@ -1106,32 +1209,39 @@ pub trait ExecutionAuthority: Send + Sync {
 	/// Workbench test or an evaluation fixture (ADR 0076).
 	async fn approval_mode(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>>;
 	/// Effective mode for a refused connection, including current policy ceilings.
 	async fn connection_mode(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
-		self.approval_mode(run).await
+		self.approval_mode(outside, run).await
 	}
 	/// Whether Auto is the Run's effective Approval Mode now: selected,
 	/// permitted by policy, backed by an available Decider, and not suspended
 	/// by its block limits. Defaults to false for an authority that does not
 	/// know the person's settings.
-	async fn auto_judging(&self, _run: &Run) -> Result<bool> {
+	async fn auto_judging(&self, _outside: &mut crate::OutsideTx, _run: &Run) -> Result<bool> {
 		Ok(false)
 	}
 	/// How many seconds the person whose delegation chain `run` starts at
 	/// waits for an answer to the model's question before the Run continues
 	/// without one (their Answer Deadline). `None` when they set none or when
 	/// no person's settings cover the Run, as for [`Self::approval_mode`].
-	async fn answer_deadline(&self, run: &Run) -> Result<Option<i64>>;
+	async fn answer_deadline(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<Option<i64>>;
 	/// The pending approval of `run` that the approval Decider is to judge, or
 	/// `None` when it is not one: unknown, decided, expired, another Run's, or
 	/// asked of a person (Manual, a rule that asks, Auto suspended).
 	async fn approval_judgement(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		approval: Uuid,
 	) -> Result<Option<crate::ports::capabilities::approvals::JudgeRequest>>;
@@ -1143,6 +1253,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	/// settled as asked; `false` means the settlement had no effect.
 	async fn settle_judgement(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
@@ -1160,6 +1271,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	) -> Result<HumanMediaBatch>;
 	async fn admit_inference(
 		&self,
+		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
@@ -1185,13 +1297,13 @@ pub trait ExecutionAuthority: Send + Sync {
 			None
 		}))
 	}
-	async fn resume(&self) -> Result<()>;
+	async fn resume(&self, outside: &mut crate::OutsideTx) -> Result<()>;
 }
 #[async_trait]
 pub trait ExecutionVisibility: Send {
 	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
-	async fn resume(&mut self) -> Result<()>;
+	async fn resume(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// Expected Visibility Epoch propagated into parent-correlated child tasks
 	/// (Tool Batch, Decision Judge; ADR 0153, ADR 0234).
 	fn expected_epoch(&self) -> Option<crate::task_group::ExpectedVisibilityEpoch> {
@@ -1368,6 +1480,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// off before the next inference (ADR 0241/0242).
 	async fn hydrate_start_l0(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
@@ -1409,12 +1522,20 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_model(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<Option<Entry>> {
 		Ok(None)
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.
-	async fn delivery_credential(&self, _model: &ModelConfig) -> Option<(Uuid, i64)> {
+	async fn delivery_credential(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_model: &ModelConfig,
+	) -> Option<(Uuid, i64)> {
 		None
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;
@@ -1441,11 +1562,17 @@ pub trait ExecutionEnvironment: Send + Sync {
 			"operation polling is unavailable".into(),
 		))
 	}
-	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {
+	async fn deliverable_correction(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<Option<Value>> {
 		Ok(None)
 	}
 	async fn external_agent_findings_input(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_target: deliverable::ExternalAgentFindingsRequest,
 	) -> Result<Option<ExternalAgentFindingsInput>> {
@@ -1453,6 +1580,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn save_external_agent_findings(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_target: deliverable::ExternalAgentFindingsRequest,
 		findings: crate::external_agent::findings::Findings,
@@ -1494,54 +1622,85 @@ pub trait ExecutionEnvironment: Send + Sync {
 		worker: Uuid,
 		frame: ContextSourceFrame<'_>,
 	) -> SemanticContextRead;
-	async fn recheck_source_observation(&self, run: &Run, content: &Value) -> Result<()>;
+	async fn recheck_source_observation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		content: &Value,
+	) -> Result<()>;
 
 	/// Direct Skills pinned for this Run, as deferred-exposure catalog input. Empty
 	/// when Skills are off, nothing is pinned, or the Home has no local authority.
-	async fn direct_skills(&self, run: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>>;
+	async fn direct_skills(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>>;
 	/// Exact SKILL.md text of one pinned direct Skill eligible for automatic
 	/// resident context. `None` omits an OnDemand body before it is read. A digest
 	/// other than the pinned one is `Conflict("CAPABILITY_CHANGED")`.
 	async fn direct_skill_body(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		skill_id: Uuid,
 		digest: &str,
 	) -> Result<Option<String>>;
 	/// Current provider-owned revision of a planned revision-cache source.
-	async fn source_revision(&self, source: &ContextSourceHandle, run: &Run)
-	-> Result<Option<i64>>;
+	async fn source_revision(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &ContextSourceHandle,
+		run: &Run,
+	) -> Result<Option<i64>>;
 	/// Cache Scope for a salted Projection Version: the Tenant whose provider
 	/// cache the request may share and the current Cache Salt Key version. Fails
 	/// with a typed error when the node has no Cache Salt Key; never unsalted.
-	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope>;
+	async fn cache_scope(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope>;
 	/// Authority scope and source revisions of a Retrieval Key. Cheap
 	/// reads only; a remote Run reports its admission values.
 	async fn retrieval_scope(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::context::sources::RetrievalScope>;
 	/// Provider-owned reusable key for the plan's budgeted phase. The Harness
 	/// does not choose a native retrieval query or interpret adapter names.
 	async fn source_retrieval_key(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		bindings: &str,
 		frame: ContextSourceFrame<'_>,
 	) -> Result<aidash_domain::context::sources::RetrievalKey>;
-	async fn run_message_limit(&self, run: &Run) -> Result<usize>;
+	async fn run_message_limit(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<usize>;
 	/// The pages people asked this Run to read, recorded beside the inputs
 	/// that carried them (ADR 0052). Empty when the Run has none.
 	async fn url_intents(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
 	}
-	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
-	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
-	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;
-	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()>;
+	async fn deliver_run_messages(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<()>;
+	async fn reconcile_run_messages(&self, outside: &mut crate::OutsideTx, run: &Run)
+	-> Result<()>;
+	async fn require_terminal_safe_delivery(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<()>;
+	async fn transition_terminal_run_messages(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		status: TaskStatus,
+	) -> Result<()>;
 	/// Capture caller-side task-local context (`fair_share`, `labels`,
 	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
 	/// `ownership`, and exceptions unset (ADR 0234).
@@ -1568,6 +1727,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// readable by the Run under current authority.
 	async fn summary_dependencies_current(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool>;
@@ -1575,13 +1735,18 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// continuation and Task Layer export paths (ADR 0252).
 	async fn external_agent_seat_attempt_context(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_task: &Task,
 	) -> Result<ExternalAgentSeatAttemptContext> {
 		Ok(ExternalAgentSeatAttemptContext::default())
 	}
 	/// Read which Asks and other work wait for this seat now.
-	async fn external_agent_seat_work(&self, _run: &Run) -> Result<ExternalAgentSeatWork> {
+	async fn external_agent_seat_work(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<ExternalAgentSeatWork> {
 		Ok(ExternalAgentSeatWork::default())
 	}
 	/// Deliver one answer of a direct External Agent seat the way `work_return` does.
@@ -1608,6 +1773,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// Poll an admitted direct External Agent seat ACP job.
 	async fn poll_external_agent_seat_job(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
@@ -1620,6 +1786,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// stops in between consumes it once.
 	async fn external_agent_seat_hold(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_hold_id: Uuid,
 		_hold_generation: u64,
@@ -1631,13 +1798,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// Whether the seat may go on after a person answered its reconciliation request.
 	/// A Work Queue item gives its slot back while it waits, so the queue has to let
 	/// it in again first. Asking again changes nothing.
-	async fn external_agent_seat_reconciled(&self, _run: &Run, _request_id: Uuid) -> Result<bool> {
+	async fn external_agent_seat_reconciled(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_request_id: Uuid,
+	) -> Result<bool> {
 		Ok(true)
 	}
 	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
 	/// raised by a direct External Agent seat turn (ADR 0252).
 	async fn handle_external_agent_seat_signal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_operation_id: Uuid,
 		_signal: &aidash_domain::external_agent::ExternalAgentSignal,

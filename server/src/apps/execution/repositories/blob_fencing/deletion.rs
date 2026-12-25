@@ -340,6 +340,7 @@ fn stale_before(age: Duration) -> SimpleExpr {
 /// Repeat steps 2 and 3 for up to `limit` markers older than `age`, for
 /// collectors that crashed or failed after step 1. Returns the number cleared.
 pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	blobs: Arc<dyn BlobStore>,
 	age: Duration,
@@ -368,7 +369,7 @@ pub(crate) async fn reconcile(
 		"deletion_generation",
 		"storage_generation",
 	])
-	.fetch_all(pool.in_scope(&MAINTENANCE))
+	.fetch_all(pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	let mut cleared = 0;
 	for (tenant, digest, deletion, generation) in stale {
@@ -390,7 +391,7 @@ pub(crate) async fn reconcile(
 				.and_where(Expr::col(Alias::new("started_at")).lte(stale_before(age)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(pool.in_scope(&MAINTENANCE))
+		.execute(pool.in_scope_with(outside, &MAINTENANCE))
 		.await?
 		.rows_affected();
 		if claimed != 1 {

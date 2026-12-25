@@ -1,6 +1,8 @@
 use crate::native_database::{DatabaseFixture, database};
 use crate::run_fixtures::run;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::execution::models::{Run, RunInput, states::RunPhase},
 	store::Store,
@@ -123,7 +125,10 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 	}
 	// Act / Assert: LIMIT is applied after all delivery predicates, and enum and
 	// metadata round-trips into the worker's delivery contract.
-	let first = store.pending_terminal_run_message().await.unwrap().unwrap();
+	let first = test_root(async |outside| store.pending_terminal_run_message(outside).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(first.id, records[5].id);
 	assert_eq!(first.phase, aidash_server::domain::RunPhase::Failed);
 	assert_eq!(first.control, aidash_server::domain::RunControl::Active);
@@ -138,19 +143,24 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 		.update_with_conn(&mut db, &delivered)
 		.await
 		.unwrap();
-	let next = store.pending_terminal_run_message().await.unwrap().unwrap();
+	let next = test_root(async |outside| store.pending_terminal_run_message(outside).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(next.id, records[6].id);
 	assert_eq!(next.phase, aidash_server::domain::RunPhase::Cancelled);
 
 	// A retry postpones only undelivered inputs belonging to the selected run.
 	let before = Utc::now();
-	store
-		.defer_run_message_delivery(&TEST_FIXTURE, next.id)
-		.await
-		.unwrap();
-	assert!(
+	test_root(async |outside| {
 		store
-			.pending_terminal_run_message()
+			.defer_run_message_delivery(outside, &TEST_FIXTURE, next.id)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(
+		test_root(async |outside| store.pending_terminal_run_message(outside).await)
 			.await
 			.unwrap()
 			.is_none()
@@ -163,10 +173,13 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 	let deadline = postponed.delivery_retry_at.unwrap();
 	assert!(deadline >= before + Duration::seconds(4));
 	assert!(deadline <= Utc::now() + Duration::seconds(6));
-	store
-		.defer_run_message_delivery(&TEST_FIXTURE, first.id)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		store
+			.defer_run_message_delivery(outside, &TEST_FIXTURE, first.id)
+			.await
+	})
+	.await
+	.unwrap();
 	let already_delivered = RunInput::objects()
 		.filter(RunInput::field_run_id().eq(first.id))
 		.get_with_db(&mut db)
@@ -243,7 +256,9 @@ async fn egress_event_obeys_the_atomic_gate_without_directory_or_gate_privileges
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let events = store.events(&scope, 0, None, 10).await.unwrap();
+	let events = test_root(async |outside| store.events(outside, &scope, 0, None, 10).await)
+		.await
+		.unwrap();
 	assert_eq!(events.len(), 1);
 	assert_eq!(events[0].data["source"], "egress");
 	let mut denied = egress.begin(&scope).await.unwrap();

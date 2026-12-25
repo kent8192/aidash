@@ -18,6 +18,7 @@ use aidash_domain::{
 	plan_connections::{PlanModel, SCOPES},
 	run_state::OutageCadence,
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	activation::{Broker, Settings},
 	apps::identity::repositories::plan_connections::NativeRepository,
@@ -77,21 +78,32 @@ impl SecretStore for MemorySecretStore {
 	fn plan_resource(&self, id: Uuid) -> String {
 		format!("aidash-store/plan-connections/{id}")
 	}
-	async fn create(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _: &mut aidash_application::OutsideTx, _: &str, id: Uuid) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.resource(id), vec![]);
 		Ok(())
 	}
-	async fn create_plan(&self, _: &str, id: Uuid) -> Result<()> {
+	async fn create_plan(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: Uuid,
+	) -> Result<()> {
 		self.versions
 			.lock()
 			.unwrap()
 			.insert(self.plan_resource(id), vec![]);
 		Ok(())
 	}
-	async fn add_version(&self, _: &str, resource: &str, key: &SecretString) -> Result<String> {
+	async fn add_version(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
 		use secrecy::ExposeSecret;
 		let mut versions = self.versions.lock().unwrap();
 		let entry = versions
@@ -100,7 +112,12 @@ impl SecretStore for MemorySecretStore {
 		entry.push(Some(key.expose_secret().to_owned()));
 		Ok(format!("{resource}/versions/{}", entry.len()))
 	}
-	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		let versions = self.versions.lock().unwrap();
 		let entry = versions
 			.get(resource)
@@ -112,10 +129,15 @@ impl SecretStore for MemorySecretStore {
 			.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
 			.collect())
 	}
-	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+	async fn disable(&self, _: &mut aidash_application::OutsideTx, _: &str, _: &str) -> Result<()> {
 		Ok(())
 	}
-	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		version: &str,
+	) -> Result<()> {
 		let (resource, n) = version.rsplit_once("/versions/").unwrap();
 		let n: usize = n.parse().unwrap();
 		if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
@@ -123,7 +145,12 @@ impl SecretStore for MemorySecretStore {
 		}
 		Ok(())
 	}
-	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		resource: &str,
+	) -> Result<()> {
 		self.versions.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -131,7 +158,16 @@ impl SecretStore for MemorySecretStore {
 
 #[async_trait]
 impl KeyMaterialReader for MemorySecretStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		let (pinned, n) = version.rsplit_once("/versions/").unwrap();
 		assert_eq!(pinned, resource);
 		let n: usize = n.parse().unwrap();
@@ -333,21 +369,32 @@ async fn install_plan_connection(
 	.await
 	.unwrap();
 	let plan_store = f.store.plan_connections.as_ref().unwrap();
-	plan_store
-		.store
-		.create_plan(tenant, connection_id)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		plan_store
+			.store
+			.create_plan(outside, tenant, connection_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let secret_payload = json!({
 		"access_token": "plan-access-1",
 		"refresh_token": "plan-refresh-1"
 	})
 	.to_string();
-	let access_ver = plan_store
-		.store
-		.add_version(tenant, &resource, &SecretString::from(secret_payload))
-		.await
-		.unwrap();
+	let access_ver = aidash_server::database::test_root(async |outside| {
+		plan_store
+			.store
+			.add_version(
+				outside,
+				tenant,
+				&resource,
+				&SecretString::from(secret_payload),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	sqlx::query("UPDATE plan_connections SET pinned_version = $1 WHERE id = $2")
 		.bind(access_ver)
 		.bind(connection_id)
@@ -390,11 +437,16 @@ async fn install_plan_connection(
 	}))
 	.unwrap();
 	let tenant_name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	f.registry.register(&tenant_name, model).await.unwrap();
-	f.registry
-		.register(&tenant_name, agent.clone())
+	test_root(async |outside| f.registry.register(outside, &tenant_name, model).await)
 		.await
 		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(outside, &tenant_name, agent.clone())
+			.await
+	})
+	.await
+	.unwrap();
 	common::approve_agent(f, tenant, &agent).await;
 	agent_id
 }
@@ -461,7 +513,11 @@ where
 {
 	let start = Instant::now();
 	loop {
-		let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs.len() == expected && predicate(&runs) {
 			return runs;
 		}
@@ -604,7 +660,11 @@ async fn twenty_members_through_one_hour_plan_allowance_outage_have_bounded_even
 		1,
 		"non-representatives must not probe while sleeping"
 	);
-	let mid_runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mid_runs = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for r in &mid_runs {
 		assert_eq!(
 			r.revision, snapshot_revs[&r.id],
@@ -1101,7 +1161,11 @@ async fn representative_cancel_wakes_only_earliest_joined_next_representative_wi
 		"only next representative probed"
 	);
 	assert_eq!(open_representative(&f).await, next_rep);
-	let after = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	for r in &after {
 		if r.id != rep_id && r.id != next_rep {
 			assert_eq!(

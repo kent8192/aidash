@@ -21,6 +21,7 @@ pub async fn complete(
 		Err(_) => Err(Failure::TimedOut),
 	};
 	execution::settle(
+		outside,
 		execution.repository.as_ref(),
 		session_id,
 		&job.input.message,

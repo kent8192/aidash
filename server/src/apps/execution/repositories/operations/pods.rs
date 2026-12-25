@@ -159,7 +159,7 @@ async fn run_revoked(
 /// Classify only a lock acquisition in allocation itself. Pool admission and
 /// the Atomic Transaction gate can report the same code for other reasons.
 async fn abort_placement<T>(
-	tx: crate::database::native::Transaction,
+	tx: crate::database::native::Open<'_, crate::database::native::Transaction>,
 	space: Uuid,
 	error: NativeError,
 ) -> NativeResult<T> {
@@ -418,6 +418,7 @@ async fn usable_space(
 /// budget can change while a tree is prepared.
 #[allow(clippy::too_many_arguments)] // Each argument is one placement input.
 pub(in crate::apps::execution::repositories) async fn place(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	authority: &RunAuthority,
 	policy: &ScratchOperatorPolicy,
@@ -434,7 +435,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 		let attempt = async {
 			let mut placement_tx = store
 				.control_pool
-				.begin(&TenancyScope::tenant(tenant)?)
+				.begin_with(outside, &TenancyScope::tenant(tenant)?)
 				.await?;
 			let current = authority.hold(&mut placement_tx).await?;
 			if current.id != space.id || current.wipe_generation != space.wipe_generation {
@@ -445,7 +446,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 			// the current policy even though only a new placement stores it.
 			let effective =
 				crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-					&mut *placement_tx,
+					&mut **placement_tx,
 					tenant,
 					&policy.task_pods,
 				)
@@ -507,7 +508,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 			Err(pending)
 		}
 		.await;
-		if let ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+		if let ControlFlow::Break(outcome) = attempts.settle(outside, store, attempt).await {
 			return outcome;
 		}
 	}
@@ -519,6 +520,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 /// (ADR 0255 §4).
 #[allow(clippy::too_many_arguments)] // Each argument is one placement input.
 async fn context(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	space: &ScratchSpace,
@@ -542,6 +544,7 @@ async fn context(
 	let mut settings = pod_settings(space, tenant, policy, image)?;
 	let binding = if let Some(authority) = allocate {
 		place(
+			outside,
 			store,
 			authority,
 			policy,
@@ -555,16 +558,16 @@ async fn context(
 	} else {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
 			.await?;
 		let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-			&mut *tx,
+			&mut **tx,
 			tenant,
 			&policy.task_pods,
 		)
 		.await?;
 		settings.task_reservation = effective.reservation;
-		let binding = task_pods::existing(&mut *tx, space.id, task).await?;
+		let binding = task_pods::existing(&mut **tx, space.id, task).await?;
 		tx.commit().await?;
 		binding
 	};
@@ -577,7 +580,7 @@ async fn context(
 	// caller holds the Scratch Space.
 	crate::apps::execution::repositories::task_pods::outbox::wake();
 	let credential = ScratchAuthority::new(store.clone(), policy.clone())
-		.credential(tenant, space.id, run)
+		.credential(outside, tenant, space.id, run)
 		.await?;
 	let runner = crate::apps::execution::repositories::task_pods::bound_runner(
 		store,
@@ -663,9 +666,14 @@ impl Admitted {
 	/// Phase 2: place the Task's Pod and issue the Run's credential. The
 	/// calling task holds no transaction: inheriting a checkpoint's tree
 	/// reads and stages blobs between placement attempts.
-	pub(crate) async fn place(&self, store: &Store) -> NativeResult<Placed> {
+	pub(crate) async fn place(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> NativeResult<Placed> {
 		crate::database::provider_io::require_no_transaction("Task Pod placement");
 		let (context, binding) = context(
+			outside,
 			store,
 			&self.policy,
 			&self.space,
@@ -767,9 +775,9 @@ impl OutsideWork {
 		store: &Store,
 	) -> NativeResult<OutsideDone> {
 		match self {
-			Self::Place(admitted) => {
-				Ok(OutsideDone::Placed(Box::new(admitted.place(store).await?)))
-			}
+			Self::Place(admitted) => Ok(OutsideDone::Placed(Box::new(
+				admitted.place(outside, store).await?,
+			))),
 			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(outside, store).await?))),
 			Self::Attachment(attachment) => Ok(OutsideDone::Attachment {
 				digest: attachment.digest().to_owned(),
@@ -830,6 +838,7 @@ async fn admit(
 /// none can be issued: browser tools then refuse and every other Pod use goes
 /// on (ADR 0163).
 pub(crate) async fn browser_credential(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	pod: &PodContext,
@@ -842,7 +851,7 @@ pub(crate) async fn browser_credential(
 		return Ok(String::new());
 	};
 	match ScratchAuthority::new(store.clone(), policy)
-		.browser_credential(tenant, space, run)
+		.browser_credential(outside, tenant, space, run)
 		.await
 	{
 		Ok(credential) => Ok(credential),
@@ -985,24 +994,56 @@ pub(crate) async fn settle_file_context(
 	let Some(admitted) = admit(store, access, run, denied).await? else {
 		return Ok(None);
 	};
-	// The lookup and the Pod's credentials use their own connections while this
-	// authority holds the Space. They must not wait on what it holds (ADR 0220,
-	// #1847).
-	let (context, _) = crate::database::native::beside(
+	context_beside(
 		"tool_pod_context",
-		context(
-			store,
-			&admitted.policy,
-			&admitted.space,
-			&admitted.tenant,
-			admitted.run,
-			admitted.task,
-			None,
-			Waiter::Step,
-		),
+		store,
+		&admitted.policy,
+		&admitted.space,
+		&admitted.tenant,
+		admitted.run,
+		admitted.task,
 	)
-	.await?;
-	Ok(Some(context))
+	.await
+	.map(Some)
+	.map_err(Into::into)
+}
+
+/// The [`context`] of a placed Pod, looked up while the caller's authority holds
+/// the Space. It has a task root of its own, since the caller's is lent to that
+/// authority, and its transactions keep to the bounds of
+/// [`beside`](crate::database::native::beside), so they do not wait on what the
+/// authority holds (ADR 0220, #1847).
+async fn context_beside(
+	site: &'static str,
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	space: &ScratchSpace,
+	tenant: &str,
+	run: Uuid,
+	task: Uuid,
+) -> NativeResult<PodContext> {
+	let (store, policy) = (store.clone(), policy.clone());
+	let (space, tenant) = (space.clone(), tenant.to_owned());
+	let found = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(crate::database::native::beside(site, async move {
+			context(
+				outside,
+				&store,
+				&policy,
+				&space,
+				&tenant,
+				run,
+				task,
+				None,
+				Waiter::Step,
+			)
+			.await
+		}))
+	})
+	.await
+	.map_err(|error| NativeError::Conflict(error.to_string()))?;
+	found.apply_refusal_note();
+	Ok(found.value?.0)
 }
 
 fn outside(work: OutsideWork) -> Error {
@@ -1102,22 +1143,17 @@ pub(crate) async fn inspection_context(
 			NativeError::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible).into(),
 		);
 	}
-	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
-	let (context, _) = crate::database::native::beside(
+	context_beside(
 		"inspection_pod_context",
-		context(
-			store,
-			&policy,
-			&space,
-			&tenant,
-			run.id,
-			target,
-			None,
-			Waiter::Step,
-		),
+		store,
+		&policy,
+		&space,
+		&tenant,
+		run.id,
+		target,
 	)
-	.await?;
-	Ok(context)
+	.await
+	.map_err(Into::into)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.
@@ -1184,7 +1220,11 @@ const SCAN_BATCH: usize = 16;
 static SCAN_AFTER: std::sync::Mutex<Option<Uuid>> = std::sync::Mutex::new(None);
 
 /// The next `SCAN_BATCH` active Pod operations after `after` in id order.
-async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid>> {
+async fn scan_after(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	after: Option<Uuid>,
+) -> NativeResult<Vec<Uuid>> {
 	let cancelled_runs = Query::select()
 		.column("id")
 		.from_as("task_executions", "run")
@@ -1223,19 +1263,22 @@ async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid
 		query.and_where(Expr::col(Alias::new("id")).gt(Expr::value(after)));
 	}
 	crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-		.scalar_all(store.pool.in_scope(&MAINTENANCE))
+		.scalar_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await
 }
 
 /// One sweep's batch: the rows after the cursor, wrapping to the start of the
 /// id order when fewer remain.
-pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
+pub(crate) async fn next_batch(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	let after = *SCAN_AFTER
 		.lock()
 		.unwrap_or_else(|poisoned| poisoned.into_inner());
-	let mut ids = scan_after(store, after).await?;
+	let mut ids = scan_after(outside, store, after).await?;
 	if ids.len() < SCAN_BATCH && after.is_some() {
-		for id in scan_after(store, None).await? {
+		for id in scan_after(outside, store, None).await? {
 			if ids.len() == SCAN_BATCH {
 				break;
 			}
@@ -1283,18 +1326,22 @@ async fn active_command_run(
 
 #[async_trait]
 impl PodOperationRepository for Repository<'_> {
-	async fn pending(&self) -> Result<Vec<Uuid>> {
-		Ok(next_batch(self.store).await?)
+	async fn pending(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Uuid>> {
+		Ok(next_batch(outside, self.store).await?)
 	}
 
-	async fn load(&self, id: Uuid) -> Result<PodOperation> {
+	async fn load(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<PodOperation> {
 		let operation: Operation = crate::database::native::query_as(
 			&crate::apps::execution::capabilities::services::sessions::select("core_operations")
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 				.and_where(Expr::cust(POD_ROWS))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.store.pool.in_scope(&MAINTENANCE))
+		.fetch_optional(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await?
 		.ok_or_else(|| NativeError::NotFound("operation unavailable".into()))?;
 		let status: Option<(String, String)> = crate::database::native::query_as(
@@ -1308,7 +1355,7 @@ impl PodOperationRepository for Repository<'_> {
 				.to_string(PostgresQueryBuilder),
 		)
 		.columns(&["phase", "control"])
-		.fetch_optional(self.store.pool.in_scope(&MAINTENANCE))
+		.fetch_optional(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		Ok(PodOperation {
 			generation: operation.generation,
@@ -1329,12 +1376,21 @@ impl PodOperationRepository for Repository<'_> {
 		})
 	}
 
-	async fn placement_ready(&self, operation: &PodOperation) -> Result<bool> {
-		Ok(placement::command_ready(self.store, operation).await?)
+	async fn placement_ready(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<bool> {
+		Ok(placement::command_ready(outside, self.store, operation).await?)
 	}
 
-	async fn defer_placement(&self, operation: &PodOperation, space: Uuid) -> Result<()> {
-		placement::defer_command(self.store, operation, space).await?;
+	async fn defer_placement(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: &PodOperation,
+		space: Uuid,
+	) -> Result<()> {
+		placement::defer_command(outside, self.store, operation, space).await?;
 		Ok(())
 	}
 
@@ -1393,18 +1449,19 @@ impl PodOperationRepository for Repository<'_> {
 			&& (operation.state == "prepared"
 				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
 		if defer_for_storage {
-			require_writable_storage(self.store, &operation.tenant, task).await?;
+			require_writable_storage(outside, self.store, &operation.tenant, task).await?;
 		}
 		if operation.state == "prepared" {
 			// This background attempt has released its read transaction.
 			task_pods::cluster::largest_free_bytes(outside, self.store).await;
 		}
 		let authority = if operation.state == "prepared" {
-			Some(self.saved_authority(operation).await?)
+			Some(self.saved_authority(outside, operation).await?)
 		} else {
 			None
 		};
 		let (result, _) = context(
+			outside,
 			self.store,
 			&policy,
 			&space,
@@ -1483,12 +1540,20 @@ impl PodOperationRepository for Repository<'_> {
 impl Repository<'_> {
 	/// The authority that admitted a prepared command. Its Pod can be placed
 	/// long after that, so the placement holds it again.
-	async fn saved_authority(&self, op: &PodOperation) -> NativeResult<RunAuthority> {
+	async fn saved_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &PodOperation,
+	) -> NativeResult<RunAuthority> {
 		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
-		let snapshot = self.snapshot(op.id).await?;
+		let snapshot = self.snapshot(outside, op.id).await?;
 		let run = self
 			.store
-			.run(&TenancyScope::tenant(&snapshot.tenant)?, snapshot.run_id)
+			.run(
+				outside,
+				&TenancyScope::tenant(&snapshot.tenant)?,
+				snapshot.run_id,
+			)
 			.await?
 			.metadata();
 		Ok(RunAuthority {
@@ -1516,7 +1581,7 @@ impl Repository<'_> {
 		intent: Option<(&Value, Uuid)>,
 	) -> NativeResult<bool> {
 		use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository as _;
-		let snapshot = self.snapshot(op.id).await?;
+		let snapshot = self.snapshot(outside, op.id).await?;
 		if snapshot.tenant != op.tenant
 			|| snapshot.run_id != op.run_id
 			|| snapshot.generation != op.generation
@@ -1868,23 +1933,19 @@ impl Repository<'_> {
 }
 
 /// Return pending hold details when writes to `task`'s Task Layer are on hold.
-pub(crate) async fn storage_write_hold(
-	store: &Store,
+async fn storage_write_hold(
+	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<Option<aidash_application::CapacityPending>> {
 	let Some(reason) =
-		crate::apps::execution::repositories::task_pods::storage::write_hold(store, tenant, task)
+		crate::apps::execution::repositories::task_pods::storage::write_hold(tx, tenant, task)
 			.await?
 	else {
 		return Ok(None);
 	};
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
 	let waited_seconds =
-		crate::apps::execution::repositories::task_pods::waits::storage_wait(&mut tx, task)
+		crate::apps::execution::repositories::task_pods::waits::storage_wait(tx, task)
 			.await?
 			.map(|wait| {
 				(chrono::Utc::now() - wait.since)
@@ -1893,7 +1954,6 @@ pub(crate) async fn storage_write_hold(
 					.as_secs()
 			})
 			.unwrap_or(0);
-	tx.commit().await?;
 	Ok(Some(aidash_application::CapacityPending {
 		reason,
 		waited_seconds,
@@ -1903,11 +1963,18 @@ pub(crate) async fn storage_write_hold(
 /// Defer new writers when `task`'s Task Layer storage writes are held, while
 /// keeping wait/reason state updated and notifying the Conductor past deadline.
 pub(crate) async fn require_writable_storage(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	task: Uuid,
 ) -> NativeResult<()> {
-	let Some(pending) = storage_write_hold(store, tenant, task).await? else {
+	let pending = store
+		.control_pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			storage_write_hold(tx, tenant, task).await
+		})
+		.await?;
+	let Some(pending) = pending else {
 		return Ok(());
 	};
 	if let Ok(settings) = policy(store)
@@ -1916,7 +1983,7 @@ pub(crate) async fn require_writable_storage(
 		let space = {
 			let mut tx = store
 				.control_pool
-				.begin(&TenancyScope::tenant(tenant)?)
+				.begin_with(outside, &TenancyScope::tenant(tenant)?)
 				.await?;
 			let space = crate::database::native::query_scalar::<Uuid>(
 				&Query::select()
@@ -1926,12 +1993,13 @@ pub(crate) async fn require_writable_storage(
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(&mut *tx)
+			.scalar_optional(&mut **tx)
 			.await?;
 			tx.commit().await?;
 			space.unwrap_or_else(Uuid::nil)
 		};
 		crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+			outside,
 			store,
 			tenant,
 			space,
@@ -1944,13 +2012,20 @@ pub(crate) async fn require_writable_storage(
 	Err(NativeError::TaskPodCapacityPending(pending))
 }
 
-/// Return whether writes to `run`'s Task Layer are on hold, typed for `aidash_application`.
+/// Return whether writes to `run`'s Task Layer are on hold, for a tool whose own
+/// transaction is open.
 pub(crate) async fn run_storage_write_hold(
 	store: &Store,
 	tenant: &str,
 	run: &RunMetadata,
 ) -> Result<Option<aidash_application::CapacityPending>> {
-	storage_write_hold(store, tenant, run.task_id)
+	store
+		.control_pool
+		.scoped_beside(
+			"storage_write_hold",
+			&TenancyScope::tenant(tenant)?,
+			async |tx| storage_write_hold(tx, tenant, run.task_id).await,
+		)
 		.await
 		.map_err(Into::into)
 }
@@ -1958,11 +2033,12 @@ pub(crate) async fn run_storage_write_hold(
 /// Defer new writers on `task`'s Task Layer when storage writes are held, typed
 /// for `aidash_application`.
 pub(crate) async fn require_app_writable_storage(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	task: Uuid,
 ) -> Result<()> {
-	require_writable_storage(store, tenant, task)
+	require_writable_storage(outside, store, tenant, task)
 		.await
 		.map_err(Into::into)
 }

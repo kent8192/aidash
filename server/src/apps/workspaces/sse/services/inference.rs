@@ -63,28 +63,18 @@ impl RunContext {
 		}
 	}
 
-	async fn visible(&self) -> Result<bool> {
-		let probe = self.probe();
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| self.base.scope.can_emit(outside, &probe).await,
-		))
-		.await
+	async fn visible(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		self.base.scope.can_emit(outside, &self.probe()).await
 	}
 
 	/// The same decision when the stream is opened. A Node that did not answer
 	/// is `503 node_unreachable`, which the Web retries; a refusal stays `false`
 	/// and is answered `403` (#751).
-	async fn visible_on_open(&self) -> Result<bool> {
-		let probe = self.probe();
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				self.base
-					.scope
-					.can_emit_naming_silence(outside, &probe)
-					.await
-			},
-		))
-		.await
+	async fn visible_on_open(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		self.base
+			.scope
+			.can_emit_naming_silence(outside, &self.probe())
+			.await
 	}
 
 	fn render(&self, delivery: &Delivery) -> Frame {
@@ -137,13 +127,19 @@ impl Watch<Delivery> for RunContext {
 	fn drains(&self) -> Drains {
 		Watch::<Event>::drains(&self.base)
 	}
-	async fn idle_authority(&self) -> Result<()> {
-		self.base.authority(false).await
+	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.base.authority(outside, false).await
 	}
-	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
+	async fn periodic_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> std::result::Result<(), Closed> {
 		if !self
 			.base
-			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+			.browser_authorized(
+				outside,
+				aidash_application::ports::accounts::Recheck::WithinT,
+			)
 			.await
 		{
 			return Err(Closed::Browser);
@@ -151,15 +147,16 @@ impl Watch<Delivery> for RunContext {
 		// Run-read and source revocation close an idle stream, not only the next frame.
 		// A pending atomic transaction skips this tick; the next frame or tick
 		// rechecks under a fresh Visibility Epoch.
-		let mut visibility = match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
-			Ok(visibility) => visibility,
-			Err(Error::TransactionPending) => return Ok(()),
-			Err(_) => return Err(Closed::Database),
-		};
-		let visible = self.visible().await;
+		let mut visibility =
+			match VisibilityEpoch::begin_for(outside, &self.base.f.store, "sse").await {
+				Ok(visibility) => visibility,
+				Err(Error::TransactionPending) => return Ok(()),
+				Err(_) => return Err(Closed::Database),
+			};
+		let visible = self.visible(outside).await;
 		// A commit during the check skips this tick (ADR 0153).
 		if matches!(
-			visibility.resume(&self.base.f.store).await,
+			visibility.resume(outside, &self.base.f.store).await,
 			Err(Error::StaleInference)
 		) {
 			return Ok(());
@@ -171,25 +168,27 @@ impl Watch<Delivery> for RunContext {
 	}
 	async fn frame(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		delivery: &Delivery,
 		control: &Control<Delivery>,
 	) -> std::result::Result<Option<Frame>, Closed> {
 		loop {
 			self.base.service.gate_check();
-			match VisibilityEpoch::begin_for(&self.base.f.store, "sse").await {
+			match VisibilityEpoch::begin_for(outside, &self.base.f.store, "sse").await {
 				Ok(mut visibility) => {
 					control.waiting_for_gate(&self.base.service, false);
 					let outcome = async {
 						if !self
 							.base
 							.browser_authorized(
+								outside,
 								aidash_application::ports::accounts::Recheck::WithinT,
 							)
 							.await
 						{
 							return Err(Closed::Browser);
 						}
-						if !self.visible().await.map_err(|_| Closed::Authority)? {
+						if !self.visible(outside).await.map_err(|_| Closed::Authority)? {
 							return Err(Closed::Authority);
 						}
 						Ok(())
@@ -198,7 +197,7 @@ impl Watch<Delivery> for RunContext {
 					// A commit during the frame may have refused one of its checks:
 					// decide again from fresh state instead of closing (ADR 0153).
 					if matches!(
-						visibility.resume(&self.base.f.store).await,
+						visibility.resume(outside, &self.base.f.store).await,
 						Err(Error::StaleInference)
 					) {
 						continue;
@@ -239,6 +238,7 @@ fn deliveries(mut cursor: i64, rows: Vec<ProgressRow>) -> (Vec<Delivery>, i64) {
 impl Service {
 	pub(crate) async fn open_run(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: Federation,
 		request: RunStreamRequest,
 	) -> Result<EventStream<Delivery>> {
@@ -260,7 +260,7 @@ impl Service {
 			));
 		};
 		let tenancy = identity.tenancy()?;
-		let target = match f.store.inference_run(&tenancy, run).await {
+		let target = match f.store.inference_run(outside, &tenancy, run).await {
 			Err(Error::NotFound(_)) => {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
@@ -286,10 +286,11 @@ impl Service {
 			run: Arc::new(target),
 			tenancy: Arc::new(tenancy),
 		};
-		context.base.authority(true).await?;
+		context.base.authority(outside, true).await?;
 		let cursor = {
-			let _visibility = VisibilityEpoch::begin_for(&context.base.f.store, "sse").await?;
-			if !context.visible_on_open().await? {
+			let _visibility =
+				VisibilityEpoch::begin_for(outside, &context.base.f.store, "sse").await?;
+			if !context.visible_on_open(outside).await? {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
 				));
@@ -300,7 +301,7 @@ impl Service {
 					.base
 					.f
 					.store
-					.inference_bounds(&context.tenancy, run)
+					.inference_bounds(outside, &context.tenancy, run)
 					.await?
 					.0
 					.map_or(0, |first| first - 1),
@@ -309,20 +310,28 @@ impl Service {
 		context.base.admitted();
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
-		let reader = read_run(
+		stream(
 			context.clone(),
 			control.clone(),
-			observation,
-			cursor,
-			sender,
-		);
-		stream(context, control, reader, pages)
+			move |outside| {
+				Box::pin(read_run(
+					outside,
+					context,
+					control,
+					observation,
+					cursor,
+					sender,
+				))
+			},
+			pages,
+		)
 	}
 }
 
 /// Poll at the flush interval while an attempt is pending; otherwise wait for
 /// a marker wakeup or the reconciliation fallback.
 async fn read_run(
+	outside: &mut aidash_application::OutsideTx,
 	context: RunContext,
 	control: Arc<Control<Delivery>>,
 	mut observation: Observation,
@@ -335,7 +344,7 @@ async fn read_run(
 	loop {
 		observation.take_changes();
 		service.gate_check();
-		let visibility = match VisibilityEpoch::begin_for(&store, "sse").await {
+		let visibility = match VisibilityEpoch::begin_for(outside, &store, "sse").await {
 			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => {
 				control.waiting_for_gate(&service, true);
@@ -347,10 +356,10 @@ async fn read_run(
 		control.waiting_for_gate(&service, false);
 		let page = async {
 			let rows = store
-				.inference_page(&context.tenancy, context.run.id, cursor, PAGE)
+				.inference_page(outside, &context.tenancy, context.run.id, cursor, PAGE)
 				.await?;
 			let (_, pending) = store
-				.inference_bounds(&context.tenancy, context.run.id)
+				.inference_bounds(outside, &context.tenancy, context.run.id)
 				.await?;
 			Ok::<_, Error>((rows, pending))
 		}

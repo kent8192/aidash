@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures as upstream;
 use http::Method;
 use reinhardt::ServerRouter as Router;
@@ -48,15 +49,18 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let token = tenant_token(&f.store, "acme").await;
 	let app = application_fixture.application.clone();
-	let seeded_definitions = f
-		.registry
-		.list(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			&Default::default(),
-		)
-		.await
-		.unwrap()
-		.len();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.list(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				&Default::default(),
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.len();
 	let mut entry = tool("");
 	entry.name.insert("en".into(), "calm-otter".into());
 	let key = Uuid::new_v4().to_string();
@@ -90,19 +94,21 @@ async fn registry_server_ids_survive_retries_and_concurrent_requests(
 		.insert("en".into(), "different input".into());
 	assert_eq!(register_keyed(&app, &token, &changed, &key).await.0, 409);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		seeded_definitions + 1
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 100)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 100).await)
 			.await
 			.unwrap()
 			.iter()
@@ -201,15 +207,18 @@ async fn registry_assigns_uuid_v7_to_blank_ids_and_preserves_explicit_ids(
 			assert_eq!(assigned, id);
 		}
 		assert_eq!(
-			f.registry
+			aidash_server::database::test_root(async |outside| f
+				.registry
 				.get(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					assigned,
 					"1.0.0"
 				)
-				.await
-				.unwrap()
-				.id,
+				.await)
+			.await
+			.unwrap()
+			.id,
 			assigned
 		);
 	}
@@ -326,7 +335,12 @@ async fn visible_messages_and_events_survive_a_denied_burst(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	f.store
 		.message(
 			&TEST_FIXTURE,
@@ -408,14 +422,14 @@ async fn run_message_retries_have_one_durable_effect(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap();
 	let key = Uuid::new_v4();
 	for _ in 0..2 {
 		let (status, body) = common::post(
@@ -428,14 +442,16 @@ async fn run_message_retries_have_one_durable_effect(
 		assert_eq!(status, 200, "{body}");
 	}
 	assert_eq!(
-		f.store
-			.snapshot(&TEST_FIXTURE, run.thread_id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.filter(|m| m.content == "once")
-			.count(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.filter(|m| m.content == "once")
+		.count(),
 		1
 	);
 	cleanup(f, &url, &schema).await;
@@ -462,7 +478,12 @@ async fn scoped_run_details_keep_memory_home_namespace(
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let (status, details) = common::get(&app, &token, &format!("/api/executions/{}", run.id)).await;
 	assert_eq!(status, 200, "{details}");
 	assert!(
@@ -498,40 +519,55 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 	let mut skill = tool("large-skill");
 	skill.kind = "skill".into();
 	skill.config = json!({"instructions":"x".repeat(60000)});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			skill.clone(),
-		)
-		.await
-		.unwrap();
-	skill.id = "large-skill-second".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			skill,
-		)
-		.await
-		.unwrap();
-	let mut large_tool = tool("large-schema");
-	large_tool.schema = json!({"type":"object","description":"x".repeat(128000)});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			large_tool,
-		)
-		.await
-		.unwrap();
-	for source in ["instructions", "skills", "tools"] {
-		let mut agent = f
-			.registry
-			.get(
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
+				skill.clone(),
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
+	skill.id = "large-skill-second".into();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				skill,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let mut large_tool = tool("large-schema");
+	large_tool.schema = json!({"type":"object","description":"x".repeat(128000)});
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				large_tool,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	for source in ["instructions", "skills", "tools"] {
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					"research",
+					"1.0.0",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		agent.id = format!("oversized-{source}");
 		agent.binding_normalization = None;
 		if source == "instructions" {
@@ -545,13 +581,16 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 			agent.config["bindings"] = json!(ids.into_iter().map(|id| json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}})).collect::<Vec<_>>());
 		}
 		assert!(
-			f.registry
+			test_root(async |outside| f
+				.registry
 				.register(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					agent.clone()
 				)
-				.await
-				.is_err()
+				.await)
+			.await
+			.is_err()
 		);
 		assert_eq!(
 			common::post(&app, &token, "/api/registry", json!(agent))
@@ -560,14 +599,17 @@ async fn oversized_agent_instructions_skills_and_tools_are_rejected_at_registrat
 			400
 		);
 		assert!(
-			f.registry
+			aidash_server::database::test_root(async |outside| f
+				.registry
 				.get(
+					outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					&agent.id,
 					&agent.version
 				)
-				.await
-				.is_err()
+				.await)
+			.await
+			.is_err()
 		);
 	}
 	cleanup(f, &url, &schema).await;
@@ -602,7 +644,9 @@ async fn malformed_broker_messages_do_not_stop_valid_delivery(
 	// Act: start delivery after publishing the malformed broker inputs.
 	let worker_bus = bus.clone();
 	let worker_f = f.clone();
-	let consumer = tokio::spawn(async move { worker_bus.consumer(worker_f).await });
+	let consumer = tokio::spawn(async move {
+		test_root(async |outside| worker_bus.consumer(outside, worker_f).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		loop {
 			let count: i64 = {
@@ -661,8 +705,7 @@ async fn registry_replays_emit_once(
 		assert_eq!(status, 200, "{body}");
 	}
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -683,7 +726,12 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut policy = common::policy(f.config.deployment.as_str());
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let authorization = aidash_server::authorization::Authorization {
@@ -698,21 +746,26 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		)
 		.await
 		.unwrap();
-	let bob = authorization
-		.issue_credential("acme", "bob", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
+	let bob = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "bob", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	// The request created the Thread's first message before these retries.
-	let before_retries = f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(thread), 500)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|event| event.sequence)
-		.max()
-		.unwrap_or_default();
+	let before_retries = test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, Some(thread), 500)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|event| event.sequence)
+	.max()
+	.unwrap_or_default();
 	let key = Uuid::new_v4();
 	let path = format!("/api/threads/{thread}/channel-messages");
 	for actor in [&token, &bob] {
@@ -738,7 +791,11 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 			409
 		);
 	}
-	let snapshot = f.store.snapshot(&TEST_FIXTURE, thread).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &TEST_FIXTURE, thread).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		snapshot
 			.messages
@@ -748,13 +805,15 @@ async fn thread_messages_deduplicate_retries_and_isolate_actor_and_thread_keys(
 		2
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, before_retries, Some(thread), 500)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|e| e.kind == "message.created")
-			.count(),
+		test_root(async |outside| f
+			.store
+			.events(outside, &TEST_FIXTURE, before_retries, Some(thread), 500)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.filter(|e| e.kind == "message.created")
+		.count(),
 		2
 	);
 	let other = f
@@ -791,11 +850,13 @@ async fn subject_conversation_returns_the_committed_task_revision(
 	let app = application_fixture.application.clone();
 	let (_, _token, handoff) =
 		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
-	let task = f
-		.store
-		.task(&TEST_FIXTURE, handoff.agent_task)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(outside, &TEST_FIXTURE, handoff.agent_task)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(task.revision > 0);
 	cleanup(f, &url, &schema).await;
 }
@@ -839,7 +900,12 @@ async fn plugin_control_shaped_data_does_not_suspend_execution(
 		if !harness.worker_once().await.unwrap() {
 			break;
 		}
-		let current = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		if let Some((approval, call)) = awaited_tool_call(&current) {
 			assert_eq!(call.name, "plugin_0");
 			assert_eq!(call.id, "call-1");
@@ -847,7 +913,12 @@ async fn plugin_control_shaped_data_does_not_suspend_execution(
 			assert_eq!(status, 200, "{decided}");
 		}
 	}
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(
 		run.phase().as_str(),
 		"COMPLETED",

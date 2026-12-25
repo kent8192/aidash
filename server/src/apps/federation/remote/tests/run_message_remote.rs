@@ -3,6 +3,7 @@
 mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use aidash_server::{domain::NewTask, harness::Harness};
 use common::{bootstrap_conducted, cleanup};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -29,24 +30,35 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 		.await
 		.unwrap()
 	);
-	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+	})
+	.await
+	.unwrap();
 	let owner = task.owner.clone().unwrap();
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.reserve_remote_run_message(
-			&TEST_FIXTURE,
-			task.id,
-			run.id,
-			"aidash://executor",
-			&key,
-			"correction",
-		)
-		.await
-		.unwrap();
-	f.store
-		.commit_remote_run_message(&TEST_FIXTURE, task.id, run.id, &key, "correction")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.reserve_remote_run_message(
+				outside,
+				&TEST_FIXTURE,
+				task.id,
+				run.id,
+				"aidash://executor",
+				&key,
+				"correction",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.store
+			.commit_remote_run_message(outside, &TEST_FIXTURE, task.id, run.id, &key, "correction")
+			.await
+	})
+	.await
+	.unwrap();
 	// Model the executor binding the durable input sequence after local admission.
 	{
 		let query_bind_1 = task.id;
@@ -72,16 +84,20 @@ async fn committed_fence_survives_delayed_release_and_terminal_transition_is_ato
 	.unwrap();
 	// A rejection response from an earlier overlapping attempt can arrive after
 	// the successful commit. It must not delete the non-expiring fence.
-	f.store
-		.release_remote_run_message(
-			&TEST_FIXTURE,
-			task.id,
-			run.id,
-			"aidash://executor",
-			std::slice::from_ref(&key),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.release_remote_run_message(
+				outside,
+				&TEST_FIXTURE,
+				task.id,
+				run.id,
+				"aidash://executor",
+				std::slice::from_ref(&key),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let retained: bool = sqlx::query_scalar(
 		"SELECT EXISTS(SELECT 1 FROM remote_run_message_fences WHERE task_id = $1 AND run_id = $2 AND idempotency_key = $3 AND expires_at IS NULL AND NOT consumed)",
 	)
@@ -166,27 +182,35 @@ async fn peer_prefixed_legacy_output_checks_remote_fence_without_a_local_run(
 		.unwrap();
 	let remote_run = Uuid::new_v4();
 	let input_key = format!("human:{remote_run}:{}", Uuid::new_v4());
-	f.store
-		.reserve_remote_run_message(
-			&TEST_FIXTURE,
-			task.id,
-			remote_run,
-			"aidash://executor",
-			&input_key,
-			"remote correction",
-		)
-		.await
-		.unwrap();
-	f.store
-		.commit_remote_run_message(
-			&TEST_FIXTURE,
-			task.id,
-			remote_run,
-			&input_key,
-			"remote correction",
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.store
+			.reserve_remote_run_message(
+				outside,
+				&TEST_FIXTURE,
+				task.id,
+				remote_run,
+				"aidash://executor",
+				&input_key,
+				"remote correction",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.store
+			.commit_remote_run_message(
+				outside,
+				&TEST_FIXTURE,
+				task.id,
+				remote_run,
+				&input_key,
+				"remote correction",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let peer_output_key = format!("aidash://executor:{}:{remote_run}:0:output", task.id);
 	assert!(
 		f.store
@@ -216,7 +240,10 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 	let (_, _token, handoff) =
 		bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
 	let run = handoff.agent_run;
-	let initial = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let initial =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	let mut history = Vec::new();
 	for index in 0..20 {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
@@ -233,11 +260,17 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 			.unwrap();
 		history.push((key, message));
 	}
-	f.store
-		.import_remote_run_messages(&TEST_FIXTURE, run.id, &history, 512)
-		.await
-		.expect("pageable references are not subject to one aggregate page cap");
-	let inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	test_root(async |outside| {
+		f.store
+			.import_remote_run_messages(outside, &TEST_FIXTURE, run.id, &history, 512)
+			.await
+	})
+	.await
+	.expect("pageable references are not subject to one aggregate page cap");
+	let inputs =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(inputs.len(), initial.len() + history.len());
 	for (key, message) in &history {
 		assert!(
@@ -250,17 +283,21 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 		);
 	}
 	let new_key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"latest correction",
-			&new_key,
-			512,
-		)
-		.await
-		.expect("historical reference pages do not consume new-message capacity");
+	test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"latest correction",
+				&new_key,
+				512,
+			)
+			.await
+	})
+	.await
+	.expect("historical reference pages do not consume new-message capacity");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -278,7 +315,9 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	let run = handoff.agent_run;
 	// The conducted handoff already admitted its request. Keep it in the
 	// ledger and allow for its serialized size in the fixture's budget.
-	let seed = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let seed = test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+		.await
+		.unwrap();
 	let seed_bytes: usize = seed
 		.iter()
 		.filter(|row| !row.reference_only)
@@ -305,11 +344,17 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 			.unwrap();
 		history.push((key, message));
 	}
-	f.store
-		.import_remote_run_messages(&TEST_FIXTURE, run.id, &history, limit)
-		.await
-		.unwrap();
-	let initial = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	test_root(async |outside| {
+		f.store
+			.import_remote_run_messages(outside, &TEST_FIXTURE, run.id, &history, limit)
+			.await
+	})
+	.await
+	.unwrap();
+	let initial =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(initial.len(), seed.len() + 2);
 	assert!(
 		initial[seed.len()..]
@@ -333,18 +378,21 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 		)
 		.await
 		.unwrap();
-	let refused = f
-		.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			&"y".repeat(120),
-			&format!("human:{}:{}", run.id, Uuid::new_v4()),
-			limit,
-		)
-		.await
-		.unwrap_err();
+	let refused = test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				&"y".repeat(120),
+				&format!("human:{}:{}", run.id, Uuid::new_v4()),
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap_err();
 	assert!(
 		refused
 			.to_string()
@@ -380,12 +428,18 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	let next_key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let mut batch = history.clone();
 	batch.push((next_key.clone(), next_message.clone()));
-	f.store
-		.import_remote_run_messages(&TEST_FIXTURE, run.id, &batch, limit)
-		.await
-		.expect("summarized and observed history frees budget for new imported inputs");
+	test_root(async |outside| {
+		f.store
+			.import_remote_run_messages(outside, &TEST_FIXTURE, run.id, &batch, limit)
+			.await
+	})
+	.await
+	.expect("summarized and observed history frees budget for new imported inputs");
 
-	let after_import = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let after_import =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(after_import.len(), initial.len() + 1);
 	for (before, after) in initial.iter().zip(after_import.iter()) {
 		assert_eq!(after.seq, before.seq);
@@ -401,20 +455,26 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 	assert!(!after_import.last().unwrap().reference_only);
 
 	// A follow-up within remaining budget succeeds; an oversized one is rejected.
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			&"w".repeat(100),
-			&format!("human:{}:{}", run.id, Uuid::new_v4()),
-			limit,
-		)
-		.await
-		.expect("follow-up within remaining post-summary budget succeeds");
-	assert!(
+	test_root(async |outside| {
 		f.store
 			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				&"w".repeat(100),
+				&format!("human:{}:{}", run.id, Uuid::new_v4()),
+				limit,
+			)
+			.await
+	})
+	.await
+	.expect("follow-up within remaining post-summary budget succeeds");
+	assert!(
+		test_root(async |outside| f
+			.store
+			.accept_run_message(
+				outside,
 				&TEST_FIXTURE,
 				run.id,
 				"human",
@@ -422,8 +482,9 @@ async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pend
 				&format!("human:{}:{}", run.id, Uuid::new_v4()),
 				limit,
 			)
-			.await
-			.is_err(),
+			.await)
+		.await
+		.is_err(),
 		"oversized new message must still be rejected"
 	);
 	cleanup(f, &url, &schema).await;

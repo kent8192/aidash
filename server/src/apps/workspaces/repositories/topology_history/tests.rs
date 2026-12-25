@@ -1,4 +1,7 @@
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, DatabaseFuture, database},
@@ -63,14 +66,20 @@ async fn setup_store_and_users(
 		.replace(tenant, 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let alice_cred = authorization
-		.issue_credential(tenant, "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = authorization
-		.issue_credential(tenant, "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		credential_id: alice_cred.credential.id,

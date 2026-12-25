@@ -326,7 +326,11 @@ async fn a_duty_starts_several_playbook_tasks_without_calling_the_conductor(
 	let duty = team.duty(json!({"approval_mode":"dont_ask"})).await;
 	team.make_due(duty).await;
 
-	let fired = pass(&team.runtime, Utc::now()).await.unwrap();
+	let fired = aidash_server::database::test_root(async |outside| {
+		pass(outside, &team.runtime, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	let run = team.run_of(fired.started[0]).await;
 	assert_eq!(run.step, 0);
@@ -824,12 +828,15 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 		assert!(tokio::time::Instant::now() < deadline, "{card}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!used_tool(&run, "task_plan_apply"),
 		"the host committed every Task"
@@ -968,12 +975,15 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 		assert!(tokio::time::Instant::now() < deadline, "{used}");
 		tick(&worker).await;
 	}
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	if let Some(kind) = answer_kind {
 		assert!(run.context.events().any(|event| matches!(event,
 			aidash_domain::context::ContextEvent::Human {request_kind,response,..}
@@ -1169,12 +1179,15 @@ async fn apply_team(scenario: &Scenario, input: Value) -> Value {
 			})
 			.count()
 	};
-	let previous = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let previous = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	scenario
 		.responses
 		.lock()

@@ -14,6 +14,7 @@ use uuid::Uuid;
 /// The receiver's pinned admission Description for a remote Run.
 /// `tenancy` is the receiver's mapped Tenant of the Run.
 pub(crate) async fn admission(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &crate::domain::Run,
 	tenancy: &TenancyScope,
@@ -34,7 +35,7 @@ pub(crate) async fn admission(
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(f.store.pool.in_scope(tenancy))
+		.scalar_optional(f.store.pool.in_scope_with(outside, tenancy))
 		.await?
 	}
 	.ok_or(Error::ForbiddenBecause(
@@ -54,7 +55,7 @@ pub(crate) async fn context(
 	query: &str,
 	budget: usize,
 ) -> Result<Option<Value>> {
-	let description = admission(f, run, tenancy).await?;
+	let description = admission(outside, f, run, tenancy).await?;
 	if description.semantic.disabled() {
 		return Ok(None);
 	}
@@ -268,6 +269,7 @@ pub(crate) async fn persist_reply_in(
 }
 
 pub(crate) async fn verify_operation(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Operation,
@@ -279,7 +281,10 @@ pub(crate) async fn verify_operation(
 		));
 	}
 	input.validate()?;
+	// Read before the lease, which keeps the token until it ends.
+	let evidence = evidence(outside, &f, &input).await;
 	let (access, description) = super::admission::leaf_lease(
+		outside,
 		&f,
 		&admitted.receiver.node,
 		&source,
@@ -291,47 +296,42 @@ pub(crate) async fn verify_operation(
 		if description.semantic.disabled() {
 			return Err(Error::RemoteSemantic(Failure::Configuration));
 		}
-		verify_in(&f, &description, &input).await?;
+		evidence?.supports(&description.semantic, &input)?;
 		Ok(true)
 	}
 	.await;
 	access.finish(result).await
 }
 
-pub(crate) async fn verify_in(
+/// What this Node durably holds of `input` and the Run it was admitted for.
+
+pub(crate) async fn evidence(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
-	description: &crate::authorization::remote::Description,
 	input: &Operation,
-) -> Result<()> {
-	// The receiver durably fixed these inputs before asking Home. Home cannot
-	// substitute a different query, step, budget, or admission in a callback.
-	let scope = f.store.run_tenancy(input.admission_id).await?;
-	let record = journal::bound(&f.store, &scope, input, &description.semantic).await?;
-	if record.digest != input.digest()? {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::WrongScope,
-		));
-	}
-	let run = f.store.run(&scope, input.admission_id).await?;
-	if run.step != input.boundary.step {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::AuthorityChanged,
-		));
-	}
-	let inputs = f.store.run_inputs(&scope, run.id).await?;
-	for required in &input.inputs {
-		if !inputs.iter().any(|i| {
-			i.seq == required.sequence
-				&& i.message_id == Some(required.id)
-				&& crate::semantic::service::content_digest(&i.content) == required.digest
-		}) {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			));
-		}
-	}
-	Ok(())
+) -> Result<OperationEvidence> {
+	let scope = f.store.run_tenancy(outside, input.admission_id).await?;
+	let record = crate::bootstrap::semantic_journal_repository(&f.store, scope.clone())
+		.bound(outside, input.id)
+		.await?;
+	let run = f.store.run(outside, &scope, input.admission_id).await?;
+	let inputs = f.store.run_inputs(outside, &scope, run.id).await?;
+	Ok(OperationEvidence {
+		record,
+		step: run.step,
+		inputs: inputs
+			.into_iter()
+			.map(|input| StoredInput {
+				sequence: input.seq,
+				message: input.message_id,
+				digest: crate::semantic::service::content_digest(&input.content),
+			})
+			.collect(),
+	})
 }
+
+use aidash_application::ports::generation::protocol::{OperationEvidence, StoredInput};
+use aidash_application::ports::semantic::remote_journal::JournalRepository as _;
 
 use reinhardt::query::QueryStatementBuilder as _;
 

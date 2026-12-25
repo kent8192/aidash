@@ -25,7 +25,6 @@ struct Trace {
 	observed: Value,
 	download: Value,
 	files: Vec<MountedFile>,
-	chunks: Vec<Vec<u8>>,
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
@@ -117,7 +116,6 @@ fn repository() -> Repository {
 		observed: json!({"status":"running","stdout":""}),
 		download: Value::Null,
 		files: vec![],
-		chunks: vec![],
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
@@ -194,7 +192,7 @@ impl OperationReconciliationRepository for Repository {
 			None => Ok(()),
 		}
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
@@ -354,15 +352,6 @@ impl OperationReconciliationScope for Scope {
 	async fn upload_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
 		self.repository.call("upload_files")?;
 		Ok(self.repository.0.lock().unwrap().files.clone())
-	}
-	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
-		self.repository.call("read_chunk")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		Ok(if trace.chunks.is_empty() {
-			vec![]
-		} else {
-			trace.chunks.remove(0)
-		})
 	}
 	async fn record_external_agent_history(
 		&mut self,

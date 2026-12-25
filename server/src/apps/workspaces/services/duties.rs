@@ -1312,76 +1312,78 @@ const BATCH: usize = 32;
 /// One pass of the scheduler on this replica: settle the ticks whose Runs
 /// ended, then handle the due Duties no other replica holds. Every replica
 /// runs it; `SKIP LOCKED` and the tick key keep a tick to one Task.
-pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
+pub async fn pass(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<Pass> {
 	let mut report = Pass::default();
 	if let Some(store) = &f.store.managed_webhook_secrets {
 		use crate::apps::workspaces::repositories::duty_events::{
 			claim_deletions, finish_deletion,
 		};
-		for job in claim_deletions(&f.store.pool, now).await? {
-			match store.delete(&job.tenant, job.id).await {
-				Ok(()) => finish_deletion(&f.store.pool, job).await?,
+		for job in claim_deletions(outside, &f.store.pool, now).await? {
+			match store.delete(outside, &job.tenant, job.id).await {
+				Ok(()) => finish_deletion(outside, &f.store.pool, job).await?,
 				Err(error) => {
 					tracing::warn!(%error, trigger = %job.id, "retrying webhook key deletion later")
 				}
 			}
 		}
 	}
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			for ended in repository::ended(&f.store.pool, 256).await? {
-				match settle(outside, f, &ended, now).await {
-					Ok(true) => report.settled += 1,
-					Ok(false) => {}
-					Err(error) => {
-						tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
-						outside.continue_after(error)?;
+	async {
+		for ended in repository::ended(outside, &f.store.pool, 256).await? {
+			match settle(outside, f, &ended, now).await {
+				Ok(true) => report.settled += 1,
+				Ok(false) => {}
+				Err(error) => {
+					tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
+					outside.continue_after(error)?;
+				}
+			}
+		}
+		// What Routers decided and Watchers found (#1011).
+		report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
+		if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
+			f.notify.notify_waiters();
+		}
+		if super::duty_events::deliver_pending(outside, f, now).await? {
+			f.notify.notify_waiters();
+		}
+		forget(outside, f, now).await?;
+		// A tick that failed transiently stays due, oldest first. Paging past it
+		// tries each due Duty at most once per pass, so a few that keep
+		// failing cannot hold back the rest of the Deployment; only ticks that
+		// did something count toward the batch.
+		let mut handled = 0;
+		let mut after = None;
+		'pages: loop {
+			let page = repository::due(outside, &f.store.pool, now, after, BATCH as u64).await?;
+			let last_page = page.len() < BATCH;
+			for (tenant, id, fire_at) in page {
+				after = Some((fire_at, id));
+				let before = report.handled();
+				if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
+					tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
+					outside.continue_after(error)?;
+				}
+				if report.handled() > before {
+					handled += 1;
+					if handled >= BATCH {
+						break 'pages;
 					}
 				}
 			}
-			// What Routers decided and Watchers found (#1011).
-			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
-			if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
-				f.notify.notify_waiters();
+			if last_page {
+				break;
 			}
-			if super::duty_events::deliver_pending(outside, f, now).await? {
-				f.notify.notify_waiters();
-			}
-			forget(outside, f, now).await?;
-			// A tick that failed transiently stays due, oldest first. Paging past it
-			// tries each due Duty at most once per pass, so a few that keep
-			// failing cannot hold back the rest of the Deployment; only ticks that
-			// did something count toward the batch.
-			let mut handled = 0;
-			let mut after = None;
-			'pages: loop {
-				let page = repository::due(&f.store.pool, now, after, BATCH as u64).await?;
-				let last_page = page.len() < BATCH;
-				for (tenant, id, fire_at) in page {
-					after = Some((fire_at, id));
-					let before = report.handled();
-					if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
-						tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
-						outside.continue_after(error)?;
-					}
-					if report.handled() > before {
-						handled += 1;
-						if handled >= BATCH {
-							break 'pages;
-						}
-					}
-				}
-				if last_page {
-					break;
-				}
-			}
-			// Watchers run on their own interval, apart from the time trigger.
-			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
-			Ok::<(), Error>(())
-		},
-	))
+		}
+		// Watchers run on their own interval, apart from the time trigger.
+		report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
+		Ok::<(), Error>(())
+	}
 	.await?;
-	if let Err(error) = dispatch_node_handoffs(f).await {
+	if let Err(error) = dispatch_node_handoffs(outside, f).await {
 		tracing::warn!(%error, "Duty Node handoffs could not be loaded");
 	}
 	if !report.started.is_empty()
@@ -1395,7 +1397,10 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 
 /// Dispatch committed Node handoffs created for Duties. The OPEN child, its
 /// asking Run and the pinned Task model are the durable retry record.
-async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
+async fn dispatch_node_handoffs(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
@@ -1421,7 +1426,7 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			.order_by(("child", "id"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(f.store.pool.in_scope(&scope))
+	.fetch_all(f.store.pool.in_scope_with(outside, &scope))
 	.await?;
 	let executor = EntityRef {
 		id: aidash_domain::tool::conductor::ID.into(),
@@ -1447,7 +1452,7 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			let executor = route.agent.as_ref().unwrap_or(&executor);
 			let run = f
 				.store
-				.run(&TenancyScope::tenant(&tenant)?, route.asking_run)
+				.run(outside, &TenancyScope::tenant(&tenant)?, route.asking_run)
 				.await?;
 			let parent: Uuid = row.try_get("parent_id")?;
 			if run.task_id != parent
@@ -1456,11 +1461,12 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			{
 				return Ok(());
 			}
-			let access = crate::authorization::execution::proof_for_run(&f.store, &run.metadata())
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?;
+			let access =
+				crate::authorization::execution::proof_for_run(outside, &f.store, &run.metadata())
+					.await?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 			let identity = access.identity.clone();
 			access.finish(Ok(())).await?;
 			let repository = crate::apps::identity::repositories::home_execution::Repository {
@@ -1470,6 +1476,7 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 				chain: None,
 			};
 			aidash_application::authorization::home::delegate_with_model(
+				outside,
 				&repository,
 				child,
 				&target,
@@ -1500,14 +1507,15 @@ async fn forget(
 	/// Rows of each kind forgotten per pass; the rest wait for the next.
 	const FORGET: u64 = 1000;
 	let before = now - Duration::days(duty_events::DELIVERY_RETENTION_DAYS);
-	if let Err(error) = duty_events::forget_deliveries(&f.store.pool, before, FORGET).await {
+	if let Err(error) = duty_events::forget_deliveries(outside, &f.store.pool, before, FORGET).await
+	{
 		tracing::warn!(%error, "old Duty webhook deliveries could not be forgotten");
 	}
 	if let Err(error) = duty_events::finish_plan_observations(outside, &f.store.pool).await {
 		tracing::warn!(%error, "ended Task Plan observations could not be settled");
 		outside.continue_after(error)?;
 	}
-	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
+	if let Err(error) = duty_events::forget_ended_bookings(outside, &f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");
 	}
 	Ok(())
@@ -1659,7 +1667,7 @@ async fn fire(
 	let Some(duty) = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			repository::load(&mut **tx, tenant, id, false).await
 		})
 		.await?
@@ -2147,12 +2155,13 @@ pub async fn agent_tool(
 		None
 	} else {
 		crate::apps::identity::repositories::execution::Grants { store }
-			.grant(run.id)
+			.grant(outside, run.id)
 			.await?
 	};
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
-		.await?
-		.map(|owner| owner.subject);
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
+			.await?
+			.map(|owner| owner.subject);
 	let (tenant, credential) = match &grant {
 		Some(grant) => (grant.tenant.clone(), grant.credential_id),
 		None => (String::new(), Uuid::nil()),

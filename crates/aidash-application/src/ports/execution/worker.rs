@@ -59,11 +59,11 @@ pub async fn run_in_task_scope<T: Send>(
 
 #[async_trait]
 pub trait WorkerLeases: Send + Sync {
-	async fn current_id(&self, token: Uuid) -> Result<Uuid>;
+	async fn current_id(&self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<Uuid>;
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool>;
 	fn transient(&self, error: &Error) -> bool;
 	/// Read committed control independently of the current authority transaction.
-	async fn control(&self, run: Uuid) -> Result<RunControl>;
+	async fn control(&self, outside: &mut crate::OutsideTx, run: Uuid) -> Result<RunControl>;
 	/// Atomically admit `(claim_revision, claim_token)` for `run` only when
 	/// `claim_revision` strictly exceeds the last admitted claim for `run`
 	/// (ADR 0234, #1967). Returns `None` for stale entrants without touching
@@ -99,22 +99,27 @@ pub trait WorkerStep: Send {
 	/// The Tenant that owns the Run, for log context only. A Deployment
 	/// Administrator who finds a runaway `run_id` in the logs needs it to name
 	/// the Run in a Safety Stop (ADR 0101).
-	async fn tenant(&mut self) -> Option<String> {
+	async fn tenant(&mut self, _outside: &mut crate::OutsideTx) -> Option<String> {
 		None
 	}
 	fn recovery_store(&self) -> &dyn ExecutionRecoveryStore;
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
-	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
-	async fn admit(&mut self) -> Result<()>;
+	async fn cancel_scoped(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<bool>;
+	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;
 	/// Called after authority has ended and ordinary visibility has resumed.
 	/// Re-read the fenced Run and release the lease with its placement intent.
-	async fn defer_placement(&mut self, _token: Uuid, _space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_token: Uuid,
+		_space: Uuid,
+	) -> Result<()> {
 		Err(Error::Invalid("placement recovery unavailable".into()))
 	}
-	async fn resume_visibility(&mut self) -> Result<()>;
+	async fn resume_visibility(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// Capture task-local context before entering an isolated keepalive child.
 	fn capture_task_scope(&self) -> Box<dyn TaskScope> {
 		noop_task_scope()

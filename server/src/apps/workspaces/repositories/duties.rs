@@ -916,7 +916,11 @@ pub(crate) struct Ended {
 }
 
 /// Started ticks whose Tasks have ended, across Tenants.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<TickTask> = native::query_as(
 		&tick_tasks()
@@ -929,7 +933,7 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&TICK_TASK)
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(rows
 		.into_iter()
@@ -990,6 +994,7 @@ pub(crate) async fn settle_tick(
 /// id)` a previous page ended at. Each is claimed again, with `SKIP LOCKED`,
 /// in its Requester's own transaction.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -998,7 +1003,7 @@ pub(crate) async fn due(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<(String, Uuid, DateTime<Utc>)> = native::query_as(&due_query(now, after, limit))
 		.columns(&["tenant", "id", "next_fire_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(rows)
 }

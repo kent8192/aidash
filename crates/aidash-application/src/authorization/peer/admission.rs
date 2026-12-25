@@ -27,7 +27,11 @@ use aidash_domain::{
 use serde_json::json;
 use uuid::Uuid;
 
-async fn finish<S: PeerAdmissionScope, T>(scope: S, result: Result<T>) -> Result<T> {
+async fn finish<S: PeerAdmissionScope, T>(
+	scope: crate::Held<'_, S>,
+	result: Result<T>,
+) -> Result<T> {
+	let scope = scope.into_unheld();
 	match result {
 		Ok(value) => {
 			scope.finish(Ok(())).await?;
@@ -69,10 +73,11 @@ fn semantic_failure(error: &Error) -> Failure {
 	}
 }
 pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	run: &RunMetadata,
 ) -> Result<Option<Uuid>> {
-	let Some(record) = repository.record(run.id).await? else {
+	let Some(record) = repository.record(outside, run.id).await? else {
 		return Ok(None);
 	};
 	let description: Description = serde_json::from_value(record.description.clone())?;
@@ -187,17 +192,20 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 	Ok(())
 }
 
-pub async fn receiver_lease<R: PeerAdmissionRepository>(
+/// The lease keeps `outside` until it is released.
+pub async fn receiver_lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	description: Description,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	validate_receiver(repository.node_id(), receiver, source, &description)?;
-	let mut scope = repository
-		.mapped(receiver, source, &description.source_subject)
+	let scope = repository
+		.mapped(outside, receiver, source, &description.source_subject)
 		.await?;
-	let result = check_receiver(&mut scope, source, &description).await;
+	let mut scope = outside.holding(scope);
+	let result = check_receiver(&mut *scope, source, &description).await;
 	if let Err(error) = result {
 		return finish(scope, Err(error)).await;
 	};
@@ -205,6 +213,7 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 }
 /// Ask Home to describe the grant. No receiver transaction is held during this RPC.
 pub async fn described<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
@@ -213,6 +222,7 @@ pub async fn described<R: PeerAdmissionRepository>(
 	let reply = Described::from_value(
 		repository
 			.request(
+				outside,
 				receiver,
 				source,
 				"/scoped/execution/grants/describe",
@@ -233,37 +243,42 @@ pub async fn described<R: PeerAdmissionRepository>(
 /// Lease the receiver authority Home describes, keeping the Thread corpus
 /// digest the same reply reports (#191). `None` when the grant carries no Home
 /// semantic access.
-async fn described_lease<R: PeerAdmissionRepository>(
+async fn described_lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	grant: Uuid,
-) -> Result<(R::Scope, Description, Option<String>)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description, Option<String>)> {
 	// Home may inspect this receiver while it describes the grant.
 	let Described {
 		description,
 		corpus_digest,
-	} = described(repository, receiver, source, grant).await?;
-	let (scope, description) = receiver_lease(repository, receiver, source, description).await?;
+	} = described(outside, repository, receiver, source, grant).await?;
+	let (scope, description) =
+		receiver_lease(outside, repository, receiver, source, description).await?;
 	Ok((scope, description, corpus_digest))
 }
-pub async fn lease<R: PeerAdmissionRepository>(
+pub async fn lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	grant: Uuid,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	// The digest only matters to a worker's Retrieval Key.
-	let (scope, description, _) = described_lease(repository, receiver, source, grant).await?;
+	let (scope, description, _) =
+		described_lease(outside, repository, receiver, source, grant).await?;
 	Ok((scope, description))
 }
 pub async fn admit<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	grant: Uuid,
 ) -> Result<Admission> {
-	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
+	let (mut scope, description) = lease(outside, repository, receiver, source, grant).await?;
 	let result = async {
 		scope.lock_admission(source, &description).await?;
 		if scope.legacy_conflict(source, &description, grant).await? {
@@ -300,16 +315,18 @@ pub async fn admit<R: PeerAdmissionRepository>(
 	finish(scope, result).await
 }
 pub async fn verify<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	id: Uuid,
 ) -> Result<bool> {
 	let record = repository
-		.verify_record(id, source)
+		.verify_record(outside, id, source)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
-	let (scope, description) = lease(repository, receiver, source, record.grant_id).await?;
+	let (scope, description) =
+		lease(outside, repository, receiver, source, record.grant_id).await?;
 	let result = if record.matches(&scope.identity(), scope.subjects(), &description)? {
 		Ok(true)
 	} else {
@@ -364,29 +381,33 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 	Ok(agent)
 }
 
-pub async fn worker_lease<R: PeerAdmissionRepository>(
+pub async fn worker_lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	run: &RunMetadata,
-) -> Result<Option<(R::Scope, AgentConfig)>> {
-	let Some(grant) = run_grant(repository, run).await? else {
+) -> Result<Option<(crate::Held<'o, R::Scope>, AgentConfig)>> {
+	let Some(grant) = run_grant(outside, repository, run).await? else {
 		return Ok(None);
 	};
 	let stored = repository
-		.record(run.id)
+		.record(outside, run.id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
-	let (mut scope, description, corpus_digest) =
-		match described_lease(repository, &stored.node, &run.home_node, grant).await {
-			Ok(value) => value,
+	// Given back and held again: the borrow checker would otherwise count the
+	// lease as alive in the arm that failed to take it.
+	let (scope, description, corpus_digest) =
+		match described_lease(outside, repository, &stored.node, &run.home_node, grant).await {
+			Ok((scope, description, digest)) => (scope.into_unheld(), description, digest),
 			Err(error @ (Error::NodeUnreachable { .. } | Error::ProjectionRetired(_))) => {
 				return Err(error);
 			}
 			Err(error) => {
 				let description: Description =
-					serde_json::from_value(repository.description(run.id).await?)?;
+					serde_json::from_value(repository.description(outside, run.id).await?)?;
 				return Err(worker_lease_error(&description, error));
 			}
 		};
+	let mut scope = outside.holding(scope);
 	let result = async {
 		// The Home's Request may have changed since the admission saved one; the checks that
 		// hold no Home connection read it there. Saved before this transaction shares the
@@ -394,7 +415,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 		if stored.with_tool_request(&description)?.is_some() {
 			scope.save_tool_request(run.id, &description).await?;
 		}
-		bind_receiver_worker(&mut scope, run, &description, corpus_digest).await
+		bind_receiver_worker(&mut *scope, run, &description, corpus_digest).await
 	}
 	.await;
 	match result {
@@ -402,15 +423,16 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 		Err(error) => finish(scope, Err(error)).await,
 	}
 }
-pub async fn leaf_lease<R: PeerAdmissionRepository>(
+pub async fn leaf_lease<'o, R: PeerAdmissionRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
 	grant: Uuid,
 	id: Uuid,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	let record = repository
-		.leaf_record(source, grant, id)
+		.leaf_record(outside, source, grant, id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let description: Description = serde_json::from_value(record.description.clone())?;
@@ -420,14 +442,16 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
+	// The scope keeps its transaction until it ends, so the Run is read before it.
+	let run = repository.run(outside, id).await;
 	// A Home callback uses the saved description and never recursively calls Home.
 	let (mut scope, description) =
-		receiver_lease(repository, receiver, source, description).await?;
+		receiver_lease(outside, repository, receiver, source, description).await?;
 	let result = async {
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
-		let run = repository.run(id).await?;
+		let run = run?;
 		if run.home_node != source
 			|| run.task_id != record.task_id
 			|| run.control != RunControl::Active
@@ -463,6 +487,7 @@ fn run_activation(grant: Uuid, id: Uuid, run: RunInspection, wait: PeerWait) -> 
 	}
 }
 pub async fn activate<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
@@ -472,6 +497,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	let bound: Uuid = serde_json::from_value(
 		repository
 			.request(
+				outside,
 				receiver,
 				source,
 				"/scoped/execution/grants/activation",
@@ -482,7 +508,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	if bound != id {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
+	let (mut scope, description) = lease(outside, repository, receiver, source, grant).await?;
 	let result = async {
 		// Take the admission/activation advisory lock before reading the admission row
 		// so activate() follows admit()'s AdvisoryPeerAdmission -> AuthorizationRemoteAdmissions order.
@@ -518,14 +544,15 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	Ok(result)
 }
 pub async fn status<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	source: &str,
 	grant: Uuid,
 ) -> Result<Option<Activation>> {
-	let Some(record) = repository.status_record(source, grant).await? else {
+	let Some(record) = repository.status_record(outside, source, grant).await? else {
 		return Ok(None);
 	};
-	if let Some((run, wait)) = repository.status_run(record.id, source).await? {
+	if let Some((run, wait)) = repository.status_run(outside, record.id, source).await? {
 		return Ok(Some(run_activation(grant, record.id, run, wait)));
 	}
 	Ok(Some(Activation {
@@ -548,6 +575,7 @@ pub async fn status<R: PeerAdmissionRepository>(
 	}))
 }
 pub async fn control<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	admitted: &crate::federation::inbound::Admitted,
 	request: &crate::federation::inbound::RequestDigest<'_>,
@@ -563,7 +591,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 	}
 	if matches!(action, RemoteExecutionControl::Cancel) {
 		return repository
-			.cancel_admission(admitted, request, id, grant)
+			.cancel_admission(outside, admitted, request, id, grant)
 			.await;
 	}
 	let tenant = admitted.tenant.as_str();
@@ -571,7 +599,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
 	let record = repository
-		.record(id)
+		.record(outside, id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.tenant != tenant
@@ -583,8 +611,10 @@ pub async fn control<R: PeerAdmissionRepository>(
 			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
 		));
 	}
-	let run = repository.inspect_run(id).await?;
-	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
+	let run = repository.inspect_run(outside, id).await?;
+	if run.home_node != source
+		|| run_grant(outside, repository, &run.metadata).await? != Some(grant)
+	{
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
 		));
@@ -595,12 +625,11 @@ pub async fn control<R: PeerAdmissionRepository>(
 			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) =
-			worker_lease(repository, &run.metadata)
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-				))?;
+		let (scope, _) = worker_lease(outside, repository, &run.metadata)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -618,13 +647,14 @@ pub async fn control<R: PeerAdmissionRepository>(
 		}
 		finish(scope, Ok(())).await?
 	};
-	let (run, wait) = repository.control(id, &action, tool_ask).await?;
+	let (run, wait) = repository.control(outside, id, &action, tool_ask).await?;
 	repository.notify();
 	Ok(run_activation(grant, id, run, wait))
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
 /// the lease as for resuming; whether the call can be declined is the store's to say (#763).
 pub async fn decline_call<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	admitted: &crate::federation::inbound::Admitted,
 	id: Uuid,
@@ -641,7 +671,7 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
 	let record = repository
-		.record(id)
+		.record(outside, id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if record.tenant != tenant
@@ -651,16 +681,18 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
-	let run = repository.inspect_run(id).await?;
-	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
+	let run = repository.inspect_run(outside, id).await?;
+	if run.home_node != source
+		|| run_grant(outside, repository, &run.metadata).await? != Some(grant)
+	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	let (scope, _) = worker_lease(repository, &run.metadata)
+	let (scope, _) = worker_lease(outside, repository, &run.metadata)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	finish(scope, Ok(())).await?;
 	let (mut run, wait, declined) = repository
-		.decline_call(id, call, rest_of_run, tool_ask_key)
+		.decline_call(outside, id, call, rest_of_run, tool_ask_key)
 		.await?;
 	run.declinable_call = None;
 	repository.notify();
@@ -671,20 +703,24 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	})
 }
 pub async fn message<R: PeerAdmissionRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	source: &str,
 	id: Uuid,
 	grant: Uuid,
 	input: Message,
 ) -> Result<MessageReceipt> {
-	let run = repository.run(id).await?;
-	if run.home_node != source || run_grant(repository, &run.metadata()).await? != Some(grant) {
+	let run = repository.run(outside, id).await?;
+	if run.home_node != source
+		|| run_grant(outside, repository, &run.metadata()).await? != Some(grant)
+	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	let (mut scope, _) = worker_lease(repository, &run.metadata())
+	let (mut scope, _) = worker_lease(outside, repository, &run.metadata())
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let preflight = async {
+		let scope = &mut *scope;
 		scope
 			.require(
 				&scope.resource("run", &id.to_string(), json!({})),
@@ -707,26 +743,29 @@ pub async fn message<R: PeerAdmissionRepository>(
 	finish(scope, preflight).await?;
 	let home = repository.messages(&run);
 	let key = format!("human:{id}:{}", input.id);
-	let limit = repository.message_limit(&run).await?;
-	if !home.reserve(&key, &input.content).await? {
+	let limit = repository.message_limit(outside, &run).await?;
+	if !home.reserve(outside, &key, &input.content).await? {
 		return Err(Error::ForbiddenBecause(
 			ForbiddenReason::CrossNodeGrantRevoked,
 		));
 	};
 	// Reservation grants no permission to enqueue; reacquire current receiver authority.
-	let (scope, _) = worker_lease(repository, &run.metadata())
+	let (scope, _) = worker_lease(outside, repository, &run.metadata())
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let sender = scope.identity().subject;
 	if let Err(error) = scope
+		.into_unheld()
 		.accept_message(id, &sender, &input.content, &key, limit)
-		.await && !repository.message_recorded(id, &key, &input.content).await
+		.await && !repository
+		.message_recorded(outside, id, &key, &input.content)
+		.await
 	{
-		let _ = home.release(&key).await;
+		let _ = home.release(outside, &key).await;
 		return Err(error);
 	};
-	home.commit(&key, &input.content).await?;
-	repository.deliver(&run).await?;
+	home.commit(outside, &key, &input.content).await?;
+	repository.deliver(outside, &run).await?;
 	repository.notify();
 	Ok(MessageReceipt {
 		id: input.id,

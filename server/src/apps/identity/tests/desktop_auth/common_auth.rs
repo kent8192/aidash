@@ -390,9 +390,11 @@ async fn a_restoration_is_withdrawn_when_its_administrator_is_revoked_meanwhile(
 		.await
 		.unwrap();
 	assert_eq!(
-		aidash_server::dashboard_auth::settle_restorations(&f)
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::dashboard_auth::settle_restorations(outside, &f).await
+		})
+		.await
+		.unwrap(),
 		0
 	);
 

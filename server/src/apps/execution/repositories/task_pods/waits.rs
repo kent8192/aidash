@@ -434,11 +434,15 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 /// tree is ready or failed for good. A Run that is recording its retry at this
 /// moment, or a crash before this commits, costs only the rest of that backoff:
 /// the retry stored with the Run still comes.
-pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) -> Result<()> {
+pub(super) async fn retry_checkpoint_waiters(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	checkpoint: Uuid,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let runs = lock_order::queries::query_all(
-		&mut *tx,
+		&mut **tx,
 		LockResource::TaskExecutions,
 		vec![LockKey::All],
 		LockMode::NoKeyUpdate,
@@ -473,7 +477,7 @@ pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) ->
 	.collect::<Result<Vec<_>>>()?;
 	if !runs.is_empty() {
 		lock_order::execute_update_for_mode(
-			&mut *tx,
+			&mut **tx,
 			LockResource::TaskExecutions,
 			runs.iter().copied().map(LockKey::Uuid).collect(),
 			LockMode::NoKeyUpdate,

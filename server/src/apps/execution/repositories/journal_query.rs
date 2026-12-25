@@ -89,8 +89,13 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	Ok(())
 }
 
-async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
+async fn authorized<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &aidash_domain::Run,
+) -> Result<crate::database::native::Open<'o, Access>> {
 	crate::apps::identity::services::execution::required_access_for_run(
+		outside,
 		store,
 		&run.metadata(),
 		true,
@@ -364,9 +369,15 @@ async fn attempt(
 	let runner_profile = profile.runner.as_ref().ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
-	let snapshot =
-		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
-			.await?;
+	let snapshot = JournalSource::snapshot(
+		store,
+		outside,
+		tenancy,
+		run.id,
+		target_run.unwrap_or(run.id),
+		range,
+	)
+	.await?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
 		outside,
@@ -381,7 +392,7 @@ async fn attempt(
 			KnowledgeRefusal::JournalExportLimit.boxed(),
 		));
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let authority = Authority {
 		run: run.id,
@@ -470,7 +481,7 @@ async fn attempt(
 		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let current = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if !unchanged(&current, &expected)
@@ -573,8 +584,15 @@ async fn attempt(
 	// Recheck the Journal the cell actually read: the same target Run and
 	// authorized range as the snapshot above. A reader that lost the target
 	// meanwhile gets nothing built from it either.
-	let recheck =
-		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range).await;
+	let recheck = JournalSource::snapshot(
+		store,
+		outside,
+		tenancy,
+		run.id,
+		target_run.unwrap_or(run.id),
+		range,
+	)
+	.await;
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed())),
@@ -591,7 +609,7 @@ async fn attempt(
 		}
 		return Err(withdrawn);
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	lock_active(&mut access, run.id).await?;
 	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&record, &admitted) || record.state != "ready" {
@@ -700,7 +718,7 @@ async fn reset_failed(
 	transport: &dyn RunnerTransport,
 	admitted: &mut Record,
 ) -> Result<bool> {
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut failed = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&failed, admitted) {
 		return Err(changed());
@@ -714,7 +732,7 @@ async fn reset_failed(
 	if !stop_session(outside, transport, admitted, session).await? {
 		return Ok(false);
 	}
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
 	if !unchanged(&record, admitted) {
 		return Err(changed());
@@ -750,7 +768,7 @@ pub(crate) async fn acknowledge(
 	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 ) -> Result<()> {
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
 		return Err(Error::ForbiddenBecause(
@@ -768,7 +786,7 @@ pub(crate) async fn acknowledge(
 		&expected,
 	)
 	.await?;
-	let mut access = authorized(store, run).await?;
+	let mut access = authorized(outside, store, run).await?;
 	let mut record = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if unchanged(&record, &expected) && receipt_ready(access.tx.native_mut(), &record).await? {
 		record.data["receipt_pending"] = json!(false);
@@ -796,7 +814,7 @@ pub(crate) async fn reap(
 			.limit(32)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(store.pool.in_scope(&MAINTENANCE))
+	.fetch_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	if rows.is_empty() {
 		*cursor = Uuid::nil();
@@ -814,7 +832,7 @@ pub(crate) async fn reap(
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(store.pool.in_scope(&MAINTENANCE))
+			.scalar_optional(store.pool.in_scope_with(outside, &MAINTENANCE))
 			.await?;
 			let terminal = is_terminal(phase.as_deref());
 			if terminal

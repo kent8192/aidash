@@ -83,7 +83,11 @@ impl PodUsageRepository for Repository {
 		}
 		Ok(page)
 	}
-	async fn deliver_allocation(&self, event: crate::usage::PodTime) -> Result<()> {
+	async fn deliver_allocation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		event: crate::usage::PodTime,
+	) -> Result<()> {
 		self.calls.lock().unwrap().push("sink");
 		if self.sink_fails == Some(event.tenant.as_str()) {
 			return Err(crate::Error::upstream(

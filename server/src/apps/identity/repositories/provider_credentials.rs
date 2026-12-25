@@ -1101,12 +1101,13 @@ pub(crate) async fn pinned_credential_id(
 /// Check the account approved for this Run, including key rotations. Never
 /// use a replacement binding or send credential metadata to another Node.
 pub(crate) async fn delivery_credential(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	tenant: &str,
 	run: Uuid,
 ) -> crate::Result<Option<(Uuid, i64)>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
 	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
 		Some(id) => {
@@ -1185,7 +1186,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 				endpoint: aidash_domain::provider_credentials::Provider::Chatgpt
 					.base_url()
 					.into(),
-				bearer: service.bearer_with(outside, pin).await?,
+				bearer: service.bearer(outside, pin).await?,
 				keyless: None,
 			});
 		}
@@ -1235,7 +1236,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			.await?;
 		if let Source::Plan { provider } = source {
 			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
-			return service.usable_with(outside, pin).await;
+			return service.usable(outside, pin).await;
 		}
 		let Source::Tenant { provider } = source else {
 			let mut context = context.clone();
@@ -1269,11 +1270,10 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			)
 			.await?;
 		match disposition {
-			Disposition::RefreshThenReconnect => service.refresh_rejected_with(outside, pin).await,
-			Disposition::MarkIneligible => service
-				.mark_ineligible_with(outside, pin)
-				.await
-				.map(|()| false),
+			Disposition::RefreshThenReconnect => service.refresh_rejected(outside, pin).await,
+			Disposition::MarkIneligible => {
+				service.mark_ineligible(outside, pin).await.map(|()| false)
+			}
 			Disposition::Fail(_) | Disposition::Transient => Ok(false),
 		}
 	}

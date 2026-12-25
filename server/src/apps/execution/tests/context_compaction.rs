@@ -8,6 +8,8 @@ mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{RunControl, context::recovery::Failure};
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	context::ContextEvent,
 	domain::{Run, RunPhase},
@@ -173,7 +175,11 @@ impl LongRun {
 			json!({"node":node,"entry":{"id":"small","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		agent.config["model"] = json!({"id":"small","version":"1.0.0"});
@@ -221,14 +227,14 @@ impl LongRun {
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == self.task)
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == self.task)
+		.unwrap()
 	}
 
 	/// Queue an assistant turn that calls `name` with `arguments`, optionally
@@ -290,7 +296,11 @@ impl LongRun {
 	}
 
 	async fn run(&self, id: Uuid) -> Run {
-		self.f.store.run(&TEST_FIXTURE, id).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap()
 	}
 
 	/// Step the Run with a real worker until `done` holds, at most `limit` steps.
@@ -348,15 +358,18 @@ impl LongRun {
 
 	/// Names of the events recorded for one Run, in order.
 	async fn events(&self, run: Uuid) -> Vec<String> {
-		self.f
-			.store
-			.events(&TEST_FIXTURE, 0, None, 10_000)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|event| event.data["run_id"] == json!(run.to_string()))
-			.map(|event| event.kind)
-			.collect()
+		test_root(async |outside| {
+			self.f
+				.store
+				.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| event.data["run_id"] == json!(run.to_string()))
+		.map(|event| event.kind)
+		.collect()
 	}
 
 	/// The authoritative Context Journal of one Run.
@@ -621,16 +634,18 @@ async fn zero_retries_pauses_the_child_and_wakes_its_waiting_parent_once_across_
 	assert!(!restarted.worker_once().await.unwrap());
 	assert_eq!(l.model_calls().len(), 5);
 	assert_eq!(l.run(child.id).await.control, RunControl::Paused);
-	let notices: Vec<_> =
+	let notices: Vec<_> = test_root(async |outside| {
 		l.f.store
-			.events(&TEST_FIXTURE, 0, None, 10_000)
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
 			.await
-			.unwrap()
-			.into_iter()
-			.filter(|event| {
-				event.kind == "execution.context_blocked" && event.data["run_id"] == json!(child.id)
-			})
-			.collect();
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.kind == "execution.context_blocked" && event.data["run_id"] == json!(child.id)
+	})
+	.collect();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(
 		notices[0].data["intervention"],

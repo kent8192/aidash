@@ -150,14 +150,19 @@ pub trait PeerAdmissionScope: PeerReceiverScope + Sized {
 }
 #[async_trait]
 pub trait PeerAdmissionRecords: Send + Sync {
-	async fn record(&self, id: Uuid) -> Result<Option<Record>>;
-	async fn description(&self, id: Uuid) -> Result<Value>;
+	async fn record(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Option<Record>>;
+	async fn description(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Value>;
 }
 #[async_trait]
 pub trait AdmissionMessages: Send + Sync {
-	async fn reserve(&self, key: &str, content: &str) -> Result<bool>;
-	async fn release(&self, key: &str) -> Result<()>;
-	async fn commit(&self, key: &str, content: &str) -> Result<()>;
+	async fn reserve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<bool>;
+	async fn release(&self, outside: &mut crate::OutsideTx, key: &str) -> Result<()>;
+	async fn commit(&self, outside: &mut crate::OutsideTx, key: &str, content: &str) -> Result<()>;
 }
 #[async_trait]
 pub trait PeerAdmissionRepository: PeerAdmissionRecords {
@@ -166,23 +171,50 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	/// A callback to `source`, sent from the receiving Node `receiver`.
 	async fn request(
 		&self,
+		outside: &mut crate::OutsideTx,
 		receiver: &NodeName,
 		source: &str,
 		path: &str,
 		input: &Value,
 	) -> Result<Value>;
-	async fn mapped(&self, receiver: &NodeName, source: &str, subject: &str)
-	-> Result<Self::Scope>;
-	async fn verify_record(&self, id: Uuid, source: &str) -> Result<Option<Record>>;
-	async fn status_record(&self, source: &str, grant: Uuid) -> Result<Option<Record>>;
-	async fn status_run(&self, id: Uuid, source: &str)
-	-> Result<Option<(RunInspection, PeerWait)>>;
-	async fn leaf_record(&self, source: &str, grant: Uuid, id: Uuid) -> Result<Option<Record>>;
-	async fn run(&self, id: Uuid) -> Result<Run>;
-	async fn inspect_run(&self, id: Uuid) -> Result<RunInspection>;
+	async fn mapped(
+		&self,
+		outside: &mut crate::OutsideTx,
+		receiver: &NodeName,
+		source: &str,
+		subject: &str,
+	) -> Result<Self::Scope>;
+	async fn verify_record(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		source: &str,
+	) -> Result<Option<Record>>;
+	async fn status_record(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &str,
+		grant: Uuid,
+	) -> Result<Option<Record>>;
+	async fn status_run(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		source: &str,
+	) -> Result<Option<(RunInspection, PeerWait)>>;
+	async fn leaf_record(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &str,
+		grant: Uuid,
+		id: Uuid,
+	) -> Result<Option<Record>>;
+	async fn run(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Run>;
+	async fn inspect_run(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<RunInspection>;
 	/// Cancel and project the exact response atomically from its receiver binding.
 	async fn cancel_admission(
 		&self,
+		outside: &mut crate::OutsideTx,
 		admitted: &crate::federation::inbound::Admitted,
 		request: &crate::federation::inbound::RequestDigest<'_>,
 		id: Uuid,
@@ -190,6 +222,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	) -> Result<aidash_domain::federation::execution::admission::Activation>;
 	async fn control(
 		&self,
+		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		action: &RemoteExecutionControl,
 		tool_ask: Option<&ToolAskTarget>,
@@ -198,6 +231,7 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 	/// when the Run is no longer paused on that call.
 	async fn decline_call(
 		&self,
+		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		call: &str,
 		rest_of_run: bool,
@@ -208,9 +242,15 @@ pub trait PeerAdmissionRepository: PeerAdmissionRecords {
 		aidash_domain::run_state::PausedCall,
 	)>;
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_>;
-	async fn message_limit(&self, run: &Run) -> Result<usize>;
-	async fn message_recorded(&self, id: Uuid, key: &str, content: &str) -> bool;
-	async fn deliver(&self, run: &Run) -> Result<()>;
+	async fn message_limit(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<usize>;
+	async fn message_recorded(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		key: &str,
+		content: &str,
+	) -> bool;
+	async fn deliver(&self, outside: &mut crate::OutsideTx, run: &Run) -> Result<()>;
 	fn notify(&self);
 }
 

@@ -25,8 +25,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
-pub(crate) async fn start_l0(store: &Store, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
-	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
+pub(crate) async fn start_l0(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	task: &Task,
+) -> Result<Option<StartMemory>> {
+	let mut access =
+		execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
 	let result = start_l0_in(&mut access, run, task).await;
 	access.finish(result).await
 }
@@ -59,11 +65,13 @@ pub(crate) async fn start_l0_in(
 }
 
 pub(crate) async fn hydrate_l0(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &Run,
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
-	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
+	let mut access =
+		execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
 	let result = hydrate_l0_in(&mut access, run, documents).await;
 	access.finish(result).await
 }

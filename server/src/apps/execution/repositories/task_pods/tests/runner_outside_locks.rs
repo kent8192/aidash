@@ -3,6 +3,7 @@
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::test_root;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
 use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
@@ -130,7 +131,8 @@ async fn barrier_runner(
 async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 	let other = rig.task().await;
 	let stint = rig.stint(other).await;
-	let job = outbox::run_layer_now(&rig.store, first_layer);
+	let job =
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, first_layer).await);
 	tokio::pin!(job);
 	let concurrent = async {
 		timeout(CONCURRENT_TIMEOUT, gate.entered.notified())
@@ -138,9 +140,11 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 			.expect("Runner reached the barrier");
 		timeout(CONCURRENT_TIMEOUT, async {
 			let (layer, _) = rig.place(other).await;
-			let notices = stint::start_task(&rig.store, other, "acme", stint)
-				.await
-				.unwrap();
+			let notices = test_root(async |outside| {
+				stint::start_task(outside, &rig.store, other, "acme", stint).await
+			})
+			.await
+			.unwrap();
 			assert!(notices.is_empty(), "{notices:?}");
 			assert_eq!(rig.rows(layer).await.layer.last_stint_id, Some(stint));
 		})
@@ -162,10 +166,19 @@ async fn advance_base(rig: &Rig, expected: &str) {
 	let digest =
 		fixtures::store_blobs(&rig.store, "acme", [b"folded by another Task".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
-	rig.store
-		.publish("acme", rig.space, Some(expected.parse().unwrap()), &next)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		rig.store
+			.publish(
+				outside,
+				"acme",
+				rig.space,
+				Some(expected.parse().unwrap()),
+				&next,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 }
 
 #[rstest::rstest]
@@ -310,7 +323,7 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 
 	// Outbox saves the parent's copy; retrying placement succeeds from the
 	// saved copy's digest without calling the Runner again.
-	outbox::run_layer_now(&rig.store, parent_layer)
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, parent_layer).await)
 		.await
 		.unwrap();
 	let calls = control.calls();
@@ -367,7 +380,9 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 	let stint_id = rig.stint(task).await;
 	let notices = timeout(
 		CONCURRENT_TIMEOUT,
-		stint::start_task(&rig.store, task, "acme", stint_id),
+		test_root(async |outside| {
+			stint::start_task(outside, &rig.store, task, "acme", stint_id).await
+		}),
 	)
 	.await
 	.expect("Stint starts without waiting for a snapshot")
@@ -419,7 +434,9 @@ async fn pending_snapshots(rig: &Rig, count: usize, claim: &str) -> Uuid {
 	rig.step(layer, observed(&placed, started(claim), now), now)
 		.await;
 	// Remove the obsolete Ensure before measuring snapshot attempts.
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	assert!(rig.commands(layer).await.is_empty());
 	for _ in 0..count {
 		let stint_id = rig.stint(task).await;
@@ -457,7 +474,12 @@ async fn sweep_checkpoint_never_overtakes_a_locked_head_on_the_same_layer(
 	let commands = due(&rig, first).await;
 	assert_eq!(commands.len(), 2);
 	let pending = rig.rows(first).await.checkpoints;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<TaskLayerCommand>(
 			&mut *holder,
@@ -478,25 +500,35 @@ async fn sweep_checkpoint_never_overtakes_a_locked_head_on_the_same_layer(
 		.len(),
 		1
 	);
-	timeout(CONCURRENT_TIMEOUT, outbox::run(&rig.store))
-		.await
-		.unwrap()
-		.unwrap();
+	timeout(
+		CONCURRENT_TIMEOUT,
+		test_root(async |outside| outbox::run(outside, &rig.store).await),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(rig.rows(second).await.checkpoints[0].state, "saved");
 	assert_eq!(rig.rows(first).await.checkpoints, pending);
-	let refusal = timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, first))
-		.await
-		.unwrap()
-		.unwrap_err();
+	let refusal = timeout(
+		CONCURRENT_TIMEOUT,
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, first).await),
+	)
+	.await
+	.unwrap()
+	.unwrap_err();
 	assert!(sweep::busy(&refusal));
 	assert_eq!(due(&rig, first).await, commands);
 	assert_eq!(control.calls().len(), 1);
 	holder.rollback().await.unwrap();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let after = rig.rows(first).await.checkpoints;
 	assert_eq!(after[0].state, "saved");
 	assert_eq!(after[1], pending[1]);
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert!(
 		rig.rows(first)
 			.await
@@ -520,7 +552,12 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 	let pending = rig.rows(layer).await.checkpoints;
 	let hold = async {
 		control.snapshot.entered.notified().await;
-		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut holder = rig
+			.store
+			.control_pool
+			.begin_elsewhere(&rig.scope)
+			.await
+			.unwrap();
 		assert_eq!(
 			crate::database::lock_order::queries::query_all_models::<TaskLayer>(
 				&mut *holder,
@@ -545,7 +582,10 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 		holder
 	};
 	let (holder, result) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(hold, outbox::run_layer_now(&rig.store, layer))
+		tokio::join!(
+			hold,
+			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		)
 	})
 	.await
 	.unwrap();
@@ -558,10 +598,13 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 		"busy acknowledgement must not cost an hour or a retry"
 	);
 	control.snapshot.release.notify_one();
-	timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, layer))
-		.await
-		.unwrap()
-		.unwrap();
+	timeout(
+		CONCURRENT_TIMEOUT,
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
 	assert_eq!(control.calls().len(), 2);
 	assert!(due(&rig, layer).await.is_empty());
@@ -594,7 +637,10 @@ async fn sweep_late_snapshot_cannot_acknowledge_a_new_delivery_lease(
 		replacement
 	};
 	let (replacement, delivery) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(handover, outbox::run_layer_now(&rig.store, layer))
+		tokio::join!(
+			handover,
+			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		)
 	})
 	.await
 	.unwrap();
@@ -637,10 +683,13 @@ async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
 	assert_ne!(pending.layer.task_generation, placed.fence.task_generation);
 	assert_eq!(pending.checkpoints.len(), 2);
 	assert!(pending.checkpoints.iter().all(|c| c.requested));
-	timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, layer))
-		.await
-		.unwrap()
-		.unwrap();
+	timeout(
+		CONCURRENT_TIMEOUT,
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	let saved = rig.slot(layer).await;
 	assert_eq!(saved.layer.state, LayerState::Releasing);
 	assert_eq!(
@@ -687,7 +736,10 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 		committed
 	};
 	let (committed, delivery) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(restart, outbox::run_layer_now(&rig.store, layer))
+		tokio::join!(
+			restart,
+			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		)
 	})
 	.await
 	.unwrap();
@@ -820,7 +872,9 @@ async fn sweep_snapshot_publishes_its_stream_through_a_promoted_reservation(
 	let layer = pending_snapshots(&rig, 1, "claim-a").await;
 	let before = used_bytes(&rig).await;
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 
 	let saved = &rig.rows(layer).await.checkpoints[0];
 	assert_eq!(saved.state, "saved");
@@ -900,7 +954,9 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 		.await
 		.unwrap();
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 
 	// The reservation was refused as retryable: nothing was catalogued or
 	// reserved, the staged stream was discarded, and the command waits.
@@ -928,7 +984,9 @@ async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
 	.execute(rig.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
 	assert!(catalogued(&rig, &digest).await.is_some());
 	assert!(snapshot_reservations(&rig).await.is_empty());
@@ -1031,7 +1089,9 @@ async fn sweep_snapshot_verifies_an_already_present_generation_before_promoting(
 	let rival = rival_reservation(&rig, &payload, true).await;
 	let generation = rival.items()[0].generation;
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 
 	// The snapshot shared the rival's generation, found its object already
 	// present, read it back and promoted it.
@@ -1068,7 +1128,9 @@ async fn sweep_snapshot_stores_a_catalogued_digest_again_when_its_object_is_lost
 	assert!(!stored(&rig, &digest).await);
 	let before = used_bytes(&rig).await;
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 
 	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
 	assert!(stored(&rig, &digest).await);
@@ -1107,7 +1169,9 @@ async fn sweep_snapshot_refuses_a_corrupt_already_present_generation(
 		.unwrap();
 	blobs.corrupt_for_test("acme", digest, generation, b"tampered".to_vec());
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 
 	assert_ne!(rig.rows(layer).await.checkpoints[0].state, "saved");
 	assert_eq!(catalogued(&rig, &digest.to_string()).await, None);

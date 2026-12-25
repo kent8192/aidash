@@ -432,6 +432,7 @@ enum Merged {
 /// Merge the eligible changes over the current files and add what results to
 /// `draft`. What was left out is also said in `report`.
 async fn publish(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &mut Draft,
 	inputs: &Inputs,
 	upper: &Upper,
@@ -470,7 +471,8 @@ async fn publish(
 		&rules,
 	);
 	let mut changes = changes(&scope, ancestor, entries, &rules);
-	let sizes = final_children::sizes(draft, children.edits.values().flatten().copied()).await?;
+	let sizes =
+		final_children::sizes(outside, draft, children.edits.values().flatten().copied()).await?;
 	for (p, edit) in &children.edits {
 		if scope.includes(p) && (scope.item_output(p) || !rules.ignored(p)) {
 			let change = match edit {
@@ -661,7 +663,12 @@ async fn publish(
 }
 
 /// Read, merge and stage a Fold with no transaction open.
-async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> {
+async fn compute(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	inputs: Inputs,
+) -> Result<Folded> {
 	let mut draft = Draft::new(store, tenant).await?;
 	let ancestor = draft.files(&inputs.lower).await?;
 	let manifest = match &inputs.source {
@@ -726,6 +733,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		FinalChildren::from_views(baseline, &after, conflicts)
 	};
 	let merged = publish(
+		outside,
 		&mut draft,
 		&inputs,
 		&Upper::of(&manifest)?,
@@ -760,7 +768,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 		}
 		None => result,
 	};
-	let retained = final_children::retain(children, &mut draft, &accepted, own).await?;
+	let retained = final_children::retain(outside, children, &mut draft, &accepted, own).await?;
 	let staged = if draft.is_empty() {
 		None
 	} else {
@@ -1188,18 +1196,20 @@ pub(crate) async fn settle_completed(
 	message: Uuid,
 ) -> Option<Completion> {
 	let (store, scope) = (store.clone(), scope.clone());
-	provider_io::try_isolated_task(async move {
-		wake_checkpoint_work();
-		if let Err(error) = settle_now(&store, &scope, task).await {
-			report_deferred(&error, task);
-		}
-		match settled_completion(&store, &scope, task, message).await {
-			Ok(completion) => completion,
-			Err(error) => {
-				tracing::warn!(%error, %task, "Completion Message read failed");
-				None
+	provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			wake_checkpoint_work();
+			if let Err(error) = settle_now(outside, &store, &scope, task).await {
+				report_deferred(&error, task);
 			}
-		}
+			match settled_completion(outside, &store, &scope, task, message).await {
+				Ok(completion) => completion,
+				Err(error) => {
+					tracing::warn!(%error, %task, "Completion Message read failed");
+					None
+				}
+			}
+		})
 	})
 	.await
 	.unwrap_or_else(|error| {
@@ -1209,31 +1219,37 @@ pub(crate) async fn settle_completed(
 	})
 }
 
-async fn settle_now(store: &Store, scope: &TenancyScope, task: Uuid) -> Result<()> {
-	let mut tx = store.control_pool.begin(scope).await?;
+async fn settle_now(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	task: Uuid,
+) -> Result<()> {
+	let mut tx = store.control_pool.begin_with(outside, scope).await?;
 	let pending = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_fold_pending().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
 	for layer in pending {
-		crate::database::sweep::bounded(complete_pending(store, layer.id)).await?;
+		crate::database::sweep::bounded(complete_pending(outside, store, layer.id)).await?;
 	}
 	Ok(())
 }
 
 async fn settled_completion(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	task: Uuid,
 	id: Uuid,
 ) -> Result<Option<Completion>> {
-	let mut tx = store.control_pool.begin(scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, scope).await?;
 	let message = Message::objects()
 		.filter(Message::field_id().eq(id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1290,6 +1306,7 @@ impl Drop for Folding {
 /// their blob transfers must not hold up another Space's trees, Pods or
 /// releases (ADR 0255 §3b).
 pub(crate) async fn worker(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
@@ -1298,7 +1315,7 @@ pub(crate) async fn worker(
 		// Registered before the pass, so that a wake during it is not lost.
 		let mut woken = std::pin::pin!(WAKE.notified());
 		woken.as_mut().enable();
-		match super::events::folds(store).await {
+		match super::events::folds(outside, store).await {
 			Ok(()) => repeats.recover("layer_folds"),
 			Err(error) if crate::database::sweep::busy(&error) || contended(&error) => {}
 			Err(error) => repeats.warn(
@@ -1308,6 +1325,7 @@ pub(crate) async fn worker(
 				"Task Layer Fold failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(IDLE, woken).await;
 	}
 	Ok(())
@@ -1325,15 +1343,19 @@ fn report_deferred(error: &Error, owner: Uuid) {
 /// Fold a completed Task's Layer once its saved copy's Checkpoint Tree, or
 /// its loss, is known (#1735). A no-op while the tree is being prepared.
 /// Runs outside any transaction.
-pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()> {
+pub(crate) async fn complete_pending(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	layer_id: Uuid,
+) -> Result<()> {
 	provider_io::require_no_transaction("Task Layer Fold");
 	let scope = TenancyScope::Deployment(
 		aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
 	);
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1344,7 +1366,7 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 	let tenant = initial.tenant.as_str();
 	let mut folded: Option<Folded> = None;
 	for _ in 0..=FOLDS {
-		let step = attempt(store, &initial, folded.as_ref()).await;
+		let step = attempt(outside, store, &initial, folded.as_ref()).await;
 		let computed = folded.take();
 		let retry = computed.is_some();
 		if let Some(staged) = computed.and_then(|folded| folded.staged) {
@@ -1353,9 +1375,11 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 		match step {
 			Ok(Step::Settled) => return Ok(()),
 			Ok(Step::NoBase) => {
-				bases::ensure(store, tenant, initial.scratch_space_id).await?;
+				bases::ensure(outside, store, tenant, initial.scratch_space_id).await?;
 			}
-			Ok(Step::Fold(inputs)) => folded = Some(compute(store, tenant, *inputs).await?),
+			Ok(Step::Fold(inputs)) => {
+				folded = Some(compute(outside, store, tenant, *inputs).await?)
+			}
 			Err(error) if retry && (contended(&error) || batch::conflicted(&error)) => {}
 			Err(error) => return Err(error),
 		}
@@ -1375,12 +1399,17 @@ enum Step {
 	Fold(Box<Inputs>),
 }
 
-async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) -> Result<Step> {
+async fn attempt(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	initial: &TaskLayer,
+	folded: Option<&Folded>,
+) -> Result<Step> {
 	let tenant = initial.tenant.as_str();
 	let space = initial.scratch_space_id;
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	lock_item_card(&mut tx, initial.task_id).await?;
 	if let Some(staged) = folded.and_then(|folded| folded.staged.as_ref()) {
@@ -2651,6 +2680,7 @@ pub(super) async fn restore_source(
 /// mounts `base`, the snapshot it inherited and `changes` over them. `None`
 /// when no durable size information is available.
 pub(super) async fn restore_bytes(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &Draft,
 	source: &RestoreSource,
 	base: &Files,
@@ -2675,7 +2705,7 @@ pub(super) async fn restore_bytes(
 					.flatten()
 			}))
 			.collect();
-		let sizes = blob_sizes(draft, needed).await?;
+		let sizes = blob_sizes(outside, draft, needed).await?;
 		return uncompressed_restore_bytes(base, &layout, changes, &sizes).map(Some);
 	}
 	let version = match source {
@@ -2685,7 +2715,7 @@ pub(super) async fn restore_bytes(
 	let Ok(files) = draft.files(version).await else {
 		return Ok(None);
 	};
-	let sizes = blob_sizes(draft, files.values().copied().collect()).await?;
+	let sizes = blob_sizes(outside, draft, files.values().copied().collect()).await?;
 	let mut total = 0u64;
 	for digest in files.values() {
 		let Some(size) = sizes.get(digest) else {
@@ -2703,10 +2733,11 @@ pub(super) async fn restore_bytes(
 /// The size of each of `digests`: from the draft or the catalogue, else
 /// measured by streaming the object. One that cannot be read is left out.
 pub(super) async fn blob_sizes(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &Draft,
 	digests: BTreeSet<Digest>,
 ) -> Result<HashMap<Digest, u64>> {
-	let mut sizes = draft.sizes(digests.iter().copied()).await?;
+	let mut sizes = draft.sizes(outside, digests.iter().copied()).await?;
 	for digest in digests {
 		if !sizes.contains_key(&digest)
 			&& let Ok(size) =

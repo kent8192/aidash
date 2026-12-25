@@ -291,7 +291,7 @@ pub(super) async fn prefetch(
 		let source = p.source().ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-		let run = f.store.run(scope, source.run).await?;
+		let run = f.store.run(outside, scope, source.run).await?;
 		if run.task_id != source.task || run.id != source.run {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -321,7 +321,7 @@ pub(super) async fn prefetch(
 	if paths_by_run.is_empty() {
 		return Ok(storage::FetchedFiles::default());
 	}
-	let creator = f.store.run(scope, c.creator_run_id).await?;
+	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 	let targets = crate::authorization::execution::with_run_access(
 		outside,
 		&f.store,
@@ -354,17 +354,25 @@ pub(super) async fn collect(
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
 	let files = prefetch(outside, f, scope, c).await?;
-	let creator = f.store.run(scope, c.creator_run_id).await?;
+	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
 	let metadata = creator.metadata();
+	let grant = crate::authorization::execution::grant(outside, &f.store, &metadata)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			super::super::during_pass(
 				nonblocking_lock,
-				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+				crate::authorization::execution::access_under_grant(
+					&opening, &f.store, &metadata, grant, true,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		async |access| {
 			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await

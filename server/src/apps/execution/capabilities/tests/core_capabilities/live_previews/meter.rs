@@ -10,12 +10,20 @@ struct Usage(Mutex<Vec<PodTime>>);
 
 #[async_trait::async_trait]
 impl UsageEvents for Usage {
-	async fn pod_time(&self, event: PodTime) -> aidash_application::Result<()> {
+	async fn pod_time(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		event: PodTime,
+	) -> aidash_application::Result<()> {
 		self.0.lock().unwrap().push(event);
 		Ok(())
 	}
 
-	async fn storage_sampled(&self, _: Vec<StorageSample>) -> aidash_application::Result<()> {
+	async fn storage_sampled(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Vec<StorageSample>,
+	) -> aidash_application::Result<()> {
 		Ok(())
 	}
 }

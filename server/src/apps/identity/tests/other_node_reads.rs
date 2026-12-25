@@ -7,6 +7,8 @@
 //! without asking the second Node: its silence or its deletion hides nothing.
 //! Delegation and admission still reach that Node.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::{
@@ -269,13 +271,22 @@ async fn world(provider: Provider) -> World {
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
-		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
 		// its own model through the service, as the semantic tests do.
-		let actor = aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.authenticate(&common::tenant_token(&f.store, "acme").await)
+		let token = common::tenant_token(&f.store, "acme").await;
+		let actor = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.authenticate(outside, &token)
+			.await
+		})
 		.await
 		.unwrap();
 		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
@@ -329,11 +340,17 @@ async fn world(provider: Provider) -> World {
 	// An Agent that only the second Node offers. The Tenant approves it, and
 	// everything it depends on, there.
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = "sibling-agent".into();
 	entry.capabilities = vec!["sibling.discovery".into()];
 	entry.binding_normalization = None;
-	f.registry.register(&tenant, entry.clone()).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
+		.await
+		.unwrap();
 	approve_agent_on(&f, "acme", &entry, &sibling).await;
 	World {
 		f,
@@ -395,40 +412,54 @@ impl World {
 	}
 
 	async fn coordinator(&self) -> Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.agent_id == "research")
-			.expect("the coordinator's Run exists")
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the coordinator's Run exists")
 	}
 
 	/// Every Task the coordinator created.
 	async fn all_handed_over(&self) -> Vec<Task> {
-		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
-		self.f
-			.store
-			.tasks(&TEST_FIXTURE, Some(thread.thread_id))
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|task| task.title == "Hand over")
-			.collect()
+		let thread = aidash_server::database::test_root(async |outside| {
+			self.f.store.task(outside, &TEST_FIXTURE, self.task).await
+		})
+		.await
+		.unwrap();
+		test_root(async |outside| {
+			self.f
+				.store
+				.tasks(outside, &TEST_FIXTURE, Some(thread.thread_id))
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|task| task.title == "Hand over")
+		.collect()
 	}
 
 	/// The Task the coordinator created.
 	async fn handed_over(&self) -> Task {
-		let thread = self.f.store.task(&TEST_FIXTURE, self.task).await.unwrap();
-		self.f
-			.store
-			.tasks(&TEST_FIXTURE, Some(thread.thread_id))
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|task| task.title == "Hand over")
-			.expect("the coordinator created a Task")
+		let thread = aidash_server::database::test_root(async |outside| {
+			self.f.store.task(outside, &TEST_FIXTURE, self.task).await
+		})
+		.await
+		.unwrap();
+		test_root(async |outside| {
+			self.f
+				.store
+				.tasks(outside, &TEST_FIXTURE, Some(thread.thread_id))
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|task| task.title == "Hand over")
+		.expect("the coordinator created a Task")
 	}
 
 	/// The Run on the second Node, once the worker has finished it.
@@ -439,14 +470,13 @@ impl World {
 		tokio::time::timeout(Duration::from_secs(120), async {
 			loop {
 				worker.worker_once().await.unwrap();
-				let found = self
-					.f
-					.store
-					.runs(&TEST_FIXTURE)
-					.await
-					.unwrap()
-					.into_iter()
-					.find(|run| run.agent_id == "sibling-agent");
+				let found = aidash_server::database::test_root(async |outside| {
+					self.f.store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|run| run.agent_id == "sibling-agent");
 				if let Some(run) = found
 					&& matches!(run.phase().as_str(), "COMPLETED" | "FAILED")
 				{
@@ -591,13 +621,16 @@ async fn a_withdrawn_approval_on_the_other_node_hides_nothing(#[future(awt)] pro
 		id: "sibling-agent".into(),
 		version: "1.0.0".into(),
 	};
-	let binding = authorization
-		.catalog("acme", &world.sibling.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| binding.entry_id == reference.id)
-		.expect("the approval exists");
+	let binding = aidash_server::database::test_root(async |outside| {
+		authorization
+			.catalog(outside, "acme", &world.sibling.node)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == reference.id)
+	.expect("the approval exists");
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(
@@ -1364,13 +1397,16 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		id: "sibling-agent".into(),
 		version: "1.0.0".into(),
 	};
-	let binding = authorization
-		.catalog("acme", &world.sibling.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|entry| entry.entry_id == reference.id)
-		.unwrap();
+	let binding = aidash_server::database::test_root(async |outside| {
+		authorization
+			.catalog(outside, "acme", &world.sibling.node)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|entry| entry.entry_id == reference.id)
+	.unwrap();
 	let revoked =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
@@ -1634,9 +1670,11 @@ async fn a_queued_generation_request_activates_while_a_node_is_silent(
 	let carol = subject_credential(&world.f.store, "acme", "carol").await;
 
 	let original = limit_pool(&mut world, 1).await;
-	aidash_server::generation::provision::reconcile(&world.f)
-		.await
-		.expect("a silent Node does not abandon the tick");
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &world.f).await
+	})
+	.await
+	.expect("a silent Node does not abandon the tick");
 	assert_eq!(generation_status(&world, job).await, "ACTIVE");
 	restore_pool(&mut world, original).await;
 
@@ -1679,9 +1717,11 @@ async fn a_real_refusal_at_activation_still_fails_the_request(#[future(awt)] pro
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	aidash_server::generation::provision::reconcile(&world.f)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &world.f).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(generation_status(&world, job).await, "FAILED");
 	world.close().await;
 }

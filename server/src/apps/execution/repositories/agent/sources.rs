@@ -136,7 +136,11 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?;
-		let tools = self.environment.binding_resolver().tools(self.run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, self.run)
+			.await?;
 		let tool = tools
 			.get(alias)
 			.ok_or(aidash_application::Error::ForbiddenBecause(
@@ -148,7 +152,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.environment.recheck_source_observation(self.run,&json!({"semantic_memory":if matches!(self.slot,Slot::Semantic){self.authorized_content.clone()}else{Value::Null}})).await?;
+		self.environment.recheck_source_observation(outside, self.run, &json!({"semantic_memory":if matches!(self.slot,Slot::Semantic){self.authorized_content.clone()}else{Value::Null}})).await?;
 		let mut arguments = request.route.arguments.clone();
 		if let Some(max_chars) = arguments.get("max_chars").and_then(Value::as_u64) {
 			arguments["max_chars"] = json!(max_chars.min(request.request.max_bytes as u64));
@@ -159,7 +163,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			arguments: arguments.clone(),
 		};
 		if let Some(authority) = self.environment.authority() {
-			authority.tool(&call, &contract).await?;
+			authority.tool(outside, &call, &contract).await?;
 		}
 		let mut output = tool
 			.invoke(outside, self.run, arguments, &request.identity.key())
@@ -418,7 +422,14 @@ impl Environment<'_> {
 		let content = content.clone();
 		let assembled: Result<_> = async {
 			let provider = self
-				.partition_context_sources(run, slot, &content, &declarations, resident_blocks)
+				.partition_context_sources(
+					outside,
+					run,
+					slot,
+					&content,
+					&declarations,
+					resident_blocks,
+				)
 				.await?;
 			let mut selected = std::collections::BTreeSet::new();
 			let mut retained = false;
@@ -609,6 +620,7 @@ fn remove_pointer(value: &mut Value, pointer: &str) -> Result<()> {
 impl Environment<'_> {
 	async fn partition_context_sources<'a>(
 		&'a self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &'a Run,
 		slot: Slot,
 		content: &Value,
@@ -695,7 +707,7 @@ impl Environment<'_> {
 						.iter()
 						.filter(|binding| Slot::RegistrySkills.matches(binding))
 					{
-						let block = self.registry_skill_block(run, skill).await?;
+						let block = self.registry_skill_block(outside, run, skill).await?;
 						let end = offset + block.len();
 						if &skill.identity == source {
 							if content.as_str().and_then(|text| text.get(offset..end))
@@ -733,7 +745,7 @@ impl Environment<'_> {
 						..
 					}) = &native
 					{
-						let tenant = self.federation.store.run_tenant(run.id).await?;
+						let tenant = self.federation.store.run_tenant(outside, run.id).await?;
 						// A table of contents places each of this Source's
 						// documents on its own line, if it is listed (#624).
 						if let Some(lines) =
@@ -743,6 +755,7 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
+									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									false,
@@ -761,6 +774,7 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
+									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									true,
@@ -891,7 +905,7 @@ impl Environment<'_> {
 						continue;
 					};
 					let items = authority
-						.skill_context_items(&self.federation.store, run)
+						.skill_context_items(outside, &self.federation.store, run)
 						.await?;
 					let mut offset =
 						"\nPinned Skills (select by UUID and origin; use skill_load):\n".len();

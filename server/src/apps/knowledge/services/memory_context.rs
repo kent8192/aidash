@@ -65,11 +65,15 @@ pub(crate) struct SourceRevisions {
 /// Semantic index, Thread corpus and memory participant revisions an
 /// Ordered Retrieval Key pins. Plain reads: the recheck before every reuse
 /// enforces authority.
-pub(crate) async fn source_revisions(store: &Store, run: &Run) -> Result<SourceRevisions> {
+pub(crate) async fn source_revisions(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+) -> Result<SourceRevisions> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let scope = store.run_tenancy(run.id).await?;
+	let scope = store.run_tenancy(outside, run.id).await?;
 	let index: Option<i64> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("revision"))
@@ -77,7 +81,7 @@ pub(crate) async fn source_revisions(store: &Store, run: &Run) -> Result<SourceR
 			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(store.pool.in_scope(&scope))
+	.scalar_optional(store.pool.in_scope_with(outside, &scope))
 	.await?;
 	let binding = crate::database::native::query_as::<(uuid::Uuid, i64)>(
 		&Query::select()
@@ -87,12 +91,13 @@ pub(crate) async fn source_revisions(store: &Store, run: &Run) -> Result<SourceR
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["participant_id", "participant_revision"])
-	.fetch_optional(store.pool.in_scope(&scope))
+	.fetch_optional(store.pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(SourceRevisions {
 		index,
 		participant: binding.map(|(_, revision)| revision),
 		corpus: corpus_digest(
+			outside,
 			store,
 			&scope,
 			run.thread_id,
@@ -141,12 +146,18 @@ pub(crate) async fn remote_corpus_digest(
 /// participant; entry inserts, edits, deletions, indexing transitions and
 /// memory unit mutations (which bump their bank's revision) change this.
 pub async fn corpus_digest(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread: uuid::Uuid,
 	participant: Option<uuid::Uuid>,
 ) -> Result<String> {
-	corpus_reads(store.pool.in_scope(scope), thread, participant).await
+	corpus_reads(
+		store.pool.in_scope_with(outside, scope),
+		thread,
+		participant,
+	)
+	.await
 }
 
 async fn corpus_reads(

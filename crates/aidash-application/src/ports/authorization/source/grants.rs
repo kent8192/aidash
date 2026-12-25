@@ -102,6 +102,10 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized
 #[async_trait]
 pub trait GrantRepository: Send + Sync {
 	type Scope: GrantScope;
+	/// The scope of an actor's own request, which keeps the token until it ends.
+	type SourceScope<'o>: GrantScope
+	where
+		Self: 'o;
 	fn peer_cache(&self) -> Arc<GrantPeerCache>;
 	async fn check_dependency(
 		&self,
@@ -112,10 +116,35 @@ pub trait GrantRepository: Send + Sync {
 	fn source_node_id(&self) -> &str;
 	fn source_identity(&self) -> Option<ExecutionPrincipal>;
 	fn validation(&self) -> DefinitionValidation;
-	async fn source_begin(&self) -> Result<Self::Scope>;
-	async fn source_grant(&self, id: Uuid, node: &str) -> Result<Option<Grant>>;
-	/// Saved authority deliberately reconstructs no browser session.
-	async fn begin_grant(&self, grant: &Grant) -> Result<Self::Scope>;
+	/// Refuse the Task of an onward handoff once the receiving Run that issued it
+	/// no longer holds its parent grant. This may ask another Node, so it runs
+	/// before the scope opens; the route itself never changes.
+	async fn require_onward_parent(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		_task: Uuid,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn source_begin<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+	) -> Result<Self::SourceScope<'o>>;
+	async fn source_grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		node: &str,
+	) -> Result<Option<Grant>>;
+	/// Saved authority deliberately reconstructs no browser session. The scope
+	/// goes to the native adapter, which takes the token again for as long as it
+	/// keeps the scope.
+	async fn begin_grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		grant: &Grant,
+	) -> Result<Self::Scope>;
 	async fn source_request<T: DeserializeOwned + Send>(
 		&self,
 		home: &str,

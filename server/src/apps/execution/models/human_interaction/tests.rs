@@ -4,6 +4,7 @@ use crate::apps::execution::models::{
 	states::{ControlSource, RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::store::{Store, ThreadInsert};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{

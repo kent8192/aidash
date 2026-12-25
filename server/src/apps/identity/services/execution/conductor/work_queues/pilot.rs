@@ -112,13 +112,21 @@ pub(crate) enum Host<'a> {
 }
 
 impl Host<'_> {
-	async fn begin(self, store: &Store) -> Result<Option<Access>> {
+	async fn begin<'o>(
+		self,
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<Option<native::Open<'o, Access>>> {
 		match self {
 			Self::Creator(run) => {
-				super::super::super::access_for_run(store, &run.metadata(), false).await
+				super::super::super::access_for_run(outside, store, &run.metadata(), false).await
 			}
 			#[cfg(test)]
-			Self::Subject(identity) => Access::begin(store, identity).await.map(Some),
+			Self::Subject(identity) => native::Open::with(outside, async |opening| {
+				Access::open(&opening, store, identity).await
+			})
+			.await
+			.map(Some),
 		}
 	}
 }
@@ -611,9 +619,9 @@ async fn notify_intervention(
 /// Run `$work` on the Card's journaled state in one retried transaction of the
 /// host and persist it. `None` when the Card is closed or its team ended.
 macro_rules! journaled {
-	($f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
+	($outside:expr, $f:expr, $host:expr, $at:expr, |$access:ident, $state:ident| $work:expr) => {
 		batch::retry!(async {
-			let Some(mut access) = $host.begin(&$f.store).await? else {
+			let Some(mut access) = $host.begin($outside, &$f.store).await? else {
 				return Ok(None);
 			};
 			batch::begin(&mut **access.tx).await?;
@@ -792,14 +800,16 @@ pub(super) async fn recheck_proof_in(
 /// whose reader was lost is taken over: reading again is harmless and only the
 /// first conclusion counts.
 async fn advance(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
 	reader: &dyn ConsumerReader,
 ) -> Result<Option<Sample>> {
-	let next: Result<Option<Option<Sample>>> = journaled!(f, host, at, |access, state| advance_in(
-		f, access, state, at, reader
-	));
+	let next: Result<Option<Option<Sample>>> =
+		journaled!(outside, f, host, at, |access, state| advance_in(
+			f, access, state, at, reader
+		));
 	Ok(next?.flatten())
 }
 
@@ -870,9 +880,13 @@ async fn advance_in(
 }
 
 /// What the consumer's access shows, and what the gate makes of it.
-async fn inspect(sample: &Sample, reader: &dyn ConsumerReader) -> PilotReadOutcome {
+async fn inspect(
+	outside: &mut aidash_application::OutsideTx,
+	sample: &Sample,
+	reader: &dyn ConsumerReader,
+) -> PilotReadOutcome {
 	match &sample.consumer {
-		Consumer::Reads { run, .. } => reader.read(sample, *run).await,
+		Consumer::Reads { run, .. } => reader.read(outside, sample, *run).await,
 		Consumer::Accepted { .. } => match &sample.result {
 			Some(result) => PilotReadOutcome::Read {
 				observed: result.digest.clone(),
@@ -954,19 +968,20 @@ fn finding(sample: &Sample, outcome: PilotReadOutcome) -> Result<Finding> {
 /// the live gate in a short write transaction (ADR 0219, ADR 0234, ADR 0253
 /// Section 4).
 pub(crate) async fn step(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	host: Host<'_>,
 	at: &GateAt,
 	reader: &dyn ConsumerReader,
 ) -> Result<PilotVerificationStepResult> {
 	provider_io::require_no_transaction("pilot gate verification");
-	let Some(sample) = advance(f, host, at, reader).await? else {
+	let Some(sample) = advance(outside, f, host, at, reader).await? else {
 		return Ok(PilotVerificationStepResult::Stale);
 	};
-	let outcome = inspect(&sample, reader).await;
+	let outcome = inspect(outside, &sample, reader).await;
 	let found = finding(&sample, outcome)?;
 	let result: Result<Option<PilotVerificationStepResult>> =
-		journaled!(f, host, at, |access, state| conclude_in(
+		journaled!(outside, f, host, at, |access, state| conclude_in(
 			f, access, state, at, &sample, &found, reader
 		));
 	Ok(result?.unwrap_or(PilotVerificationStepResult::Stale))
@@ -1304,20 +1319,21 @@ pub(crate) fn live_gates(state: &Saved) -> Vec<String> {
 /// The evaluation pass of a Card's Pilot Gates. A queue that fails here does not
 /// keep the others from their step; the next pass repeats it.
 pub(crate) async fn verify_samples(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let creator = match f.store.run(scope, creator_run_id).await {
+	let creator = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),
 	};
 	let queues = {
-		let mut tx = f.store.pool.begin(scope).await?;
-		let state = super::super::journal::read(&mut *tx, root_thread_id).await?;
+		let mut tx = f.store.pool.begin_with(outside, scope).await?;
+		let state = super::super::journal::read(&mut **tx, root_thread_id).await?;
 		tx.commit().await?;
 		state.as_ref().map(live_gates).unwrap_or_default()
 	};
@@ -1328,7 +1344,8 @@ pub(crate) async fn verify_samples(
 			queue_name,
 			now,
 		};
-		if let Err(error) = Box::pin(step(f, Host::Creator(&creator), &at, &reader)).await {
+		if let Err(error) = Box::pin(step(outside, f, Host::Creator(&creator), &at, &reader)).await
+		{
 			tracing::warn!(card = %root_thread_id, queue = at.queue_name, %error, "Pilot Gate step failed this tick");
 		}
 	}

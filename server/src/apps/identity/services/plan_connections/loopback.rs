@@ -35,8 +35,14 @@ pub(crate) struct Key {
 }
 
 impl Key {
-	pub(super) async fn check_pending(self, pool: Pool, id: String) -> crate::Result<bool> {
+	pub(super) async fn check_pending(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: Pool,
+		id: String,
+	) -> crate::Result<bool> {
 		PlanAuthorization::is_pending(
+			outside,
 			&pool,
 			id,
 			self.session,

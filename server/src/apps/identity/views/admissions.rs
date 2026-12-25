@@ -20,7 +20,10 @@ pub async fn admit(
 	#[inject] peer: InboundCall,
 	Json(input): Json<Input>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.admit(peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.admit(outside, peer.0, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -33,5 +36,8 @@ pub async fn verify(
 	#[inject] peer: InboundCall,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.verify(peer.0, id).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.verify(outside, peer.0, id).await)
+	}))
+	.await
 }

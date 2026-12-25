@@ -140,6 +140,7 @@ async fn accept_reuse(
 
 /// The adapter authenticates the peer before passing its node identity here.
 pub async fn reserve(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	source: &str,
 	input: Input,
@@ -148,42 +149,25 @@ pub async fn reserve(
 	if aidash_domain::nodes::deployment_of(source) != input.usage.dispatcher_node {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
-	let mut lease = if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
-		authority
-			.leaf(source, input.usage.grant_id, input.usage.admission_id)
-			.await?
-	} else {
-		authority.grant(source, input.usage.grant_id).await?
-	};
+	if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
+		return reserve_semantic(outside, authority, source, &input).await;
+	}
+	// The grant decides whether the peer is asked at all. Asking crosses the
+	// network, so this transaction ends first.
+	let mut lease = authority
+		.grant(outside, source, input.usage.grant_id)
+		.await?;
+	let admitted = admitted_step(lease.as_mut(), &input).await;
+	lease.finish_verification(admitted.map(|()| true)).await?;
+	let verified = authority.verify_peer(outside, source, &input).await;
+	// The grant may have changed meanwhile: check all of it again with the charge.
+	let mut lease = authority
+		.grant(outside, source, input.usage.grant_id)
+		.await?;
 	let result = async {
-		let description = lease.description().clone();
-		exact_provider(&description, &input.usage)?;
-		if matches!(input.usage.purpose, Purpose::Embedding | Purpose::Memory) {
-			let operation: Operation = serde_json::from_value(input.boundary.clone())?;
-			operation.validate()?;
-			if operation.id != input.usage.operation_id
-				|| operation.digest()? != input.usage.input_digest
-				|| operation.grant_id != input.usage.grant_id
-				|| operation.admission_id != input.usage.admission_id
-				|| operation.home_node != source
-			{
-				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-			}
-			authority.verify_semantic(&description, &operation).await?;
-		} else {
-			if lease.binding_admission(input.usage.grant_id).await?
-				!= Some(input.usage.admission_id)
-			{
-				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-			}
-			let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
-				.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
-			if let Some(operation) = boundary.reuses {
-				accept_reuse(lease.as_mut(), &input.usage, boundary, operation).await?;
-			}
-			if !authority.verify_peer(source, &input).await? {
-				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-			}
+		admitted_step(lease.as_mut(), &input).await?;
+		if !verified? {
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		lease.reserve(&input.usage).await
 	}
@@ -191,7 +175,101 @@ pub async fn reserve(
 	lease.finish_reservations(result).await
 }
 
+/// The Home admits this step of the peer under the grant the lease holds.
+async fn admitted_step(lease: &mut dyn GenerationProtocolLease, input: &Input) -> Result<()> {
+	exact_provider(lease.description(), &input.usage)?;
+	if lease.binding_admission(input.usage.grant_id).await? != Some(input.usage.admission_id) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+	}
+	let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
+		.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
+	if let Some(operation) = boundary.reuses {
+		accept_reuse(lease, &input.usage, boundary, operation).await?;
+	}
+	Ok(())
+}
+
+/// The semantic operation `source` asks an allowance for.
+fn semantic_operation(input: &Input, source: &str) -> Result<Operation> {
+	let operation: Operation = serde_json::from_value(input.boundary.clone())?;
+	operation.validate()?;
+	if operation.id != input.usage.operation_id
+		|| operation.digest()? != input.usage.input_digest
+		|| operation.grant_id != input.usage.grant_id
+		|| operation.admission_id != input.usage.admission_id
+		|| operation.home_node != source
+	{
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	Ok(operation)
+}
+
+async fn reserve_semantic(
+	outside: &mut crate::OutsideTx,
+	authority: &dyn GenerationProtocolAuthority,
+	source: &str,
+	input: &Input,
+) -> Result<Vec<Reserved>> {
+	// Read before the lease, which keeps its transaction until it ends. Only the
+	// lease decides, so that a refusal stays in its audit.
+	let asked = match semantic_operation(input, source) {
+		Ok(operation) => authority
+			.operation_evidence(outside, &operation)
+			.await
+			.map(|evidence| (operation, evidence)),
+		Err(error) => Err(error),
+	};
+	let mut lease = authority
+		.leaf(
+			outside,
+			source,
+			input.usage.grant_id,
+			input.usage.admission_id,
+		)
+		.await?;
+	let result = async {
+		exact_provider(lease.description(), &input.usage)?;
+		let (operation, evidence) = asked?;
+		evidence.supports(&lease.description().semantic, &operation)?;
+		lease.reserve(&input.usage).await
+	}
+	.await;
+	lease.finish_reservations(result).await
+}
+
+/// What this Node's journal says about a step it dispatches.
+struct Dispatched {
+	record: aidash_domain::generation::dispatch::Record,
+	run: Run,
+	boundary: StepBoundary,
+	/// The step has a READY retrieval of its own.
+	retrieved: bool,
+}
+
+async fn dispatched(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationProtocolRepository,
+	dispatch_repository: &dyn GenerationDispatchRepository,
+	input: &Input,
+) -> Result<Dispatched> {
+	let record = dispatch::bound(outside, dispatch_repository, input).await?;
+	let run = repository.run(outside, input.usage.admission_id).await?;
+	let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
+		.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
+	let retrieved = boundary.reuses.is_none()
+		&& repository
+			.semantic_ready(outside, run.id, input.usage.grant_id, run.step)
+			.await?;
+	Ok(Dispatched {
+		record,
+		run,
+		boundary,
+		retrieved,
+	})
+}
+
 pub async fn verify(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	repository: &dyn GenerationProtocolRepository,
 	dispatch_repository: &dyn GenerationDispatchRepository,
@@ -203,20 +281,29 @@ pub async fn verify(
 	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
+	// Read before the lease, which keeps its transaction until it ends. Only the
+	// lease decides, so that a refusal stays in its audit.
+	let journaled = dispatched(outside, repository, dispatch_repository, &input).await;
 	let mut lease = authority
-		.leaf(source, input.usage.grant_id, input.usage.admission_id)
+		.leaf(
+			outside,
+			source,
+			input.usage.grant_id,
+			input.usage.admission_id,
+		)
 		.await?;
-	let description = lease.description().clone();
 	let result = async {
-		exact_provider(&description, &input.usage)?;
-		let record = dispatch::bound(dispatch_repository, &input).await?;
-		let run = repository.run(input.usage.admission_id).await?;
-		let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
-			.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
+		exact_provider(lease.description(), &input.usage)?;
+		let Dispatched {
+			record,
+			run,
+			boundary,
+			retrieved,
+		} = journaled?;
 		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
-		if description.semantic.disabled() {
+		if lease.description().semantic.disabled() {
 			return Ok(true);
 		}
 		match boundary.reuses {
@@ -227,9 +314,7 @@ pub async fn verify(
 				.await?
 				.authorizes(run.id, input.usage.grant_id, run.step)
 				.map_err(refused)?,
-			None if repository
-				.semantic_ready(run.id, input.usage.grant_id, run.step)
-				.await? => {}
+			None if retrieved => {}
 			None => return Err(Error::RemoteSemantic(Failure::Pending)),
 		}
 		Ok(true)
@@ -260,6 +345,7 @@ pub struct Admission<'a> {
 /// The caller suspends its worker lease before any Home RPC. Local reservation
 /// reacquires fresh authority after verifying the Home's exact lineage receipts.
 pub async fn admit(
+	outside: &mut crate::OutsideTx,
 	authority: &dyn GenerationProtocolAuthority,
 	repository: &dyn GenerationProtocolRepository,
 	dispatch_repository: &dyn GenerationDispatchRepository,
@@ -267,7 +353,9 @@ pub async fn admit(
 	request: Admission<'_>,
 ) -> Result<Input> {
 	let run = request.run;
-	let description = repository.description(run.id, &run.home_node).await?;
+	let description = repository
+		.description(outside, run.id, &run.home_node)
+		.await?;
 	let provider = match request.purpose {
 		Purpose::Inference | Purpose::Summary => {
 			let agent: aidash_domain::registry::AgentConfig =
@@ -307,13 +395,13 @@ pub async fn admit(
 	// (ADR 0020) and cites the operation whose receipt it carries.
 	let reuses = if description.semantic.disabled()
 		|| repository
-			.semantic_ready(run.id, description.grant_id, run.step)
+			.semantic_ready(outside, run.id, description.grant_id, run.step)
 			.await?
 	{
 		None
 	} else {
 		repository
-			.run(run.id)
+			.run(outside, run.id)
 			.await?
 			.context
 			.source_observation
@@ -338,21 +426,24 @@ pub async fn admit(
 	};
 	dispatch::prepare(dispatch_repository, &input, &run.home_node).await?;
 	let result: Result<()> = async {
-		let mut receipts = authority.reserve_peer(&run.home_node, &input).await?;
+		let mut receipts = authority
+			.reserve_peer(outside, &run.home_node, &input)
+			.await?;
 		if let Binding::RequiredHome { home_lineage, .. } = &description.semantic {
 			verify_receipts(home_lineage, &receipts, &input.usage)?;
 		}
 		let mut lease = authority
-			.worker(run)
+			.worker(outside, run)
 			.await?
 			.ok_or(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))?;
 		let local = lease.reserve(&input.usage).await;
 		receipts.extend(lease.finish_reservations(local).await?);
-		dispatch::admitted(dispatch_repository, &input, &receipts).await
+		dispatch::admitted(outside, dispatch_repository, &input, &receipts).await
 	}
 	.await;
 	if let Err(error) = result {
 		let _ = dispatch::finish(
+			outside,
 			dispatch_repository,
 			delivery,
 			&input,

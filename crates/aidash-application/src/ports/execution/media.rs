@@ -56,21 +56,33 @@ pub struct OpenedMedia {
 pub trait MediaOpener: Send + Sync {
 	/// Recheck current execution authority for `handle` on initial send, 401 retry,
 	/// history replay, and worker restart.
-	async fn recheck_authority(&self, handle: &MediaHandle) -> Result<()>;
+	async fn recheck_authority(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<()>;
 
 	/// Open a stream for `handle`. When `handle.requires_pre_egress_spool()` is true,
 	/// implementations MUST copy to the disk-backed worker spool and verify exact
 	/// byte length and SHA-256 BEFORE returning (zero bytes sent upstream on corruption).
-	async fn open(&self, handle: &MediaHandle) -> Result<OpenedMedia>;
+	async fn open(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handle: &MediaHandle,
+	) -> Result<OpenedMedia>;
 
 	/// Open every handle of one request before any byte is sent. An
 	/// implementation that spools reserves the request's whole spool need at
 	/// once before opening any file (#1957 H8), so a request never waits for
 	/// spool while holding part of it.
-	async fn open_batch(&self, handles: &[&MediaHandle]) -> Result<Vec<OpenedMedia>> {
+	async fn open_batch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		handles: &[&MediaHandle],
+	) -> Result<Vec<OpenedMedia>> {
 		let mut opened = Vec::with_capacity(handles.len());
 		for handle in handles {
-			opened.push(self.open(handle).await?);
+			opened.push(self.open(outside, handle).await?);
 		}
 		Ok(opened)
 	}
@@ -122,7 +134,10 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 /// The native adapter retains authority and the selected Reference snapshot through all reads.
 #[async_trait]
 pub trait SelectedMediaScope: Send {
-	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
+	async fn current_files(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<Vec<aidash_domain::media::SelectedFile>>;
 	/// Resolve a single selection to a lightweight [`MediaHandle`] by validating
 	/// authority, metadata, and the first 12 header bytes only (ADR 0246).
 	async fn resolve_handle(
@@ -159,6 +174,7 @@ pub trait SelectedMediaScope: Send {
 	/// Reference Documents, and the original must be one of them.
 	async fn reference_document_readable(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_source: &aidash_domain::media::ReferenceDocumentSource,
 		_digest: &str,
 	) -> Result<bool> {
@@ -182,6 +198,7 @@ pub trait SelectedMediaScope: Send {
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>>;
 }

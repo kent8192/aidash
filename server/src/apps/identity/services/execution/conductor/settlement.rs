@@ -529,6 +529,7 @@ pub(crate) async fn failed(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunControl,
 		nodes::DeploymentId,
@@ -601,41 +602,49 @@ mod tests {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
+		crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	}
 
 	#[rstest::rstest]
@@ -1549,9 +1558,18 @@ mod tests {
 		if let Some(source) = pause {
 			use super::journal::reconcile::{reconcile_subnode, tests::test_federation};
 			let fed = test_federation(store.clone());
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				RunControl::Paused
 			);
 			if parent {
@@ -1572,11 +1590,20 @@ mod tests {
 					.await
 					.unwrap();
 			}
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			let preserve =
 				parent && source == aidash_domain::ControlSource::DeploymentAdministrator;
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				if preserve {
 					RunControl::Paused
 				} else {
@@ -1584,7 +1611,12 @@ mod tests {
 				}
 			);
 			assert_eq!(
-				store.task(&scope, peer_task.id).await.unwrap().status,
+				crate::database::test_root(async |outside| store
+					.task(outside, &scope, peer_task.id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				if preserve {
 					TaskStatus::Running
 				} else {

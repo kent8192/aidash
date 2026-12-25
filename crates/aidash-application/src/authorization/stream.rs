@@ -17,8 +17,15 @@ use aidash_domain::{
 };
 use serde_json::json;
 use uuid::Uuid;
-pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -> Result<()> {
-	let current = scope.current(thread).await?.ok_or(Error::Unauthorized)?;
+pub async fn authority(
+	outside: &mut crate::OutsideTx,
+	scope: &dyn StreamAuthorityStore,
+	thread: Option<Uuid>,
+) -> Result<()> {
+	let current = scope
+		.current(outside, thread)
+		.await?
+		.ok_or(Error::Unauthorized)?;
 	if current.mapping_id.is_some() {
 		if current.mapping_enabled != Some(true) {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended));

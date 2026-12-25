@@ -4,6 +4,8 @@ use crate::{
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 
@@ -32,10 +34,13 @@ async fn node_owner(app: &EndpointFixture) -> String {
 
 async fn service(app: &EndpointFixture, token: &str) -> Threads {
 	let store = app.runtime.store.clone();
-	let Actor::Subject(identity) = (Authorization {
-		pool: store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: store.pool.clone(),
+		})
+		.authenticate(outside, token)
+		.await
 	})
-	.authenticate(token)
 	.await
 	.unwrap() else {
 		panic!("expected subject")
@@ -93,22 +98,27 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 	let store = &app.runtime.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	crate::endpoint::register_fixture_agent(&app, "card-worker").await;
-	let agent = app
-		.runtime
-		.registry
-		.get(&tenant, "card-worker", "1.0.0")
-		.await
-		.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "card-worker", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
 	let node = aidash_domain::nodes::NodeAddress {
 		deployment: store.deployment.clone(),
 		node: thread.node.clone(),
 	};
 	let owner = aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version);
-	let claimed = store
-		.claim(&scope, root.id, root.revision, &owner, &agent)
-		.await
-		.unwrap();
+	let claimed = aidash_server::database::test_root(async |outside| {
+		store
+			.claim(outside, &scope, root.id, root.revision, &owner, &agent)
+			.await
+	})
+	.await
+	.unwrap();
 	store
 		.transition(
 			&scope,
@@ -211,7 +221,11 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 			.is_err()
 		);
 	}
-	let seen = app.runtime.store.task(&scope, root.id).await.unwrap();
+	let seen = aidash_server::database::test_root(async |outside| {
+		app.runtime.store.task(outside, &scope, root.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(seen.status, aidash_domain::TaskStatus::Open);
 	assert_eq!(seen.created_by, root.created_by);
 	let (_, board) = request(&app, &token, "GET", &path, Value::Null).await;
@@ -223,13 +237,14 @@ async fn ended_card_accepts_one_reopen_decision_and_preserves_the_root(
 			.any(|card| card["thread_id"] == json!(thread.id))
 	);
 	assert!(
-		store
-			.snapshot(&scope, thread.id)
-			.await
-			.unwrap()
-			.messages
-			.iter()
-			.any(|message| message.completion.is_some() && message.content == "Book the ferry.")
+		aidash_server::database::test_root(async |outside| store
+			.snapshot(outside, &scope, thread.id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.completion.is_some() && message.content == "Book the ferry.")
 	);
 }
 
@@ -844,7 +859,11 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert!(board["ended"]["cards"].as_array().unwrap().is_empty());
 	assert!(board["stuck"]["cards"].as_array().unwrap().is_empty());
 
-	let failed = store.task(&scope, root.id).await.unwrap();
+	let failed = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, root.id).await
+	})
+	.await
+	.unwrap();
 	store
 		.transition(
 			&scope,
@@ -874,7 +893,11 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	}))
 	.await
 	.unwrap();
-	let reopened = store.task(&scope, root.id).await.unwrap();
+	let reopened = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, root.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(reopened.status, aidash_domain::TaskStatus::Open);
 	assert!(reopened.owner.is_none());
 	let followup = serde_json::from_value(
@@ -1061,11 +1084,13 @@ async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFix
 	.await;
 	assert_eq!(status, 403, "{get}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let stored = app
-		.runtime
-		.registry
-		.get(&tenant, "retired-cluster", "1.0.0")
-		.await;
+	let stored = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "retired-cluster", "1.0.0")
+			.await
+	})
+	.await;
 	assert!(matches!(stored, Err(aidash_server::Error::NotFound(_))));
 }
 
@@ -1590,22 +1615,27 @@ async fn claim_task(app: &EndpointFixture, task: &aidash_server::domain::Task) -
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	crate::endpoint::register_fixture_agent(app, "card-worker").await;
-	let agent = app
-		.runtime
-		.registry
-		.get(&tenant, "card-worker", "1.0.0")
-		.await
-		.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "card-worker", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
 	let node = aidash_domain::nodes::NodeAddress {
 		deployment: store.deployment.clone(),
 		node: task_node(store, task.thread_id).await,
 	};
 	let owner = aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version);
-	store
-		.claim(&scope, task.id, task.revision, &owner, &agent)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		store
+			.claim(outside, &scope, task.id, task.revision, &owner, &agent)
+			.await
+	})
+	.await
+	.unwrap();
 	owner
 }
 
@@ -1614,7 +1644,11 @@ async fn start_task(app: &EndpointFixture, task: &aidash_server::domain::Task) {
 	let store = &app.runtime.store;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let owner = claim_task(app, task).await;
-	let claimed = store.task(&scope, task.id).await.unwrap();
+	let claimed = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &scope, task.id).await
+	})
+	.await
+	.unwrap();
 	store
 		.transition(
 			&scope,
@@ -1672,12 +1706,14 @@ async fn posting_to_an_open_failed_thread_keeps_the_message_and_the_same_failed_
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(first["message"]["id"], replay["message"]["id"]);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let tasks = app
-		.runtime
-		.store
-		.tasks(&scope, Some(thread.id))
-		.await
-		.unwrap();
+	let tasks = test_root(async |outside| {
+		app.runtime
+			.store
+			.tasks(outside, &scope, Some(thread.id))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(tasks.len(), 1);
 	assert_eq!(tasks[0].id, root.id);
 	assert_eq!(tasks[0].status, aidash_domain::TaskStatus::Failed);
@@ -1772,8 +1808,7 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 	let root = |id| {
 		let scope = scope.clone();
 		async move {
-			store
-				.tasks(&scope, Some(id))
+			test_root(async |outside| store.tasks(outside, &scope, Some(id)).await)
 				.await
 				.unwrap()
 				.into_iter()
@@ -1842,7 +1877,12 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 	.await
 	.unwrap();
 	assert_eq!(
-		store.task(&scope, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Abandoned
 	);
 
@@ -1864,7 +1904,12 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 	.await
 	.unwrap();
 	assert_eq!(
-		store.task(&scope, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Open
 	);
 	// As if nobody wrote for 31 days after the reopen, then the Root fails.
@@ -1892,7 +1937,12 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 	.await
 	.unwrap();
 	assert_eq!(
-		store.task(&scope, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Failed
 	);
 }
@@ -1922,8 +1972,7 @@ async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_
 	// The claim creates a Run, but it is not waiting for the question below.
 	claim_task(&app, &root).await;
 	fail_root(&app, thread.id).await;
-	let run = store
-		.runs(&scope)
+	let run = aidash_server::database::test_root(async |outside| store.runs(outside, &scope).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -1958,7 +2007,12 @@ async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_
 	.await
 	.unwrap();
 	assert_eq!(
-		store.task(&scope, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Abandoned
 	);
 }
@@ -2012,12 +2066,22 @@ async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
 	.await
 	.unwrap();
 	assert_eq!(
-		store.task(&scope, root.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, root.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Failed,
 		"the Root Task is not abandoned while a descendant still runs"
 	);
 	assert_eq!(
-		store.task(&scope, child.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| store
+			.task(outside, &scope, child.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Running
 	);
 	let (status, board) = request(
@@ -2107,7 +2171,12 @@ async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
 	.unwrap();
 	for task in [grandchild.id, child.id, root.id] {
 		assert_eq!(
-			store.task(&scope, task).await.unwrap().status,
+			aidash_server::database::test_root(async |outside| store
+				.task(outside, &scope, task)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			aidash_domain::TaskStatus::Abandoned,
 			"Task {task} is abandoned"
 		);

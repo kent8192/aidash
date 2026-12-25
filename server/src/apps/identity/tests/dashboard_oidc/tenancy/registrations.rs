@@ -3,6 +3,7 @@
 use super::*;
 use aidash_capability::InMemorySigner;
 use aidash_domain::nodes::DeploymentKeyId;
+use aidash_server::database::test_root;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A loopback server that answers every request with `document` as JSON.
@@ -172,9 +173,16 @@ async fn deleted_tenants_refuse_node_administration_before_external_requests(
 		assert_eq!(status, 200, "{body}");
 		// The HTTP command starts the purge asynchronously; wait for its receipt.
 		for _ in 0..100 {
-			aidash_server::apps::identity::services::tenant_purge::sweep(&d.federation.store, 365)
+			test_root(async |outside| {
+				aidash_server::apps::identity::services::tenant_purge::sweep(
+					outside,
+					&d.federation.store,
+					365,
+				)
 				.await
-				.unwrap();
+			})
+			.await
+			.unwrap();
 			if d.count(&format!(
 				"SELECT count(*) FROM tenant_deletions WHERE tenant = '{tenant}' AND purged_at IS NOT NULL"
 			))
@@ -1113,27 +1121,40 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	}))
 	.unwrap();
 	use aidash_server::transactions::coordinator;
-	coordinator::submit(remote, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, remote, &manifest).await)
+		.await
+		.unwrap();
 	for _ in 0..20 {
-		if coordinator::status(remote, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::status(outside, remote, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
-		coordinator::advance(remote, manifest.id).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, remote, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
-	let terminal = coordinator::status(remote, manifest.id).await.unwrap();
+	let terminal = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, remote, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(terminal.complete, "{terminal:?}");
 	assert_eq!(terminal.decision.as_deref(), Some("COMMIT"));
 	assert_eq!(
-		remote
+		aidash_server::database::test_root(async |outside| remote
 			.store
-			.thread(&TEST_FIXTURE, remote_thread.id)
-			.await
-			.unwrap()
-			.revision,
+			.thread(outside, &TEST_FIXTURE, remote_thread.id)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	let (status, disabled) = d.register(&alice, &context, &tenant, &node,
@@ -1221,9 +1242,11 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	assert_eq!(confirmed["enabled"], false);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_administration_history WHERE tenant = '{tenant}' AND node = '{node}' AND action IN ('node_registration.key_quarantine','node_registration.key_confirm')")).await, 5);
 	// Settle the Root Task cancelled by the deletion before its Node is purged.
-	aidash_server::generation::provision::reconcile(&d.federation)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::generation::provision::reconcile(outside, &d.federation).await
+	})
+	.await
+	.unwrap();
 	// Public purge followed by the real worker and finite catalog/all-cycle audit
 	// expiry physically removes the Node while its replayable participant remains.
 	use aidash_server::apps::identity::services::node_purge;
@@ -1235,7 +1258,7 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		)
 		.await;
 	assert_eq!(status, 200, "{requested}");
-	let deletion = node_purge::claim(&d.federation.store)
+	let deletion = test_root(async |outside| node_purge::claim(outside, &d.federation.store).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -1248,7 +1271,7 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant=$1 AND node=$2 AND restored_at IS NULL")
 		.bind(&tenant).bind(&node).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-	node_purge::erase_audit(&d.federation.store, 365)
+	test_root(async |outside| node_purge::erase_audit(outside, &d.federation.store, 365).await)
 		.await
 		.unwrap();
 	for table in [
@@ -1449,10 +1472,12 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 	sqlx::query("UPDATE atomic_participants SET digest=$2 WHERE id=$1")
 		.bind(manifest.id)
 		.bind(
-			coordinator::status(remote, manifest.id)
-				.await
-				.unwrap()
-				.digest,
+			aidash_server::database::test_root(async |outside| {
+				coordinator::status(outside, remote, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.digest,
 		)
 		.execute(d.federation.store.pool.fixture_driver())
 		.await

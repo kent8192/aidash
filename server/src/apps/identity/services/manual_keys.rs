@@ -32,6 +32,7 @@ pub async fn provide(#[inject] runtime: Federation) -> ManualKeys {
 impl ManualKeys {
 	pub(crate) async fn registration(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -50,8 +51,8 @@ impl ManualKeys {
 		match actor {
 			// Registration records are Tenant administration (#484, ADR 0102).
 			Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)),
-			actor => TenantAdministrations { runtime: f.clone() }.run(actor, origin, &tenant, async |administrator| {
-				f.store.control_pool.atomic(&administrator.scope()?, async |tx| {
+			actor => TenantAdministrations { runtime: f.clone() }.run(outside,actor, origin, &tenant, async |outside,administrator| {
+				f.store.control_pool.atomic_with(outside,&administrator.scope()?, async |tx| {
 					// The Node's name and the record rank before the
 					// administrator's own rows (ADR 0256).
 					let snapshot = administrator.lock_policy(tx, false).await?;

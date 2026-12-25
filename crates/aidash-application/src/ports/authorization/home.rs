@@ -114,7 +114,7 @@ pub type HomeDescriptionWork<'o> = Box<
 pub trait HomeRepository: Send + Sync {
 	/// The address of the Node Home sends its requests as: the Node the
 	/// Thread belongs to.
-	async fn node_address(&self, thread: Uuid) -> Result<String>;
+	async fn node_address(&self, outside: &mut crate::OutsideTx, thread: Uuid) -> Result<String>;
 	fn identity(&self) -> Option<ExecutionPrincipal>;
 	/// Runs `work` inside a Home authority scope. Rejected effects retain
 	/// durable denial audit behavior; cancellation drops the physical transaction.
@@ -122,6 +122,7 @@ pub trait HomeRepository: Send + Sync {
 	/// Runs `work` inside a described grant lease scope.
 	fn with_description<'o>(
 		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		node: String,
 		grant: Uuid,
 		work: HomeDescriptionWork<'o>,
@@ -129,14 +130,21 @@ pub trait HomeRepository: Send + Sync {
 	/// Deserialize directly from bounded response bytes to preserve strict wire decoding.
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
+		outside: &mut crate::OutsideTx,
 		thread: Uuid,
 		node: &str,
 		path: &str,
 		input: &Value,
 	) -> Result<T>;
-	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared>;
+	async fn prepare(
+		&self,
+		outside: &mut crate::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared>;
 	async fn semantic_status(
 		&self,
+		outside: &mut crate::OutsideTx,
 		grant: Uuid,
 		binding: &Binding,
 		reason: Option<Failure>,

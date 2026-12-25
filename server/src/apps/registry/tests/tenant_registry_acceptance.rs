@@ -15,6 +15,7 @@ use aidash_domain::agent_plugin::{self, AgentPluginRef, PLUGIN_SCHEMA, PluginFil
 use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -1062,10 +1063,13 @@ async fn actor(
 	// Credentials come from the host, never from Deployment Administrator
 	// authority over the Tenant's settings (#484).
 	let token = support::subject_credential(&fixture.runtime.store, tenant, subject).await;
-	aidash_server::authorization::Authorization {
-		pool: fixture.runtime.store.pool.clone(),
-	}
-	.authenticate(&token)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.runtime.store.pool.clone(),
+		}
+		.authenticate(outside, &token)
+		.await
+	})
 	.await
 	.unwrap()
 }
@@ -1279,16 +1283,22 @@ async fn registration_reads_the_stored_copy_and_another_tenant_cannot(
 		std::slice::from_ref(&reference),
 	))
 	.unwrap();
-	let orm_owned = fixture
-		.runtime
-		.registry
-		.validate_references(&TenantName::new("acme").unwrap(), &entry)
-		.await;
-	let orm_foreign = fixture
-		.runtime
-		.registry
-		.validate_references(&TenantName::new("globex").unwrap(), &entry)
-		.await;
+	let orm_owned = aidash_server::database::test_root(async |outside| {
+		fixture
+			.runtime
+			.registry
+			.validate_references(outside, &TenantName::new("acme").unwrap(), &entry)
+			.await
+	})
+	.await;
+	let orm_foreign = aidash_server::database::test_root(async |outside| {
+		fixture
+			.runtime
+			.registry
+			.validate_references(outside, &TenantName::new("globex").unwrap(), &entry)
+			.await
+	})
+	.await;
 	// Assert
 	assert_eq!(registered, 200, "{body}");
 	assert_eq!(
@@ -1513,7 +1523,11 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let mut snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let node = support::default_node(&runtime.store, "acme").await;
 	let agent_subject = aidash_domain::qualified_agent(&node, &entry.id, &entry.version);
 	snapshot
@@ -1618,9 +1632,12 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	.await
 	.unwrap();
 	recalled.store(true, Ordering::SeqCst);
-	aidash_server::apps::registry::services::marketplace_recalls::synchronize(&runtime)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::registry::services::marketplace_recalls::synchronize(outside, &runtime)
+			.await
+	})
+	.await
+	.unwrap();
 	runtime.config.marketplace.connections.clear();
 	drop(remote);
 	let second = runtime
@@ -1640,7 +1657,11 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 		matches!(&rejected, Err(error) if error.is_forbidden()),
 		"{rejected:?}"
 	);
-	let runs = runtime.store.runs(&scope).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		runtime.store.runs(outside, &scope).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.iter().filter(|run| run.task_id == first.id).count(), 1);
 	assert!(!runs.iter().any(|run| run.task_id == second.id));
 	assert_eq!(

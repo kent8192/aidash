@@ -6,6 +6,8 @@ pub mod classification;
 pub(crate) mod contention;
 pub(crate) mod disposal;
 pub(crate) mod fair_share;
+#[cfg(debug_assertions)]
+pub mod fixture;
 pub(crate) mod gateway_locks;
 pub(crate) mod held;
 pub mod labels;
@@ -15,7 +17,7 @@ pub mod lock_order;
 pub mod native;
 pub mod policy;
 pub(crate) mod provider_io;
-pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root};
+pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root, run_service, test_root};
 pub mod purge;
 mod records;
 pub(crate) mod retry;

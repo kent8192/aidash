@@ -4,6 +4,7 @@
 use super::fixture::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::knowledge::repositories::{access::Lease, units};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::context::{ContextEvent, HistoryEntry};
@@ -293,9 +294,12 @@ async fn background_journal_evidence_allows_worker_journal_inference_and_save_wr
 	.await;
 
 	// Assert: the fenced Journal append committed the new event.
-	let entries = store
-		.context_journal(&TEST_FIXTURE, run_id, 2, 2)
-		.await
-		.unwrap();
+	let entries = crate::database::test_root(async |outside| {
+		store
+			.context_journal(outside, &TEST_FIXTURE, run_id, 2, 2)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(entries, vec![HistoryEntry::new(2, event)]);
 }

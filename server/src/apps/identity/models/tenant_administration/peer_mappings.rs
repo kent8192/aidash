@@ -11,11 +11,12 @@ use crate::database::native::Pool;
 impl TenantAdministrator {
 	pub(crate) async fn peer_mappings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		offset: usize,
 		limit: usize,
 	) -> Result<Vec<PeerMapping>> {
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			self.locked_for(tx, rules::PEER_MAPPING_READ, false).await?;
 			Ok(
 				AuthorizationPeerMapping::page(tx, self.tenant(), offset, limit)
@@ -30,11 +31,12 @@ impl TenantAdministrator {
 
 	pub(crate) async fn peer_mapping_history(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		after: i64,
 		limit: usize,
 	) -> Result<Vec<MappingRevision>> {
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			self.locked_for(tx, rules::PEER_MAPPING_READ, false).await?;
 			Ok(
 				AuthorizationPeerMappingHistory::page(tx, self.tenant(), after, limit)

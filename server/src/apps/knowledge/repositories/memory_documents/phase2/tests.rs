@@ -3,6 +3,8 @@ use crate::apps::{
 	execution::test_database::{DatabaseFixture, database},
 	knowledge::repositories::recovery::FileRecovery,
 };
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use candidates::distill_tenant;
 use fences::{read_revision, withdraw};
 use rstest::rstest;
@@ -206,7 +208,12 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 4);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		4
+	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let old = active(&mut tx, &index).await.unwrap();
 	let (_, mut inherited) =
@@ -225,7 +232,12 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 1);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		1
+	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let topic = active(&mut tx, &derived).await.unwrap();
 	assert_eq!(sources(&mut tx, &topic).await.unwrap(), inherited);
@@ -315,7 +327,9 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut stale = gather(&mut tx, &target).await.unwrap();
 	let mut doc = active(&mut tx, &target).await.unwrap();
@@ -367,7 +381,9 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 		Attempt::Changed
 	));
 	tx.rollback().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut flight = gather(&mut tx, &target).await.unwrap();
 	let prior = active(&mut tx, &target).await.unwrap();
@@ -409,7 +425,9 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 			&& wiped.applicability.is_empty()
 	);
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let regenerated = active(&mut tx, &target).await.unwrap();
 	assert!(
@@ -458,7 +476,12 @@ async fn tenant_scope_synthesizes_and_erased_index_notes_keep_rebuild_marker(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 1);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		1
+	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		active(&mut tx, &target)
@@ -501,7 +524,12 @@ async fn tenant_scope_synthesizes_and_erased_index_notes_keep_rebuild_marker(
 			&& wiped.metadata.0["rebuild"] == true
 	);
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 1);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		1
+	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let settled = documents(&mut tx, TENANT, vec![notes.id])
 		.await
@@ -591,7 +619,9 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	// Attach a host-confirmed Verified amendment to `topics/deploy-rules.md` and rebuild.
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -626,7 +656,9 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	// 1. Part 1 stays at canonical path; Part 2 lives at sibling `-part2.md`.
@@ -726,7 +758,9 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut before = "Run checks";
 	for content in ["Run checks twice", "Run checks three times"] {
@@ -743,7 +777,9 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 			.unwrap();
 		revise(&mut tx, &mut doc, body).await;
 		tx.commit().await.unwrap();
-		sweep(&pool).await.unwrap();
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap();
 		let mut tx = pool.begin(&tenant).await.unwrap();
 		let body = active(&mut tx, &target).await.unwrap().body;
 		assert_eq!(body.matches(&block("checks", content)).count(), 1, "{body}");
@@ -779,7 +815,9 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 	doc.metadata.0["confirmed"] = json!({amendment.id.to_string():"checks"});
 	revise(&mut tx, &mut doc, body).await;
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut doc = active(&mut tx, &target).await.unwrap();
 	let confirmed = format!(
@@ -806,7 +844,9 @@ async fn sections_stay_editable_after_synthesis_and_after_clearing(
 	doc.metadata.0["confirmed"] = json!({});
 	revise(&mut tx, &mut doc, body).await;
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let cleared = active(&mut tx, &target).await.unwrap();
 	assert!(
@@ -858,7 +898,9 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let part = active(&mut tx, &target).await.unwrap();
@@ -908,7 +950,9 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 			.contains("Kestrel")
 	);
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert_eq!(rebuilt.title, "Runbook");
@@ -981,7 +1025,9 @@ async fn an_edit_outlives_the_source_of_a_title_that_was_copied_next_to_it(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let learned = source(&mut tx).await.unwrap();
 	let mut later = episode(&mut tx, &target, [learned].into(), "Tag after the build")
@@ -993,7 +1039,9 @@ async fn an_edit_outlives_the_source_of_a_title_that_was_copied_next_to_it(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let shown = active(&mut tx, &target).await.unwrap();
@@ -1011,7 +1059,9 @@ async fn an_edit_outlives_the_source_of_a_title_that_was_copied_next_to_it(
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let retired = documents(&mut tx, TENANT, vec![shown.id])
@@ -1149,7 +1199,9 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 		refs.push(reference);
 	}
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let listed = active(&mut tx, &job(MemoryScope::Tenant, INDEX_PATH))
@@ -1230,7 +1282,9 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	assert!(!listed.contains(&parts[1]), "{listed}");
 	tx.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let body = active(&mut tx, &target).await.unwrap().body;
 	assert!(
@@ -1241,7 +1295,12 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	assert!(listed.contains("(topics/legacy.md)"), "{listed}");
 	assert!(!listed.contains("parts/"), "{listed}");
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 0);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		0
+	);
 
 	// A topic that somebody put under `parts/` is not such a leftover, not even
 	// once it is split. Another sweep finds nothing to do.
@@ -1254,7 +1313,9 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 	let kept = source(&mut tx).await.unwrap();
 	episode(&mut tx, &own, [kept].into(), &long).await.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let split = job(scope.clone(), "parts/release-part2.md");
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut revisions = vec![];
@@ -1262,7 +1323,12 @@ async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_plac
 		revisions.push(active(&mut tx, part).await.unwrap().revision);
 	}
 	tx.commit().await.unwrap();
-	assert_eq!(sweep(&pool).await.unwrap(), 0);
+	assert_eq!(
+		crate::database::test_root(async |outside| sweep(outside, &pool).await)
+			.await
+			.unwrap(),
+		0
+	);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	for (part, revision) in [&own, &split].into_iter().zip(revisions) {
 		assert_eq!(active(&mut tx, part).await.unwrap().revision, revision);
@@ -1521,7 +1587,9 @@ async fn a_tenant_summary_comes_from_the_newest_episode_that_it_may_use(
 	);
 	tx.rollback().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let synthesized = active(&mut tx, &target).await.unwrap();
 	assert!(synthesized.revision > topic.revision);
@@ -1565,7 +1633,9 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	// The next synthesis reads the confirmation together with a new episode.
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -1582,7 +1652,9 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let shown = active(&mut tx, &target).await.unwrap();
 	assert_eq!(shown.verification, "verified");
@@ -1608,7 +1680,14 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 	)
 	.await
 	.unwrap();
-	sweep(&pool).await.unwrap();
+	// On a task of its own: this one holds the unsharing.
+	let sweeping = pool.clone();
+	tokio::spawn(crate::database::test_root(async move |outside| {
+		sweep(outside, &sweeping).await
+	}))
+	.await
+	.unwrap()
+	.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(active(&mut tx, &target).await.is_err());
 	let waiting = documents(&mut tx, TENANT, vec![shown.id])
@@ -1626,7 +1705,9 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 	tx.commit().await.unwrap();
 	unsharing.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert!(
@@ -1705,7 +1786,9 @@ async fn an_index_is_written_while_a_source_of_another_topic_is_withdrawn(
 		refs.push(from);
 	}
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut edit = pool.begin(&tenant).await.unwrap();
 	let mut withdrawal = pool.begin(&tenant).await.unwrap();
@@ -2006,13 +2089,17 @@ async fn tenant_dreaming_respects_opt_in_disabled(#[future] database: DatabaseFi
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(outcome.skipped_disabled);
 	assert_eq!(outcome.distilled_topics, 0);
 	assert_eq!(outcome.drafted_candidates, 0);
 
 	// sweep_tenant must not distill Node documents into Tenant while disabled.
-	sweep_tenant(&pool, TENANT).await.unwrap();
+	test_root(async |outside| sweep_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		active(&mut tx, &job(MemoryScope::Tenant, "topics/release.md"))
@@ -2178,7 +2265,9 @@ async fn multi_node_tenant_dreaming_excludes_leaks_and_separates_maturity_from_v
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(!outcome.skipped_disabled);
 	assert_eq!(outcome.distilled_topics, 3);
 	assert_eq!(outcome.drafted_candidates, 2);
@@ -2277,7 +2366,9 @@ async fn multi_node_tenant_dreaming_excludes_leaks_and_separates_maturity_from_v
 	tx.commit().await.unwrap();
 
 	// Idempotent re-run reuses existing candidates without creating duplicates.
-	let second = distill_tenant(&pool, TENANT).await.unwrap();
+	let second = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(second.drafted_candidates, 0);
 	assert_eq!(second.reused_candidates, 2);
 }
@@ -2341,7 +2432,9 @@ async fn unshare_withdraws_unapproved_candidate_and_deletion_notices_approved(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = distill_tenant(&pool, TENANT).await.unwrap();
+	let outcome = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(outcome.drafted_candidates, 1);
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -2437,7 +2530,9 @@ async fn unshare_withdraws_unapproved_candidate_and_deletion_notices_approved(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	distill_tenant(&pool, TENANT).await.unwrap();
+	test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let cand2 =
 		crate::apps::knowledge::models::memory_documents::MemoryDistilledCandidate::objects()
@@ -2542,7 +2637,9 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let first = distill_tenant(&pool, TENANT).await.unwrap();
+	let first = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(first.drafted_candidates, 1);
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
@@ -2692,7 +2789,9 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let rebuilt = distill_tenant(&pool, TENANT).await.unwrap();
+	let rebuilt = test_root(async |outside| distill_tenant(outside, &pool, TENANT).await)
+		.await
+		.unwrap();
 	assert_eq!(rebuilt.drafted_candidates, 1);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let versions =
@@ -2762,12 +2861,14 @@ async fn phase2_dispatch_overlaps_topic_transactions(
 	let mut tasks = tokio::task::JoinSet::new();
 	tasks.spawn(async move {
 		if candidates {
-			distill_tenant(&worker, TENANT)
+			test_root(async |outside| distill_tenant(outside, &worker, TENANT).await)
 				.await
 				.unwrap()
 				.distilled_topics
 		} else {
-			sweep(&worker).await.unwrap()
+			crate::database::test_root(async |outside| sweep(outside, &worker).await)
+				.await
+				.unwrap()
 		}
 	});
 	tokio::time::timeout(Duration::from_secs(30), async {
@@ -2817,7 +2918,9 @@ async fn dreaming_continues_while_memory_edit_is_disabled(#[future] database: Da
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(
 		active(&mut tx, &target)

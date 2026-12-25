@@ -55,8 +55,14 @@ impl Transactions {
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
 	}
-	pub async fn details(&self, actor: Actor, id: Uuid) -> Result<TransactionDetails> {
+	pub async fn details(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<TransactionDetails> {
 		application::details(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			&principal(&actor)?,
 			id,
@@ -65,8 +71,14 @@ impl Transactions {
 		.map(Into::into)
 		.map_err(Into::into)
 	}
-	pub async fn abort(&self, actor: Actor, id: Uuid) -> Result<Status> {
+	pub async fn abort(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<Status> {
 		application::abort(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			&principal(&actor)?,
 			id,
@@ -75,10 +87,14 @@ impl Transactions {
 		.map(Into::into)
 		.map_err(Into::into)
 	}
-	pub async fn participants(&self) -> Result<Vec<LocalStatus>> {
-		application::participants(&crate::bootstrap::transaction_management_repository(
-			&self.runtime,
-		))
+	pub async fn participants(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<LocalStatus>> {
+		application::participants(
+			outside,
+			&crate::bootstrap::transaction_management_repository(&self.runtime),
+		)
 		.await
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
@@ -93,36 +109,80 @@ impl Transactions {
 	}
 	pub(crate) async fn read_access(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: Admitted,
 		input: authority::Preflight,
 	) -> Result<serde_json::Value> {
-		authority::read_access(&self.runtime, &admitted, &input).await?;
+		authority::read_access(outside, &self.runtime, &admitted, &input).await?;
 		Ok(serde_json::json!({"authorized":true}))
 	}
 	pub(crate) async fn authority_ticket(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: Admitted,
 		id: Uuid,
 	) -> Result<authority::Preflight> {
-		authority::ticket(&self.runtime, &admitted, id).await
+		authority::ticket(outside, &self.runtime, &admitted, id).await
 	}
-	pub async fn reserve(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
+	pub async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		manifest: Share,
+	) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		require_atomic(&f, &admitted).await?;
-		participant::reserve(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		require_atomic(outside, &f, &admitted).await?;
+		participant::reserve(
+			outside,
+			&f,
+			Some(&admitted),
+			&admitted.sender.to_string(),
+			&manifest,
+		)
+		.await
 	}
-	pub async fn prepare(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
+	pub async fn prepare(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		manifest: Share,
+	) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::prepare(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::prepare(
+			outside,
+			&f,
+			Some(&admitted),
+			&admitted.sender.to_string(),
+			&manifest,
+		)
+		.await
 	}
-	pub async fn finish(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
+	pub async fn finish(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		manifest: Share,
+	) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::finish(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::finish(
+			outside,
+			&f,
+			Some(&admitted),
+			&admitted.sender.to_string(),
+			&manifest,
+		)
+		.await
 	}
-	pub async fn decision(&self, admitted: Admitted, id: Uuid) -> Result<Decision> {
+	pub async fn decision(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: Admitted,
+		id: Uuid,
+	) -> Result<Decision> {
 		let sender = admitted.sender.to_string();
 		let caller = Some(sender.as_str());
 		application::decision(
+			outside,
 			&crate::bootstrap::transaction_management_repository(&self.runtime),
 			caller,
 			id,
@@ -153,13 +213,17 @@ fn principal(actor: &Actor) -> Result<ExecutionPrincipal> {
 /// another Node of the same Tenant. Only a reservation asks: a participant that
 /// admitted the transaction prepares, commits and aborts it even after the
 /// registration changed, so recovery completes.
-async fn require_atomic(f: &Federation, admitted: &Admitted) -> Result<()> {
+async fn require_atomic(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	admitted: &Admitted,
+) -> Result<()> {
 	use crate::apps::identity::repositories::node_registrations as registrations;
 	let tenancy = aidash_application::tenancy::TenancyScope::Tenant(admitted.tenant.clone());
 	let allowed = f
 		.store
 		.pool
-		.atomic(&tenancy, async |tx| {
+		.atomic_with(outside, &tenancy, async |tx| {
 			let registered = registrations::get(
 				tx,
 				admitted.tenant.as_str(),

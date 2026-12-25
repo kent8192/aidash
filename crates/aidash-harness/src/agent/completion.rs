@@ -65,7 +65,7 @@ impl Executor<'_> {
 		if record.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
-			match self.judge_model(run, agent).await {
+			match self.judge_model(outside, run, agent).await {
 				Ok(_) => {
 					record = Some(VerdictRecord {
 						run_id: run.id,
@@ -130,14 +130,14 @@ impl Executor<'_> {
 				}
 			}
 		}
-		if home.task().await?.goal.as_deref() != Some(goal.as_str()) {
+		if home.task(outside).await?.goal.as_deref() != Some(goal.as_str()) {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
 		let prompt = if let Some(record) = record {
-			let record = match home.record_goal_verdict(&record).await {
+			let record = match home.record_goal_verdict(outside, &record).await {
 				Ok(record) => record,
-				Err(_) if home.task().await?.goal.as_deref() != Some(&goal) => {
+				Err(_) if home.task(outside).await?.goal.as_deref() != Some(&goal) => {
 					return self
 						.restart_after_goal_edit(run, token)
 						.await
@@ -200,10 +200,13 @@ impl Executor<'_> {
 			)
 		};
 		if let Some(guard) = guard {
-			guard.action("human.request", "run", run.id).await?;
+			guard
+				.action(outside, "human.request", "run", run.id)
+				.await?;
 		}
 		let request = home
 			.human_request(
+				outside,
 				run,
 				"INFORMATION_REQUEST",
 				&prompt,
@@ -229,6 +232,7 @@ impl Executor<'_> {
 
 	async fn judge_model(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		agent: &ExecutionAgent,
 	) -> Result<(EntityRef, ModelConfig)> {
@@ -239,7 +243,7 @@ impl Executor<'_> {
 		let judge = if remote {
 			None
 		} else {
-			self.environment.goal_judge_model(run).await?
+			self.environment.goal_judge_model(outside, run).await?
 		};
 		let definition = match judge {
 			Some(definition) => definition,
@@ -270,14 +274,14 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent).await?;
+		let (reference, config) = self.judge_model(outside, run, agent).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
 		let cache = if run.context.cache_features().model_calls {
 			Some(JudgeCache {
-				scope: self.environment.cache_scope(run).await?,
+				scope: self.environment.cache_scope(outside, run).await?,
 				run: run.id,
 				explicit: config.resolve_prompt_cache(agent.prompt_cache)
 					== CacheResolution::Markers,

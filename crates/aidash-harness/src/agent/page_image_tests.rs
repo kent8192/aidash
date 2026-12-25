@@ -162,7 +162,7 @@ impl ExecutionVisibility for NoVisibility {
 	async fn suspend(&mut self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -182,7 +182,7 @@ async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result
 
 #[async_trait]
 impl BindingResolver for HarnessBackend {
-	async fn tools(&self, _: &Run) -> Result<Tools> {
+	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
 		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
@@ -215,6 +215,7 @@ impl ExecutionCatalog for HarnessBackend {
 impl ExecutionStore for HarnessBackend {
 	async fn wait_events(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: i64,
 		_: &aidash_domain::WaitFilter,
@@ -269,7 +270,13 @@ impl ExecutionStore for HarnessBackend {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+		kind: &str,
+		data: Value,
+	) -> Result<Event> {
 		Ok(Event {
 			sequence: 1,
 			id: Uuid::new_v4(),
@@ -280,7 +287,11 @@ impl ExecutionStore for HarnessBackend {
 			created_at: chrono::Utc::now(),
 		})
 	}
-	async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<RunInput>> {
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
 	async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
@@ -341,13 +352,18 @@ impl ExecutionStore for HarnessBackend {
 		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(messages
 			.iter()
 			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -411,18 +427,32 @@ impl ExecutionHome for HarnessBackend {
 	fn has_local_authority(&self) -> bool {
 		true
 	}
-	async fn task(&self) -> Result<Task> {
+	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.0.task.lock().unwrap().clone())
 	}
-	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Task,
+		_: &Entry,
+	) -> Result<Task> {
 		Ok(self.0.task.lock().unwrap().clone())
 	}
-	async fn transition(&self, next: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		next: TaskStatus,
+	) -> Result<Task> {
 		let mut task = self.0.task.lock().unwrap();
 		task.status = next;
 		Ok(task.clone())
 	}
-	async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
+	async fn read_record(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: &str,
+	) -> Result<Value> {
 		let id: Uuid = id.parse().unwrap();
 		let inputs = self.0.inputs.lock().unwrap();
 		let input = inputs
@@ -443,38 +473,72 @@ impl ExecutionHome for HarnessBackend {
 			run_id: None,
 		}))
 	}
-	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
+	async fn read_record_chunk(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		unreachable!()
 	}
-	async fn observation(&self, _: usize, _: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		Ok(json!({}))
 	}
-	async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
+	async fn step_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		Ok(json!({}))
 	}
 	async fn observation_fitted(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: usize,
 		_: usize,
 		_: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>> {
 		unreachable!()
 	}
-	async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
+	async fn child_summary(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<ChildTaskSummary> {
 		Ok(ChildTaskSummary::default())
 	}
 	async fn complete(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		_: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
 		Ok(completion.clone())
 	}
-	async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Value,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn response_message(
@@ -498,7 +562,7 @@ impl InferenceReservation for HarnessBackend {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn abort(self: Box<Self>) -> Result<()> {
+	async fn abort(self: Box<Self>, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -511,20 +575,36 @@ impl ExecutionAuthority for HarnessBackend {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn tool(&self, _: &ToolCall, _: &aidash_domain::tool::ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn human_read(&self, _: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -532,15 +612,21 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		Ok(None)
 	}
-	async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 	) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -548,6 +634,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 		_: aidash_application::capabilities::approvals::Settlement,
@@ -617,6 +704,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -628,7 +716,7 @@ impl ExecutionAuthority for HarnessBackend {
 	async fn recheck_inference(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
@@ -724,7 +812,12 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> SemanticContextRead {
 		unreachable!()
 	}
-	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: &Value,
+	) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
@@ -732,22 +825,45 @@ impl ExecutionEnvironment for HarnessBackend {
 		}
 		Ok(())
 	}
-	async fn direct_skills(&self, _: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
-	async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+	async fn direct_skill_body(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<String>> {
 		Ok(None)
 	}
-	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+	async fn source_revision(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ContextSourceHandle,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
-	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<RetrievalScope> {
 		Ok(RetrievalScope {
 			tenant: "tenant-a".into(),
 			subject: "alice".into(),
@@ -759,25 +875,47 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &str,
 		_: ContextSourceFrame<'_>,
 	) -> Result<RetrievalKey> {
 		unreachable!()
 	}
-	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<usize> {
 		Ok(16_000)
 	}
-	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
+	async fn transition_terminal_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: TaskStatus,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn wait_for_inference_interruption(
@@ -798,6 +936,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {

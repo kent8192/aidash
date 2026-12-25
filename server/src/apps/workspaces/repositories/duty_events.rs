@@ -1199,6 +1199,7 @@ crate::native_record!(PendingDuty {
 /// Pages through Duties that have due `pending` events in `duty_events`,
 /// ordered by each Duty's oldest pending `seq`.
 pub(crate) async fn pending_duties(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after_seq: Option<i64>,
@@ -1224,7 +1225,7 @@ pub(crate) async fn pending_duties(
 		query.and_having(Func::min(Expr::col("seq").into()).gt(after_seq));
 	}
 	native::query_as(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await
 }
 
@@ -1677,6 +1678,7 @@ crate::native_record!(DueDelayedRef {
 
 /// Lists Delayed Events across Tenants whose `deliver_at <= now`, paged on `(deliver_at, id)` (#1656).
 pub(crate) async fn due_delayed_events(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -1704,7 +1706,7 @@ pub(crate) async fn due_delayed_events(
 	}
 	native::query_as::<DueDelayedRef>(&query.to_string(PostgresQueryBuilder))
 		.columns(&["tenant", "id", "deliver_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await
 }
 
@@ -2473,6 +2475,7 @@ pub(crate) async fn record_delivery(
 /// Forgets, across Tenants, deliveries older than the retention, at most
 /// `limit` per call. Returns how many went.
 pub(crate) async fn forget_deliveries(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	before: DateTime<Utc>,
 	limit: u64,
@@ -2494,7 +2497,7 @@ pub(crate) async fn forget_deliveries(
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(deleted.rows_affected())
 }
@@ -2523,7 +2526,11 @@ fn booking_ended() -> SimpleExpr {
 
 /// Drops, across Tenants, bookings whose Run ended (#1011): no event can be
 /// delivered to them any more. At most `limit` per call; returns how many.
-pub(crate) async fn forget_ended_bookings(pool: &Pool, limit: u64) -> Result<u64> {
+pub(crate) async fn forget_ended_bookings(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<u64> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let deleted = native::query(
 		&Query::delete()
@@ -2541,7 +2548,7 @@ pub(crate) async fn forget_ended_bookings(pool: &Pool, limit: u64) -> Result<u64
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(deleted.rows_affected())
 }
@@ -2853,13 +2860,14 @@ crate::native_record!(WebhookDeletion { tenant, id });
 /// resource succeeds. Lease a bounded batch in one bulk update without holding
 /// locks across per-row queries or external I/O.
 pub(crate) async fn claim_deletions(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 ) -> Result<Vec<WebhookDeletion>> {
 	// DutyTicks is a read-only discovery scope. Leasing a cleanup job
 	// requires a writable transaction across Tenants.
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery);
-	pool.atomic(&scope, async |tx| {
+	pool.atomic_with(outside, &scope, async |tx| {
 		let jobs: Vec<WebhookDeletion> = crate::database::lock_order::queries::query_all_as(
 			&mut *tx,
 			crate::database::lock_order::LockResource::DutyWebhookSecretDeletions,
@@ -2891,7 +2899,11 @@ pub(crate) async fn claim_deletions(
 	.await
 }
 
-pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result<()> {
+pub(crate) async fn finish_deletion(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: WebhookDeletion,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
 	native::query(
 		&Query::delete()
@@ -2900,7 +2912,7 @@ pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result
 			.and_where(Expr::col("id").eq(Expr::value(job.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(pool.in_scope(&scope))
+	.execute(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(())
 }

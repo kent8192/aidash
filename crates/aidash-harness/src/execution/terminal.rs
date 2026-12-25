@@ -6,10 +6,13 @@ use aidash_application::{
 use aidash_domain::{RunControl, TaskStatus};
 
 /// Receiver cancellation after revocation must not require reaching its Home node.
-pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
+pub async fn finish_cancelled(
+	outside: &mut aidash_application::OutsideTx,
+	scope: &mut dyn FailureScope,
+) -> Result<bool> {
 	if scope.metadata().control == RunControl::Cancelled
 		&& scope.target() == TaskStatus::Cancelled
-		&& scope.remote_grant().await?
+		&& scope.remote_grant(outside).await?
 	{
 		scope.finish(Ok(TaskStatus::Cancelled)).await?;
 		return Ok(true);
@@ -17,15 +20,18 @@ pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
 	Ok(false)
 }
 
-pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
-	scope.admit().await?;
+pub async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
+	scope: &mut dyn FailureScope,
+) -> Result<TaskStatus> {
+	scope.admit(outside).await?;
 	let result = async {
-		scope.deliver_inputs().await?;
-		let task = scope.task().await?;
+		scope.deliver_inputs(outside).await?;
+		let task = scope.task(outside).await?;
 		if task.status.is_terminal() {
 			return Ok(task.status);
 		}
-		Ok(scope.transition(scope.target()).await?.status)
+		Ok(scope.transition(outside, scope.target()).await?.status)
 	}
 	.await;
 	scope.finish_authority(result).await
@@ -61,15 +67,18 @@ pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) ->
 }
 
 /// A failed input delivery is deferred without starving ordinary runnable work.
-pub async fn pending(repository: &dyn TerminalRepository) -> Result<bool> {
-	let Some(run) = repository.pending_inputs().await? else {
+pub async fn pending(
+	outside: &mut aidash_application::OutsideTx,
+	repository: &dyn TerminalRepository,
+) -> Result<bool> {
+	let Some(run) = repository.pending_inputs(outside).await? else {
 		return Ok(false);
 	};
-	match repository.deliver_inputs(&run).await {
+	match repository.deliver_inputs(outside, &run).await {
 		Ok(()) => Ok(true),
 		Err(error) => {
 			tracing::warn!(run_id=%run.id, %error, "terminal run message delivery deferred");
-			repository.defer_inputs(run.id).await?;
+			repository.defer_inputs(outside, run.id).await?;
 			Ok(false)
 		}
 	}

@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::test_root;
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -72,12 +73,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					tenant,
 					serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -192,13 +193,14 @@ impl World {
 			pool: self.f.store.pool.clone(),
 		};
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = authorization
-			.catalog("acme", &node.node)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|binding| binding.entry_id == id && binding.entry_version == version)
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.catalog(outside, "acme", &node.node).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| binding.entry_id == id && binding.entry_version == version)
+		.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -217,10 +219,13 @@ impl World {
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -356,10 +361,13 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 	w.add_policies(Some("carol"), vec![]).await;
 	// Restrict the old version to `carol` alone: `alice` may no longer use it.
 	let node = common::default_node(&w.f.store, "acme").await;
-	let current = aidash_server::authorization::Authorization {
-		pool: w.f.store.pool.clone(),
-	}
-	.catalog("acme", &node.node)
+	let current = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: w.f.store.pool.clone(),
+		}
+		.catalog(outside, "acme", &node.node)
+		.await
+	})
 	.await
 	.unwrap()
 	.into_iter()
@@ -444,7 +452,12 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 		.0,
 		200
 	);
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	// The model is in the Run's Binding: withdrawing it stops the Run at its next boundary.
 	assert_eq!(set(approval(false, 1)).await, 200);
@@ -452,11 +465,14 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.causes);
 	let blocked = || async {
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -483,12 +499,14 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	);
 	assert!(!harness.worker_once().await.unwrap());
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 
@@ -532,8 +550,11 @@ impl World {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.f.store.pool.clone(),
 		};
-		let Actor::Subject(identity) = authorization.authenticate(&self.alice).await.unwrap()
-		else {
+		let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &self.alice).await
+		})
+		.await
+		.unwrap() else {
 			panic!("a Subject Credential authenticates a subject")
 		};
 		aidash_server::authorization::services::execution::operation_may_act(
@@ -548,10 +569,13 @@ impl World {
 	/// Restricts `id@version` on the default Node to the named subjects.
 	async fn restrict(&self, id: &str, version: &str, subjects: Vec<String>) {
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.catalog("acme", &node.node)
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.catalog(outside, "acme", &node.node)
+			.await
+		})
 		.await
 		.unwrap()
 		.into_iter()
@@ -684,7 +708,11 @@ async fn a_read_adds_to_the_retained_set_only_under_the_runs_own_authority(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: w.f.store.pool.clone(),
 	};
-	let Actor::Subject(identity) = authorization.authenticate(&w.alice).await.unwrap() else {
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &w.alice).await
+	})
+	.await
+	.unwrap() else {
 		panic!("a Subject Credential authenticates a subject")
 	};
 	let retained = async |inherited: bool| {
@@ -734,7 +762,11 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		.deployment
 		.node(common::second_node_in(f.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	common::approve_agent_on(&f, "acme", &agent, &second).await;
 	let (status, thread) = common::post(
 		&app,
@@ -754,7 +786,13 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0).id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0)
+	.id;
 	let set = async |node: &aidash_domain::nodes::NodeName, enabled: bool, revision: i64| {
 		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":enabled,"expected_revision":revision,"scope":"node"}))
 		.await
@@ -781,7 +819,11 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		let authorization = aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
 		};
-		let Actor::Subject(identity) = authorization.authenticate(&token).await.unwrap() else {
+		let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
+		.await
+		.unwrap() else {
 			panic!("a Subject Credential authenticates a subject")
 		};
 		let chain: Vec<String> = sqlx::query_scalar(
@@ -828,19 +870,27 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let (_, token, first) =
 		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let research = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
-	let other = f
+	let other = test_root(async |outside| f
 		.registry
-		.register(
+		.register(outside,
 			&tenant,
 			serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
 				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Read","bindings":[],"remove_default":["file_search","file_read"]}}))
 			.unwrap(),
 		)
-		.await
+		.await).await
 		.unwrap();
-	let first = f.store.task(&TEST_FIXTURE, first).await.unwrap();
+	let first = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, first).await
+	})
+	.await
+	.unwrap();
 	let thread = first.thread_id;
 	let (status, second) = common::post(
 		&app,
@@ -850,14 +900,17 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	)
 	.await;
 	assert_eq!(status, 200, "{second}");
-	let second = f
-		.store
-		.task(
-			&TEST_FIXTURE,
-			second["id"].as_str().unwrap().parse().unwrap(),
-		)
-		.await
-		.unwrap();
+	let second = aidash_server::database::test_root(async |outside| {
+		f.store
+			.task(
+				outside,
+				&TEST_FIXTURE,
+				second["id"].as_str().unwrap().parse().unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let planner = common::admitted_run(&f, "acme", &first, &research).await;
 	let reader = common::admitted_run(&f, "acme", &second, &other).await;
 	sqlx::query(
@@ -880,7 +933,10 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	for _ in 0..8 {
 		let _ = harness.worker_once().await;
 	}
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap();
 	let blocked = |run: Uuid| {
 		events
 			.iter()

@@ -114,8 +114,12 @@ impl PreparedSearch {
             json!({"point":point,"entry":entry.id,"revision":entry.revision,"digest":content.digest(),"agent":entry.agent}))
             .collect::<Vec<_>>()))
 	}
-	pub async fn check_points(&self, vector: &dyn VectorIndex) -> Result<()> {
-		if !self.points_present(vector).await? {
+	pub async fn check_points(
+		&self,
+		outside: &mut crate::OutsideTx,
+		vector: &dyn VectorIndex,
+	) -> Result<()> {
+		if !self.points_present(outside, vector).await? {
 			// Indexed points the entries still require are missing from the
 			// vector backend: the index needs repair, which waiting will not
 			// bring (ADR 0059). A backend that does not answer is `Unavailable`.
@@ -125,7 +129,11 @@ impl PreparedSearch {
 	}
 	/// Whether the vector backend holds every point the allowed entries need.
 	/// A backend that cannot answer is `Unavailable`.
-	async fn points_present(&self, vector: &dyn VectorIndex) -> Result<bool> {
+	async fn points_present(
+		&self,
+		outside: &mut crate::OutsideTx,
+		vector: &dyn VectorIndex,
+	) -> Result<bool> {
 		if self.allowed.is_empty() {
 			return Ok(true);
 		}
@@ -137,6 +145,7 @@ impl PreparedSearch {
 		} = self;
 		vector
 			.present(
+				outside,
 				&spec.vector,
 				&index.collection,
 				&index.tenant,
@@ -313,18 +322,10 @@ async fn prepare_reads(
 		incomplete,
 	})
 }
-pub async fn finish(
-	backend: &dyn VectorIndex,
-	scope: &mut dyn SemanticRetrievalSession,
-	prepared: PreparedSearch,
-	vector: &[f32],
-	strict: bool,
-) -> Result<SearchResult> {
-	let points = query_points(backend, &prepared, vector, strict).await?;
-	finish_with_points(scope, prepared, points, strict).await
-}
-
-async fn query_points(
+/// Rank `prepared`'s candidates with no transaction open. [`finish`] decides
+/// again on every point under the caller's lease.
+pub async fn query_points(
+	outside: &mut crate::OutsideTx,
 	backend: &dyn VectorIndex,
 	prepared: &PreparedSearch,
 	vector: &[f32],
@@ -332,6 +333,7 @@ async fn query_points(
 ) -> Result<Vec<aidash_domain::semantic::Point>> {
 	let points = backend
 		.query(
+			outside,
 			&prepared.spec.vector,
 			&prepared.index.collection,
 			vector,
@@ -356,7 +358,7 @@ async fn query_points(
 	Ok(points)
 }
 
-async fn finish_with_points(
+pub async fn finish(
 	scope: &mut dyn SemanticRetrievalSession,
 	prepared: PreparedSearch,
 	points: Vec<aidash_domain::semantic::Point>,
@@ -602,7 +604,7 @@ async fn search_or_outage(
 		SearchPhase::CheckPoints(prepared) => prepared,
 	};
 	// Outside any DB transaction: check vector store points before reserving an embedding.
-	match prepared.points_present(vector).await {
+	match prepared.points_present(outside, vector).await {
 		Ok(true) => {}
 		Ok(false) => return Err(Error::RemoteSemantic(Failure::IndexRepair)),
 		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
@@ -693,7 +695,7 @@ async fn search_or_outage(
 			Retrieval::Found(current.result)
 		});
 	}
-	let points = match query_points(vector, &current, &embedding, false).await {
+	let points = match query_points(outside, vector, &current, &embedding, false).await {
 		Ok(points) => points,
 		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
 		Err(error) => return Err(error),
@@ -718,7 +720,7 @@ async fn search_or_outage(
 					return Ok(found(prepared.result));
 				}
 				let max_image_bytes = prepared.spec.max_image_bytes;
-				let result = finish_with_points(scope, prepared, points, false).await?;
+				let result = finish(scope, prepared, points, false).await?;
 				if let (Some(attachment), Some((selected, _))) = (&input.attachment, selected_image)
 				{
 					recheck_image(scope, thread, attachment, max_image_bytes, selected).await?;

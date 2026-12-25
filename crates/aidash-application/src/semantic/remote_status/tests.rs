@@ -243,7 +243,7 @@ struct Repository {
 }
 #[async_trait]
 impl StatusRepository for Repository {
-	async fn latest(&self, _: Uuid) -> Result<Option<Record>> {
+	async fn latest(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		Err(Error::Internal("must not query disabled binding".into()))
 	}
@@ -254,12 +254,16 @@ async fn disabled_summary_does_not_touch_the_journal() {
 	let repository = Repository {
 		calls: AtomicUsize::new(0),
 	};
-	let status = load(
-		&repository,
-		Uuid::from_u128(22),
-		&Binding::Disabled {},
-		Some(Failure::Authority),
-	)
+	let status = crate::OutsideTx::test_root(async |outside| {
+		load(
+			outside,
+			&repository,
+			Uuid::from_u128(22),
+			&Binding::Disabled {},
+			Some(Failure::Authority),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(status.state, "disabled");
