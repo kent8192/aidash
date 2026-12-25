@@ -326,7 +326,8 @@ async fn hold_old_seats(
 	attempt: &AttemptRecord,
 ) -> Result<()> {
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
-		let run = RunInput::locked_run(&mut *tx, record.run).await?;
+		// The item's Runs may precede what the Migration holds already.
+		let run = RunInput::late_run(&mut *tx, record.run).await?;
 		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
 			let seat = seat_of(attempt, record.task).unwrap_or("the item");
 			return Err(Error::ToolRefused(

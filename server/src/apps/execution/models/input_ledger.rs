@@ -198,6 +198,26 @@ impl RunInput {
 		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
 	}
 
+	/// Takes the lock of [`Self::locked_run`] without reading the Run, for a
+	/// caller that writes the Run after rows that follow it (ADR 0256).
+	pub(crate) async fn hold_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		lock_order::scalar_optional::<Uuid>(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?
+		.map(|_| ())
+		.ok_or_else(|| Error::NotFound("run".into()))
+	}
+
 	/// [`Self::locked_run`] for a Run that may precede what the caller holds.
 	/// Only such a Run is refused instead of waited for (ADR 0256).
 	pub(crate) async fn late_run(
