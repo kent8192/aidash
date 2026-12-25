@@ -1767,7 +1767,11 @@ pub async fn native_store(database_url: &str, node: &str) -> Store {
 	let migrations = native_migrations().await;
 	postgres::apply_migrations(connection, &migrations).await;
 	owner.close().await;
-	let pool = sqlx::PgPool::connect(database_url).await.unwrap();
+	let pool = aidash_server::database::runtime::connect(database_url, 12)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	Store::from_pool(
 		pool,
 		aidash_domain::nodes::DeploymentId::parse(node).unwrap(),

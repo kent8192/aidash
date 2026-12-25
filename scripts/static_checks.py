@@ -4591,6 +4591,10 @@ TOKEN_REFUSAL = re.compile(r"\b(?:require_disposed|is_usable|continue_after)\s*\
 STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
 # These start their loops over themselves.
 RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+ASSERT_CURRENT_TASK = re.compile(r"\.\s*assert_current_task\s*\(")
+FALLIBLE_RETURN = re.compile(r"->\s*[^{;]*\b\w*Result\s*<")
+DRAIN_ERROR_RETURN = re.compile(r"->\s*[^{;]*\bDrainError\b")
+DISPOSED_CHECK = re.compile(r"\b(?:require_disposed|settle)\s*\(")
 
 
 def _loops_until_stopped(body):
@@ -4628,6 +4632,18 @@ def check_service_loops(root):
                 errors.append(
                     f"{rel}:{line}: {name} goes on after its OutsideTx refused further work, so it never works again; "
                     'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
+                )
+            if (
+                rel != OUTSIDE_TX_ROOT_DEF
+                and ASSERT_CURRENT_TASK.search(body)
+                and FALLIBLE_RETURN.search(header)
+                and not DRAIN_ERROR_RETURN.search(header)
+                and not DISPOSED_CHECK.search(body)
+            ):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} is fallible and calls assert_current_task without require_disposed, "
+                    "which panics after an unconfirmed disposal (#2015, ADR 0234)"
                 )
         for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
             depth, end = 0, match.end()

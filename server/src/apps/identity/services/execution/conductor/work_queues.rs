@@ -8942,6 +8942,9 @@ async fn dispatch_pending_for_thread_inner(
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> Result<()> {
+	outside
+		.require_disposed("work queue dispatch")
+		.map_err(crate::database::limits::refused_after_unconfirmed)?;
 	outside.assert_current_task("work queue dispatch");
 	crate::database::provider_io::require_no_transaction("work queue dispatch");
 	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = f

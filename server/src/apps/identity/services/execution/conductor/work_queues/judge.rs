@@ -1508,6 +1508,9 @@ async fn drive_settlement_with_provider(
 		pass.visited.append(&mut pass.selected);
 		match advanced {
 			Err(error) => {
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				defer_error(&mut deferred, error);
 				if !selected {
 					break;
@@ -1527,6 +1530,7 @@ async fn drive_settlement_with_provider(
 				))
 				.await;
 				let plan = match collected {
+					Err(err) if !outside.is_usable() => return Err(err),
 					// Nothing is decided and nothing is written. The item stays
 					// ready, with its lease and paid receipt if it has them, and
 					// a later evaluation reads the settled files.
@@ -1729,6 +1733,9 @@ async fn drive_settlement_with_provider(
 								.await
 							}
 							Err(error) => {
+								if !outside.is_usable() {
+									return Err(error);
+								}
 								let handed_off = f
 									.store
 									.control_pool
@@ -1737,7 +1744,7 @@ async fn drive_settlement_with_provider(
 									})
 									.await
 									.unwrap_or(false);
-								if !handed_off {
+								if !handed_off && outside.is_usable() {
 									// Never releases if `Dispatch::Started` or receipt exists.
 									release_unpaid_judge_lease(
 										outside,
@@ -1767,6 +1774,9 @@ async fn drive_settlement_with_provider(
 									root_thread_id,
 								))
 								.await;
+								if !outside.is_usable() {
+									break;
+								}
 							} else {
 								crate::apps::execution::repositories::settle::start(
 									f.clone(),
@@ -1777,6 +1787,9 @@ async fn drive_settlement_with_provider(
 						}
 					}
 					Err(error) => {
+						if !outside.is_usable() {
+							return Err(error);
+						}
 						defer_error(&mut deferred, error);
 						continue;
 					}
@@ -1787,6 +1800,7 @@ async fn drive_settlement_with_provider(
 		// wake is optional. Periodic evaluation rediscovers the same rows.
 		if pass.wake
 			&& !wake_failed
+			&& outside.is_usable()
 			&& let Err(error) = super::during_pass(
 				nonblocking_lock,
 				Box::pin(super::continue_pending(
@@ -1799,6 +1813,9 @@ async fn drive_settlement_with_provider(
 			)
 			.await
 		{
+			if !outside.is_usable() {
+				return Err(error);
+			}
 			defer_error(&mut deferred, error);
 			wake_failed = true;
 		}
@@ -2315,6 +2332,31 @@ async fn reserve_for_paid_judge(
 }
 
 async fn mirror_dispatch_authorized(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	nonblocking_lock: bool,
+) {
+	let f = f.clone();
+	let scope = scope.clone();
+	let candidate = candidate.clone();
+	let mirrored = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			mirror_dispatch_authorized_inner(outside, &f, &scope, &candidate, nonblocking_lock)
+				.await
+		})
+	})
+	.await;
+	match mirrored {
+		Ok(output) => output.apply_refusal_note(),
+		Err(error) => tracing::debug!(
+			%error,
+			"dispatch authorization already fenced in receipts; Journal mirror skipped while draining"
+		),
+	}
+}
+
+async fn mirror_dispatch_authorized_inner(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
@@ -4187,7 +4229,7 @@ async fn prepare_judge_call(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
 	if prepared.is_some() && attempt_index == 0 {
-		mirror_dispatch_authorized(outside, f, scope, candidate, nonblocking_lock).await;
+		mirror_dispatch_authorized(f, scope, candidate, nonblocking_lock).await;
 	}
 	Ok(prepared)
 }
