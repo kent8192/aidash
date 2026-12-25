@@ -2474,6 +2474,45 @@ pub(crate) async fn conclude(
 	Ok(())
 }
 
+/// Records that `event`, delivered to `run`, could not be handed over after all,
+/// without the decision that delivered it. Leaves an event of another Run alone.
+pub(crate) async fn fail_delivery(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	(event, run): (Uuid, Uuid),
+	reason: &str,
+) -> Result<()> {
+	// orm-query-exception: the row is locked, which Model::objects() cannot do.
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyEventRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(event)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyEventRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyEvents,
+			vec![crate::database::lock_order::LockKey::Uuid(event)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
+	else {
+		return Ok(());
+	};
+	row.outcome = EventOutcome::Failed.as_str().to_owned();
+	row.reason = Some(reason.to_owned());
+	row.router = None;
+	DutyEventRecord::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
 /// The Task and Run a booking made by the Run `run` of `thread` wakes. What a
 /// Duty's Router delivers to running work goes to that Thread's Conductor
 /// (ADR 0176), so a team member books for the Conductor of its Card; a Run that
