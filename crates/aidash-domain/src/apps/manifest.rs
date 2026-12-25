@@ -2,7 +2,7 @@
 use super::{agents::AppAgent, cdn::CdnDependency};
 use crate::{
 	Result,
-	app_api::{DeclaredEffect, DeclaredEffects},
+	app_api::{DeclaredEffect, DeclaredEffects, flows::DeclaredFlow},
 	registry::EntityRef,
 	tool::script::{
 		ScriptDependency, ScriptExampleTest, ScriptLanguage, ScriptReplay, ScriptToolConfig,
@@ -50,6 +50,9 @@ pub struct BundledToolManifest {
 	pub entry: String,
 	#[serde(default)]
 	pub declared_effects: Vec<String>,
+	/// What it may send past its Node once approved (#1657 d7).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub data_flows: Vec<DeclaredFlow>,
 	#[serde(default = "default_object_schema")]
 	pub input_schema: Value,
 	#[serde(default = "default_object_schema")]
@@ -88,6 +91,7 @@ impl BundledToolManifest {
 			source,
 			dependencies: self.dependencies.clone(),
 			declared_effects: self.declared_effects.clone(),
+			data_flows: self.data_flows.clone(),
 			replay: self.replay.unwrap_or(if writes {
 				ScriptReplay::Unsafe
 			} else {

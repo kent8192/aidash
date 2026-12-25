@@ -87,6 +87,14 @@ pub async fn record_run_aidash_read(
 #[serde(rename_all = "snake_case")]
 pub(super) enum AppSource {
 	Node,
+	/// Items `from..to` of a list of all Tasks of the Tenant, `total` long and
+	/// named by its content. Nothing was withheld from it when it was read.
+	TaskPage {
+		list: String,
+		from: usize,
+		to: usize,
+		total: usize,
+	},
 	NodeAdminister,
 	Thread(Uuid),
 	/// A question or approval a Run waits on, by its own reading rule.
@@ -184,7 +192,8 @@ pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Resu
 		else {
 			return Ok(false);
 		};
-		if source != AppSource::Node {
+		// The Threads and Tasks of a page are recorded beside it.
+		if !matches!(source, AppSource::Node | AppSource::TaskPage { .. }) {
 			sources.insert((node, source));
 		}
 	}

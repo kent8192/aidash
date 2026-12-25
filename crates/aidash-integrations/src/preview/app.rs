@@ -335,140 +335,22 @@ fn named_sse_events() -> Vec<&'static str> {
 	names
 }
 
+/// The script every app page loads. Playwright serves this same file.
+const APP_BRIDGE: &str = include_str!("bridge.js");
+
 fn bridge_script(frame_ancestor: &str) -> Option<String> {
 	let ancestor = origin(frame_ancestor).ok()?;
-	let ancestor_js = serde_json::to_string(&ancestor).ok()?;
-	let named_events_js = serde_json::to_string(&named_sse_events()).ok()?;
-	Some(format!(
-		r#"(() => {{
-	"use strict";
-	const ALLOWED_ORIGIN = {ancestor_js};
-	const EVENTS_URL = "{APP_EVENTS_PATH}";
-	const NAMED_EVENTS = {named_events_js};
-	const HIDDEN_CLOSE_MS = 5 * 60 * 1000;
-	const state = {{ theme: null, locale: null, node: null, placementId: null }};
-	let eventSource = null;
-	let hiddenTimer = null;
-
-	function closeEvents() {{
-		if (hiddenTimer !== null) {{
-			window.clearTimeout(hiddenTimer);
-			hiddenTimer = null;
-		}}
-		if (eventSource !== null) {{
-			eventSource.close();
-			eventSource = null;
-		}}
-	}}
-
-	function connectEvents() {{
-		if (eventSource !== null || typeof EventSource !== "function") return;
-		const source = new EventSource(EVENTS_URL);
-		eventSource = source;
-		const relay = (event) => {{
-			const detail = {{
-				event: event.type,
-				data: event.data,
-				lastEventId: event.lastEventId || ""
-			}};
-			window.dispatchEvent(new CustomEvent("aidash:event", {{ detail }}));
-			if (event.type !== "ready" && event.type !== "message") {{
-				const target = document.body || document.documentElement;
-				if (!target) return;
-				const eventName = "aidash:" + event.type;
-				if (window.htmx && typeof window.htmx.trigger === "function") {{
-					window.htmx.trigger(target, eventName, detail);
-				}} else {{
-					target.dispatchEvent(new CustomEvent(eventName, {{ bubbles: true, detail }}));
-				}}
-			}}
-		}};
-		source.addEventListener("ready", relay);
-		source.addEventListener("message", relay);
-		for (const eventName of NAMED_EVENTS) {{
-			source.addEventListener(eventName, relay);
-		}}
-	}}
-
-	window.addEventListener("message", (event) => {{
-		if (event.origin !== ALLOWED_ORIGIN || event.source !== window.parent) return;
-		const data = event.data;
-		if (!data || typeof data !== "object" || data.type !== "aidash:context") return;
-		if (data.theme === "dark" || data.theme === "light") {{
-			state.theme = data.theme;
-			document.documentElement.setAttribute("data-theme", data.theme);
-		}}
-		if (typeof data.locale === "string") {{
-			state.locale = data.locale;
-			document.documentElement.setAttribute("lang", data.locale);
-		}}
-		if (typeof data.node === "string") {{
-			state.node = data.node;
-		}}
-		if (typeof data.placementId === "string") {{
-			state.placementId = data.placementId;
-		}}
-		window.dispatchEvent(new CustomEvent("aidash:context", {{
-			detail: {{
-				theme: state.theme,
-				locale: state.locale,
-				node: state.node,
-				placementId: state.placementId
-			}}
-		}}));
-	}});
-
-	function navigate(path) {{
-		if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) return;
-		window.parent.postMessage({{ type: "aidash:navigate", path }}, ALLOWED_ORIGIN);
-	}}
-
-	function open(target, id, params) {{
-		if (typeof target !== "string" || typeof id !== "string" || !id) return;
-		const message = {{ type: "aidash:open", target, id }};
-		if (params && typeof params === "object") message.params = {{ ...params }};
-		window.parent.postMessage(message, ALLOWED_ORIGIN);
-	}}
-
-	window.addEventListener("popstate", () => {{
-		navigate(window.location.pathname + window.location.search + window.location.hash);
-	}});
-
-	document.addEventListener("visibilitychange", () => {{
-		if (document.hidden === true) {{
-			if (hiddenTimer === null) {{
-				hiddenTimer = window.setTimeout(closeEvents, HIDDEN_CLOSE_MS);
-			}}
-		}} else {{
-			if (hiddenTimer !== null) {{
-				window.clearTimeout(hiddenTimer);
-				hiddenTimer = null;
-			}}
-			connectEvents();
-		}}
-	}});
-
-	window.addEventListener("pagehide", closeEvents);
-
-	window.aidashBridge = Object.freeze({{
-		getContext: () => ({{
-			theme: state.theme,
-			locale: state.locale,
-			node: state.node,
-			placementId: state.placementId
-		}}),
-		navigate,
-		open,
-		connectEvents,
-		closeEvents
-	}});
-
-	if (document.hidden !== true) {{
-		connectEvents();
-	}}
-}})();
-"#
-	))
+	Some(
+		APP_BRIDGE
+			.replace(
+				"__ALLOWED_ORIGIN__",
+				&serde_json::to_string(&ancestor).ok()?,
+			)
+			.replace(
+				"__NAMED_EVENTS__",
+				&serde_json::to_string(&named_sse_events()).ok()?,
+			),
+	)
 }
 
 pub(super) fn sanitize_last_event_id(raw: &str) -> Option<String> {

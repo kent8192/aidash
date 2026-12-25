@@ -32,6 +32,7 @@ import {
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
+import { DataFlows } from "../data-flows";
 import { cn } from "../lib/utils";
 import { useI18n } from "../ui";
 import { AppDeclaredEffects } from "./app-effects";
@@ -643,6 +644,17 @@ export function TenantAppsAdminPage({
                           bundledTools={version.bundled_tools}
                           compact
                         />
+                        {version.approved &&
+                          !version.withdrawn &&
+                          version.bundled_tools
+                            .filter((tool) => tool.data_flows?.length)
+                            .map((tool) => (
+                              <DataFlows
+                                key={tool.name}
+                                toolId={`${selectedApp.id}.${tool.name}`}
+                                version={version.version}
+                              />
+                            ))}
                       </article>
                     );
                   })}

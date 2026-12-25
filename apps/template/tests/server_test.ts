@@ -119,7 +119,7 @@ Deno.test("GET / opens the document that loads the view", async () => {
   const page = await res.text();
   assert(page.startsWith("<!doctype html>"));
   assert(page.includes('hx-get="/view"'));
-  assert(page.includes('id="drawer-slot"'));
+  assert(page.includes('id="drawer"'));
   assertEquals(calls, []);
 });
 
@@ -155,11 +155,13 @@ Deno.test(
     assertEquals(calls, ["PlacementSettings"]);
     const formHtml = await formRes.text();
     assert(formHtml.includes('hx-post="/items"'));
+    // A refusal shows in the open form, not behind it.
+    assert(formHtml.includes('hx-target="#drawer-error"'));
   },
 );
 
 Deno.test(
-  "POST /items validates form, returns partial card + OOB drawer clear + HX-Trigger",
+  "POST /items validates form, returns partial card, closes the drawer + HX-Trigger",
   async () => {
     const { fetchFn } = makeMockFetch();
     const handler = createHandler({
@@ -190,9 +192,9 @@ Deno.test(
       }),
     );
     assertEquals(okRes.status, 201);
-    assertEquals(okRes.headers.get("hx-trigger"), "app-refresh");
+    assertEquals(okRes.headers.get("hx-trigger"), "aidash:close, app-refresh");
+    assertEquals(okRes.headers.get("hx-retarget"), "#items-list");
     const okHtml = await okRes.text();
     assert(okHtml.includes("New &lt;i&gt;task&lt;/i&gt;"));
-    assert(okHtml.includes('id="drawer-slot" hx-swap-oob="innerHTML"'));
   },
 );

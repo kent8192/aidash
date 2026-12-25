@@ -23,10 +23,10 @@
       defer
     ></script>
     <script src="/_aidash/bridge.js" defer></script>
-    <script src="/app.js" defer></script>
   </head>
   <body hx-ext="sse" sse-connect="/_aidash/events">
     <div class="app-frame">
+      <p data-aidash-notice class="app-notice" role="alert"></p>
       <main
         id="app-content"
         class="app-main"
@@ -39,7 +39,12 @@
           <p class="app-muted">Loading…</p>
         </section>
       </main>
-      <div id="drawer-slot" class="app-drawer-slot" aria-live="polite"></div>
+      <dialog
+        id="drawer"
+        class="app-drawer"
+        aria-labelledby="drawer-title"
+        closedby="any"
+      ></dialog>
     </div>
   </body>
 </html>

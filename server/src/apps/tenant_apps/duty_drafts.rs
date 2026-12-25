@@ -217,6 +217,7 @@ pub async fn create(
 		let duty = aidash_application::duties::register_in(&mut scope, &node, definition)
 			.await
 			.map_err(Error::from)?;
+		duties::bind_placement(&mut *scope.access.tx, &tenant, (duty.id, placement)).await?;
 		for trigger in draft.triggers {
 			add_trigger(&mut scope, &duty, trigger).await?;
 		}

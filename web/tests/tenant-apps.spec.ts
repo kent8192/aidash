@@ -889,3 +889,139 @@ test("a Tenant Administrator is told once that an original has a new version", a
   // What was read stays read after the page loads again.
   await expect(bell.locator("span")).toHaveCount(0);
 });
+
+/** The data flows of the sample's bundled tool, kept in memory. */
+async function mockDataFlows(page: Page, mayApprove = true) {
+  const { apps, mutations } = await mockTenantAppsDashboard(page);
+  const read = ["aidash:tasks"];
+  Object.assign(apps[0].versions[1].bundled_tools[0], {
+    data_flows: [
+      { read, to: "collection:measurement", coverage: "complete" },
+      { read, to: "bell", coverage: "visible" },
+    ],
+  });
+  const source = (name: string, label: string) => ({
+    source: name,
+    label,
+    approved: false,
+    approved_by: null as string | null,
+    approved_at: null as string | null,
+  });
+  const state = {
+    id: "acme/invoice-board.export_csv",
+    version: "2.0.0",
+    node: defaultNode.name,
+    nodes: [{ name: defaultNode.name, label: "Main" }],
+    may_approve: mayApprove,
+    flows: [
+      {
+        to: "collection:measurement",
+        coverage: "complete",
+        read,
+        readers: {
+          kind: "people",
+          people: [
+            { subject: "alice", display_name: "Alice" },
+            { subject: "bob", display_name: null },
+          ],
+        },
+        destination_exists: true,
+        sources: [source("sales", "Sales"), source("legal", "Legal")],
+      },
+      {
+        to: "bell",
+        coverage: "visible",
+        read,
+        readers: { kind: "requester" },
+        destination_exists: true,
+        sources: [source("sales", "Sales")],
+      },
+    ],
+  };
+  await page.route("**/script/data-flows*", async (route) => {
+    const request = route.request();
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        to: string;
+        source: string;
+        approved: boolean;
+      };
+      mutations.push({
+        method: "PUT",
+        path: new URL(request.url()).pathname,
+        body,
+      });
+      const decided = state.flows
+        .find((flow) => flow.to === body.to)
+        ?.sources.find((candidate) => candidate.source === body.source);
+      Object.assign(decided ?? {}, {
+        approved: body.approved,
+        approved_by: body.approved ? "alice" : null,
+        approved_at: body.approved ? "2026-12-25T00:00:00Z" : null,
+      });
+    }
+    await route.fulfill({ json: state });
+  });
+  return { mutations };
+}
+
+test("each source of a bundled tool is approved for one destination after its readers were shown", async ({
+  page,
+}) => {
+  const { mutations } = await mockDataFlows(page);
+  await page.goto("/settings?view=apps");
+
+  const flows = page.getByRole("region", {
+    name: "Data from outside the Node: acme/invoice-board.export_csv",
+  });
+  await expect(flows.getByText("Needs the whole Tenant")).toHaveCount(1);
+  await flows
+    .getByRole("button", {
+      name: "Approve data from Sales to the Collection “measurement”",
+    })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Read by: 2 people: Alice, bob");
+  await expect(dialog).toContainText(
+    "Whoever can read the destination can read the result",
+  );
+  expect(mutations).toEqual([]);
+  await dialog.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(flows.getByText("Approved", { exact: true })).toHaveCount(1);
+
+  await flows
+    .getByRole("button", {
+      name: "Withdraw the approval from Sales to the Collection “measurement”",
+    })
+    .click();
+  await expect(flows.getByText("Approved", { exact: true })).toHaveCount(0);
+  const decision = {
+    node: defaultNode.name,
+    to: "collection:measurement",
+    source: "sales",
+  };
+  expect(mutations).toEqual(
+    [true, false].map((approved) => ({
+      method: "PUT",
+      path: "/api/registry/acme%2Finvoice-board.export_csv/2.0.0/script/data-flows",
+      body: { ...decision, approved },
+    })),
+  );
+});
+
+test("a person who may not approve data flows sees them without buttons", async ({
+  page,
+}) => {
+  await mockDataFlows(page, false);
+  await page.goto("/settings?view=apps");
+
+  const flows = page.getByRole("region", {
+    name: "Data from outside the Node: acme/invoice-board.export_csv",
+  });
+  await expect(
+    flows.getByText("Only a Tenant Administrator can approve."),
+  ).toBeVisible();
+  await expect(flows.getByText("Not approved")).toHaveCount(3);
+  await expect(flows.getByRole("button", { name: /Approve/ })).toHaveCount(0);
+});

@@ -798,6 +798,7 @@ async fn private_documents<E: OrmExecutor>(
 	)?)
 }
 
+pub(crate) mod data_flows;
 pub mod marketplace_recalls;
 pub mod script_tools;
 

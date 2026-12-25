@@ -1,5 +1,7 @@
-// Progressive enhancement for Kanban drag-and-drop and drawer dismissal.
-// Kept in a same-origin static module so zero inline handlers are required.
+// What neither HTML nor htmx can do: dragging a card to a column, and turning
+// the viewer's local time into an instant, for which only the browser knows the
+// zone. A refresh also stays on its page and spares a form being filled in.
+// Everything else comes from `/_aidash/bridge.js`.
 (() => {
   let draggedCard = null;
 
@@ -123,20 +125,5 @@
   document.addEventListener("input", (event) => {
     if (event.target.type === "datetime-local")
       event.target.setCustomValidity("");
-  });
-
-  document.addEventListener("click", (event) => {
-    const close = event.target.closest("[data-drawer-close]");
-    if (!close) return;
-    const slot = document.getElementById("drawer-slot");
-    if (slot) slot.innerHTML = "";
-  });
-
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    const slot = document.getElementById("drawer-slot");
-    if (slot && slot.innerHTML.trim() !== "") {
-      slot.innerHTML = "";
-    }
   });
 })();

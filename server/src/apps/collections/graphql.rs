@@ -34,7 +34,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::collections::RecordWriteOp;
-use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope};
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope, DeclaredEffect};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
@@ -84,7 +84,11 @@ async fn enforce_records_read<'a>(
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
-	if gql.scope.require_node_read(&node_name).is_err() {
+	if gql
+		.scope
+		.require_node_read(&node_name, &DeclaredEffect::RecordsRead)
+		.is_err()
+	{
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
 		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
@@ -213,6 +217,7 @@ fn parse_aidash_params(
 	Ok(AidashQueryParams {
 		include_total: ctx.look_ahead().field("total").exists(),
 		include_items: ctx.look_ahead().field("items").exists(),
+		complete: false,
 		node,
 		filter: parse_filter(filter)?,
 		sort: parse_sort_specs(sort)?,
@@ -1046,6 +1051,17 @@ pub enum RuleKindGql {
 	Reference,
 }
 
+/// Which Tasks a list is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Enum)]
+#[graphql(name = "TaskCoverage")]
+pub enum TaskCoverageGql {
+	/// Those the viewer can read.
+	#[default]
+	Visible,
+	/// Every Task of the Tenant. Refused when one of them cannot be read.
+	Complete,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub enum SortDirectionGql {
 	Asc,
@@ -1531,9 +1547,11 @@ impl QueryRoot {
 		sort: Option<Vec<SortSpecInput>>,
 		limit: Option<i32>,
 		offset: Option<i32>,
+		#[graphql(default)] coverage: TaskCoverageGql,
 	) -> async_graphql::Result<AidashTaskPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		let mut params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		params.complete = coverage == TaskCoverageGql::Complete;
 		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
 			.map_err(app_api_script::gql_error)?;

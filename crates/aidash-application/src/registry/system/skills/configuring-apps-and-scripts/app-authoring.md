@@ -30,7 +30,6 @@ Always build new Tenant Apps from the standard modular template (`apps/template/
     actions.ts          # POST/PATCH/DELETE mutations
   static/
     index.html          # HTMX 2.0.4 + SSE shell consuming /_aidash/theme.css
-    app.js              # Bridge, theme/locale sync, drawer close, fold persistence
     styles.css          # Night Ops dark/light stylesheet
   tests/
     lib_test.ts         # Utility tests
@@ -42,7 +41,7 @@ Always build new Tenant Apps from the standard modular template (`apps/template/
 - **Keep `server.ts` thin (<= 400 lines):** Wire `AppApiClient`, `Router`, and `registerRoutes(router)` only; put GraphQL in `api/`, pure rules in `domain/`, HTML in `views/`, and handlers in `routes/`.
 - **Auto-escaping HTML (`lib/html.ts`):** Build every HTML fragment with `` html`...` `` so every interpolated value is escaped automatically. Reserve `raw(...)` strictly for trusted static fragments. Never assemble HTML with plain template strings and manual `escapeHtml(...)` calls.
 - **Declarative routing (`lib/router.ts`):** Register routes with `router.get("/forms/items/:id", ...)` and `router.post("/items", ...)` backed by `URLPattern` instead of regex `if` chains.
-- **Load only what each route needs:** `GET /forms/*` should fetch only placement/form metadata instead of reloading every list record; `POST` mutations should avoid double-loading full pages when a partial swap + `clearSlot("drawer-slot")` OOB + `HX-Trigger: app-refresh` suffices.
+- **Load only what each route needs:** `GET /forms/*` should fetch only placement/form metadata instead of reloading every list record; `POST` mutations should avoid double-loading full pages when a partial swap + `HX-Trigger: aidash:close, app-refresh` suffices. A form targets the place for its errors and the route retargets what it returns on success.
 - **Typed form parsing (`lib/forms.ts`):** Use `FormParser.fromRequest(request)` so invalid inputs consistently return HTTP `422` without crashing or leaking tokens.
 - **Time zones:** Always format timestamps in `viewer.timeZone` (and `viewer.locale`) using `formatInTimeZone(...)` from `lib/format.ts`.
 

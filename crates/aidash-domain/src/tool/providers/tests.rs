@@ -238,6 +238,7 @@ fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() 
 				source: "print('{}')".into(),
 				dependencies: vec![],
 				declared_effects: vec![],
+				data_flows: vec![],
 				replay,
 				input_schema: json!({"type":"object"}),
 				output_schema: json!({"type":"object"}),

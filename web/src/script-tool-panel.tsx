@@ -23,6 +23,7 @@ import {
   InvocationGone,
   type InvocationStatus,
 } from "./script-invocation";
+import { DataFlows } from "./data-flows";
 import { apiFetch, ApiError } from "./transport";
 import { useI18n } from "./ui";
 
@@ -401,6 +402,8 @@ export function ScriptToolPanel({
           </Hint>
         )}
       </div>
+
+      <DataFlows toolId={toolId} version={version} />
 
       <div className="grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">

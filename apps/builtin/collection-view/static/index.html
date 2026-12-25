@@ -28,6 +28,7 @@
   <!-- Collection View declares records:read/records:write (not aidash:*), so it subscribes to data_change. -->
   <body hx-ext="sse" sse-connect="/_aidash/events">
     <div class="cv-frame">
+      <p data-aidash-notice class="cv-notice" role="alert"></p>
       <main
         id="app-content"
         class="cv-main"
@@ -51,7 +52,12 @@
           <p class="cv-skeleton-caption">Starting Collection View...</p>
         </section>
       </main>
-      <div id="drawer-slot" class="cv-drawer-slot" aria-live="polite"></div>
+      <dialog
+        id="drawer"
+        class="cv-drawer"
+        aria-labelledby="drawer-title"
+        closedby="any"
+      ></dialog>
     </div>
   </body>
 </html>

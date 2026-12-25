@@ -1,6 +1,6 @@
 //! `scriptTool` and `callScriptTool` (#1657 d9, d12, d13).
 use super::{node_of, record_child_read};
-use crate::apps::collections::service::open_app_access;
+use crate::apps::collections::{data_flows::open_app_output, service::open_app_access};
 use crate::apps::registry::repositories::script_tools::{
 	InvocationRecord, list_dependencies, list_tests,
 };
@@ -119,7 +119,7 @@ pub async fn call_script_tool(
 	};
 	let node = node_of(scope, node)?;
 	crate::http::waiting::admit(&identity.tenant)?;
-	let mut access = open_app_access(&f.store, identity, scope).await?;
+	let mut access = open_app_output(&f.store, identity, scope, None).await?;
 	let call = if scope.caller_kind == AppCallerKind::ViewerToken {
 		let deployment = f.config.deployment.as_str();
 		let started = screen_calls::start(

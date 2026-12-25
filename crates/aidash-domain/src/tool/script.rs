@@ -1,7 +1,10 @@
 //! Script tool contracts, validation, and unified Declared Effects checks (#1657).
 use crate::{
 	Error, Result,
-	app_api::{DeclaredEffect, DeclaredEffects},
+	app_api::{
+		DeclaredEffect, DeclaredEffects,
+		flows::{DeclaredFlow, validate_declared_flows},
+	},
 	registry::EntityRef,
 };
 use schemars::JsonSchema;
@@ -182,6 +185,9 @@ pub struct ScriptToolConfig {
 	pub dependencies: Vec<ScriptDependency>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub declared_effects: Vec<String>,
+	/// What it may send past its Node once approved (#1657 d7).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub data_flows: Vec<DeclaredFlow>,
 	pub replay: ScriptReplay,
 	pub input_schema: Value,
 	pub output_schema: Value,
@@ -204,6 +210,7 @@ impl ScriptToolConfig {
 			source,
 			dependencies,
 			declared_effects,
+			data_flows,
 			replay,
 			input_schema,
 			output_schema,
@@ -219,6 +226,7 @@ impl ScriptToolConfig {
 			source,
 			dependencies,
 			declared_effects,
+			data_flows,
 			replay,
 			input_schema,
 			output_schema,
@@ -242,7 +250,7 @@ impl ScriptToolConfig {
 	}
 
 	pub fn validate(&self) -> Result<DeclaredEffects> {
-		validate_script_config(
+		let effects = validate_script_config(
 			self.language,
 			&self.source,
 			&self.dependencies,
@@ -252,7 +260,9 @@ impl ScriptToolConfig {
 			&self.output_schema,
 			&self.examples,
 			self.bundled_app.as_ref(),
-		)
+		)?;
+		validate_declared_flows(&self.data_flows, &effects)?;
+		Ok(effects)
 	}
 }
 

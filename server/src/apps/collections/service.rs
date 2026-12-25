@@ -9,6 +9,7 @@
 //! Commits every transaction via `access.finish(...)` before calling
 //! `duty_events::process_duty` best-effort for affected Duties.
 use super::aidash_audit::{AppSource, record_app_read, record_source};
+use super::data_flows::require_output;
 use super::query_builder::AggregateRowResult;
 use super::repository::{
 	self, AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
@@ -22,7 +23,10 @@ use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{
+	AppCallerScope,
+	flows::{FlowDestination, FlowTarget},
+};
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
 use aidash_domain::nodes::NodeName;
@@ -76,6 +80,30 @@ impl<'a> RecordsCaller<'a> {
 			app: Some(context),
 			scope,
 			reads,
+		}
+	}
+
+	/// Opens a request that writes Records of `collection`. `None` changes the
+	/// Collections of the Node themselves, which no data flow can name.
+	async fn open_write(
+		self,
+		f: &Federation,
+		node: &str,
+		action: &str,
+		collection: Option<Uuid>,
+	) -> CollectionsResult<(Access, NodeName)> {
+		let scope = self.scope;
+		let (mut access, name) = self.open(f, node, action).await?;
+		let Some(scope) = scope else {
+			return Ok((access, name));
+		};
+		let to = collection.map(|id| FlowDestination::Collection { id });
+		match require_output(&mut access, scope, to).await {
+			Ok(()) => Ok((access, name)),
+			Err(error) => access
+				.finish(Err(error))
+				.await
+				.map_err(CollectionsError::from),
 		}
 	}
 
@@ -302,6 +330,37 @@ pub(crate) async fn open_app_access(
 	}
 }
 
+/// The Collections of a Node by name, for whom a data flow may name one.
+pub(crate) struct NodeCollections(std::collections::BTreeMap<String, Uuid>);
+
+impl NodeCollections {
+	pub(crate) async fn load(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+		node: &NodeName,
+	) -> crate::Result<Self> {
+		let found = repository::list_collections(tx, tenant, node.as_str(), false).await?;
+		Ok(Self(
+			found.into_iter().map(|view| (view.name, view.id)).collect(),
+		))
+	}
+
+	pub(crate) fn id(&self, name: &str) -> Option<Uuid> {
+		self.0.get(name).copied()
+	}
+
+	/// Where output to `target` goes now. `None` for a Collection that is not there.
+	pub(crate) fn destination(&self, target: &FlowTarget) -> Option<FlowDestination> {
+		Some(match target {
+			FlowTarget::Bell => FlowDestination::RequesterBell,
+			FlowTarget::Collection(name) => FlowDestination::Collection { id: self.id(name)? },
+			FlowTarget::Topic(topic) => FlowDestination::Topic {
+				topic: topic.clone(),
+			},
+		})
+	}
+}
+
 pub async fn create_collection<'a>(
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
@@ -310,7 +369,10 @@ pub async fn create_collection<'a>(
 	retention_days: Option<i32>,
 ) -> CollectionsResult<CollectionView> {
 	let parsed_name = CollectionName::parse(name)?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, None)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
@@ -401,7 +463,10 @@ pub async fn delete_collection<'a>(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, None)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
@@ -427,7 +492,10 @@ pub async fn restore_collection<'a>(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, None)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<CollectionView> = async {
 		let restored = repository::restore_collection(
@@ -491,7 +559,10 @@ pub async fn set_rule<'a>(
 	spec: &CollectionRuleSpec,
 ) -> CollectionsResult<CollectionRuleView> {
 	let parsed_path = FieldPath::parse(field_path)?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, None)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionRuleView> = async {
@@ -520,7 +591,10 @@ pub async fn remove_rule<'a>(
 	collection_id: Uuid,
 	rule_id: Uuid,
 ) -> CollectionsResult<()> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, None)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<()> = async {
 		repository::remove_rule(
@@ -570,7 +644,10 @@ pub async fn insert_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_USE, Some(collection_id))
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -606,7 +683,10 @@ pub async fn update_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_USE, Some(collection_id))
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -642,7 +722,10 @@ pub async fn delete_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_USE, Some(collection_id))
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -676,7 +759,10 @@ pub async fn restore_record<'a>(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_ADMINISTER, Some(collection_id))
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
@@ -714,7 +800,10 @@ pub async fn batch_write<'a>(
 	let needs_admin = operations
 		.iter()
 		.any(|op| matches!(op, BatchOp::Restore { .. }));
-	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open_write(f, node, NODE_USE, Some(collection_id))
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<Vec<BatchOpOutcome>>> = async {

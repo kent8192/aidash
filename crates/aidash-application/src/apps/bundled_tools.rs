@@ -70,6 +70,7 @@ fn descriptor(deployment: &str, name: &str, config: ScriptToolConfig) -> ToolDes
 			source: config.source,
 			dependencies: config.dependencies,
 			declared_effects: config.declared_effects,
+			data_flows: config.data_flows,
 			replay: config.replay,
 			input_schema: config.input_schema,
 			output_schema: config.output_schema,

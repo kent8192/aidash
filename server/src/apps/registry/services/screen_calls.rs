@@ -82,7 +82,7 @@ pub(crate) async fn start(
 			run_id: None,
 			task_id: None,
 			duty_id: None,
-			caller_kind: "viewer_token",
+			caller_kind: script_tools::SCREEN_CALLER,
 			caller_subject: &subject,
 			parent_invocation_id: None,
 			input,

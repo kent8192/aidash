@@ -214,47 +214,52 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 }
 
 #[test]
-fn only_a_builtin_apps_script_reads_past_its_own_node() {
-	let own = NodeName::parse("calm-river-abcd1234").unwrap();
-	let other = NodeName::parse("bold-maple-efgh5678").unwrap();
-	let script = |app: Option<&str>, caller_kind| AppCallerScope {
+fn a_script_tool_reads_past_its_own_node_only_what_a_flow_names() {
+	use super::flows::{ApprovedFlow, FlowCoverage, FlowDestination, FlowSource};
+	const TASKS: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Tasks);
+	const SPEND: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Spend);
+	let own = NodeName::derived("own");
+	let other = NodeName::derived("other");
+	let flow = |source, read| ApprovedFlow {
+		source,
+		read,
+		destination: FlowDestination::RequesterBell,
+		coverage: FlowCoverage::Visible,
+	};
+	let script = |app: Option<&str>, caller_kind, data_flows| AppCallerScope {
 		caller_kind,
 		app: app.map(|id| crate::registry::EntityRef {
 			id: id.into(),
 			version: "1.0.0".into(),
 		}),
+		data_flows,
 		..AppCallerScope::inline_script(own.clone(), Uuid::now_v7(), None, None)
 	};
+	let approved = vec![
+		flow(FlowSource::Node(other.clone()), TASKS),
+		flow(FlowSource::Tenant, SPEND),
+	];
 
-	let reports = script(Some("aidash.reports"), AppCallerKind::ScriptRun);
-	assert!(reports.require_node_read(&own).is_ok());
-	assert!(reports.require_node_read(&other).is_ok());
-	assert_eq!(reports.only_node_read(), None);
+	let approved_tool = script(None, AppCallerKind::ScriptRun, approved.clone());
+	assert!(approved_tool.reads_node(&own, &SPEND));
+	assert!(approved_tool.require_node_read(&other, &TASKS).is_ok());
+	assert!(approved_tool.require_node_read(&other, &SPEND).is_err());
+	assert!(approved_tool.reads_one_node(&TASKS));
+	assert!(!approved_tool.reads_one_node(&SPEND));
 	// What it changes stays in its own Node.
-	assert!(reports.require_node(&other).is_err());
-	assert_eq!(reports.only_node(), Some(&own));
+	assert!(approved_tool.require_node(&other).is_err());
 
 	for walled in [
-		script(None, AppCallerKind::ScriptRun),
-		script(Some("board"), AppCallerKind::ScriptRun),
-		script(Some("aidashx"), AppCallerKind::ScriptRun),
-		script(Some("aidash.reports"), AppCallerKind::InlineScript),
+		script(None, AppCallerKind::ScriptRun, vec![]),
+		// A built-in app's tool is no exception.
+		script(Some("aidash.reports"), AppCallerKind::ScriptRun, vec![]),
+		// Code without a version has nothing anyone could approve.
+		script(None, AppCallerKind::InlineScript, approved),
 	] {
-		assert!(walled.require_node_read(&own).is_ok());
-		assert!(walled.require_node_read(&other).is_err());
-		assert_eq!(walled.only_node_read(), Some(&own));
+		assert!(walled.require_node_read(&own, &TASKS).is_ok());
+		assert!(walled.require_node_read(&other, &TASKS).is_err());
+		assert!(walled.reads_one_node(&SPEND));
 	}
-
-	// A Placement still bounds it.
-	let placed = AppCallerScope {
-		placement: Some(PlacementScope::Node {
-			placement_id: None,
-			node: own.clone(),
-		}),
-		..reports
-	};
-	assert!(!placed.reads_node(&other));
-	assert_eq!(placed.only_node_read(), Some(&own));
 }
 
 #[test]
