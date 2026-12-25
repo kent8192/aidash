@@ -147,7 +147,7 @@ impl Step {
 		// Most steps go on in a Stint that already started.
 		if let (Some(started), Some(guard)) =
 			(self.run.recovery.task_layer_stint, self.guard.as_ref())
-			&& guard.open_stint().await? == Some(started)
+			&& guard.open_stint(outside).await? == Some(started)
 		{
 			return Ok(());
 		}
@@ -155,7 +155,6 @@ impl Step {
 		// and start place the Task Pod, call the Runner and read saved trees:
 		// none of it holds the Run's lease (ADR 0255 §4), which comes back
 		// checked once they are done.
-		let store = &self.federation.store;
 		let held = match &self.guard {
 			Some(guard) => guard.release().await?,
 			None => false,
@@ -170,7 +169,7 @@ impl Step {
 		)
 		.await;
 		if held && let Some(guard) = &self.guard {
-			guard.rejoin(store).await?;
+			guard.rejoin().await?;
 		}
 		if let Some((stint, notices)) = started? {
 			for notice in notices {
@@ -646,16 +645,21 @@ impl FailureScope for Failure {
 			.await
 			.map_err(Into::into)
 	}
-	async fn task(&mut self) -> Result<Task> {
+	async fn task(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Home::for_delivery(self.federation.clone(), self.record.metadata.clone())
 			.with_authority(self.guard.as_ref().and_then(DeliveryGuard::local_authority))
-			.task()
+			.task(outside)
 			.await
 			.map_err(Into::into)
 	}
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task> {
 		self.federation
 			.transition_terminal_metadata(
+				outside,
 				&self.record.metadata,
 				status,
 				self.guard.as_ref().and_then(DeliveryGuard::local_authority),

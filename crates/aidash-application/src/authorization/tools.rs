@@ -1,8 +1,8 @@
 //! Current tool authority, plugin delegation, and builtin visibility are use cases.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	capabilities::approvals::{CALL_UNAPPROVED, INVOKE},
-	ports::authorization::tools::AgentToolRepository,
+	ports::authorization::tools::{AgentToolRepository, AgentToolScope, MemberAuthority},
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
@@ -27,13 +27,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// Replace foreign authority under one retained lease before evaluating a tool flag.
+/// Replace foreign authority before evaluating a tool flag.
 pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 	if !repository.is_remote() {
 		return Ok(());
 	}
-	let mut scope = repository.lease().await?;
-	if !scope.replace_remote_authority().await? {
+
+	if !repository.replace_remote_authority().await? {
 		return Err(Error::ForbiddenBecause(
 			ForbiddenReason::CrossNodeGrantRevoked,
 		));
@@ -176,7 +176,7 @@ fn named<T>(
 fn allowed_in_subnode(
 	repository: &dyn AgentToolRepository,
 	contract: &ToolContract,
-	member: &crate::ports::authorization::tools::MemberAuthority,
+	member: &MemberAuthority,
 ) -> Result<bool> {
 	let journal = matches!(&contract.identity, ToolIdentity::Builtin(name)
 		if ["builtin:journal_query", "builtin:journal_search", "builtin:journal_read"].contains(&name.as_str()));
@@ -259,6 +259,7 @@ fn allowed_in_subnode(
 }
 
 pub async fn authorize(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,
 	configuration: &AgentConfig,
@@ -286,8 +287,29 @@ pub async fn authorize(
 	// the Home (#654): the Home's record of the grant's outputs says which, and
 	// it is asked before this Node's lease is taken.
 	let delegated = delegated_output(repository, run, call, contract).await?;
-	// Taking the lease only waits for the Access guard; it refuses nothing.
-	let mut scope = repository.lease().await?;
+	let mut scope = repository.lease(outside).await?;
+	let result = authorize_in(
+		scope.as_mut(),
+		repository,
+		run,
+		configuration,
+		call,
+		contract,
+		delegated,
+	)
+	.await;
+	scope.finish(result).await
+}
+
+async fn authorize_in(
+	scope: &mut (dyn AgentToolScope + '_),
+	repository: &dyn AgentToolRepository,
+	run: &RunMetadata,
+	configuration: &AgentConfig,
+	call: &ToolCall,
+	contract: &ToolContract,
+	delegated: Option<Uuid>,
+) -> Result<()> {
 	if repository.is_remote()
 		&& scope.context()["named_topology_participant"] == true
 		&& outside_topology(repository, contract)
@@ -530,7 +552,7 @@ pub async fn authorize(
 				}
 			}
 			AuthorizationRequirement::ExternalAgentDirection => {
-				crate::external_agent::authorize_direction(scope.as_mut(), &call.arguments).await?;
+				crate::external_agent::authorize_direction(scope, &call.arguments).await?;
 			}
 			AuthorizationRequirement::LocalDelegation => {
 				call.arguments["task_id"]
@@ -621,7 +643,7 @@ pub async fn authorize(
 						.to_owned(),
 				};
 				let resource = protected_resource(
-					scope.as_mut(),
+					scope,
 					repository.is_remote(),
 					run,
 					kind,
@@ -730,20 +752,47 @@ fn asset_skill(
 
 /// Filter the assembled tools against the current Subnode allowance, if any.
 pub async fn filter_subnode<T: Send>(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
 ) -> Result<Option<Vec<&'static str>>> {
-	let mut scope = repository.lease().await?;
-	let Some(allowance) = scope.subnode_allowance().await? else {
+	let allowance = current_allowance(outside, repository).await?;
+	let Some(allowance) = allowance else {
 		return Ok(None);
 	};
+	retain_allowed(repository, tools, &contract, &allowance)?;
+	Ok(Some(allowance.coordination().to_vec()))
+}
+
+/// The Subnode allowance the executing Task works under now.
+async fn current_allowance(
+	outside: &mut OutsideTx,
+	repository: &dyn AgentToolRepository,
+) -> Result<Option<MemberAuthority>> {
+	let mut scope = repository.lease(outside).await?;
+	let mut allowance = None;
+	let result = scope
+		.subnode_allowance()
+		.await
+		.map(|current| allowance = current);
+	scope.finish(result).await?;
+	Ok(allowance)
+}
+
+/// Remove what the Subnode allowance does not name.
+fn retain_allowed<T>(
+	repository: &dyn AgentToolRepository,
+	tools: &mut BTreeMap<String, T>,
+	contract: &impl Fn(&T) -> ToolContract,
+	allowance: &MemberAuthority,
+) -> Result<()> {
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
-		if !allowed_in_subnode(repository, &contract(&tools[&name]), &allowance)? {
+		if !allowed_in_subnode(repository, &contract(&tools[&name]), allowance)? {
 			tools.remove(&name);
 		}
 	}
-	Ok(Some(allowance.coordination().to_vec()))
+	Ok(())
 }
 
 /// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the
@@ -788,6 +837,7 @@ fn outside_topology(repository: &dyn AgentToolRepository, contract: &ToolContrac
 /// list, since calling it asks that side. A Block names only listable tools: a tool of Reach Run
 /// stays whatever the Block says, as `RemoteToolLists::decide` lets it run (ADR 0139).
 pub async fn filter_remote<T: Send>(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
@@ -795,9 +845,14 @@ pub async fn filter_remote<T: Send>(
 	if !repository.is_remote() {
 		return Ok(());
 	}
-	let mut scope = repository.lease().await?;
+	let mut scope = repository.lease(outside).await?;
 	let named_participant = scope.context()["named_topology_participant"] == true;
-	let block = scope.remote_tool_block().await?;
+	let mut block = None;
+	let result = scope
+		.remote_tool_block()
+		.await
+		.map(|current| block = current);
+	scope.finish(result).await?;
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		let declaration = contract(&tools[&name]);
 		let blocked = declaration.reach.listable()
@@ -817,18 +872,26 @@ pub async fn filter_remote<T: Send>(
 
 /// Apply removals immediately so a later adapter failure retains earlier filtering.
 pub async fn filter<T: Send>(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	agent: &AgentConfig,
 	tools: &mut BTreeMap<String, T>,
-	contract: impl Fn(&T) -> ToolContract,
+	contract: impl Fn(&T) -> ToolContract + Send + Sync,
 ) -> Result<()> {
-	let mut scope = repository.lease().await?;
+	let mut scope = repository.lease(outside).await?;
+	let result = filter_in(scope.as_mut(), repository, agent, tools, contract).await;
+	scope.finish(result).await
+}
+
+async fn filter_in<T: Send>(
+	scope: &mut (dyn AgentToolScope + '_),
+	repository: &dyn AgentToolRepository,
+	agent: &AgentConfig,
+	tools: &mut BTreeMap<String, T>,
+	contract: impl Fn(&T) -> ToolContract + Send + Sync,
+) -> Result<()> {
 	if let Some(allowance) = scope.subnode_allowance().await? {
-		for name in tools.keys().cloned().collect::<Vec<_>>() {
-			if !allowed_in_subnode(repository, &contract(&tools[&name]), &allowance)? {
-				tools.remove(&name);
-			}
-		}
+		retain_allowed(repository, tools, &contract, &allowance)?;
 	}
 	for name in tools.keys().cloned().collect::<Vec<_>>() {
 		let declaration = contract(&tools[&name]);
@@ -886,7 +949,7 @@ async fn delegated_output(
 }
 
 async fn protected_resource(
-	scope: &mut dyn crate::ports::authorization::tools::AgentToolScope,
+	scope: &mut (dyn AgentToolScope + '_),
 	remote: bool,
 	run: &RunMetadata,
 	kind: &str,
@@ -949,6 +1012,7 @@ async fn protected_resource(
 
 /// Apply the same resource authority to worker effects and explicit control-plane actions.
 pub async fn action(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,
 	action: &str,
@@ -956,22 +1020,27 @@ pub async fn action(
 	id: &str,
 ) -> Result<()> {
 	refresh(repository).await?;
-	let mut scope = repository.lease().await?;
-	let resource = protected_resource(
-		scope.as_mut(),
-		repository.is_remote(),
-		run,
-		kind,
-		id,
-		false,
-		None,
-	)
-	.await?;
-	scope.require(&resource, action).await
+	let mut scope = repository.lease(outside).await?;
+	let result = async {
+		let resource = protected_resource(
+			scope.as_mut(),
+			repository.is_remote(),
+			run,
+			kind,
+			id,
+			false,
+			None,
+		)
+		.await?;
+		scope.require(&resource, action).await
+	}
+	.await;
+	scope.finish(result).await
 }
 
 /// A worker may disclose only a saved request for its own Run and Thread.
 pub async fn human_read(
+	outside: &mut OutsideTx,
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,
 	id: Uuid,
@@ -979,13 +1048,17 @@ pub async fn human_read(
 	if repository.is_remote() {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::LocalRunOnly));
 	}
-	let mut scope = repository.lease().await?;
-	let request = scope
-		.human_request(run, id)
-		.await?
-		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
-	let resource = scope.human_resource(&request).await?;
-	scope.require(&resource, "human.read").await
+	let mut scope = repository.lease(outside).await?;
+	let result = async {
+		let request = scope
+			.human_request(run, id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+		let resource = scope.human_resource(&request).await?;
+		scope.require(&resource, "human.read").await
+	}
+	.await;
+	scope.finish(result).await
 }
 
 #[cfg(test)]

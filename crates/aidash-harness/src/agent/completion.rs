@@ -130,14 +130,14 @@ impl Executor<'_> {
 				}
 			}
 		}
-		if home.task().await?.goal.as_deref() != Some(goal.as_str()) {
+		if home.task(outside).await?.goal.as_deref() != Some(goal.as_str()) {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
 		let prompt = if let Some(record) = record {
-			let record = match home.record_goal_verdict(&record).await {
+			let record = match home.record_goal_verdict(outside, &record).await {
 				Ok(record) => record,
-				Err(_) if home.task().await?.goal.as_deref() != Some(&goal) => {
+				Err(_) if home.task(outside).await?.goal.as_deref() != Some(&goal) => {
 					return self
 						.restart_after_goal_edit(run, token)
 						.await
@@ -200,7 +200,9 @@ impl Executor<'_> {
 			)
 		};
 		if let Some(guard) = guard {
-			guard.action("human.request", "run", run.id).await?;
+			guard
+				.action(outside, "human.request", "run", run.id)
+				.await?;
 		}
 		let request = home
 			.human_request(

@@ -6,6 +6,7 @@ use aidash_domain::run_state::{ConnectionCallState, ConnectionWait};
 /// A call refused for want of a connection. It offers `connection_request` when the Run has it
 /// and has a person to ask; without one that call cannot succeed (ADR 0258).
 pub(super) async fn refused(
+	outside: &mut aidash_application::OutsideTx,
 	run: &Run,
 	tools: &Tools,
 	guard: Option<&dyn ExecutionAuthority>,
@@ -14,7 +15,7 @@ pub(super) async fn refused(
 	let mut request = boundary::means(run, tools, BuiltinTool::ConnectionRequest);
 	if request.is_some() {
 		let person = match guard {
-			Some(guard) => guard.connection_mode(run).await?.is_some(),
+			Some(guard) => guard.connection_mode(outside, run).await?.is_some(),
 			None => false,
 		};
 		request = request.filter(|_| person);
@@ -26,6 +27,7 @@ pub(super) async fn refused(
 
 /// The refusal the journal row holds, read back from the checkpoint.
 pub(super) async fn checkpointed(
+	outside: &mut aidash_application::OutsideTx,
 	run: &Run,
 	tools: &Tools,
 	guard: Option<&dyn ExecutionAuthority>,
@@ -37,7 +39,7 @@ pub(super) async fn checkpointed(
 		.as_ref()
 		.and_then(|state| state.cause.as_ref())
 		.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
-	refused(run, tools, guard, cause).await
+	refused(outside, run, tools, guard, cause).await
 }
 
 pub(super) struct RefusedCall<'a> {
@@ -99,6 +101,7 @@ impl Executor<'_> {
 
 	pub(super) async fn connection_result(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		refused: RefusedCall<'_>,
@@ -131,7 +134,7 @@ impl Executor<'_> {
 		let Some(guard) = guard else {
 			return Ok(false);
 		};
-		let Some(mode) = guard.connection_mode(run).await? else {
+		let Some(mode) = guard.connection_mode(outside, run).await? else {
 			return Ok(false);
 		};
 		// A person who is not asked leaves the refusal as the call's result, which offers
@@ -148,7 +151,9 @@ impl Executor<'_> {
 		{
 			return Ok(false);
 		}
-		guard.action("human.request", "run", run.id).await?;
+		guard
+			.action(outside, "human.request", "run", run.id)
+			.await?;
 		let home = self.environment.home(run);
 		let request = home
 			.human_request(
@@ -177,7 +182,7 @@ impl Executor<'_> {
 			.expect("connection state")
 			.waited_millis = waited;
 		let deadline = Policy {
-			answer_deadline_seconds: guard.answer_deadline(run).await?,
+			answer_deadline_seconds: guard.answer_deadline(outside, run).await?,
 			human_wait_seconds: self.environment.mcp_limits().human_wait_seconds,
 		}
 		.deadline(request.created_at, waited);
@@ -208,6 +213,7 @@ impl Executor<'_> {
 
 	pub(super) async fn builtin_connection_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		call: &aidash_domain::provider::ToolCall,
@@ -225,7 +231,7 @@ impl Executor<'_> {
 			aidash_application::tools::required(&payload, "resource")?,
 		)?;
 		let seconds = match guard {
-			Some(guard) => guard.answer_deadline(run).await?,
+			Some(guard) => guard.answer_deadline(outside, run).await?,
 			None => None,
 		};
 		let deadline = Policy {
@@ -302,7 +308,7 @@ impl Executor<'_> {
 			}
 			resumed?;
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
 			if let Some(pinned) = pinned? {
 				run.context.plugin_tools = Some(pinned);

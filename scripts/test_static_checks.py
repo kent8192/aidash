@@ -671,6 +671,31 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
 
+    def test_rejects_outside_work_in_a_fork_of_the_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn held(outside: &mut OutsideTx, call: &CallLease) -> Result<()> {
+                let mut access = Access::under_lease(call.access()?).await?;
+                let written = files::write(outside, &pod).await;
+                access.finish(written).await
+            }
+
+            async fn phased(outside: &mut OutsideTx, call: &mut CallLease) -> Result<()> {
+                let mut access = Access::under_lease(call.access()?).await?;
+                scope.outside = placed;
+                let admitted = admit(&mut access).await;
+                access.finish(admitted).await?;
+                call.release().await?;
+                files::write(outside, &pod).await
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root)
+        self.assertEqual([e.split(": ")[0] for e in errors], ["server/src/app.rs:4"], errors)
+
     def test_rejects_clients_in_transaction_scopes(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3262,6 +3287,30 @@ class OutsideDeadlineTests(unittest.TestCase):
         ])
 
 
+class ServiceLoopTests(unittest.TestCase):
+    def test_a_loop_ends_with_its_token_and_a_service_starts_it_over(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/drives/maintenance.rs",
+            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while !*stopping.borrow() { sweep(outside).await; } }\n"
+            "async fn b(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {\n"
+            "    while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } }\n"
+            "async fn c(outside: &mut OutsideTx) { let p = Passes::new(n, d); loop { p.run(sweep(outside)).await; } }\n"
+            "async fn d(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { loop { if read(outside).await? { return; } } }\n"
+            "async fn e() { run_owner(run_root(async |outside| a(outside, stopping).await)).await }\n"
+            "async fn f() { run_owner(run_root(async |outside| sweep(outside).await)).await }\n"
+            "async fn g() { run_root(async |outside| run_loop_under_drain_slot(outside, slot, w(stopping))).await }\n"
+            "async fn h() { run_service(n, move |outside| a(outside, stopping)).await }\n"
+            "#[cfg(test)]\nmod tests { async fn i() { run_root(async |outside| a(outside, stopping)).await } }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/drives/maintenance.rs:1",
+            "server/src/apps/drives/maintenance.rs:4",
+            "server/src/apps/drives/maintenance.rs:6",
+        ])
+
+
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):
         tree = Tree()
@@ -3439,7 +3488,7 @@ class DeploymentAdministratorRevocationTests(unittest.TestCase):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
-        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        tree.write("server/src/apps/identity/services/execution/lease.rs", lend)
         self.assertEqual(static_checks.check_lent_lease(tree.root), [])
         tree.write("server/src/apps/demo/service.rs", lend)
         errors = static_checks.check_lent_lease(tree.root)

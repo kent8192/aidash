@@ -673,9 +673,7 @@ async fn a_search_revision_must_identify_the_same_file_in_the_pinned_snapshot(
 async fn absent_drive_page_keeps_the_original_step_lease(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
-	use crate::apps::identity::services::execution::{AuthoritySlot, WorkerAuthority};
-	use std::sync::Arc;
-	use tokio::sync::RwLock;
+	use crate::apps::identity::services::execution::{ToolBatchLease, WorkerAuthority};
 
 	let f = Fixture::new(database.await).await;
 	let seed = f.run().await;
@@ -699,7 +697,7 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.and_where(Expr::col("digest").eq("b".repeat(64)))
 		.to_owned();
 	// A worker opens its step lease inside its root, never around it.
-	let (lease, result) = crate::database::provider_io::run_owner(
+	let (worker, result) = crate::database::provider_io::run_owner(
 		crate::database::provider_io::run_root(async |outside| {
 			let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
 			let size: i64 = crate::database::lock_order::scalar_one(
@@ -716,8 +714,12 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 			.await
 			.unwrap();
 			assert_eq!(size, 1);
-			let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
-			let worker = WorkerAuthority::with_local_lease(lease.clone());
+			let worker = WorkerAuthority::new(
+				f.store.clone(),
+				reader.metadata(),
+				None,
+				ToolBatchLease::of_calls(lease),
+			);
 			let result = worker
 				.drive_tool(
 					outside,
@@ -728,7 +730,7 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 					"absent-page",
 				)
 				.await;
-			(lease, result)
+			(worker, result)
 		}),
 	)
 	.await;
@@ -752,7 +754,7 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		result.unwrap(),
 		json!({"status":"absent", "path":"missing.pdf", "version":version})
 	);
-	lease.write().await.release().await.unwrap();
+	assert!(worker.release().await.unwrap());
 	let mut observer = f.database.begin_fixture().await;
 	let size: i64 = crate::database::lock_order::scalar_one(
 		observer.as_mut(),

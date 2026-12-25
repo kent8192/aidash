@@ -1937,6 +1937,33 @@ def _iter_rust_functions(with_strings, without_strings):
         )
 
 
+LEASE_FORK = re.compile(r"\bAccess\s*::\s*under_lease(?:_on|_with)?\s*\(")
+LEASE_FORK_END = re.compile(r"\.\s*(?:finish|commit|rollback|abandon)\s*\(")
+OUTSIDE_TOKEN_USE = re.compile(r"(?<![.\w])outside\b(?!\s*:)")
+
+
+def _outside_uses_in_lease_forks(clean):
+    """Offsets where the token is used between a lease fork and its end.
+
+    `Access::under_lease` borrows the lease, not the token, so the compiler
+    does not refuse this. A fork moved into another function has no end here
+    and is not judged.
+    """
+    for fork in LEASE_FORK.finditer(clean):
+        depth = 0
+        end = fork.end()
+        while end < len(clean) and depth >= 0:
+            depth += {"{": 1, "}": -1}.get(clean[end], 0)
+            end += 1
+        closed = LEASE_FORK_END.search(clean, fork.end(), end)
+        if closed is None:
+            continue
+        # The arguments of the closing call may take the token back.
+        use = OUTSIDE_TOKEN_USE.search(clean, fork.end(), closed.start())
+        if use:
+            yield use.start()
+
+
 def check_runner_outside_locks(
     root,
     known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS,
@@ -1953,9 +1980,17 @@ def check_runner_outside_locks(
                 continue
             rel = rel_path.as_posix()
             raw = path.read_text()
-            if not (RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
+            forks = LEASE_FORK.search(raw)
+            if not (forks or RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
                 continue
             with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            if forks:
+                for offset in _outside_uses_in_lease_forks(without_strings):
+                    line = without_strings.count("\n", 0, offset) + 1
+                    errors.append(
+                        f"{rel}:{line}: a fork of the Run's lease is open here; finish it and "
+                        "release the lease before work outside the database (ADR 0224, ADR 0255)"
+                    )
             for item in RUST_STRUCT_FIELDS.finditer(without_strings):
                 fields = item[2] or item[3] or ""
                 if LOCK_PARAM_TYPES.search(fields) and RUNNER_CLIENT_TYPES.search(fields):
@@ -2552,11 +2587,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
-    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
-    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
-    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "sweep"): 1,
@@ -2567,6 +2598,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
     ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/identity/services/execution.rs", "sampling_approval"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "under_tool_lease"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
     ("server/src/apps/knowledge/services/service.rs", "search"): 1,
@@ -2578,7 +2611,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
-    ("server/src/bootstrap.rs", "start"): 7,
+    ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
@@ -2600,9 +2633,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/metrics.rs", "sample_runner"): 1,
     ("server/src/apps/federation/remote/services/home_files.rs", "deliver"): 1,
     ("server/src/apps/identity/repositories/remote_commands/connections.rs", "execute"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "task_plan_call"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "team_call"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "team_stop"): 1,
     ("server/src/apps/registry/services/agent_plugin_import.rs", "list_tools"): 1,
     ("server/src/apps/workspaces/repositories/scratch.rs", "execute_thread_wipe"): 1,
     ("server/src/apps/workspaces/services/scratch.rs", "allocation"): 1,
@@ -2908,7 +2938,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
     ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_generation"): 1,
-    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 2,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_task"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "check"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 1,
@@ -3197,13 +3227,11 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
         ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
     },
-    "under the step lease until AuthoritySlot::active is gone (#2015 8f-2)": {
+    "inside the transaction that reads their row (#2015 8f-3)": {
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
-        ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
     "between the writes of one transaction (#2015 8f-3)": {
@@ -3223,7 +3251,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
         ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
     },
-    "the untyped reads the entries above go through (#2015 8f-2)": {
+    "the untyped reads the entries above go through (#2015 8f-3)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
     },
@@ -4129,7 +4157,7 @@ def check_no_access_suspend(root):
             for match in ACCESS_SUSPEND_CALL.finditer(without_strings):
                 line = without_strings.count("\n", 0, match.start()) + 1
                 errors.append(
-                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or AuthoritySlot::release (#2015, ADR 0234)"
+                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or ToolBatchLease::release (#2015, ADR 0234)"
                 )
             idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
             if idx != -1 and rel != ACCESS_FILE:
@@ -4168,6 +4196,66 @@ def check_outside_deadlines(root):
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
+STOP_SIGNAL = re.compile(r"\bwatch::Receiver\s*<\s*bool\s*>")
+WAITING_LOOP = re.compile(r"\b(?:loop|while\b[^{;]*)\s*\{")
+TOKEN_REFUSAL = re.compile(r"\b(?:require_disposed|is_usable|continue_after)\s*\(")
+STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
+# These start their loops over themselves.
+RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+
+
+def _loops_until_stopped(body):
+    for match in WAITING_LOOP.finditer(body):
+        depth = 0
+        for end in range(match.end() - 1, len(body)):
+            depth += {"{": 1, "}": -1}.get(body[end], 0)
+            if depth == 0:
+                break
+        if STOP_ARGUMENT.search(body[match.start() : end]):
+            return True
+    return False
+
+
+def check_service_loops(root):
+    """A process-long loop does not outlive its refused OutsideTx (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "OutsideTx" not in raw and "run_root" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for name, start, end in _function_spans(clean):
+            header = clean[clean.rfind(f"fn {name}", 0, start) : start]
+            body = clean[start:end]
+            if (
+                "OutsideTx" in header
+                and (_loops_until_stopped(body) if STOP_SIGNAL.search(header) else "Passes::new" in body)
+                and not TOKEN_REFUSAL.search(body)
+                and not RESTARTS.search(body)
+            ):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} goes on after its OutsideTx refused further work, so it never works again; "
+                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
+                )
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            depth, end = 0, match.end()
+            for end in range(clean.index("(", match.start()), len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            work = clean[match.end() : end]
+            if STOP_ARGUMENT.search(work) and not RESTARTS.search(work):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a service on one root ends the process when a database session is lost; "
+                    "use provider_io::run_service (#2015, ADR 0234)"
                 )
     return errors
 
@@ -4361,7 +4449,7 @@ def _function_body_text(root, rel, site):
 LENT_LEASE = re.compile(r"\b(?:lend_lease|LentLease\s*::\s*new)\s*\(")
 LENT_LEASE_FILES = {
     "server/src/database/provider_io.rs",
-    "server/src/apps/identity/services/execution.rs",
+    "server/src/apps/identity/services/execution/lease.rs",
 }
 
 
@@ -6571,6 +6659,7 @@ CHECKS = {
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
+    "service-loops": check_service_loops,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,

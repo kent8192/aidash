@@ -8853,6 +8853,7 @@ async fn prepare_node_deliveries(
 }
 
 async fn dispatch_node(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	creator: &Run,
 	card: Uuid,
@@ -8880,6 +8881,7 @@ async fn dispatch_node(
 			.ok_or_else(|| Error::Internal("a dispatch guard holds no local authority".into()))?;
 		authority
 			.delegate_selected(
+				outside,
 				f,
 				creator,
 				task,
@@ -8888,30 +8890,34 @@ async fn dispatch_node(
 				model.as_ref(),
 			)
 			.await?;
-		// The peer call released the lease. Only acknowledge the same grant
+		// The peer call held no transaction. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
-		let mut slot = authority.access.write().await;
-		let access = slot.active_mut()?;
-		if teams::lock_open_root(access, card).await?
-			&& let Some(mut state) = super::saved(access, card).await?
-			&& let Some(PendingNode::Dispatch { task: id, .. }) =
-				state.runtime.pending_nodes.get(&key)
-			&& *id == task
-		{
-			deliveries::acknowledge_node(&mut state.runtime, &key, task);
-			state.persist_in(&mut **access.tx, card).await?;
-			state
-				.change(
-					&mut **access.tx,
-					JournalChange::NodeDelivery {
-						key,
-						delivery: None,
-					},
-					format!("queue-node-ack:{task}"),
-				)
-				.await?;
+		let mut phase = authority.phase(outside).await?;
+		let acknowledged = async {
+			let access: &mut Access = &mut phase;
+			if teams::lock_open_root(access, card).await?
+				&& let Some(mut state) = super::saved(access, card).await?
+				&& let Some(PendingNode::Dispatch { task: id, .. }) =
+					state.runtime.pending_nodes.get(&key)
+				&& *id == task
+			{
+				deliveries::acknowledge_node(&mut state.runtime, &key, task);
+				state.persist_in(&mut **access.tx, card).await?;
+				state
+					.change(
+						&mut **access.tx,
+						JournalChange::NodeDelivery {
+							key,
+							delivery: None,
+						},
+						format!("queue-node-ack:{task}"),
+					)
+					.await?;
+			}
+			Ok(())
 		}
-		Ok(())
+		.await;
+		phase.finish(acknowledged).await
 	}
 	.await;
 	guard.finish(result).await
@@ -9049,6 +9055,7 @@ async fn card_pass(
 			async {
 				for (key, delivery) in dispatches {
 					Box::pin(dispatch_node(
+						outside,
 						f,
 						&creator,
 						root_thread_id,

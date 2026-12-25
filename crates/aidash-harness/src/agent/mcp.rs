@@ -671,7 +671,7 @@ impl Executor<'_> {
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 					call.visibility.resume().await?;
 					call.guard.resume().await?;
-					call.guard.inference().await?;
+					call.guard.inference(outside).await?;
 				}
 			}
 		}
@@ -746,6 +746,7 @@ impl Executor<'_> {
 				match call
 					.guard
 					.sampling_approval(
+						outside,
 						run,
 						SamplingApprovalRequest {
 							key: input_key.clone(),
@@ -788,12 +789,12 @@ impl Executor<'_> {
 			}
 			"elicitation/create" => {
 				let form = ElicitationRequest::parse(&request.params)?;
-				if call.guard.approval_mode(run).await? == Some(ApprovalMode::DontAsk) {
+				if call.guard.approval_mode(outside, run).await? == Some(ApprovalMode::DontAsk) {
 					return Ok(Input::Ready(json!({"action":"decline"})));
 				}
 				let seconds = call
 					.guard
-					.answer_deadline(run)
+					.answer_deadline(outside, run)
 					.await?
 					.map_or(limits.human_wait_seconds, |seconds| seconds.max(0) as u64);
 				let new_wait = checkpoint.active.is_none();
@@ -872,7 +873,7 @@ impl Executor<'_> {
 				.ok_or_else(|| Error::Conflict("sampling result is missing".into()))?;
 			return sampled(value);
 		}
-		call.guard.inference().await?;
+		call.guard.inference(outside).await?;
 		model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
 		let mut request = ModelRequest {
 			instructions: sample.system_prompt,
@@ -893,7 +894,10 @@ impl Executor<'_> {
 		let (attempt, result) = loop {
 			let attempt = InferenceAttemptId::new();
 			let scope = self.environment.cache_scope(run).await.ok();
-			let reservation = call.guard.admit_inference(attempt.0, &request).await?;
+			let reservation = call
+				.guard
+				.admit_inference(outside, attempt.0, &request)
+				.await?;
 			if let Err(error) = enter_provider_gate(
 				outside,
 				Some(call.guard),
@@ -1123,7 +1127,7 @@ impl Executor<'_> {
 					.await
 					.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
-					.inference()
+					.inference(outside)
 					.await
 					.map_err(|error| (InterruptionReason::Revoked, error))
 			}

@@ -498,6 +498,13 @@ impl OutsideTx {
 		self.poisoned.is_none()
 	}
 
+	/// Stop this owner from starting another operation, because `operation` ended
+	/// without confirming its cleanup. For a guard that borrows the token beyond
+	/// the call that opened it; [`Self::exclusive_checked`] does this by itself.
+	pub fn poison(&mut self, operation: &'static str) {
+		self.poisoned = Some(operation);
+	}
+
 	/// Lets a loop go on with its next item after `error`, or ends it with that
 	/// error if this owner may not start another operation.
 	pub fn continue_after<E>(&self, error: E) -> std::result::Result<(), E> {

@@ -622,13 +622,6 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>> {
 		self.dispatch_files(operation).await
 	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.capabilities
-			.read_chunk(self.access, &file.clone().into(), offset)
-			.await
-			.map_err(Into::into)
-	}
 	async fn record_external_agent_history(
 		&mut self,
 		run: Uuid,

@@ -513,12 +513,13 @@ impl Plugin {
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
-					.create_task(&format!("{key}:task"), &input)
+					.create_task(outside, &format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				let delegated = ctx
 					.operations
 					.delegate_with_key(
+						outside,
 						&delegation_key,
 						task.id,
 						node_id,
@@ -612,6 +613,7 @@ impl Builtin {
 	/// See `ExecutionTool::recorded`. The input is prepared as `invoke` prepares it.
 	pub async fn recorded(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -621,7 +623,9 @@ impl Builtin {
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
-		ctx.operations.conducted(self.name, input, key).await
+		ctx.operations
+			.conducted(outside, self.name, input, key)
+			.await
 	}
 
 	pub async fn invoke(
@@ -758,7 +762,7 @@ impl Builtin {
 					},
 					_ => unreachable!(),
 				};
-				ctx.operations.subnode_command(key, &command).await
+				ctx.operations.subnode_command(outside, key, &command).await
 			}
 			"subnode_create" => {
 				let leader = agent_reference(required(&input, "leader")?)?;
@@ -787,7 +791,7 @@ impl Builtin {
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
 				};
-				let subnode = ctx.operations.subnode_create(key, &create).await?;
+				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
 			}
 			"skill_read" => {
@@ -844,7 +848,9 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				ctx.operations.discover(&search, target.as_ref()).await
+				ctx.operations
+					.discover(outside, &search, target.as_ref())
+					.await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -889,9 +895,10 @@ impl Builtin {
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				let created = ctx.operations.create_task(key, &task).await?;
+				let created = ctx.operations.create_task(outside, key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key( &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
+					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(outside,&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key(
+							outside, &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
 					return after_kept_step(
 						after_remote_effect(
 							created.id,
@@ -913,6 +920,7 @@ impl Builtin {
 				Ok(json!(
 					ctx.operations
 						.assign(
+							outside,
 							id,
 							required(&input, "policy_id")?,
 							required(&input, "reason")?,
@@ -969,7 +977,7 @@ impl Builtin {
 				}
 				let delegated = ctx
 					.operations
-					.delegate_with_key(key, id, node, &agent, selection.as_ref())
+					.delegate_with_key(outside, key, id, node, &agent, selection.as_ref())
 					.await;
 				let delegated = after_remote_effect(id, delegated);
 				match goal {
@@ -1033,6 +1041,7 @@ impl Builtin {
 			"thread_observe" => {
 				ctx.operations
 					.observation(
+						outside,
 						input["offset"].as_u64().unwrap_or(0) as usize,
 						input["limit"]
 							.as_u64()
@@ -1051,7 +1060,7 @@ impl Builtin {
 				if kind == "attachment" {
 					return ctx
 						.operations
-						.attachment(id, input["representation"] == "model_input")
+						.attachment(outside, id, input["representation"] == "model_input")
 						.await;
 				}
 				if input.get("representation").is_some() {
@@ -1063,11 +1072,11 @@ impl Builtin {
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
 				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
-						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+						.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 						.await
 				} else {
 					ctx.operations
-						.read_record_chunk(kind, id, offset, maximum)
+						.read_record_chunk(outside, kind, id, offset, maximum)
 						.await
 				}
 			}
@@ -1211,10 +1220,12 @@ impl Builtin {
 							CallRefusal::ParticipantOrUncertainCall.refused(),
 						));
 					}
-					ctx.operations.ask_lost_call(call, prompt, key).await?
+					ctx.operations
+						.ask_lost_call(outside, call, prompt, key)
+						.await?
 				} else if let Some(participant) = participant {
 					ctx.operations
-						.ask_participant(participant, kind, prompt, key)
+						.ask_participant(outside, participant, kind, prompt, key)
 						.await?
 				} else {
 					ctx.operations.human_request(kind, prompt, key).await?
@@ -1225,7 +1236,7 @@ impl Builtin {
 			| "capability_describe"
 			| "capability_load"
 			| "capability_unload"
-			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
+			| "skill_asset_read" => exposure::invoke(outside, self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {

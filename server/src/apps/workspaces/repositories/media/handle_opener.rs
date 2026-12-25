@@ -279,16 +279,22 @@ impl StoreMediaOpener {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
 			}
 			MediaSource::RemoteAttachment { selection } => {
-				let home = self.home.as_ref().ok_or(Error::Internal(
+				let home = self.home.clone().ok_or(Error::Internal(
 					"a remote attachment handle was opened without a Run Home".into(),
 				))?;
-				let Some((_filename, fetched_media_type, bytes)) = home
-					.thread_attachment(
-						selection.attachment_id,
-						selection.message_id,
-						&selection.expected_digest,
-					)
-					.await?
+				let selection = selection.clone();
+				let Some((_filename, fetched_media_type, bytes)) = on_own_root(move |outside| {
+					Box::pin(async move {
+						home.thread_attachment(
+							outside,
+							selection.attachment_id,
+							selection.message_id,
+							&selection.expected_digest,
+						)
+						.await
+					})
+				})
+				.await?
 				else {
 					return Err(Error::NotFound("attachment unavailable".into()));
 				};
@@ -682,10 +688,14 @@ impl MediaOpener for StoreMediaOpener {
 			}
 			MediaSource::TranscodedAudio { selection, .. }
 			| MediaSource::RemoteAttachment { selection } => {
-				if let Some(home) = &self.home {
-					let metadata = home
-						.read_record("attachment", &selection.attachment_id.to_string())
-						.await?;
+				if let Some(home) = self.home.clone() {
+					let attachment = selection.attachment_id.to_string();
+					let metadata = on_own_root(move |outside| {
+						Box::pin(async move {
+							home.read_record(outside, "attachment", &attachment).await
+						})
+					})
+					.await?;
 					if metadata["message_id"] != serde_json::json!(selection.message_id) {
 						return Err(aidash_application::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotVisible,

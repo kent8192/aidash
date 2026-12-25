@@ -56,7 +56,7 @@ pub trait BrowserHost: Send + Sync {
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
-	async fn admit_call(&self, tool: &str) -> Result<()>;
+	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a
 	/// person; such a Run never loads or saves a Saved Site Sign-in (ADR 0164).
@@ -116,7 +116,7 @@ impl BrowserSessions {
 		if tool == HANDOVER_TOOL {
 			browser::validate_reason(input["reason"].as_str().unwrap_or_default())?;
 		}
-		host.admit_call(tool).await?;
+		host.admit_call(outside, tool).await?;
 		let mut state = self.lock(run, &host).await;
 		state.host = host;
 		ensure_started(outside, &mut state, run).await?;

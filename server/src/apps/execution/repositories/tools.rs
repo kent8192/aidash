@@ -22,11 +22,7 @@ impl Operations {
 		work: futures_util::future::BoxFuture<'_, std::result::Result<T, E>>,
 	) -> std::result::Result<T, E> {
 		match self.0.home.tool_authority() {
-			Some(authority) => {
-				authority
-					.with_lease_released(&self.0.store, &self.0.run, work)
-					.await
-			}
+			Some(authority) => authority.outside_transaction(work).await?,
 			None => work.await,
 		}
 	}
@@ -161,23 +157,25 @@ impl ToolOperations for Operations {
 	}
 	async fn subnode_command(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		command: &aidash_application::subnodes::Command,
 	) -> Result<Value> {
 		self.0
 			.home
-			.subnode_command(key, command)
+			.subnode_command(outside, key, command)
 			.await
 			.map_err(Into::into)
 	}
 	async fn subnode_create(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
 		self.0
 			.home
-			.subnode_create(key, input)
+			.subnode_create(outside, key, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -277,13 +275,19 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn conducted(&self, op: &str, input: Value, key: &str) -> Result<CallRecord> {
+	async fn conducted(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
 		let home = &self.0.home;
 		let Some(authority) = home.authority.as_ref().or(home.receiver.as_ref()) else {
 			return Ok(CallRecord::Unknown);
 		};
 		authority
-			.call_record(&self.0.run, op, &input, key)
+			.call_record(outside, &self.0.run, op, &input, key)
 			.await
 			.map_err(operation_error)
 	}
@@ -378,21 +382,33 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		input: &Search,
 		target: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value> {
 		// A model chooses an Agent by its card; the whole definition stays with people.
-		Ok(json!(self.0.home.discover_cards_on(input, target).await?))
+		Ok(json!(
+			self.0
+				.home
+				.discover_cards_on(outside, input, target)
+				.await?
+		))
 	}
-	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
+	async fn create_task(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task> {
 		self.0
 			.home
-			.create_task(key, input)
+			.create_task(outside, key, input)
 			.await
 			.map_err(Into::into)
 	}
 	async fn assign(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		policy: &str,
 		reason: &str,
@@ -414,7 +430,12 @@ impl ToolOperations for Operations {
 				.await
 				.map_err(Into::into);
 		}
-		Ok(json!(self.0.home.assign(id, policy, reason, draft).await?))
+		Ok(json!(
+			self.0
+				.home
+				.assign(outside, id, policy, reason, draft)
+				.await?
+		))
 	}
 	async fn set_child_goal(&self, key: &str, task: Uuid, goal: &str) -> Result<()> {
 		self.0
@@ -425,6 +446,7 @@ impl ToolOperations for Operations {
 	}
 	async fn authorize_delegation(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		call: &aidash_domain::provider::ToolCall,
 		contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -434,11 +456,12 @@ impl ToolOperations for Operations {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?
-			.authorize_delegation(&self.0.run, call, contract)
+			.authorize_delegation(outside, &self.0.run, call, contract)
 			.await
 	}
 	async fn delegate_with_key(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		id: Uuid,
 		node: &str,
@@ -448,7 +471,7 @@ impl ToolOperations for Operations {
 		Ok(json!(
 			self.0
 				.home
-				.delegate_selected(key, id, node, agent, selection)
+				.delegate_selected(outside, key, id, node, agent, selection)
 				.await?
 		))
 	}
@@ -472,8 +495,17 @@ impl ToolOperations for Operations {
 		.await
 		.map_err(Into::into)
 	}
-	async fn message(&self, key: &str, content: &str) -> Result<()> {
-		self.0.home.message(key, content).await.map_err(Into::into)
+	async fn message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<()> {
+		self.0
+			.home
+			.message(outside, key, content)
+			.await
+			.map_err(Into::into)
 	}
 	async fn message_with_files(
 		&self,
@@ -484,7 +516,7 @@ impl ToolOperations for Operations {
 		descriptions: &std::collections::BTreeMap<String, String>,
 	) -> Result<Option<u64>> {
 		if files.is_empty() {
-			return self.message(key, content).await.map(|()| None);
+			return self.message(outside, key, content).await.map(|()| None);
 		}
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The Home takes the bytes as Thread Attachments of the message it posts for the
@@ -534,7 +566,12 @@ impl ToolOperations for Operations {
 			.map(|()| None)
 			.map_err(operation_error)
 	}
-	async fn attachment(&self, id: &str, model_input: bool) -> Result<Value> {
+	async fn attachment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: &str,
+		model_input: bool,
+	) -> Result<Value> {
 		use aidash_application::execution::media::{describes_instead, thread_attachment_wav};
 		let model = if model_input {
 			let model = run_model(&self.0.run)?;
@@ -548,7 +585,11 @@ impl ToolOperations for Operations {
 		} else {
 			None
 		};
-		let record = self.0.home.read_tool_record("attachment", id).await?;
+		let record = self
+			.0
+			.home
+			.read_tool_record(outside, "attachment", id)
+			.await?;
 		let metadata = record["attachment"].clone();
 		if !model_input {
 			return Ok(json!({"status":"completed", "metadata":metadata}));
@@ -572,7 +613,11 @@ impl ToolOperations for Operations {
 					.ok_or(aidash_application::Error::Internal(
 						"the attachment record has no message id".into(),
 					))?;
-			let message = self.0.home.read_record("message", message_id).await?;
+			let message = self
+				.0
+				.home
+				.read_record(outside, "message", message_id)
+				.await?;
 			let message_text: String = message["content"]
 				.as_str()
 				.unwrap_or_default()
@@ -615,15 +660,21 @@ impl ToolOperations for Operations {
 				other => operation_error(other),
 			})
 	}
-	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
 		self.0
 			.home
-			.observation(offset, limit)
+			.observation(outside, offset, limit)
 			.await
 			.map_err(Into::into)
 	}
 	async fn read_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -631,7 +682,7 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.0
 			.home
-			.read_record_chunk(kind, id, offset, maximum)
+			.read_record_chunk(outside, kind, id, offset, maximum)
 			.await
 			.map_err(Into::into)
 	}
@@ -658,7 +709,7 @@ impl ToolOperations for Operations {
 						aidash_domain::ForbiddenReason::NotGranted,
 					),
 				)?;
-				let root = authority.receiving_card(ctx.run.id).await?;
+				let root = authority.receiving_card(outside, ctx.run.id).await?;
 				local = {
 					let mut copy = ctx.run.clone();
 					copy.task_id = root.id;
@@ -681,6 +732,7 @@ impl ToolOperations for Operations {
 
 	async fn read_subnode_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -689,7 +741,7 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.0
 			.home
-			.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+			.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 			.await
 			.map_err(Into::into)
 	}
@@ -741,6 +793,7 @@ impl ToolOperations for Operations {
 	}
 	async fn ask_participant(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		participant: &str,
 		kind: &str,
 		prompt: &str,
@@ -753,6 +806,7 @@ impl ToolOperations for Operations {
 				aidash_domain::ForbiddenReason::LocalRunOnly,
 			))?
 			.ask_participant(
+				outside,
 				&home.federation,
 				&self.0.run,
 				participant,
@@ -763,14 +817,20 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn ask_lost_call(&self, call: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn ask_lost_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		call: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		let home = &self.0.home;
 		home.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::CapabilityUnapproved,
 			))?
-			.ask_lost_call(&home.federation, &self.0.run, call, prompt, key)
+			.ask_lost_call(outside, &home.federation, &self.0.run, call, prompt, key)
 			.await
 			.map_err(operation_error)
 	}
@@ -803,6 +863,7 @@ impl ToolOperations for Operations {
 	}
 	async fn filter_exposure_specifications(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		specs: &mut BTreeMap<String, ToolSpec>,
 	) -> Result<()> {
 		let authority =
@@ -813,11 +874,14 @@ impl ToolOperations for Operations {
 					aidash_domain::ForbiddenReason::NotGranted,
 				))?;
 		authority
-			.filter_exposure_specifications(&self.0.run, specs)
+			.filter_exposure_specifications(outside, &self.0.run, specs)
 			.await
 			.map_err(Into::into)
 	}
-	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
+	async fn intrinsic_subnode_specifications(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<BTreeMap<String, ToolSpec>> {
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
 			home: self.0.home.clone(),
@@ -847,7 +911,7 @@ impl ToolOperations for Operations {
 		let Some(authority) = &self.0.home.authority else {
 			return Ok(specifications);
 		};
-		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
+		let Some(coordination) = authority.subnode_coordination(outside, &self.0.run).await? else {
 			return Ok(specifications);
 		};
 		for name in &coordination {
@@ -860,10 +924,13 @@ impl ToolOperations for Operations {
 		}
 		Ok(specifications)
 	}
-	async fn direct_skills(&self) -> Result<Vec<DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<DirectSkill>> {
 		match self.0.home.tool_authority() {
 			Some(authority) => authority
-				.direct_skills(&self.0.store, &self.0.run)
+				.direct_skills(outside, &self.0.store, &self.0.run)
 				.await
 				.map_err(Into::into),
 			None => Ok(vec![]),
@@ -871,6 +938,7 @@ impl ToolOperations for Operations {
 	}
 	async fn direct_skill_file(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		skill_id: Uuid,
 		digest: &str,
 		path: &str,
@@ -879,7 +947,7 @@ impl ToolOperations for Operations {
 			.home
 			.tool_authority()
 			.ok_or_else(|| aidash_application::Error::NotFound("skill unavailable".into()))?
-			.direct_skill_file(&self.0.store, &self.0.run, skill_id, digest, path)
+			.direct_skill_file(outside, &self.0.store, &self.0.run, skill_id, digest, path)
 			.await
 			.map_err(Into::into)
 	}

@@ -68,6 +68,7 @@ pub(super) fn thread_wait_gate(run: &Run, continuation: &ToolContinuation) -> Op
 /// looked. Then the Run forgets that wait and thinks once more with what came
 /// back, so its next turn end is judged as a completion.
 pub(super) async fn conductor_turn_end_wait(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
@@ -89,7 +90,7 @@ pub(super) async fn conductor_turn_end_wait(
 			*run = before;
 			let remembered = run.recovery.team_wait || run.recovery.handoff_task.is_some();
 			if remembered && denial.nothing_out() {
-				end_stale_wait(home, store, run, token).await
+				end_stale_wait(outside, home, store, run, token).await
 			} else {
 				refuse_turn_end(store, run, token, &denial).await
 			}
@@ -102,6 +103,7 @@ pub(super) async fn conductor_turn_end_wait(
 
 /// Forget a hand-over and a team that are no longer out.
 async fn end_stale_wait(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
@@ -113,7 +115,7 @@ async fn end_stale_wait(
 	// The end of the hand-over was never read as a wake, so its answer goes
 	// with this turn.
 	if let Some(child) = run.recovery.handoff_task.take()
-		&& let Some(work) = home.handoff_answer(child).await?
+		&& let Some(work) = home.handoff_answer(outside, child).await?
 	{
 		run.context.push(ContextEvent::Evidence {
 			items: vec![EvidenceItem::new(

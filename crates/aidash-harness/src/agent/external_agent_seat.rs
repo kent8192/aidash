@@ -512,7 +512,7 @@ impl Executor<'_> {
 					let turn = SeatTurn::of(&resume)?;
 					match self
 						.environment
-						.external_agent_seat_hold(run, hold_id, hold_generation)
+						.external_agent_seat_hold(outside, run, hold_id, hold_generation)
 						.await?
 					{
 						ExternalAgentSeatHoldState::Open => {
@@ -525,7 +525,7 @@ impl Executor<'_> {
 							self.repeat_turn(outside, run, &step, &turn).await
 						}
 						ExternalAgentSeatHoldState::Declined { reason } => {
-							self.refuse_seat(run, &step, reason).await
+							self.refuse_seat(outside, run, &step, reason).await
 						}
 					}
 				}
@@ -583,7 +583,7 @@ impl Executor<'_> {
 	) -> Result<()> {
 		let store = self.environment.store();
 		if let Some(guard) = step.guard {
-			guard.human_read(request_id).await?;
+			guard.human_read(outside, request_id).await?;
 		}
 		let Some(answer) = step.home.human_request_by_id(request_id).await?.response else {
 			return store
@@ -594,11 +594,11 @@ impl Executor<'_> {
 		let reason = "A person ended this External Agent turn because its result was uncertain.";
 		// Ending the Run needs no slot.
 		if choice == ReconciliationChoice::Fail && turn.origin == SeatOrigin::Task {
-			return self.refuse_seat(run, step, reason.into()).await;
+			return self.refuse_seat(outside, run, step, reason.into()).await;
 		}
 		if !self
 			.environment
-			.external_agent_seat_reconciled(run, request_id)
+			.external_agent_seat_reconciled(outside, run, request_id)
 			.await?
 		{
 			turn.reconciled = Some(request_id);
@@ -632,11 +632,14 @@ impl Executor<'_> {
 		run: &mut Run,
 		step: &SeatStep<'_>,
 	) -> Result<()> {
-		let task = step.home.task().await?;
+		let task = step.home.task(outside).await?;
 		let mut waiting = false;
 		for id in &task.dependencies {
-			let dependency: Task =
-				serde_json::from_value(step.home.read_record("task", &id.to_string()).await?)?;
+			let dependency: Task = serde_json::from_value(
+				step.home
+					.read_record(outside, "task", &id.to_string())
+					.await?,
+			)?;
 			if matches!(
 				dependency.status,
 				TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
@@ -661,12 +664,20 @@ impl Executor<'_> {
 				.await;
 		}
 		step.home.claim(&task, step.entry).await?;
-		step.home.transition(TaskStatus::Running).await?;
+		step.home.transition(outside, TaskStatus::Running).await?;
 		self.advance_seat(outside, run, step, None).await
 	}
 
-	async fn survey(&self, run: &Run, last: Option<&SeatTurn>) -> Result<Survey> {
-		let work = self.environment.external_agent_seat_work(run).await?;
+	async fn survey(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		last: Option<&SeatTurn>,
+	) -> Result<Survey> {
+		let work = self
+			.environment
+			.external_agent_seat_work(outside, run)
+			.await?;
 		let inputs = self.environment.store().run_inputs(run.id).await?;
 		Ok(Survey::new(work, inputs, last))
 	}
@@ -687,10 +698,10 @@ impl Executor<'_> {
 		step: &SeatStep<'_>,
 		last: Option<SeatTurn>,
 	) -> Result<()> {
-		let survey = self.survey(run, last.as_ref()).await?;
+		let survey = self.survey(outside, run, last.as_ref()).await?;
 		if let Some(origin) = survey.next(last.as_ref()) {
 			return self
-				.start_turn(run, step, last.as_ref(), origin, &survey, false)
+				.start_turn(outside, run, step, last.as_ref(), origin, &survey, false)
 				.await;
 		}
 		run.observed_input_seq = survey.looked_at(run.observed_input_seq);
@@ -743,7 +754,7 @@ impl Executor<'_> {
 			let resume = ResumeState::ToolCall(turn.state(run)?);
 			return self.stay(run, step, cursor, resume).await;
 		}
-		let text = self.closing_text(run, &turn).await?;
+		let text = self.closing_text(outside, run, &turn).await?;
 		self.complete_seat(outside, run, step, Some(turn), text)
 			.await
 	}
@@ -780,6 +791,7 @@ impl Executor<'_> {
 	/// Fix and save the turn after `last`. The next step admits its job.
 	async fn start_turn(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		step: &SeatStep<'_>,
 		last: Option<&SeatTurn>,
@@ -787,10 +799,10 @@ impl Executor<'_> {
 		survey: &Survey,
 		is_retry: bool,
 	) -> Result<()> {
-		let task = step.home.task().await?;
+		let task = step.home.task(outside).await?;
 		let attempt = self
 			.environment
-			.external_agent_seat_attempt_context(run, &task)
+			.external_agent_seat_attempt_context(outside, run, &task)
 			.await?;
 		let exchange = last.and_then(|turn| turn.task.as_ref());
 		// Only the Task's own work continues a session. An Ask always gets a new one.
@@ -843,14 +855,22 @@ impl Executor<'_> {
 		step: &SeatStep<'_>,
 		turn: &SeatTurn,
 	) -> Result<()> {
-		let survey = self.survey(run, Some(turn)).await?;
+		let survey = self.survey(outside, run, Some(turn)).await?;
 		if matches!(&turn.origin, SeatOrigin::Ask(id) if !survey.is_open(id)) {
 			return self
 				.advance_seat(outside, run, step, Some(turn.clone()))
 				.await;
 		}
-		self.start_turn(run, step, Some(turn), turn.origin.clone(), &survey, true)
-			.await
+		self.start_turn(
+			outside,
+			run,
+			step,
+			Some(turn),
+			turn.origin.clone(),
+			&survey,
+			true,
+		)
+		.await
 	}
 
 	async fn continue_seat_turn(
@@ -871,7 +891,7 @@ impl Executor<'_> {
 			TurnStep::Repeat => return self.repeat_turn(outside, run, step, &turn).await,
 			TurnStep::Observe(operation) => {
 				self.environment
-					.poll_external_agent_seat_job(run, operation)
+					.poll_external_agent_seat_job(outside, run, operation)
 					.await?
 			}
 			TurnStep::Dispatch => self.dispatch_seat_turn(outside, run, step, &turn).await?,
@@ -906,7 +926,7 @@ impl Executor<'_> {
 		step: &SeatStep<'_>,
 		turn: &SeatTurn,
 	) -> Result<ExternalAgentSeatJobStatus> {
-		let task = step.home.task().await?;
+		let task = step.home.task(outside).await?;
 		let inputs = self.environment.store().run_inputs(run.id).await?;
 		let sent: Vec<&RunInput> = inputs
 			.iter()
@@ -919,7 +939,7 @@ impl Executor<'_> {
 		}
 		let attempt = self
 			.environment
-			.external_agent_seat_attempt_context(run, &task)
+			.external_agent_seat_attempt_context(outside, run, &task)
 			.await?;
 		let (mut prompt, input_messages) = build_seat_prompt(&task, &sent, step.seat, &attempt);
 		if matches!(turn.origin, SeatOrigin::Ask(_)) {
@@ -967,11 +987,14 @@ impl Executor<'_> {
 						return self.wait_to_send(run, step, turn).await;
 					}
 					ExternalAgentSeatReturned::Refused => {
-						let work = self.environment.external_agent_seat_work(run).await?;
+						let work = self
+							.environment
+							.external_agent_seat_work(outside, run)
+							.await?;
 						if work.open_requests.contains(&id) {
 							let reason =
 								"The team did not accept the External Agent's answer to a request.";
-							return self.refuse_seat(run, step, reason.into()).await;
+							return self.refuse_seat(outside, run, step, reason.into()).await;
 						}
 						// The Ask was withdrawn: nobody waits for this answer.
 					}
@@ -1015,15 +1038,15 @@ impl Executor<'_> {
 			TurnEnd::Response => {
 				let result = self
 					.environment
-					.poll_external_agent_seat_job(run, operation)
+					.poll_external_agent_seat_job(outside, run, operation)
 					.await?
 					.result;
 				let mut files = answer_files(&result);
 				if !files.is_empty() {
-					let task = step.home.task().await?;
+					let task = step.home.task(outside).await?;
 					let attempt = self
 						.environment
-						.external_agent_seat_attempt_context(run, &task)
+						.external_agent_seat_attempt_context(outside, run, &task)
 						.await?;
 					// The item already owns what is in its output folder.
 					if attempt.output_prefix.is_some() {
@@ -1067,7 +1090,12 @@ impl Executor<'_> {
 	}
 
 	/// The Task's result. It shows no Ask's answer next to another one's.
-	async fn closing_text(&self, run: &Run, turn: &SeatTurn) -> Result<String> {
+	async fn closing_text(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		turn: &SeatTurn,
+	) -> Result<String> {
 		let only_ask = turn.asks.len() == 1 && turn.end == Some(TurnEnd::Response);
 		let operation = match &turn.task {
 			Some(task) => Some(task.operation),
@@ -1080,7 +1108,7 @@ impl Executor<'_> {
 		};
 		let status = self
 			.environment
-			.poll_external_agent_seat_job(run, operation)
+			.poll_external_agent_seat_job(outside, run, operation)
 			.await?;
 		Ok(response_text(&status.result))
 	}
@@ -1100,9 +1128,11 @@ impl Executor<'_> {
 			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
 		if let Some(guard) = step.guard {
-			guard.action("task.complete", "task", run.task_id).await?;
+			guard
+				.action(outside, "task.complete", "task", run.task_id)
+				.await?;
 		}
-		match step.home.complete(&key, &completion, &[]).await {
+		match step.home.complete(outside, &key, &completion, &[]).await {
 			Ok(_) => {}
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
@@ -1110,12 +1140,12 @@ impl Executor<'_> {
 				error @ (Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))),
 			) => {
 				// Another Ask may have arrived since the survey.
-				let survey = self.survey(run, turn.as_ref()).await?;
+				let survey = self.survey(outside, run, turn.as_ref()).await?;
 				let Some(origin) = survey.next(turn.as_ref()) else {
 					return Err(error);
 				};
 				return self
-					.start_turn(run, step, turn.as_ref(), origin, &survey, false)
+					.start_turn(outside, run, step, turn.as_ref(), origin, &survey, false)
 					.await;
 			}
 			Err(error) => return Err(error),
@@ -1129,22 +1159,31 @@ impl Executor<'_> {
 	}
 
 	/// End the Task as `could_not`. A person decided this, so nothing retries it.
-	async fn refuse_seat(&self, run: &mut Run, step: &SeatStep<'_>, reason: String) -> Result<()> {
+	async fn refuse_seat(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		reason: String,
+	) -> Result<()> {
 		let (key, completion) = refusal(run, reason);
-		self.fail_seat(run, step, &key, &completion).await
+		self.fail_seat(outside, run, step, &key, &completion).await
 	}
 
 	async fn fail_seat(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		step: &SeatStep<'_>,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 	) -> Result<()> {
 		if let Some(guard) = step.guard {
-			guard.action("task.complete", "task", run.task_id).await?;
+			guard
+				.action(outside, "task.complete", "task", run.task_id)
+				.await?;
 		}
-		match step.home.complete(key, completion, &[]).await {
+		match step.home.complete(outside, key, completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
 			ended => ended?,
@@ -1186,7 +1225,7 @@ impl Executor<'_> {
 					reason: reason.into(),
 					dispatch: DispatchProof::ProvenUnqueued,
 				});
-				return self.fail_seat(run, step, &key, &completion).await;
+				return self.fail_seat(outside, run, step, &key, &completion).await;
 			}
 		}
 		let obs =
@@ -1212,7 +1251,7 @@ impl Executor<'_> {
 		let signal = match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
 				self.environment
-					.transition_terminal_run_messages(run, TaskStatus::Cancelled)
+					.transition_terminal_run_messages(outside, run, TaskStatus::Cancelled)
 					.await?;
 				run.state = RunState::Cancelled(TerminalState {});
 				return store
@@ -1239,10 +1278,10 @@ impl Executor<'_> {
 			}
 		};
 		let recovery = signal.recovery();
-		let task = step.home.task().await?;
+		let task = step.home.task(outside).await?;
 		let attempt = self
 			.environment
-			.external_agent_seat_attempt_context(run, &task)
+			.external_agent_seat_attempt_context(outside, run, &task)
 			.await?;
 		// A provider's back-off is no failure of the item, so the seat waits for it in
 		// its own Run. A disconnect of a queue item uses up one of its attempts.
@@ -1270,6 +1309,7 @@ impl Executor<'_> {
 		match self
 			.environment
 			.handle_external_agent_seat_signal(
+				outside,
 				run,
 				status.operation_id,
 				&signal,
@@ -1317,7 +1357,7 @@ impl Executor<'_> {
 					None,
 				);
 				completion.external_agent_signal = Some(signal);
-				self.fail_seat(run, step, &key, &completion).await
+				self.fail_seat(outside, run, step, &key, &completion).await
 			}
 		}
 	}

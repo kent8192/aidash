@@ -1,6 +1,6 @@
-//! Native worker scopes discard failed refresh transactions before releasing their mutex.
+//! Native worker scopes discard failed refresh transactions before giving up the lease.
 use crate::{
-	apps::identity::services::execution::{AuthoritySlot, authorize_guard, reopen_slot},
+	apps::identity::services::execution::{ToolBatchLease, WorkerAuthority, authorize_guard},
 	domain::{Run, RunMetadata},
 	federation::Federation,
 };
@@ -10,39 +10,35 @@ use aidash_application::{
 	ports::authorization::resume::{WorkerResumeRepository, WorkerResumeScope},
 };
 use async_trait::async_trait;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+use std::time::Duration;
+use tokio::sync::OwnedRwLockWriteGuard;
 pub(crate) struct Resume<'a> {
 	pub(crate) scratch_space_id: uuid::Uuid,
 	pub(crate) federation: &'a Federation,
-	pub(crate) remote: Option<&'a Federation>,
-	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
+	pub(crate) authority: &'a WorkerAuthority,
 	pub(crate) run: &'a Run,
 	pub(crate) target: &'a AuthorizedRunTarget,
 }
 struct Scope<'a> {
 	scratch_space_id: uuid::Uuid,
 	federation: &'a Federation,
-	access: OwnedRwLockWriteGuard<AuthoritySlot>,
+	authority: &'a WorkerAuthority,
+	lease: OwnedRwLockWriteGuard<ToolBatchLease>,
 	run: &'a Run,
 	target: &'a AuthorizedRunTarget,
 }
 #[async_trait]
 impl WorkerResumeRepository for Resume<'_> {
 	fn remote(&self) -> bool {
-		self.remote.is_some()
+		self.authority.remote().is_some()
 	}
 	async fn refresh_remote(&self) -> Result<()> {
-		aidash_application::authorization::tools::refresh(&crate::bootstrap::agent_tool_repository(
-			self.remote,
-			self.access,
-			self.run,
-		))
-		.await
+		// The guard below reads it; the step then keeps or ends it.
+		self.authority.take_back().await.map_err(Into::into)
 	}
 	async fn guard_remote_scratch(&self) -> Result<()> {
-		let slot = self.access.read().await;
-		let access = slot.active_ref()?;
+		let lease = self.authority.exclusive().await;
+		let access = lease.access()?;
 		let current = super::entry::resolve_scratch_space(self.federation, access, self.run)
 			.await
 			.map_err(aidash_application::authorization::worker_entry::scratch_refusal)?;
@@ -59,7 +55,8 @@ impl WorkerResumeRepository for Resume<'_> {
 		Ok(Box::new(Scope {
 			scratch_space_id: self.scratch_space_id,
 			federation: self.federation,
-			access: self.access.clone().write_owned().await,
+			authority: self.authority,
+			lease: self.authority.exclusive().await,
 			run: self.run,
 			target: self.target,
 		}))
@@ -71,12 +68,13 @@ impl WorkerResumeRepository for Resume<'_> {
 #[async_trait]
 impl WorkerResumeScope for Scope<'_> {
 	async fn refresh(&mut self) -> Result<()> {
-		reopen_slot(&mut self.access, &self.federation.store, Some(self.run))
+		self.authority
+			.retake(&mut self.lease)
 			.await
 			.map_err(Into::into)
 	}
 	async fn guard(&mut self) -> Result<()> {
-		let access = self.access.active_mut()?;
+		let access = self.lease.access_mut()?;
 		authorize_guard(self.federation, &RunMetadata::from(self.run), access, true).await?;
 		let current = super::entry::resolve_scratch_space(self.federation, access, self.run)
 			.await
@@ -91,7 +89,7 @@ impl WorkerResumeScope for Scope<'_> {
 		Ok(())
 	}
 	async fn inference(&mut self) -> Result<()> {
-		let access = self.access.active_mut()?;
+		let access = self.lease.access_mut()?;
 		match self.target {
 			AuthorizedRunTarget::Internal(agent) => {
 				aidash_application::authorization::inference::authorize(
@@ -112,6 +110,11 @@ impl WorkerResumeScope for Scope<'_> {
 		)
 	}
 	async fn discard_failed_refresh(&mut self) {
-		self.access.discard().await;
+		// The refresh keeps the error it failed with; the lease only has to end unwritten.
+		self.lease
+			.discard(crate::Error::Internal(
+				"the authority refresh failed".into(),
+			))
+			.await;
 	}
 }

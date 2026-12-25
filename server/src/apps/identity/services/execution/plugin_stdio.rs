@@ -4,7 +4,7 @@
 //!
 //! Validated plugin data is saved on the Run's Task Layer. Older database snapshots
 //! are used until a Task first Folds a layered version for that Agent and plugin.
-use super::{Access, AuthoritySlot, Guard};
+use super::{Access, Guard};
 use crate::apps::execution::models::agent_plugin_data::AgentPluginData;
 use crate::{apps::registry::repositories::agent_plugins, domain::Run, store::Store};
 use aidash_application::{
@@ -22,7 +22,6 @@ use reinhardt::db::orm::Model as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 impl Guard {
@@ -30,7 +29,6 @@ impl Guard {
 	pub(crate) fn stdio_host(&self, store: &Store) -> Arc<dyn StdioPluginHost> {
 		Arc::new(StdioHost {
 			store: store.clone(),
-			access: self.access.clone(),
 			authority: self.authority(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
@@ -44,8 +42,6 @@ fn hex(bytes: &[u8]) -> String {
 
 struct StdioHost {
 	store: Store,
-	access: Arc<RwLock<AuthoritySlot>>,
-	/// The same lease, for Pod work it runs released.
 	authority: super::WorkerAuthority,
 	run: Run,
 	tenancy: TenancyScope,
@@ -99,9 +95,12 @@ impl StdioHost {
 		))
 	}
 
-	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+	async fn authorize_data(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pod: &StdioPod,
+	) -> Result<()> {
+		let mut access = self.authority.under_lease(outside).await?;
 		let result = async {
 			self.gate(&mut access).await?;
 			let space = self.space(&mut access).await?;
@@ -123,15 +122,14 @@ impl StdioPluginHost for StdioHost {
 	// Pod call.
 	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<StdioPod>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let tenant = self.access.read().await.identity().tenant.clone();
+		let tenant = self.authority.meta().await.identity.tenant;
 		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
 			.await?;
 		let mut rounds = super::OutsideRounds::default();
 		let attempted = loop {
 			let placed = rounds.take();
 			let attempt = async {
-				let outer = self.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let mut access = self.authority.under_lease(outside).await?;
 				let result = async {
 					let context = pods::context_under_lease(
 						&self.store,
@@ -166,9 +164,8 @@ impl StdioPluginHost for StdioHost {
 		attempted.map_err(Into::into)
 	}
 
-	async fn approved(&self) -> Result<bool> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+	async fn approved(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
+		let mut access = self.authority.under_lease(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = crate::apps::identity::repositories::catalog_approvals::approved(
 			&mut access.tx,
@@ -181,12 +178,11 @@ impl StdioPluginHost for StdioHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn admit_call(&self) -> Result<()> {
+	async fn admit_call(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.authority.under_lease(outside).await?;
 		let result = self.gate(&mut access).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -198,9 +194,12 @@ impl StdioPluginHost for StdioHost {
 		.await
 	}
 
-	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+	async fn plugin_files(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		digest: &str,
+	) -> Result<Vec<PluginFile>> {
+		let mut access = self.authority.under_lease(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = agent_plugins::files_of(&mut **access.tx, &tenant, digest)
 			.await
@@ -221,15 +220,14 @@ impl StdioPluginHost for StdioHost {
 			stdio_session::saved_data_directory(&self.run.agent_id),
 			plugin.as_str()
 		);
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		if let Some(files) =
 			aidash_application::plugin_stdio::read_layer_data(outside, pod, &path).await?
 		{
 			return Ok(Some(files));
 		}
 		// Read under the Run's lease, after the same checks as a call.
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.authority.under_lease(outside).await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
 			self.gate(&mut access).await?;
@@ -265,7 +263,7 @@ impl StdioPluginHost for StdioHost {
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
 	) -> Result<()> {
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		let path = format!(
 			"{}/{}",
 			stdio_session::saved_data_directory(&self.run.agent_id),

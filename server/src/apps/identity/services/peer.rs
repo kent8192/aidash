@@ -121,10 +121,10 @@ pub(crate) fn scope_sender(
 	}
 }
 
-/// Temporary 8f-1 bridge returning a live mapped `Access` solely for
-/// `peer_admission::mapped` (`worker_lease` / `leaf_lease`), whose callers
-/// install into `AuthoritySlot` until PR 8f-2 removes `AuthoritySlot::active`
-/// (ADR 0234). New callers must use [`with_mapped_access`].
+/// A live mapped `Access`, solely for `peer_admission::mapped`
+/// (`worker_lease` / `leaf_lease`): the lease of a step's tool calls owns it to
+/// its end (ADR 0010, ADR 0234). Every other caller uses
+/// [`with_mapped_access`].
 pub(crate) async fn mapped_access(
 	f: &Federation,
 	receiver: &aidash_domain::nodes::NodeName,

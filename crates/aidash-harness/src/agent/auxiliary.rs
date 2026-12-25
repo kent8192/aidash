@@ -61,11 +61,11 @@ impl Executor<'_> {
 		let mut request = request;
 		let (result, attempt, progress, reservation, checked) = loop {
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
 			let attempt = Uuid::new_v4();
 			let reservation = match guard {
-				Some(guard) => guard.admit_inference(attempt, &request).await?,
+				Some(guard) => guard.admit_inference(outside, attempt, &request).await?,
 				None => None,
 			};
 			if let Err(error) = enter_provider_gate(

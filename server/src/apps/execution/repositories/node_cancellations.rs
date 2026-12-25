@@ -662,7 +662,11 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	};
 	raw.metadata = owned.clone();
 	if aidash_domain::federation::execution::settlement::has_saved_continuation(&raw) {
-		let result = settle_saved_run(f, &scope, raw, token).await;
+		let result =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| settle_saved_run(outside, f, &scope, raw, token).await,
+			))
+			.await;
 		if result.is_err() {
 			f.store.release_lease(&scope, job.work_id, token).await?;
 		}
@@ -677,6 +681,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 /// Resume only the saved settlement, after releasing the cancellation locks.
 /// Home ledgers make a lost reply retryable without repeating inference or effects.
 async fn settle_saved_run(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	raw: RawRun,
@@ -690,6 +695,7 @@ async fn settle_saved_run(
 		let result = async {
 			f.deliver_run_message_metadata(&raw.metadata).await?;
 			f.transition_terminal_metadata(
+				outside,
 				&raw.metadata,
 				target.task_status(),
 				None,
@@ -723,7 +729,7 @@ async fn settle_saved_run(
 		.as_ref()
 		.ok_or_else(|| Error::Conflict("saved Completion Message is missing".into()))?;
 	let message = home
-		.complete(&run.completion_key(), completion, &abandon)
+		.complete(outside, &run.completion_key(), completion, &abandon)
 		.await?;
 	let event = if message.failed() {
 		run.state = RunState::Failed(TerminalState {});
