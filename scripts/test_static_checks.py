@@ -3292,11 +3292,11 @@ class ServiceLoopTests(unittest.TestCase):
         tree = Tree()
         tree.write(
             "server/src/apps/drives/maintenance.rs",
-            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while x { sweep(outside).await; } }\n"
+            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while !*stopping.borrow() { sweep(outside).await; } }\n"
             "async fn b(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {\n"
-            "    while x { sweep(outside).await; outside.require_disposed(p)?; } }\n"
+            "    while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } }\n"
             "async fn c(outside: &mut OutsideTx) { let p = Passes::new(n, d); loop { p.run(sweep(outside)).await; } }\n"
-            "async fn d(outside: &mut OutsideTx) { loop { if read(outside).await? { return; } } }\n"
+            "async fn d(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { loop { if read(outside).await? { return; } } }\n"
             "async fn e() { run_owner(run_root(async |outside| a(outside, stopping).await)).await }\n"
             "async fn f() { run_owner(run_root(async |outside| sweep(outside).await)).await }\n"
             "async fn g() { run_root(async |outside| run_loop_under_drain_slot(outside, slot, w(stopping))).await }\n"
