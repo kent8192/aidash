@@ -78,6 +78,14 @@ impl Definitions for Context<'_> {
 
 #[async_trait]
 impl PromptSources for Context<'_> {
+	async fn external_agent_seat(&self, run: &RunMetadata) -> Result<bool> {
+		let mut outside = self.outside.lock().await;
+		Ok(self
+			.execution(&mut outside, run.id)
+			.await?
+			.context
+			.is_external_agent_seat())
+	}
 	async fn snapshot(&self, run: &RunMetadata) -> Result<BindingSnapshot> {
 		let mut outside = self.outside.lock().await;
 		binding_snapshot(&self.execution(&mut outside, run.id).await?)
@@ -142,6 +150,9 @@ impl<'a> Borrowed<'a> {
 
 #[async_trait]
 impl PromptSources for Borrowed<'_> {
+	async fn external_agent_seat(&self, _: &RunMetadata) -> Result<bool> {
+		Ok(self.run.context.is_external_agent_seat())
+	}
 	async fn snapshot(&self, _: &RunMetadata) -> Result<BindingSnapshot> {
 		binding_snapshot(self.run)
 	}
