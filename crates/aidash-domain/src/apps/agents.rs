@@ -96,12 +96,13 @@ pub fn choose_agents(
 			}
 		};
 	}
-	if let Some(unknown) = given.keys().find(|id| !settled.contains_key(*id)) {
-		if !missing.contains(&unknown.as_str()) {
-			return Err(Error::Invalid(format!(
-				"the app leaves no Agent to choose at '{unknown}'"
-			)));
-		}
+	if let Some(unknown) = given
+		.keys()
+		.find(|id| !settled.contains_key(*id) && !missing.contains(&id.as_str()))
+	{
+		return Err(Error::Invalid(format!(
+			"the app leaves no Agent to choose at '{unknown}'"
+		)));
 	}
 	if !missing.is_empty() {
 		return Err(Error::Invalid(format!(
