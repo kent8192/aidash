@@ -17,7 +17,7 @@ A Task meets its Goal once. When a team needs something to **stay** true ("every
 ## The check has three answers
 
 - **mismatch**: the source was read and differs. Emit one event per item, with the item and the `episode` of its Record. When the item was fine before, or something else is expected of it now, first set the Record to `mismatch` with a new `episode` (the last one plus 1).
-- **fine**: the source was read and agrees. Set the Record to `fine` and empty its `tried`.
+- **fine**: the source was read and agrees. Set the Record to `fine`.
 - **unavailable**: the source could not be read, or what it returned is too old. This is an error, never "fine". Leave the state and the tries as they are, write the reason in the Record's `error`, and exit with an error if nothing could be read. The next check that reads the source empties `error`.
 
 Compare the exact thing that is expected. A result for an older revision, or an invoice with the same number from another supplier, does not clear an item.
@@ -63,9 +63,9 @@ When work the Conductor did for the Duty ends, the Duty's Router gets an event w
 
 Work can end well every time and leave the item broken, and then every check would start it again. Aidash cannot see that, so the Router must count:
 
-1. On `conductor_result`, add its `task_id` to the list `tried` on the item's Record, unless it is there already, the item is fine, or the Goal names an earlier episode. Count a result whose Goal you do not know, since a person may have edited it. Do not start work from this event; the next check decides.
-2. On a mismatch with three or more Tasks in `tried`, start nothing. Tell a person with `aidash.notify`, and mark the Record so that you do not tell them at every check.
-3. The check empties `tried` when the item is fine.
+1. On `conductor_result`, add its `task_id` to the Record's `tried`, which names the `episode` its Tasks belong to, unless it is there already, the item is fine, or the Goal names an earlier episode. Count a result whose Goal you do not know, since a person may have edited it. Do not start work from this event; the next check decides.
+2. On a mismatch with three or more Tasks tried in this episode, start nothing. Tell a person with `aidash.notify`, and write the `episode` you told them about in the Record's `told`, so that you do not tell them at every check.
+3. Tries and a notice of another episode count for nothing. So a new episode starts with three tries and can be told again, also when the item stayed wrong and only what is expected of it changed. Nobody has to reset anything.
 
 Keep the Task IDs, not a number. The same result can come twice: a person may redeliver it, or the Router may stop after it wrote the Record. An idempotency key does not help here, because it holds within one run of the script only.
 
@@ -73,7 +73,7 @@ The result of the third piece of work always reaches the Router before a mismatc
 
 `aidash.notify` takes no idempotency key. The Router below tells the person first and marks the Record after, so a script that is interrupted between the two tells them again. The other order could tell nobody.
 
-If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own Task ID to `tried` as its first step.
+If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own Task ID to `tried`, under the `episode` of its request, as its first step.
 
 ## A Router that does all of this
 
@@ -105,20 +105,25 @@ def find(item: str) -> dict:
     return page["records"][0]
 
 
+def tasks_tried(data: dict) -> list[str]:
+    tried = data.get("tried") or {}
+    return tried["tasks"] if tried.get("episode") == data["episode"] else []
+
+
 def decide(event: dict, kind: str) -> dict:
     if kind == "conductor_result":
         if not event["key"]:
             return {"action": "drop"}
         record = find(event["key"])
         data = record["data"]
-        tried = data.get("tried", [])
+        tried = tasks_tried(data)
         earlier = event["goal"] in [goal_of(episode) for episode in range(data["episode"])]
         if data["state"] != "fine" and not earlier and event["task_id"] not in tried:
             aidash.data.records.update(
                 COLLECTION,
                 record["id"],
                 record["version"],
-                {"tried": [*tried, event["task_id"]]},
+                {"tried": {"episode": data["episode"], "tasks": [*tried, event["task_id"]]}},
             )
         return {"action": "act"}
     record = find(event["item"])
@@ -126,10 +131,10 @@ def decide(event: dict, kind: str) -> dict:
     confirmed = data["state"] == "mismatch" and not data.get("error")
     if not confirmed or event["episode"] != data["episode"]:
         return {"action": "drop"}
-    if len(data.get("tried", [])) >= MAX_TRIES:
-        if not data.get("told"):
+    if len(tasks_tried(data)) >= MAX_TRIES:
+        if data.get("told") != data["episode"]:
             aidash.notify(f"{event['item']} is still wrong", f"{MAX_TRIES} tries did not correct it.")
-            aidash.data.records.update(COLLECTION, record["id"], record["version"], {"told": True})
+            aidash.data.records.update(COLLECTION, record["id"], record["version"], {"told": data["episode"]})
         return {"action": "act"}
     return {
         "action": "task",
@@ -149,8 +154,8 @@ if __name__ == "__main__":
     main()
 ```
 
-The check sets `state`, `tried` and `told` back when the item is fine, and counts `episode` up when it is wrong again.
+The check writes `state`, `episode` and `error`, and only the Router writes `tried` and `told`. Neither has to undo what the other wrote.
 
 ## Before you report it ready
 
-Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, a mismatch that is routed only after the correction, the same item broken again, and a result of the earlier episode redelivered after that.
+Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, a mismatch that is routed only after the correction, the same item broken again, another expected value while the item is still wrong, and a result of the earlier episode redelivered after that.
