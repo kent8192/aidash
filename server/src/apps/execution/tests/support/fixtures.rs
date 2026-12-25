@@ -184,6 +184,9 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
+	let (started_at, cause) = (*started_at, cause.clone());
+	// The Run's row comes before its Outage in the lock order.
+	save_outage_wait(&mut tx, run).await;
 	let row = aidash_server::database::lock_order::query_one(
 		&mut *tx,
 		aidash_server::database::lock_order::LockResource::DependencyOutages,
@@ -221,8 +224,6 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-
-	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
