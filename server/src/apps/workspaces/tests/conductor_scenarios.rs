@@ -4644,15 +4644,15 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 	assert_eq!(duty["status"], "active");
 	let duty_id = duty["id"].as_str().unwrap().to_owned();
 
-	// Assert: only its own time starts it, since it ends without its person.
-	let (status, webhook) = common::post(
+	// Assert: it takes no trigger but its own, since it ends without its person.
+	let (status, added) = common::post(
 		&scenario.app,
 		&scenario.token,
 		&format!("/api/duties/{duty_id}/triggers"),
-		json!({"kind":"webhook"}),
+		json!({"kind":"interval","every_seconds":3600,"instruction":"Every hour."}),
 	)
 	.await;
-	assert_eq!(status, 400, "{webhook}");
+	assert_eq!(status, 400, "{added}");
 
 	// Act: the entry leaves the plan.
 	let stopped = apply(
