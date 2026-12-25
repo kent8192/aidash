@@ -269,13 +269,17 @@ pub(crate) fn recheck_run_tool<'a>(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?;
 		// A Run is offered its pinned Bindings and the coordination tools built into
-		// a Subnode. The latter have no Registry entry to ask.
+		// a Subnode. The latter have no Registry entry to ask. A saved Agent may
+		// pin a tool under its former name.
 		let mut pinned = Vec::new();
 		if let Some(snapshot) = &run.context.binding_snapshot {
 			for binding in &snapshot.bindings {
 				if binding.excluded_reason.is_none()
-					&& binding.definition.config["operation"] == operation
-				{
+					&& binding.definition.config["operation"]
+						.as_str()
+						.is_some_and(|bound| {
+							aidash_domain::tool::thread_tools::is(bound, operation)
+						}) {
 					pinned.push(binding);
 				}
 			}

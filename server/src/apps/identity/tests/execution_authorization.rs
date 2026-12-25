@@ -11521,12 +11521,24 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	};
+	// A saved Agent pins `task_wait` under the name it had before.
+	let mut former = run.clone();
+	let mut snapshot = json!(former.context.binding_snapshot);
+	let pinned = snapshot["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["definition"]["config"]["operation"] == "task_wait")
+		.unwrap();
+	pinned["definition"]["config"]["operation"] = json!("workspace_wait");
+	former.context.binding_snapshot = serde_json::from_value(snapshot).unwrap();
 	// Act: the policy takes the Agent's tools away, and the calls go on.
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"agent-tool-deny","effect":"deny","subjects":{"ids":[agent]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]}}));
 	publish(1, &policy).await;
 	for result in [
 		common::duty_tools::agent_tool(&f, &run, "after", "duty_create", schedule("After")).await,
 		common::duty_tools::book(&f.store, &run, trigger).await,
+		common::duty_tools::book(&f.store, &former, trigger).await,
 	] {
 		// Assert: each is refused by the check of its own tool.
 		let error = result.expect_err("the Run may no longer call its tools");
