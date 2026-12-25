@@ -6581,7 +6581,11 @@ impl Guard {
 			contract,
 		)
 		.await
-		.map_err(Into::into)
+		.map_err(Error::from)?;
+		// The call works under this lease, which lends only the definitions it read
+		// itself. One that was taken again after a wait has not read the Run's own
+		// Agent.
+		self.authority.lend_own_agent().await
 	}
 
 	pub async fn finish(self, result: Result<()>) -> Result<()> {

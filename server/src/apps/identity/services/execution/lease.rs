@@ -434,6 +434,20 @@ impl WorkerAuthority {
 		.map(drop)
 	}
 
+	/// Let the transactions a call opens under the held lease use the Run's own
+	/// Agent. A lease that was taken again has read nothing yet. A refusal is left
+	/// to the call, because not every tool needs the Agent.
+	pub(super) async fn lend_own_agent(&self) -> Result<()> {
+		let mut lease = self.lease.write().await;
+		let Some(access) = lease.held.as_mut() else {
+			return Ok(());
+		};
+		match Self::remember_agent(access, &self.run).await {
+			Err(Error::ForbiddenBecause(_)) => Ok(()),
+			remembered => remembered,
+		}
+	}
+
 	/// Take the lease again, or refresh one that is held: the Run's current grant
 	/// for a local Run, a fresh description from its Home for any other.
 	pub(in crate::apps::identity) async fn retake(
@@ -528,9 +542,11 @@ impl WorkerAuthority {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<()> {
-		self.take_back(outside)
-			.await
-			.map_err(authority_gone_after_effect)
+		let rejoined = async {
+			self.take_back(outside).await?;
+			self.lend_own_agent().await
+		};
+		rejoined.await.map_err(authority_gone_after_effect)
 	}
 
 	/// End the part of a call that ran with the lease given up: `held` is what
