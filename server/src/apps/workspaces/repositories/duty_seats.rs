@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement, SimpleExpr,
+	SelectStatement,
 };
 use uuid::Uuid;
 
@@ -220,7 +220,7 @@ fn open_tasks() -> SelectStatement {
 /// Whether the row of `duties` in the surrounding query is a Duty Seat whose
 /// document let it go or whose Card is done. It holds from the moment that
 /// commits, so such a Duty starts nothing while the scheduler has yet to end it.
-pub(crate) fn over() -> SimpleExpr {
+pub(crate) fn over() -> Expr {
 	let column = |table: &str, name: &str| Expr::col((Alias::new(table), Alias::new(name)));
 	Expr::exists(
 		// orm-query-exception: a correlated subquery
