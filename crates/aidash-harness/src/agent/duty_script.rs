@@ -400,7 +400,7 @@ impl Executor<'_> {
 					// The host judges its own poll under the authority of the call
 					// that started the command, which a lease taken anew has forgotten.
 					if let Some(guard) = guard {
-						guard.tool(outside, call, contract).await?;
+						guard.tool(call, contract).await?;
 					}
 					self.environment
 						.poll_operation(outside, run, language.poll_operation(), arguments)
