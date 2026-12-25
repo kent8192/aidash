@@ -7,17 +7,13 @@
 use aidash_test_infra::nats::CertifiedNats;
 use aidash_test_infra::postgres::{PostgresDurability, start_in};
 use aidash_test_infra::{ENV_NATS_URL, ENV_PKI_DIR, ENV_POSTGRES_URL, pki};
-use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-#[derive(Serialize, Deserialize)]
-struct State {
-	pki_dir: PathBuf,
-	containers: Vec<String>,
-	database_url: String,
-	nats_url: Option<String>,
-}
+#[path = "aidash-test-env/state.rs"]
+mod state;
+use state::State;
 
 fn shell_quote(value: &str) -> String {
 	format!("'{}'", value.replace('\'', "'\\''"))
@@ -62,17 +58,28 @@ async fn main() -> ExitCode {
 	match subcommand.as_str() {
 		"start" => {
 			let pki_temp = pki::provision();
-			let pki_dir = pki_temp.keep();
-			let mut containers = Vec::new();
+			let pki_dir = pki_temp.path().to_owned();
+			let mut state = State {
+				pki_dir: pki_dir.clone(),
+				containers: Vec::new(),
+				database_url: String::new(),
+				nats_url: None,
+			};
+			if let Err(error) = state::begin(&state_file, &state) {
+				eprintln!("aidash-test-env: begin state: {error}");
+				return ExitCode::FAILURE;
+			}
 
 			let (postgres, pool, _port, database_url) =
 				start_in(pki_dir.clone(), false, PostgresDurability::Fast).await;
+			state.containers.push(postgres.container_id());
+			state.database_url.clone_from(&database_url);
+			if let Err(error) = state::record(&state_file, &state) {
+				eprintln!("aidash-test-env: record PostgreSQL: {error}");
+				return ExitCode::FAILURE;
+			}
 			pool.close().await;
-			containers.push(postgres.container_id());
-			// Leave the container running after `aidash-test-env start` exits; `stop` removes it.
-			std::mem::forget(postgres);
-
-			let nats_url = if no_nats {
+			let nats = if no_nats {
 				None
 			} else {
 				let nats = CertifiedNats::start_in(
@@ -81,23 +88,17 @@ async fn main() -> ExitCode {
 					pki_dir.clone(),
 				)
 				.await;
-				let url = nats.url("server");
-				containers.push(nats.container_id());
-				std::mem::forget(nats);
-				Some(url)
+				state.containers.push(nats.container_id());
+				Some(nats)
 			};
-
-			let state = State {
-				pki_dir: pki_dir.clone(),
-				containers,
-				database_url: database_url.clone(),
-				nats_url: nats_url.clone(),
-			};
-			if let Some(parent) = state_file.parent() {
-				let _ = std::fs::create_dir_all(parent);
+			let nats_url = nats.as_ref().map(|nats| nats.url("server"));
+			state.nats_url.clone_from(&nats_url);
+			if let Err(error) =
+				state::persist_ownership(&state_file, &state, pki_temp, postgres, nats)
+			{
+				eprintln!("aidash-test-env: write state: {error}");
+				return ExitCode::FAILURE;
 			}
-			std::fs::write(&state_file, serde_json::to_vec_pretty(&state).unwrap())
-				.expect("write aidash-test-env state file");
 
 			println!("export {ENV_POSTGRES_URL}={}", shell_quote(&database_url));
 			println!(
@@ -111,23 +112,13 @@ async fn main() -> ExitCode {
 			}
 			ExitCode::SUCCESS
 		}
-		"stop" => {
-			let Ok(bytes) = std::fs::read(&state_file) else {
-				return ExitCode::SUCCESS;
-			};
-			if let Ok(state) = serde_json::from_slice::<State>(&bytes) {
-				for id in state.containers {
-					let _ = std::process::Command::new("docker")
-						.args(["rm", "-f", &id])
-						.stdout(std::process::Stdio::null())
-						.stderr(std::process::Stdio::null())
-						.status();
-				}
-				let _ = std::fs::remove_dir_all(&state.pki_dir);
+		"stop" => match state::stop(&state_file, OsStr::new("docker")) {
+			Ok(()) => ExitCode::SUCCESS,
+			Err(error) => {
+				eprintln!("aidash-test-env: cleanup incomplete: {error}");
+				ExitCode::FAILURE
 			}
-			let _ = std::fs::remove_file(&state_file);
-			ExitCode::SUCCESS
-		}
+		},
 		other => {
 			eprintln!("aidash-test-env: unknown subcommand `{other}`");
 			ExitCode::from(2)

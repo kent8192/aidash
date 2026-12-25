@@ -16,13 +16,21 @@ test_env_state=
 test_env_bin=
 test_env_profraw=
 cleanup() {
-  if [[ -n "$test_env_state" && -n "$test_env_bin" && -x "$test_env_bin" ]]; then
-    LLVM_PROFILE_FILE="${test_env_profraw:-/dev/null}" "$test_env_bin" stop --state-file "$test_env_state" || true
+  local status=$?
+  if [[ -n "$test_env_state" ]]; then
+    if [[ -n "$test_env_bin" && -x "$test_env_bin" ]] &&
+       LLVM_PROFILE_FILE="${test_env_profraw:-/dev/null}" "$test_env_bin" stop --state-file "$test_env_state"; then
+      rm -f "$test_env_state"
+    else
+      printf 'Test environment cleanup failed; state retained at %s\n' "$test_env_state" >&2
+      ((status != 0)) || status=1
+    fi
   fi
-  [[ -z "$test_env_state" ]] || rm -f "$test_env_state"
   [[ -z "$test_env_profraw" ]] || rm -f "$test_env_profraw"
   [[ -z "$capability_test_root" ]] || rm -rf "$capability_test_root"
   [[ -z "$shard_runner" ]] || rm -f "$shard_runner"
+  trap - EXIT
+  exit "$status"
 }
 trap cleanup EXIT
 while (($#)); do
