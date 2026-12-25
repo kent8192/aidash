@@ -855,9 +855,11 @@ async fn a_refused_invocation_is_accepted_and_resume_starts_it_again(
 		let (status, result) = invocation_status(&store, key).await;
 		// Assert
 		assert_eq!(status, "REFUSED");
+		let error = result.unwrap()["error"].take();
+		assert_eq!(error["code"], "authority_refused", "{error}");
 		assert_eq!(
-			result.unwrap()["error"]["message"],
-			"task_delegate: task.delegate was denied"
+			error["quotes"][0]["text"], "task_delegate: task.delegate was denied",
+			"{error}"
 		);
 		// Act: resuming starts the same key again.
 		let resumed = store
