@@ -1,16 +1,20 @@
 //! Who may send and who may end a Script tool call when two workers hold it
 //! (#1657 d18): one ending stands, and an ended call is never sent. The same
-//! goes for two repeats of a keyed request.
+//! goes for two repeats of a keyed request. And whose approval lets a running
+//! command call the App API.
 #![allow(clippy::disallowed_methods)] // Fixtures seed rows outside a tenancy scope.
 
 use super::repository::request_keys::{self, Claim, RequestKey};
 use super::tests::{TestEnv, full_policy};
-use crate::apps::execution::repositories::tools::script::settlement;
+use crate::apps::execution::repositories::tools::script::{
+	CommandCredential, admit_app_api, issue_command_credential, settlement,
+};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::registry::repositories::script_tools::{
 	Dispatch, Ending, InvocationStatus, NewInvocation, get_invocation, mark_dispatched,
 	start_invocation,
 };
+use crate::database::{run_owner, run_root};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::tool::script::ScriptReplay;
 use chrono::Utc;
@@ -160,4 +164,177 @@ async fn a_repeat_waits_for_an_earlier_repeat_of_the_same_request(
 		(one == first() && two == after("a")) || (two == first() && one == after("b")),
 		"{one:?} {two:?}"
 	);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Maker {
+	/// A built-in app bundles the tool.
+	BuiltIn,
+	/// A Marketplace app bundles the tool.
+	Marketplace,
+	/// The Tenant registered the tool.
+	Tenant,
+}
+
+/// What an approval row on the Node names.
+#[derive(Debug, Clone, Copy)]
+enum Decided {
+	App(bool),
+	Tool(bool),
+}
+
+/// A command may call the App API as long as the rule that admitted its tool
+/// holds: a bundled tool follows its app (#1657 d30).
+#[rstest]
+#[case::built_in(Maker::BuiltIn, &[], true)]
+#[case::app_not_approved(Maker::Marketplace, &[], false)]
+#[case::app_approved(Maker::Marketplace, &[Decided::App(true)], true)]
+#[case::app_withdrawn(Maker::Marketplace, &[Decided::App(false)], false)]
+#[case::tool_withdrawn_beside_its_app(Maker::Marketplace, &[Decided::App(true), Decided::Tool(false)], false)]
+#[case::own_tool_not_approved(Maker::Tenant, &[], false)]
+#[case::own_tool_approved(Maker::Tenant, &[Decided::Tool(true)], true)]
+#[case::own_tool_withdrawn(Maker::Tenant, &[Decided::Tool(false)], false)]
+#[tokio::test]
+async fn a_running_command_keeps_what_its_tools_approval_gives(
+	#[from(database)] database: DatabaseFuture,
+	#[case] maker: Maker,
+	#[case] decided: &[Decided],
+	#[case] admitted: bool,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	let (thread, run) = env.seed_run(TENANT, &node, &alice).await;
+	let app = match maker {
+		Maker::BuiltIn => "aidash.board",
+		Maker::Marketplace | Maker::Tenant => "acme.board",
+	};
+	let manifest = serde_json::from_value(json!({
+		"schema_version": 1, "id": "aidash.board", "version": "1.0.0", "name": "Board",
+		"source": "builtin", "entry": "server.ts", "settings_schema": {"type": "object"},
+		"bundled_tools": [{
+			"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
+			"declared_effects": ["records:write"],
+			"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
+		}],
+	}))
+	.unwrap();
+	let mut tool = aidash_application::apps::bundled_tool_entries(&manifest, &node, |_| {
+		Some("raise SystemExit('node')".into())
+	})
+	.unwrap()
+	.remove(0);
+	tool.id = format!("{app}.count-rows");
+	let transport = tool.config["transport"].as_object_mut().unwrap();
+	if maker == Maker::Tenant {
+		transport.remove("bundled_app");
+	} else {
+		transport["bundled_app"]["id"] = json!(app);
+	}
+	for (id, kind, metadata) in [
+		(app, "app", json!({})),
+		(
+			tool.id.as_str(),
+			"tool",
+			serde_json::to_value(&tool).unwrap(),
+		),
+	] {
+		sqlx::query(
+			"INSERT INTO registry (tenant, id, version, kind, metadata) \
+			 VALUES ($1, $2, '1.0.0', $3, $4)",
+		)
+		.bind(TENANT)
+		.bind(id)
+		.bind(kind)
+		.bind(&metadata)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	}
+	for decision in decided {
+		let (id, enabled) = match decision {
+			Decided::App(enabled) => (app, enabled),
+			Decided::Tool(enabled) => (tool.id.as_str(), enabled),
+		};
+		sqlx::query(
+			"INSERT INTO authorization_catalog \
+			 (tenant, node, entry_id, entry_version, enabled, carry_over, scope, revision) \
+			 VALUES ($1, $2, $3, '1.0.0', $4, false, 'node', 1)",
+		)
+		.bind(TENANT)
+		.bind(&node)
+		.bind(id)
+		.bind(enabled)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	}
+	let store = &env.federation.store;
+	let invocation = Uuid::now_v7();
+	let input = json!({});
+	store
+		.pool
+		.scoped(&TenancyScope::tenant(TENANT).unwrap(), async |tx| {
+			start_invocation(
+				&mut **tx,
+				NewInvocation {
+					id: invocation,
+					tenant: TENANT,
+					node: &node,
+					tool_id: &tool.id,
+					tool_version: "1.0.0",
+					run_id: Some(run.id),
+					task_id: Some(run.task_id),
+					duty_id: None,
+					caller_kind: "agent",
+					caller_subject: "alice",
+					parent_invocation_id: None,
+					input: &input,
+					idempotency_key: None,
+					replay: ScriptReplay::Unsafe,
+					started_at: Utc::now(),
+				},
+			)
+			.await
+		})
+		.await
+		.unwrap();
+	let space: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(thread)
+		.fetch_one(env.driver())
+		.await
+		.unwrap();
+	let answer = run_owner(run_root(async |outside| {
+		let credential = issue_command_credential(
+			outside,
+			store,
+			CommandCredential {
+				tenant: TENANT,
+				space,
+				run: run.id,
+				invocation,
+				subject: "alice",
+				ttl: std::time::Duration::from_secs(60),
+			},
+		)
+		.await?;
+		admit_app_api(outside, store, &[7; 32], &credential, "POST", "/graphql").await
+	}))
+	.await
+	.map(|admission| admission.node);
+	if admitted {
+		assert_eq!(answer.unwrap(), node);
+	} else {
+		assert!(
+			matches!(
+				answer,
+				Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CapabilityUnapproved
+				))
+			),
+			"{answer:?}"
+		);
+	}
 }

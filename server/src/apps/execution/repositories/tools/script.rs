@@ -13,7 +13,7 @@
 use super::super::egress_credentials::{self, Owner};
 use crate::apps::collections::scope_token;
 use crate::apps::execution::capabilities::models::egress::{EgressCredential, RunRevocation};
-use crate::apps::identity::models::AuthorizationCatalog;
+use crate::apps::identity::repositories::catalog::script_tool_approved;
 use crate::apps::registry::models::Definition;
 use crate::database::native;
 use crate::store::Store;
@@ -202,20 +202,6 @@ pub(crate) async fn active_command(
 	.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::PolicyDenied,
 	))?;
-	let approved = AuthorizationCatalog::objects()
-		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
-		.filter(AuthorizationCatalog::field_node().eq(record.node.clone()))
-		.filter(AuthorizationCatalog::field_entry_key().eq(record.tool_id.clone()))
-		.filter(AuthorizationCatalog::field_entry_version().eq(record.tool_version.clone()))
-		.filter(AuthorizationCatalog::field_enabled().eq(true))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	if approved.is_empty() {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::CapabilityUnapproved,
-		));
-	}
 	let definition = Definition::objects()
 		.filter(Definition::field_tenant().eq(tenant.to_owned()))
 		.filter(Definition::field_id().eq(record.tool_id.clone()))
@@ -228,7 +214,7 @@ pub(crate) async fn active_command(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))?;
 	let entry: crate::registry::Entry = serde_json::from_value(definition.metadata.0)?;
-	let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
+	let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 	let Some(ToolConfig::Script {
 		declared_effects,
 		bundled_app,
@@ -239,6 +225,11 @@ pub(crate) async fn active_command(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		));
 	};
+	if !script_tool_approved(tx, tenant, &record.node, &entry, bundled_app.as_ref()).await? {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		));
+	}
 	Ok(ActiveCommand {
 		invocation: record.id,
 		node: NodeName::parse(&record.node)?,
