@@ -55,7 +55,7 @@ use aidash_domain::{
 	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
@@ -3035,7 +3035,8 @@ pub async fn send_notification(
 		));
 	}
 	let id = keyed.unwrap_or_else(Uuid::now_v7);
-	let now = Utc::now();
+	// As PostgreSQL keeps it, so that a repeat names the same time.
+	let now = Utc::now().trunc_subsecs(6);
 	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
