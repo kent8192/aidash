@@ -373,6 +373,13 @@ fn reviewed_wait_paths_increase_strictly() {
 			CardJudgeRequests,
 		],
 		&[Threads, AuthorizationThreads, Duties],
+		// A delayed event that is created, replaced, cancelled or fired.
+		&[
+			Duties,
+			AdvisoryDutyDelayedEvent,
+			DutyDelayedEvents,
+			CoreQuotas,
+		],
 		// DataChange subscription fence: Record writes take it shared before
 		// watching Duties and Collections; trigger mutations take it exclusively
 		// before locking their Duty and its triggers.
