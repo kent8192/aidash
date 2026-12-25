@@ -103,12 +103,25 @@ impl Default for Contracts {
 /// It serializes back to an omitted type, preserving an unrestricted JSON value.
 fn native_schema(schema: &mut JsonSchemaDefinition) {
 	transform_subschemas(&mut native_schema, schema);
-	if let Some(object) = schema.as_object_mut()
-		&& !["$ref", "oneOf", "anyOf", "allOf"]
+	if let Some(object) = schema.as_object_mut() {
+		// An internally tagged newtype variant is a `$ref` beside its tag's `properties`.
+		// The native document keeps nothing but the reference of such a pair, so state
+		// both as an intersection.
+		if object.contains_key("properties")
+			&& let Some(reference) = object.remove("$ref")
+		{
+			let own: serde_json::Map<_, _> = ["type", "properties", "required"]
+				.into_iter()
+				.filter_map(|key| Some((key.to_owned(), object.remove(key)?)))
+				.collect();
+			object.insert("allOf".into(), json!([{ "$ref": reference }, own]));
+		}
+		if !["$ref", "oneOf", "anyOf", "allOf"]
 			.iter()
 			.any(|key| object.contains_key(*key))
-	{
-		object.entry("type").or_insert(Value::Null);
+		{
+			object.entry("type").or_insert(Value::Null);
+		}
 	}
 }
 // Input and output contracts differ for serde defaults and skipped fields.
