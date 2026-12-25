@@ -263,7 +263,10 @@ def test_private_files():
         print('private files: skipped, needs the rights to mount')
         return
     empty = ['/work', '/scratch', '/tmp', '/dev/shm', '/var/cache/aidash-packages']
-    said = lambda op, stream: base64.b64decode(call('output', op, stream, '0', '4096')['data']).decode()
+
+    def said(op, stream):
+        return base64.b64decode(call('output', op, stream, '0', '4096')['data']).decode()
+
     for folder in empty:
         (root / folder[1:]).mkdir(parents=True, exist_ok=True)
         (root / folder[1:] / 'secret').write_text('of another Task')
