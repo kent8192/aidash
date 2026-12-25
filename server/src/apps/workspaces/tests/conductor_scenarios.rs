@@ -4548,6 +4548,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	reworded["why"] = json!("It still watches the archive.");
 	let mut without = waited.clone();
 	without.as_object_mut().unwrap().remove("wait");
+	without["send_result"] = json!(true);
 	for (revision, (duty, waits, open)) in [(reworded, 1, 0), (without, 1, 0), (waited, 2, 1)]
 		.into_iter()
 		.enumerate()
@@ -4702,10 +4703,14 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 		&scenario.app,
 		&scenario.token,
 		&format!("/api/duties/{duty_id}/triggers"),
-		json!({"kind":"interval","every_seconds":3600,"instruction":"Every hour."}),
+		json!({"kind":"node_event"}),
 	)
 	.await;
 	assert_eq!(status, 400, "{added}");
+	assert!(
+		added.to_string().contains("a Thread created this Duty"),
+		"{added}"
+	);
 
 	// Act: the entry leaves the plan.
 	let stopped = apply(
