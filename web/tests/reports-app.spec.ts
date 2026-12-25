@@ -479,6 +479,11 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
   await frame
     .getByRole("button", { name: "Notifications", exact: true })
     .click();
+  const draft = page.waitForRequest(
+    (r) =>
+      new URL(r.url()).pathname ===
+      `/api/app-placements/${PLACEMENT_ID}/duty-drafts`,
+  );
   await drawer.getByRole("button", { name: "Create Report Duty" }).click();
   await expect
     .poll(() => messages)
@@ -494,8 +499,12 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
         },
       },
     ]);
-  // The dashboard took the message: it left the app for the Duty settings.
-  await expect(page).toHaveURL(/\/settings\?/);
+  // The dashboard took the message: it asks Aidash for the Duty to confirm.
+  expect((await draft).postDataJSON()).toEqual({
+    template_id: "reports.follow",
+    node: "default",
+    params: { follow_id: follow, name: "My Report" },
+  });
 
   addDuty(api, "d-report", "default", "alice", {
     triggers: [
