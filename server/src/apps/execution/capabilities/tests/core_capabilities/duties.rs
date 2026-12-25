@@ -2704,6 +2704,22 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
 	assert_eq!(of(&events, 2)["outcome"], "skipped", "{events:?}");
 
+	// Another Card of the same person declared that it waits for this Duty.
+	let observer = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_status(&c, observer.task_id, "RUNNING").await;
+	sqlx::query(
+		"INSERT INTO duty_plan_waits (id, tenant, thread_id, root_task_id, run_id, duty_id, trigger_id, requester, matches, condition, observation_only)
+		 SELECT gen_random_uuid(), t.tenant, t.thread_id, t.id, $1, $2, $3, 'alice', '{}', 'a team result', false
+		 FROM tasks t WHERE t.id = $4",
+	)
+	.bind(observer.id)
+	.bind(id)
+	.bind(Uuid::nil())
+	.bind(observer.task_id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
 	// Act: the Duty goes on, and the first result starts its work.
 	let (status, resumed) = request(
 		&c.app,
@@ -2723,6 +2739,51 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	assert!(told.contains(&teams[0].to_string()), "{told}");
 	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
 	let second = of(&events, 1)["id"].clone();
+
+	// The observer reads the result, but not once the Requester lost the first
+	// team's Thread. What the Duty made of the event stays as it is.
+	let store = c.f.store.for_run(TEST_FIXTURE);
+	let filter = aidash_domain::WaitFilter::from_recovery(&observer.recovery);
+	let woken = async || -> Vec<Value> {
+		aidash_application::ports::execution::ExecutionStore::wait_events(
+			&store, &observer, 0, &filter,
+		)
+		.await
+		.unwrap()
+		.events
+		.into_iter()
+		.filter_map(|event| event.duty_event)
+		.collect()
+	};
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert_eq!(read[0]["trigger"], "thread_result");
+	assert_eq!(read[0]["payload"]["task_id"], json!(teams[0]));
+	let first_thread =
+		c.f.store
+			.task(&TEST_FIXTURE, teams[0])
+			.await
+			.unwrap()
+			.thread_id;
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-first-team", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [first_thread]}
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert!(read[0]["payload"].is_null(), "{read:?}");
+	assert_eq!(
+		read[0]["unreadable"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	let kept = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == first["id"])
+		.unwrap();
+	assert_eq!(kept["outcome"], "started", "{kept}");
 
 	// Act: the Requester loses the second team's Thread before its result's turn.
 	let worked_in =
