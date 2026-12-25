@@ -25,6 +25,25 @@ function assertEquals<T>(actual: T, expected: T, msg = ""): void {
   }
 }
 
+Deno.test("app.json declares the effects its queries need", async () => {
+  const read = (name: string) =>
+    Deno.readTextFile(new URL(`../${name}`, import.meta.url));
+  const { declared_effects } = JSON.parse(await read("app.json"));
+  const queries = await read("api/queries.ts");
+  const needs: Record<string, RegExp> = {
+    "records:read": /^ {4}records\(/m,
+    "records:write": /^ {4}(insert|update|delete|restore)Record\(/m,
+    "aidash:settings": /^ {4}settings \{/m,
+  };
+  for (const [effect, query] of Object.entries(needs)) {
+    assertEquals(
+      declared_effects.includes(effect),
+      query.test(queries),
+      effect,
+    );
+  }
+});
+
 Deno.test(
   "html tagged template auto-escapes untrusted values and preserves SafeHtml",
   () => {
