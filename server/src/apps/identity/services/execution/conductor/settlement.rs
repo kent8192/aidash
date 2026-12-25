@@ -153,15 +153,16 @@ pub(crate) async fn lock_card_thread(
 	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, card).await? {
 		return Ok(None);
 	}
+	// A command of another Node already holds the member's Task. It takes the
+	// Card without waiting, like the head above, and the Node is told to retry.
 	crate::database::contention::row(
 		"threads",
 		card,
-		crate::database::lock_order::scalar_optional(
+		crate::database::lock_order::late::scalar_optional(
 			&mut **tx,
 			crate::database::lock_order::LockResource::Threads,
 			vec![crate::database::lock_order::LockKey::Uuid(card)],
 			crate::database::lock_order::LockMode::Share,
-			None,
 			Query::select()
 				.column(Alias::new("tenant"))
 				.from("threads")
