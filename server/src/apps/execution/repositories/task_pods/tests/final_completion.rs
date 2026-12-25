@@ -767,11 +767,16 @@ fn the_fold_of_an_items_task_waits_for_the_card_without_the_space(database: Data
 			assert_eq!(status().await, QueueItemStatus::Running);
 			writer.commit().await.unwrap();
 		};
-		let (folded, ()) = tokio::join!(
-			test_root(async |outside| fold::complete_pending(outside, &f.store, layer.id).await),
-			write
-		);
-		folded.unwrap();
+		let fold_task = tokio::spawn({
+			let store = f.store.clone();
+			let layer_id = layer.id;
+			async move {
+				test_root(async |outside| fold::complete_pending(outside, &store, layer_id).await)
+					.await
+			}
+		});
+		let (folded, ()) = tokio::join!(fold_task, write);
+		folded.unwrap().unwrap();
 
 		assert!(!f.layer(task).await.unwrap().fold_pending);
 		assert_eq!(status().await, QueueItemStatus::FoldConflict);
