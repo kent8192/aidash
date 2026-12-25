@@ -10,16 +10,14 @@ pub mod model;
 pub mod tools;
 
 use super::repository::{WriteKey, request_keys::RequestKey};
-use crate::apps::identity::services::{
-	provenance::{Content, ContentKind},
-	run_inputs::record_reads,
-};
+use crate::apps::identity::services::run_inputs::record_reads;
 use crate::apps::registry::services::script_calls::run_metadata;
 use crate::authorization::access::Access;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
 use aidash_domain::nodes::NodeName;
+use aidash_domain::provenance::{Content, ContentKind};
 use async_graphql::ErrorExtensions;
 use serde_json::Value;
 use uuid::Uuid;
