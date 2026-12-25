@@ -36,6 +36,7 @@ pub mod version;
 
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
+
 /// Admit a command or Python cell in the Run’s Scratch Space directory.
 /// Timed Background processes use the Deployment’s separate time ceiling.
 pub async fn accept<O: Send>(
