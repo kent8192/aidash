@@ -191,6 +191,10 @@ resources! {
 	AuthorizationThreads = 1570 => "authorization_threads",
 	// A Duty registered from a Thread checks that Thread first.
 	AdvisoryDutyRegistration = 1575 => "@duty_registration hash(tenant,557)",
+	// A Record write shares this per-Collection subscription fence before
+	// locking watching Duties; DataChange trigger creation and deletion take
+	// it exclusively before locking their Duty (ADR 0256, #1655).
+	AdvisoryDataChangeSubscription = 1576 => "@data_change_subscription hash(tenant/node/collection,1655)",
 	Duties = 1580 => "duties",
 	DutyTicks = 1590 => "duty_ticks",
 	DutyTriggers = 1600 => "duty_triggers",
