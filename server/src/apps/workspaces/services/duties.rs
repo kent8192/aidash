@@ -2167,6 +2167,7 @@ pub async fn agent_tool(
 		subject: requester.clone(),
 	};
 	Access::scoped(outside, store, &identity, async |access| {
+				crate::authorization::execution::recheck_run_tool(access, store, run, operation).await?;
 				let run_thread = access.thread(run.thread_id).await?;
 				let mut scope = Adapter {
 					access,

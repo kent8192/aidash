@@ -103,9 +103,9 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
-/// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
-/// when a `retained_bytes` ceiling is configured, ensuring collection writes
-/// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
+/// Acquires the per-Tenant retained-bytes quota lock when a `retained_bytes`
+/// ceiling is configured. The caller holds every receiving Duty already, since
+/// Duties rank before the quota (ADR 0256).
 pub(crate) async fn lock_retained_quota_if_capped(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1512,22 +1512,8 @@ pub(crate) async fn upsert_delayed_event(
 	)
 	.await?;
 	if limits.retained_bytes.is_some() {
-		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
-			tx, tenant,
-		)
-		.await?;
-	}
-	let mut existing_query = Query::select();
-	existing_query
-		.column(Alias::new("payload_bytes"))
-		.from(Alias::new("duty_delayed_events"))
-		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("node").eq(node.to_owned()))
-		.and_where(Expr::col("topic").eq(topic.to_owned()))
-		.and_where(Expr::col("event_key").eq(event_key.to_owned()))
-		.limit(1);
-	let existing_bytes: i64 = if limits.retained_bytes.is_some() {
-		crate::database::lock_order::scalar_optional(
+		// The event ranks before the quota (ADR 0256).
+		crate::database::lock_order::scalar_optional::<i64>(
 			&mut *tx,
 			crate::database::lock_order::LockResource::DutyDelayedEvents,
 			vec![crate::database::lock_order::LockKey::Text(format!(
@@ -1535,15 +1521,35 @@ pub(crate) async fn upsert_delayed_event(
 			))],
 			crate::database::lock_order::LockMode::Update,
 			None,
-			existing_query,
+			// orm-query-exception: the row is locked, which Model::objects() cannot do.
+			Query::select()
+				.column(Alias::new("payload_bytes"))
+				.from(Alias::new("duty_delayed_events"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(node.to_owned()))
+				.and_where(Expr::col("topic").eq(topic.to_owned()))
+				.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+				.limit(1)
+				.to_owned(),
 		)
-		.await?
-	} else {
-		native::query_scalar::<i64>(&existing_query.to_string(PostgresQueryBuilder))
-			.scalar_optional(&mut *tx)
-			.await?
+		.await?;
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
 	}
-	.unwrap_or(0);
+	// Read under the quota lock: a first event of this key may have been written
+	// while this one waited for it.
+	let existing_bytes = DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_node().eq(node.to_owned()))
+		.filter(DutyDelayedEventRecord::field_topic().eq(topic.to_owned()))
+		.filter(DutyDelayedEventRecord::field_event_key().eq(event_key.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map_or(0, |row| row.payload_bytes);
 	let delta = new_bytes - existing_bytes;
 	if let Some(limit) = limits.retained_bytes
 		&& delta > 0
@@ -1676,6 +1682,22 @@ pub(crate) async fn due_delayed_events(
 		.columns(&["tenant", "id", "deliver_at"])
 		.fetch_all(pool.in_scope(&scope))
 		.await
+}
+
+/// The Node and topic of one Delayed Event, read without a lock.
+pub(crate) async fn delayed_event_topic(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<(String, String)>> {
+	Ok(DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| (row.node, row.topic)))
 }
 
 /// Claims and removes one due `DutyDelayedEventRecord` inside its Tenant tx so
@@ -2581,12 +2603,21 @@ pub(crate) async fn fanout_observation(
 		.order_by(Alias::new("run_id"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	// Delivering the event may have started work already, which ranks later
+	// (ADR 0256). A busy wait then undoes this pass, and the next one tries again.
+	let all = [crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		&all,
+	)
+	.await?;
 	let waits = crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::DutyPlanWaits,
-		vec![crate::database::lock_order::LockKey::All],
+		all.into(),
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		query,
 		None,
 		None,
