@@ -666,10 +666,7 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							next_retry_at: None,
 							received_at: now,
 							payload: source_event.payload,
-							payload_visible: !matches!(
-								source_event.source,
-								EventSource::Topic | EventSource::Delayed | EventSource::DataChange
-							),
+							payload_visible: source_event.source.readable_on_arrival(),
 							outcome: EventOutcome::Pending,
 							reason: None,
 							task_id: None,
@@ -1482,10 +1479,7 @@ fn new_pending_event(
 		next_retry_at: None,
 		received_at,
 		payload,
-		payload_visible: !matches!(
-			source,
-			EventSource::Topic | EventSource::Delayed | EventSource::DataChange
-		),
+		payload_visible: source.readable_on_arrival(),
 		outcome: EventOutcome::Pending,
 		reason: None,
 		task_id: None,

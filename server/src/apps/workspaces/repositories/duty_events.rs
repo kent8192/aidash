@@ -1396,6 +1396,8 @@ pub(crate) async fn requeue_unread(
 	.await?;
 	for mut row in rows {
 		row.outcome = EventOutcome::Pending.as_str().to_owned();
+		// Whoever is the Requester by then has to be allowed to read it.
+		row.payload_visible = EventSource::parse(&row.source)?.readable_on_arrival();
 		row.reason = None;
 		row.router = None;
 		row.task_id = None;
@@ -2236,6 +2238,10 @@ pub(crate) async fn conclude(
 	else {
 		return Ok(());
 	};
+	if outcome == EventOutcome::Pending {
+		// It waits again, so its next Requester is checked again.
+		row.payload_visible = EventSource::parse(&row.source)?.readable_on_arrival();
+	}
 	row.outcome = outcome.as_str().to_owned();
 	row.reason = reason;
 	row.task_id = task;
