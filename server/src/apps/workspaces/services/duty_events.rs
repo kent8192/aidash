@@ -4,7 +4,9 @@
 //! and its content reaches the Agent as data.
 use super::access::Lease;
 use super::duties::{Adapter, Work, requester_refused, start_with};
-use crate::apps::workspaces::repositories::{duties as duty_repository, duty_events as repository};
+use crate::apps::workspaces::repositories::{
+	duties as duty_repository, duty_events as repository, duty_seats,
+};
 use crate::{
 	Error, Result,
 	authorization::{
@@ -381,10 +383,7 @@ async fn refuse_seat_trigger(scope: &mut Adapter<'_>, duty: Uuid) -> Result<()> 
 /// worked in: whoever sees a Duty sees its events, but not the Threads its work
 /// opened (#1659).
 async fn hide_unreadable_result(access: &mut Access, event: &mut DutyEvent) -> Result<()> {
-	if !matches!(
-		event.source,
-		EventSource::ConductorResult | EventSource::ThreadResult
-	) {
+	if !event.source.is_work_result() {
 		return Ok(());
 	}
 	let thread: Option<Uuid> = serde_json::from_value(event.payload["thread_id"].clone()).ok();
@@ -395,21 +394,26 @@ async fn hide_unreadable_result(access: &mut Access, event: &mut DutyEvent) -> R
 	match readable {
 		Ok(()) => {}
 		Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
-			event.payload = Value::Null;
-			event.payload_visible = false;
-			// The Router may have copied the result into its decision or its error.
-			event.router = None;
-			if event
-				.reason
-				.as_deref()
-				.is_some_and(|reason| reason.starts_with("Router: "))
-			{
-				event.reason = Some("Router: the reason is hidden with the result".into());
-			}
+			hide_result(event);
 		}
 		Err(error) => return Err(error),
 	}
 	Ok(())
+}
+
+/// Blanks the result an event carries, with what its Router may have copied from
+/// it into its decision or its error.
+fn hide_result(event: &mut DutyEvent) {
+	event.payload = Value::Null;
+	event.payload_visible = false;
+	event.router = None;
+	if event
+		.reason
+		.as_deref()
+		.is_some_and(|reason| reason.starts_with("Router: "))
+	{
+		event.reason = Some("Router: the reason is hidden with the result".into());
+	}
 }
 
 /// Whether the person may read what `event` says the Conductor reached. True for
@@ -709,7 +713,9 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				{
 					replay = updated;
 				}
-				if hidden || !replay.payload_visible {
+				if hidden {
+					hide_result(&mut replay);
+				} else if !replay.payload_visible {
 					replay.payload = Value::Null;
 				}
 				return Ok(serde_json::to_value(replay)?);
@@ -1279,14 +1285,23 @@ async fn fire_delayed_event(
 		.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// Read first: the receiving Duties rank before the event (ADR 0256).
+			// Its Node and topic never change.
+			let Some((node, topic)) =
+				repository::delayed_event_topic(&mut **tx, tenant, delayed_id).await?
+			else {
+				return Ok((false, false));
+			};
+			let receivers = repository::lock_receivers(&mut **tx, tenant, &node, &topic).await?;
 			let Some(delayed) =
 				repository::take_delayed_event(&mut **tx, tenant, delayed_id, now).await?
 			else {
 				return Ok((false, false));
 			};
-			let delivered = repository::deliver_topic(
+			let delivered = repository::deliver_to(
 				&mut **tx,
 				tenant,
+				receivers,
 				&repository::TopicEvent {
 					node: &delayed.node,
 					topic: &delayed.topic,
@@ -1895,8 +1910,8 @@ enum PayloadVisibility {
 /// Checks Section B `node.read` visibility before handover on `topic`,
 /// `delayed`, or `data_change` events, and evaluates optional `filter_json`
 /// against the referenced record version for `data_change` events. A
-/// `conductor_result` is handed over only while the Requester may read the
-/// Thread the Conductor worked in: a Duty may have changed hands since. Only a
+/// work result is handed over only while the Requester may read the
+/// Thread that reached it: a Duty may have changed hands since. Only a
 /// definite refusal marks the row `failed`; transient errors propagate so the
 /// event stays `pending` and retries.
 async fn ensure_payload_visible(
@@ -1905,7 +1920,7 @@ async fn ensure_payload_visible(
 	event: &mut DutyEvent,
 	result_readable: bool,
 ) -> Result<PayloadVisibility> {
-	if event.source == EventSource::ConductorResult && !result_readable {
+	if event.source.is_work_result() && !result_readable {
 		return Ok(PayloadVisibility::Refused(
 			aidash_domain::duties::skip::RESULT_UNREADABLE.into(),
 		));
@@ -2121,7 +2136,9 @@ async fn advance_head_event(
 			return Ok(HeadStep::ProcessedContinue);
 		}
 		// Its Thread ended, so nothing it could start is wanted any more.
-		if duty.halt == Some(Halt::ThreadEnded) {
+		if duty.halt == Some(Halt::ThreadEnded)
+			|| duty_seats::is_over(lease.tx(), tenant, duty.id).await?
+		{
 			event.outcome = EventOutcome::Skipped;
 			event.reason = Some(aidash_domain::duties::skip::THREAD_ENDED.into());
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
@@ -2296,6 +2313,7 @@ async fn advance_head_event(
 		}
 		repository::update_event(lease.tx(), tenant, &event, run).await?;
 		if event.payload_visible
+			&& readable
 			&& duty.halt.is_none()
 			&& lease
 				.access_mut()

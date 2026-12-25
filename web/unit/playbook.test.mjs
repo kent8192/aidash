@@ -606,6 +606,28 @@ test("a Playbook keeps its Duties and names the standing ones to choose", () => 
     openDuties(playbook).map(({ key }) => key),
     ["check/inbox"],
   );
+  // The same keys the server writes, so that no two Duties share one.
+  const keys = [
+    ["a/b", "c"],
+    ["a", "b/c"],
+    ["a~1b", "c"],
+  ].map(([task, duty]) => {
+    const [first] = playbook.tasks;
+    const [open] = duties.filter((duty) => duty.kind === "standing");
+    const renamed = { ...open, id: duty };
+    delete renamed.duty;
+    return openDuties({
+      ...playbook,
+      tasks: [
+        {
+          ...first,
+          id: task,
+          topology: { ...first.topology, duties: [renamed] },
+        },
+      ],
+    }).map(({ key }) => key);
+  });
+  assert.deepEqual(keys, [["a~1b/c"], ["a/b~1c"], ["a~01b/c"]]);
 });
 
 test("an uploaded Playbook names the Duty it cannot read", () => {

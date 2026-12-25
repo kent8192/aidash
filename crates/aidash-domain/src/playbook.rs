@@ -61,9 +61,12 @@ pub const MAX_SEAT_WHY_CHARS: usize = 500;
 /// A seat `instruction` is optional and at most 2,000 characters.
 pub const MAX_SEAT_INSTRUCTION_CHARS: usize = 2000;
 
-/// The key of a Task's Duty in the choices of whoever uses the Playbook.
+/// The key of a Task's Duty in the choices of whoever uses the Playbook:
+/// `task/duty`, each written as a JSON Pointer token (`~` as `~0`, `/` as `~1`)
+/// so that no two pairs share a key.
 pub fn duty_key(task: &str, duty: &str) -> String {
-	format!("{task}/{duty}")
+	let token = |id: &str| id.replace('~', "~0").replace('/', "~1");
+	format!("{}/{}", token(task), token(duty))
 }
 
 /// One declared input of the Playbook: what the requester must supply for the

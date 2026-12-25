@@ -2324,6 +2324,72 @@ async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
 	c.close().await;
 }
 
+/// A successor who takes a Duty over gets work of their own: the open work of the
+/// Requester who left keeps acting for that person, so no event reaches it, though
+/// the key is the same (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work open under a key for alice, who then left.
+	let c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let observe = async |body: &str| {
+		let (status, receipt) = send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			body.as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing", "{receipt}");
+		let (router, stdin) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		(event, serde_json::from_str::<Value>(&stdin).unwrap())
+	};
+	let (hers, _) = observe(r#"{"shelf":7,"count":0}"#).await;
+	assert_eq!(hers["outcome"], "started", "{hers}");
+	sqlx::query(
+		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	for change in ["take-over", "resume"] {
+		let (status, body) = bob
+			.send("POST", &format!("/api/duties/{id}/{change}"), Value::Null)
+			.await;
+		assert_eq!(status, 200, "{change}: {body}");
+	}
+	// Act: the same observation, and then one that says something new.
+	let (his, stdin) = observe(r#"{"count":0,"shelf":7}"#).await;
+	let (next, _) = observe(r#"{"shelf":7,"count":2}"#).await;
+	// Assert
+	assert_eq!(stdin["open_tasks"], json!([]), "{stdin}");
+	assert_eq!(his["outcome"], "started", "{his}");
+	assert_ne!(his["task_id"], hers["task_id"], "{his}");
+	assert_eq!(next["outcome"], "delivered", "{next}");
+	assert_eq!(next["task_id"], his["task_id"], "{next}");
+	let left: Uuid = serde_json::from_value(hers["task_id"].clone()).unwrap();
+	assert_eq!(duty_event_wakes(&c, left).await, 0);
+	c.close().await;
+}
+
 /// The Router of a Duty that names an Agent hands one case to the Conductor with
 /// its own Goal; the Duty's other work keeps its Agent (#1659 decision 1).
 #[rstest::rstest]
@@ -2444,6 +2510,246 @@ async fn a_router_reads_no_result_the_requester_may_not_read(
 	.await
 	.unwrap();
 	assert_eq!(routed, 1, "only the first event was routed");
+	c.close().await;
+}
+
+/// What a Topology document holds of `duty`, for the Card whose Root Task is `task`
+/// (#1659, ADR 0264).
+async fn hold(c: &CoreFixture, duty: Uuid, task: Uuid, standing: bool, ended: bool) {
+	sqlx::query(
+		"INSERT INTO duty_seats (id, tenant, thread_id, task_id, root_task_id, name, duty_id, standing, send_result, created_at, ended_at)
+		 SELECT gen_random_uuid(), t.tenant, t.thread_id, t.id, t.id, 'duty', $1, $3, $3, clock_timestamp(), CASE WHEN $4 THEN now() END
+		 FROM tasks t WHERE t.id = $2",
+	)
+	.bind(duty)
+	.bind(task)
+	.bind(standing)
+	.bind(ended)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
+async fn run_now(c: &CoreFixture, duty: Uuid) -> (u16, Value) {
+	request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/run-now"),
+		Value::Null,
+	)
+	.await
+}
+
+/// What a team reached waits for a paused Duty in order, though it names the Duty
+/// as its trigger like a Watcher's event, and its Router reads it only while the
+/// Requester may read the team's Thread (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: three teams end while the Duty their documents name is paused.
+	let mut c = capability_fixture.await;
+	let home = thread(&c).await;
+	let duty = register(&c, home, router_duty("Release notes")).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let (status, paused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/pause"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+	let mut teams = Vec::new();
+	for title in ["First team", "Second team", "Third team"] {
+		let team = register(&c, home, definition(title, 3600)).await;
+		let (status, run) = run_now(&c, serde_json::from_value(team["id"].clone()).unwrap()).await;
+		assert_eq!(status, 200, "{run}");
+		let task: Uuid = serde_json::from_value(run["task_id"].clone()).unwrap();
+		hold(&c, id, task, true, false).await;
+		finish_task(&c, task).await;
+		teams.push(task);
+	}
+	pass(&c.f, Utc::now()).await.unwrap();
+	let of = |events: &[Value], team: usize| {
+		events
+			.iter()
+			.find(|event| event["payload"]["task_id"] == json!(teams[team]))
+			.unwrap()
+			.clone()
+	};
+	let events = events_of(&c, id).await;
+	for team in 0..3 {
+		let event = of(&events, team);
+		assert_eq!(event["source"], "thread_result", "{event}");
+		assert_eq!(event["outcome"], "pending", "{event}");
+	}
+	// The last one stands for a finding of the Duty's Watcher, which is skipped.
+	let watched = of(&events, 2)["id"].clone();
+	sqlx::query("UPDATE duty_events SET source = 'watcher' WHERE id = $1")
+		.bind(serde_json::from_value::<Uuid>(watched.clone()).unwrap())
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	assert_eq!(of(&events, 0)["outcome"], "pending", "{events:?}");
+	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
+	assert_eq!(of(&events, 2)["outcome"], "skipped", "{events:?}");
+
+	// Act: the Duty goes on, and its Router reads the first result.
+	let (status, resumed) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["trigger"]["kind"], "thread_result", "{stdin}");
+	assert_eq!(stdin["event"]["task_id"], json!(teams[0]), "{stdin}");
+	let second = of(&events, 1)["id"].clone();
+
+	// Act: the Requester loses the second team's Thread before its result's turn.
+	let worked_in =
+		c.f.store
+			.task(&TEST_FIXTURE, teams[1])
+			.await
+			.unwrap()
+			.thread_id;
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-team", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	finish_script(&c, router, r#"{"action":"act"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert: the first was delivered once, the second reached no script.
+	let events = events_of(&c, id).await;
+	assert_eq!(of(&events, 0)["outcome"], "acted", "{events:?}");
+	let refused = events.iter().find(|event| event["id"] == second).unwrap();
+	assert_eq!(refused["outcome"], "failed", "{refused}");
+	assert_eq!(
+		refused["reason"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	assert!(refused["payload"].is_null(), "{refused}");
+	let routed: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(routed, 1, "only the first result was routed");
+	c.close().await;
+}
+
+/// The plan of a Tenant that allows this many Duties.
+struct DutyCap(u32);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::nodes::TierLimits for DutyCap {
+	async fn nodes(
+		&self,
+		_: &aidash_domain::tenancy::TenantName,
+	) -> aidash_application::Result<Option<u32>> {
+		Ok(None)
+	}
+	async fn duties(
+		&self,
+		_: &aidash_domain::tenancy::TenantName,
+	) -> aidash_application::Result<Option<u32>> {
+		Ok(Some(self.0))
+	}
+}
+
+/// From the moment its Card lets it go, a Duty Seat starts nothing and leaves its
+/// place in the Tenant's plan, before the scheduler ended it. Seats that keep
+/// failing to end hold back no other (#1659, ADR 0264).
+#[rstest::rstest]
+#[case::dropped_by_the_document(true)]
+#[case::of_a_finished_card(false)]
+#[tokio::test]
+async fn an_ended_duty_seat_starts_nothing_though_others_fail_to_end(
+	#[future] capability_fixture: CoreFixture,
+	#[case] dropped: bool,
+) {
+	// Arrange: a full batch of older seats whose Duty can no longer be read.
+	let c = capability_fixture.await;
+	let home = thread(&c).await;
+	let broken = register(&c, home, definition("Broken", 3600)).await;
+	let broken: Uuid = serde_json::from_value(broken["id"].clone()).unwrap();
+	let duty = register(&c, home, definition("Nightly check", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let (status, card) = run_now(&c, broken).await;
+	assert_eq!(status, 200, "{card}");
+	let card: Uuid = serde_json::from_value(card["task_id"].clone()).unwrap();
+	for _ in 0..100 {
+		hold(&c, broken, card, false, true).await;
+	}
+	hold(&c, id, card, false, dropped).await;
+	if !dropped {
+		finish_task(&c, card).await;
+	}
+	sqlx::query("UPDATE duties SET allowed_script_tools = '[{}]' WHERE id = $1")
+		.bind(broken)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	// Act and assert: neither a person nor an event starts it.
+	let (status, refused) = run_now(&c, id).await;
+	assert_eq!(status, 409, "{refused}");
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"n":1}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "skipped", "{receipt}");
+	let event = events_of(&c, id).await.remove(0);
+	assert_eq!(event["reason"], aidash_domain::duties::skip::THREAD_ENDED);
+	// Its place is free: both Duties are over, so a plan for one takes another.
+	let mut capped = c.f.clone();
+	capped.store.schedule_tier = std::sync::Arc::new(DutyCap(1));
+	let app = common::application_with_settings(capped, Default::default()).await;
+	for (title, expected) in [("Next check", 200), ("One too many", 409)] {
+		let (status, answer) = request(
+			&app,
+			&c.token,
+			"POST",
+			&format!("/api/threads/{home}/duties"),
+			definition(title, 3600),
+		)
+		.await;
+		assert_eq!(status, expected, "{title}: {answer}");
+	}
+
+	// Act: its time comes, in the pass that ends it.
+	make_due(&c, id).await;
+	let report = pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert
+	assert!(report.started.is_empty(), "{:?}", report.started);
+	assert!(ticks(&c, id).await.is_empty());
+	let halt: Option<String> = sqlx::query_scalar("SELECT halt FROM duties WHERE id = $1")
+		.bind(id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(halt.as_deref(), Some("thread_ended"));
 	c.close().await;
 }
 

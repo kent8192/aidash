@@ -5,6 +5,7 @@ use super::access::Lease;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::{
 	duties::{self as repository, Filter, Stop},
+	duty_seats,
 	scratch::{NativeScratchServices, ScratchAdapter},
 };
 use crate::apps::workspaces::serializers::duties::{DetailView, DutyNotice, DutyView, NoticesView};
@@ -1033,6 +1034,11 @@ pub(crate) async fn start_with(
 	{
 		return Err(Error::Conflict(
 			"Built-in Memory dispatches this Duty".into(),
+		));
+	}
+	if duty_seats::is_over(lease.tx(), &duty_tenant, duty.id).await? {
+		return Err(Error::Conflict(
+			"the Thread that holds this Duty ended, so the Duty starts nothing more".into(),
 		));
 	}
 	let access = lease.access_mut();

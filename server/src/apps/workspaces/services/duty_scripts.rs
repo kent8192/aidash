@@ -11,6 +11,7 @@ use super::access::Lease;
 use super::duties::{Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{
 	duties as duty_repository, duty_events as event_repository, duty_scripts as repository,
+	duty_seats,
 };
 use crate::{
 	Error, Result,
@@ -119,7 +120,7 @@ pub(crate) async fn route(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let tenant = lease.access_mut().identity.tenant.clone();
-	let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
+	let open = repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
 	let input = scripts::router_input(&event.payload, (event.trigger_id, kind.as_str()), &open);
 	start_script(
 		f,
@@ -614,7 +615,10 @@ async fn decide(
 			conductor,
 		} => {
 			let open = match key {
-				Some(key) => repository::open_work(lease.tx(), &tenant, duty.id, key).await?,
+				Some(key) => {
+					repository::open_work(lease.tx(), &tenant, (duty.id, &duty.requester), key)
+						.await?
+				}
 				None => None,
 			};
 			// Work that ends now settles after this decision, since both hold the
@@ -657,6 +661,9 @@ async fn decide(
 				}
 			} else if duty.halt.is_some() {
 				let reason = format!("the Duty is {}", duty.status());
+				(EventOutcome::Skipped, Some(reason), None, None)
+			} else if duty_seats::is_over(lease.tx(), &tenant, duty.id).await? {
+				let reason = aidash_domain::duties::skip::THREAD_ENDED.to_owned();
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else if let Some(reason) =
 				super::duties::budget_skip(lease, &tenant, duty, now).await?
@@ -708,7 +715,8 @@ async fn decide(
 			}
 		}
 		RouterAction::Deliver { task_id, .. } => {
-			let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
+			let open =
+				repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
 			let run = if open.iter().any(|task| task.task_id == *task_id)
 				&& !ended(lease.tx(), *task_id).await?
 			{

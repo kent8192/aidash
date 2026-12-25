@@ -672,7 +672,9 @@ pub(crate) async fn count(tx: &mut dyn TransactionExecutor, tenant: &str) -> Res
 			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			// An ended Duty Seat never runs again; it is only history.
+			// A Duty Seat that ended never runs again; it is only history. One the
+			// same document lets go makes room before the scheduler ends it.
+			.and_where(super::duty_seats::over().not())
 			.and_where(
 				Expr::col("halt")
 					.is_null()
@@ -1050,6 +1052,7 @@ fn due_query(now: DateTime<Utc>, after: Option<(DateTime<Utc>, Uuid)>, limit: u6
 		.from(Alias::new("duties"))
 		.and_where(Expr::col("halt").is_null())
 		.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+		.and_where(super::duty_seats::over().not())
 		// A deleted Tenant's Duties are stopped with it; never start one
 		// in the moment between the deletion and that stop.
 		.and_where(
@@ -1098,6 +1101,7 @@ pub(crate) async fn claim(
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,
 		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		// orm-query-exception: takes a row lock and filters by a correlated subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
@@ -1105,6 +1109,7 @@ pub(crate) async fn claim(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("next_fire_at").lte(Expr::value(now)))
+			.and_where(super::duty_seats::over().not())
 			.to_owned(),
 		"id",
 	)

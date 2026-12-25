@@ -235,7 +235,17 @@ pub(super) async fn reconcile(
 		let seat = match open.iter().find(|seat| seat.name == written.id()) {
 			Some(seat) => {
 				let mut seat = seat.clone();
-				let wait = register_wait(access, run, &seat, written.wait()).await?;
+				let before = find(previous, &seat.name);
+				let same = before.as_ref().and_then(DocumentDuty::wait) == written.wait()
+					&& match seat.wait_id {
+						Some(wait) => seats::waits_for(&mut **access.tx, wait, run.id).await?,
+						None => written.wait().is_none(),
+					};
+				let wait = if same {
+					seat.wait_id
+				} else {
+					register_wait(access, run, &seat, written.wait()).await?
+				};
 				if let Some(replaced) = seat.wait_id.filter(|replaced| Some(*replaced) != wait) {
 					seats::release_wait(&mut **access.tx, replaced).await?;
 				}
@@ -339,8 +349,10 @@ async fn create(
 	made
 }
 
-/// Waits for the Duty's event as `task_plan_observe` does. The same wait keeps
-/// its row, so an event that already came is not awaited again.
+/// Waits for the Duty's event as `task_plan_observe` does. A wait the document
+/// keeps keeps its row, so an event that already came is not awaited again; every
+/// newly written one gets a row of its own, even with the words of one the
+/// document gave up, and takes only an event that comes from now on.
 async fn register_wait(
 	access: &mut Access,
 	run: &Run,
@@ -350,10 +362,7 @@ async fn register_wait(
 	let Some(wait) = wait else {
 		return Ok(None);
 	};
-	let id = Uuid::new_v5(
-		&seat.id,
-		format!("{}\0{}\0{}", run.id, wait.condition, wait.matches).as_bytes(),
-	);
+	let id = Uuid::now_v7();
 	plan::register_duty_wait(
 		access,
 		id,

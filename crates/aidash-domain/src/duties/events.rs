@@ -292,6 +292,15 @@ impl EventSource {
 		})
 	}
 
+	/// What work a Duty started or belongs to reached. Its Duty is its trigger, it
+	/// waits for the Duty like an `all` trigger's event, and the Requester reads it
+	/// only while they may read the Thread it comes from (#1659).
+	pub const WORK_RESULTS: [Self; 2] = [Self::ConductorResult, Self::ThreadResult];
+
+	pub fn is_work_result(self) -> bool {
+		Self::WORK_RESULTS.contains(&self)
+	}
+
 	/// Whether the Requester may read the payload as it arrives. The others wait
 	/// for a check of the current Requester's `node.read`, each time they wait to
 	/// be handled.

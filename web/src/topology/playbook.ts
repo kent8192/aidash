@@ -523,15 +523,21 @@ export function openSeats(playbook: Playbook): [string, string][] {
   );
 }
 
-/** The standing Duties a Playbook leaves for whoever uses it to choose, by the
- *  `task/duty` key the server reads (#1659). */
+/** The `task/duty` key the server reads (#1659), each id written as a JSON
+ *  Pointer token so that no two pairs share a key. */
+function dutyKey(task: string, duty: string): string {
+  const token = (id: string) => id.replaceAll("~", "~0").replaceAll("/", "~1");
+  return token(task) + "/" + token(duty);
+}
+
+/** The standing Duties a Playbook leaves for whoever uses it to choose. */
 export function openDuties(
   playbook: Playbook,
 ): { key: string; duty: DocumentDuty & { kind: "standing" } }[] {
   return playbook.tasks.flatMap((task) =>
     (task.topology?.duties ?? []).flatMap((duty) =>
       duty.kind === "standing" && !duty.duty
-        ? [{ key: task.id + "/" + duty.id, duty }]
+        ? [{ key: dutyKey(task.id, duty.id), duty }]
         : [],
     ),
   );

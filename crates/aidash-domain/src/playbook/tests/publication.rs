@@ -266,6 +266,14 @@ fn what_a_duty_seat_names_must_be_available_to_the_installer() {
 }
 
 #[test]
+fn no_two_duties_of_a_playbook_share_a_choice_key() {
+	assert_eq!(duty_key("main", "inbox"), "main/inbox");
+	assert_eq!(duty_key("a/b", "c"), "a~1b/c");
+	assert_eq!(duty_key("a", "b/c"), "a/b~1c");
+	assert_eq!(duty_key("a~1b", "c"), "a~01b/c");
+}
+
+#[test]
 fn an_open_standing_duty_is_chosen_before_the_playbook_runs_as_written() {
 	let chosen = uuid::Uuid::from_u128(7);
 	let mut playbook = decode(&with_duty(standing_duty(None)));

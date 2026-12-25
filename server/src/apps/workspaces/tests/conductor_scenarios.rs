@@ -4443,7 +4443,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	)
 	.await;
 	assert_eq!(status, 200, "{trigger}");
-	let current = json!({"revision":0,"operations":[source,append(intake)]});
+	let current = json!({"revision":0,"operations":[source,append(intake.clone())]});
 	let arguments = json!({"document":current.to_string()});
 	let valid = authority
 		.task_plan_call(
@@ -4508,7 +4508,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	let client = scenario.app.client();
 	let hook = format!("/hooks/duties/{}", trigger["id"].as_str().unwrap());
 	let secret = trigger["secret"].as_str().unwrap();
-	for (state, matches) in [("queued", false), ("published", true)] {
+	let send = async |state: &str| {
 		use hmac::{Hmac, Mac};
 		let payload = json!({"state":state});
 		let body = serde_json::to_vec(&payload).unwrap();
@@ -4523,7 +4523,10 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			.await
 			.unwrap();
 		assert_eq!(response.status_code(), 200, "{}", response.text());
-		let receipt: Value = serde_json::from_slice(response.body()).unwrap();
+		serde_json::from_slice::<Value>(response.body()).unwrap()
+	};
+	for (state, matches) in [("queued", false), ("published", true)] {
+		let receipt = send(state).await;
 		let updated = scenario.card().await;
 		assert_eq!(
 			updated["task_plan"]["observations"][0]["event_id"].is_null(),
@@ -4537,6 +4540,56 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			);
 		}
 	}
+
+	// A wait the team keeps stays answered; one it gives up and writes again asks
+	// for a new event, though its words are the same.
+	let waited = intake["topology"]["duties"][0].clone();
+	let mut reworded = waited.clone();
+	reworded["why"] = json!("It still watches the archive.");
+	let mut without = waited.clone();
+	without.as_object_mut().unwrap().remove("wait");
+	for (revision, (duty, waits, open)) in [(reworded, 1, 0), (without, 1, 0), (waited, 2, 1)]
+		.into_iter()
+		.enumerate()
+	{
+		let revision = revision + 1;
+		let mut changed = intake.clone();
+		changed["topology"]["duties"] = json!([duty]);
+		let change =
+			json!({"revision":revision,"operations":[{"operation":"edit","task":changed}]});
+		let edited = authority
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				json!({"document":change.to_string()}),
+				&format!("edit-wait-{revision}"),
+			)
+			.await
+			.unwrap();
+		assert_eq!(edited["violations"], json!([]), "{edited}");
+		let card = scenario.card().await;
+		let observations = card["task_plan"]["observations"].as_array().unwrap();
+		assert_eq!(observations.len(), waits, "{card}");
+		assert_eq!(
+			observations
+				.iter()
+				.filter(|wait| wait["event_id"].is_null())
+				.count(),
+			open,
+			"{card}"
+		);
+	}
+	let receipt = send("published").await;
+	let card = scenario.card().await;
+	let answers: Vec<&Value> = card["task_plan"]["observations"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|wait| &wait["event_id"])
+		.collect();
+	assert!(answers.iter().all(|event| !event.is_null()), "{card}");
+	assert!(answers.contains(&&receipt["event_id"]), "{card}");
 
 	let (status, history) = common::get(
 		&scenario.app,

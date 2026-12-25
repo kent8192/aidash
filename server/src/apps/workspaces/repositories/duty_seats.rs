@@ -7,12 +7,12 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement,
+	Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement, SimpleExpr,
 };
 use uuid::Uuid;
 
-use crate::apps::workspaces::models::duty_seats::DutySeat;
+use crate::apps::workspaces::models::{duty_plan_waits::DutyPlanWait, duty_seats::DutySeat};
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
@@ -143,6 +143,21 @@ pub(crate) async fn release_wait(tx: &mut dyn TransactionExecutor, wait: Uuid) -
 	.await
 }
 
+/// Whether `run` registered this wait. A new Run of the Card waits on its own.
+pub(crate) async fn waits_for(
+	tx: &mut dyn TransactionExecutor,
+	wait: Uuid,
+	run: Uuid,
+) -> Result<bool> {
+	Ok(!DutyPlanWait::objects()
+		.filter(DutyPlanWait::field_id().eq(wait))
+		.filter(DutyPlanWait::field_run_id().eq(run))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.is_empty())
+}
+
 /// The document id of a Duty whose event `card` still waits for.
 pub(crate) async fn awaited(
 	tx: &mut dyn TransactionExecutor,
@@ -192,38 +207,107 @@ pub(crate) async fn created(
 		.is_some())
 }
 
-/// Seats that still ask for something: ended ones, those whose Card is done and
-/// those whose team is done and sends its result. Oldest first, across Tenants.
-pub(crate) async fn due(pool: &Pool, limit: u64) -> Result<Vec<(String, Uuid)>> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
-	let open = || {
-		// orm-query-exception: used as a subquery
+/// The Tasks that are not done, as a subquery.
+fn open_tasks() -> SelectStatement {
+	// orm-query-exception: used as a subquery
+	Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING", "BLOCKED"]))
+		.to_owned()
+}
+
+/// Whether the row of `duties` in the surrounding query is a Duty Seat whose
+/// document let it go or whose Card is done. It holds from the moment that
+/// commits, so such a Duty starts nothing while the scheduler has yet to end it.
+pub(crate) fn over() -> SimpleExpr {
+	let column = |table: &str, name: &str| Expr::col((Alias::new(table), Alias::new(name)));
+	Expr::exists(
+		// orm-query-exception: a correlated subquery
 		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("duty_seats"))
+			.and_where(
+				column("duty_seats", "tenant").equals((Alias::new("duties"), Alias::new("tenant"))),
+			)
+			.and_where(
+				column("duty_seats", "duty_id").equals((Alias::new("duties"), Alias::new("id"))),
+			)
+			.and_where(column("duty_seats", "standing").eq(false))
+			.and_where(
+				column("duty_seats", "ended_at").is_not_null().or(column(
+					"duty_seats",
+					"root_task_id",
+				)
+				.not_in_subquery(open_tasks())),
+			)
+			.to_owned(),
+	)
+}
+
+/// [`over`] for one Duty.
+pub(crate) async fn is_over(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<bool> {
+	Ok(native::query_scalar::<Uuid>(
+		// orm-query-exception: filters by a correlated subquery
+		&Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING", "BLOCKED"]))
-			.to_owned()
-	};
+			.from(Alias::new("duties"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(duty)))
+			.and_where(over())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?
+	.is_some())
+}
+
+/// Seats that still ask for something: ended ones, those whose Card is done and
+/// those whose team is done and sends its result. Oldest first, across Tenants,
+/// from past the `(created_at, id)` a previous page ended at.
+pub(crate) async fn due(
+	pool: &Pool,
+	after: Option<(DateTime<Utc>, Uuid)>,
+	limit: u64,
+) -> Result<Vec<(String, Uuid, DateTime<Utc>)>> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
+	let mut past = Condition::all();
+	if let Some((at, id)) = after {
+		past = past.add(
+			Condition::any()
+				.add(Expr::col("created_at").gt(Expr::value(at)))
+				.add(
+					Condition::all()
+						.add(Expr::col("created_at").eq(Expr::value(at)))
+						.add(Expr::col("id").gt(Expr::value(id))),
+				),
+		);
+	}
 	// orm-query-exception: filters by subqueries on another table
 	native::query_as(
 		&Query::select()
-			.columns(["tenant", "id"].map(Alias::new))
+			.columns(["tenant", "id", "created_at"].map(Alias::new))
 			.from(Alias::new("duty_seats"))
+			.cond_where(past)
 			.and_where(Expr::col("settled_at").is_null())
 			.and_where(
 				Expr::col("ended_at")
 					.is_not_null()
-					.or(Expr::col("root_task_id").not_in_subquery(open()))
+					.or(Expr::col("root_task_id").not_in_subquery(open_tasks()))
 					.or(Expr::col("send_result")
 						.eq(true)
-						.and(Expr::col("task_id").not_in_subquery(open()))),
+						.and(Expr::col("task_id").not_in_subquery(open_tasks()))),
 			)
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.order_by(Alias::new("id"), Order::Asc)
 			.limit(limit)
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["tenant", "id"])
+	.columns(&["tenant", "id", "created_at"])
 	.fetch_all(pool.in_scope(&scope))
 	.await
 }

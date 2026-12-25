@@ -8,7 +8,7 @@ A Task meets its Goal once. When a team needs something to **stay** true ("every
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | How often to look                | A Watcher (`every_seconds`, or `cron`), or the event of the source itself (webhook, topic)                                        |
 | The check                        | A Script tool that compares by rule, without a model                                                                              |
-| What to check, and what was seen | A Collection with one Record per item: what is expected, the state, the number of tries, when it was last seen, and the evidence  |
+| What to check, and what was seen | A Collection with one Record per item: what is expected, the state, the tries, when it was last seen, and the evidence            |
 | Look again later                 | A Delayed Event (`aidash.events.send_later`)                                                                                      |
 | One outstanding item, one work   | A `unique` Collection Rule on the item, and the Router's `key`                                                                    |
 | Corrective work                  | The Router's `task` action: the Duty's own Agent or Playbook for a known procedure, the Conductor for a case nobody has described |
@@ -17,7 +17,7 @@ A Task meets its Goal once. When a team needs something to **stay** true ("every
 ## The check has three answers
 
 - **mismatch**: the source was read and differs. Emit one event per item.
-- **fine**: the source was read and agrees. Set the Record to fine and its tries to 0.
+- **fine**: the source was read and agrees. Set the Record to fine and empty its `tried`.
 - **unavailable**: the source could not be read, or what it returned is too old. This is an error, never "fine". Leave the state and the tries as they are, write the error on the Record, and exit with an error if nothing could be read.
 
 Compare the exact thing that is expected. A result for an older revision, or an invoice with the same number from another supplier, does not clear an item.
@@ -61,15 +61,17 @@ When work the Conductor did for the Duty ends, the Duty's Router gets an event w
 
 Work can end well every time and leave the item broken, and then every check would start it again. Aidash cannot see that, so the Router must count:
 
-1. On `conductor_result`, add 1 to `tries` on the item's Record, unless the item is fine. Do not start work from this event; the next check decides.
-2. On a mismatch with `tries` of 3 or more, start nothing. Tell a person with `aidash.notify`, and mark the Record so that you do not tell them at every check.
-3. The check sets `tries` back to 0 when the item is fine.
+1. On `conductor_result`, add its `task_id` to the list `tried` on the item's Record, unless it is there already or the item is fine. Do not start work from this event; the next check decides.
+2. On a mismatch with three or more Tasks in `tried`, start nothing. Tell a person with `aidash.notify`, and mark the Record so that you do not tell them at every check.
+3. The check empties `tried` when the item is fine.
+
+Keep the Task IDs, not a number. The same result can come twice: a person may redeliver it, or the Router may stop after it wrote the Record. An idempotency key does not help here, because it holds within one run of the script only.
 
 The result of the third piece of work always reaches the Router before a mismatch that was seen while it ran, so no fourth one starts.
 
 `aidash.notify` takes no idempotency key. The Router below tells the person first and marks the Record after, so a script that is interrupted between the two tells them again. The other order could tell nobody.
 
-If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own try to the Record as its first step.
+If the work goes to an Agent or a Playbook, no result event comes. Let that work add its own Task ID to `tried` as its first step.
 
 ## A Router that does all of this
 
@@ -102,18 +104,18 @@ def decide(event: dict, kind: str) -> dict:
         if not event["key"]:
             return {"action": "drop"}
         record = find(event["key"])
-        if record["data"]["state"] != "fine":
+        tried = record["data"].get("tried", [])
+        if record["data"]["state"] != "fine" and event["task_id"] not in tried:
             aidash.data.records.update(
                 COLLECTION,
                 record["id"],
                 record["version"],
-                {"tries": record["data"].get("tries", 0) + 1},
-                idempotency_key=f"try:{event['task_id']}",
+                {"tried": [*tried, event["task_id"]]},
             )
         return {"action": "act"}
     record = find(event["item"])
     data = record["data"]
-    if data.get("tries", 0) >= MAX_TRIES:
+    if len(data.get("tried", [])) >= MAX_TRIES:
         if not data.get("told"):
             aidash.notify(f"{event['item']} is still wrong", f"{MAX_TRIES} tries did not correct it.")
             aidash.data.records.update(COLLECTION, record["id"], record["version"], {"told": True})
@@ -136,7 +138,7 @@ if __name__ == "__main__":
     main()
 ```
 
-The check sets `state`, `tries` and `told` back when the item is fine.
+The check sets `state`, `tried` and `told` back when the item is fine.
 
 ## Before you report it ready
 

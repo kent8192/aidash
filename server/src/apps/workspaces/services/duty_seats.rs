@@ -18,23 +18,43 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use uuid::Uuid;
 
-/// Seats handled per scheduler pass; the rest wait for the next.
-const BATCH: u64 = 100;
+/// Seats settled per scheduler pass; the rest wait for the next.
+const BATCH: usize = 100;
 
-/// Settles what ended since the last pass. A seat that fails stays due.
+/// Settles what ended since the last pass. A seat that fails, or whose work is
+/// still stopping, stays due. Paging past it tries each seat at most once per
+/// pass, so a few of them cannot hold back the rest of the Deployment.
 pub(super) async fn settle_all(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	for (tenant, seat) in repository::due(&f.store.pool, BATCH).await? {
-		if let Err(error) = settle(outside, f, &tenant, seat, now).await {
-			tracing::warn!(%error, %seat, "a Duty of an ended Thread could not be settled");
-			outside.continue_after(error)?;
+	let mut settled = 0;
+	let mut after = None;
+	loop {
+		let page = repository::due(&f.store.pool, after, BATCH as u64).await?;
+		let last_page = page.len() < BATCH;
+		for (tenant, seat, created_at) in page {
+			after = Some((created_at, seat));
+			match settle(outside, f, &tenant, seat, now).await {
+				Ok(true) => settled += 1,
+				Ok(false) => {}
+				Err(error) => {
+					tracing::warn!(%error, %seat, "a Duty of an ended Thread could not be settled");
+					outside.continue_after(error)?;
+				}
+			}
+			if settled >= BATCH {
+				return Ok(());
+			}
+		}
+		if last_page {
+			return Ok(());
 		}
 	}
-	Ok(())
 }
+
+/// Whether nothing is left to do for the seat.
 
 async fn settle(
 	outside: &mut aidash_application::OutsideTx,
@@ -42,7 +62,7 @@ async fn settle(
 	tenant: &str,
 	id: Uuid,
 	now: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<bool> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let working = f
 		.store
@@ -74,12 +94,13 @@ async fn settle(
 		.await?;
 	// Each stop is its own transaction, as when a person stops a flow. The seat
 	// stays due until none is left, so a stop that fails is tried again.
+	let settled = working.is_empty();
 	for run in working {
 		f.store
 			.control(&scope, run, RunControlAction::Cancel)
 			.await?;
 	}
-	Ok(())
+	Ok(settled)
 }
 
 /// Ends a Duty Seat for good. It starts nothing from here on.
