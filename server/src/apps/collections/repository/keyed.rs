@@ -5,6 +5,7 @@
 use super::{
 	BatchOpOutcome, CollectionsError, CollectionsResult, RecordView, WriteMeta, framework,
 	get_collection_by_id,
+	request_keys::{self, Claim, RequestKey},
 };
 use crate::Error;
 use crate::apps::collections::models::{RecordRow, RecordVersionRow};
@@ -157,6 +158,28 @@ pub(super) async fn earlier(
 		outcomes.push(as_written(record, version)?);
 	}
 	Ok(Some(outcomes))
+}
+
+/// Uses the key of a restore up. Retention may prune the version that remembers
+/// it, and unlike the other writes a restore names no version it expects, so
+/// nothing else would stop an old request from bringing a Record back.
+pub(super) async fn use_up_restore(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	meta: &WriteMeta,
+) -> CollectionsResult<()> {
+	let Some(operation) = &meta.keyed else {
+		return Ok(());
+	};
+	let key = RequestKey {
+		id: operation.version_id(),
+		digest: operation.digest().to_owned(),
+	};
+	match request_keys::claim(tx, tenant, node, &key).await? {
+		Claim::New => Ok(()),
+		Claim::Repeated(_) => Err(reused()),
+	}
 }
 
 fn as_written(record: &RecordRow, version: RecordVersionRow) -> CollectionsResult<BatchOpOutcome> {

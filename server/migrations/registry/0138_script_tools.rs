@@ -142,7 +142,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "script_tool_invocations_status_check".into(),
-					expression: "status IN ('running', 'succeeded', 'failed', 'cancelled', 'uncertain') AND (status = 'running') = (ended_at IS NULL) AND (output IS NULL OR status = 'succeeded')".into(),
+					expression: "status IN ('running', 'succeeded', 'refused', 'failed', 'cancelled', 'uncertain') AND (status = 'running') = (ended_at IS NULL) AND (output IS NULL OR status = 'succeeded')".into(),
 				},
 				Constraint::Check {
 					name: "script_tool_invocations_image_check".into(),
@@ -166,6 +166,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("caller_task_id", FieldType::Uuid),
 				ColumnDefinition::new("caller_subject", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("draft_digest", FieldType::Text),
+				ColumnDefinition::new("request_digest", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("output_schema", FieldType::Jsonb),
 				ColumnDefinition::new("event_key", FieldType::Text),
 				ColumnDefinition::new("detached", FieldType::Boolean).with_not_null(true),

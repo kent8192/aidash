@@ -160,6 +160,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 			Link("duty_id", Duty)
 		}
 		"duty_delayed_events"
+		| "app_request_keys"
 		| "collections"
 		| "collection_rules"
 		| "collection_records"

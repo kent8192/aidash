@@ -176,6 +176,12 @@ fn words() -> String {
 	"external_agent_direction_required",
 	"External Agent delegation needs an explicit direction from the requester or an Agent Instruction for the selected harness. No job was started."
 )]
+#[case(OutsideRefusal::ScriptNotStarted { words: words() }, "script_not_started",
+	"The script did not start; the reason is quoted here.")]
+#[case(OutsideRefusal::ScriptEndUnknown { words: words(), read_only: true }, "script_end_unknown",
+	"How the script ended is not known. It only reads, so it can be called again.")]
+#[case(OutsideRefusal::ScriptEndUnknown { words: words(), read_only: false }, "script_end_unknown",
+	"How the script ended is not known, and it may have changed something.")]
 fn every_refusal_keeps_its_code_and_text_through_a_receipt(
 	#[case] refusal: OutsideRefusal,
 	#[case] code: &str,

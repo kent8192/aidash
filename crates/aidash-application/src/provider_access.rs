@@ -83,6 +83,8 @@ pub enum MaintenancePurpose {
 	MemoryRetention,
 	MemoryReflection,
 	MemoryRetrieval,
+	/// A single question of a Script tool or an app (#1657 d17).
+	ScriptTool,
 }
 /// Where a model-provider call gets its bearer. There is no environment source:
 /// model-provider keys come only from Tenant Provider Credentials (ADR 0006),
