@@ -12,32 +12,41 @@ export interface InvocationRecord {
   status: InvocationStatus;
 }
 
-/** Polls the history until the invocation `id` has ended, and returns every page
- * to `onPage`. `null` when `active` turned false first. A failed request is
+/** The invocation is gone, or its reader may no longer see it. */
+export class InvocationGone extends Error {
+  constructor() {
+    super("The invocation can no longer be read.");
+  }
+}
+
+/** Asks for one invocation until it has ended, and returns its record. `load`
+ * looks it up by its ID, so finding nothing is final: it throws
+ * `InvocationGone`. `null` when `active` turned false first. A failed request is
  * tried again, because the script goes on without it; `attempts` failures in a
  * row are reported. */
 export async function followInvocation<T extends InvocationRecord>(options: {
-  id: string;
-  load: () => Promise<T[]>;
-  onPage: (page: T[]) => void;
+  load: () => Promise<T | undefined>;
   active: () => boolean;
   wait: () => Promise<void>;
   attempts?: number;
 }): Promise<T | null> {
   let failures = 0;
   while (options.active()) {
+    let record: T | undefined;
+    let answered = false;
     try {
-      const page = await options.load();
-      failures = 0;
-      if (!options.active()) return null;
-      options.onPage(page);
-      const record = page.find((item) => item.id === options.id);
-      if (!record)
-        throw new Error("The invocation is no longer in the recent history.");
-      if (record.status !== "running") return record;
+      record = await options.load();
+      answered = true;
     } catch (error) {
+      if (!options.active()) return null;
       failures += 1;
       if (failures >= (options.attempts ?? 5)) throw error;
+    }
+    if (!options.active()) return null;
+    if (answered) {
+      if (!record) throw new InvocationGone();
+      if (record.status !== "running") return record;
+      failures = 0;
     }
     await options.wait();
   }

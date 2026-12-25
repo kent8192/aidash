@@ -11,6 +11,7 @@ mutation Notify($title: String!, $body: String!, $link: String, $idempotencyKey:
   notify(title: $title, body: $body, link: $link, idempotencyKey: $idempotencyKey) {
     id
     createdAt
+    deduplicated
   }
 }
 """
@@ -26,7 +27,7 @@ def notify(
 ) -> dict[str, Any]:
     """Notify the person this script acts for. No recipient parameter exists (#1866).
 
-    A repeat with the same ``idempotency_key`` sends nothing and returns the first notice's ID. The
+    A repeat with the same ``idempotency_key`` sends nothing: ``deduplicated`` is true and the ID is the first notice's. The
     key belongs to the person and the Duty, so another firing of the Duty may repeat it.
     """
     if not title or not isinstance(title, str):

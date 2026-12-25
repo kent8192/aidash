@@ -600,6 +600,16 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		.unwrap();
 	records(&env, &shown, "bob", &b).await.unwrap_err();
 	assert_eq!(records(&env, &shown, "carol", &b).await, Ok(1));
+	// A Script of the built-in app tells the settings only to whom it opens for.
+	let [settings, _] = settings_and_key(&env, &brought, Some(own)).await;
+	assert_eq!(settings, Value::Null, "alice is not among its viewers");
+	let (_, run) = env.seed_run(TENANT, &a, &carol).await;
+	let carols = AppTokenClaims {
+		subject: "carol".into(),
+		..script_claims(&run, &a, Some(BUILT_IN))
+	};
+	let [settings, _] = settings_and_key(&env, &carols, Some(own)).await;
+	assert_eq!(settings, view["settings"]);
 	let path = format!("/api/app-placements/{id}");
 	let (status, body) = call(&env, &alice, Method::DELETE, &path, Value::Null).await;
 	assert!((200..300).contains(&status), "{status} {body}");

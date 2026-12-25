@@ -2,7 +2,7 @@
 //! `Sec-Fetch-Site` write guard, reserved `/_aidash/*` endpoints, `static/`
 //! asset short-circuit, and App Pod HTTP proxying with Viewer Token injection.
 use super::{
-	Body, BoxError, MAX_FORWARD_BYTES, Refusal, body, confine, error_response,
+	Body, BoxError, MAX_FORWARD_BYTES, Refusal, body, bounded, confine, error_response,
 	forwarded_request_header, forwarded_response_header, plain,
 };
 use aidash_application::preview::{
@@ -1029,13 +1029,10 @@ pub(super) async fn app_http(
 	forwarded = forwarded
 		.header("x-aidash-placement-id", placement_id.as_str())
 		.header("x-aidash-app-version", app_version_id.as_str());
-	let collected = match request.into_body().collect().await {
-		Ok(collected) => collected.to_bytes(),
-		Err(_) => return plain(StatusCode::BAD_REQUEST, "preview forbidden"),
+	let collected = match bounded(request.into_body(), MAX_FORWARD_BYTES).await {
+		Ok(collected) => collected,
+		Err((status, reason)) => return plain(status, reason),
 	};
-	if collected.len() > MAX_FORWARD_BYTES {
-		return plain(StatusCode::PAYLOAD_TOO_LARGE, "preview request too large");
-	}
 	let upstream = match forwarded.body(collected).send().await {
 		Ok(upstream) => upstream,
 		Err(error) => {

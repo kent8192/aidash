@@ -808,6 +808,15 @@ pub struct AppNotificationObject {
 	pub read_at: Option<String>,
 }
 
+/// Which notice `notify` left in the bell. `deduplicated` when its key had sent
+/// that one before; what it says is not told again.
+#[derive(Debug, Clone, SimpleObject)]
+pub struct NoticeReceiptObject {
+	pub id: ID,
+	pub created_at: String,
+	pub deduplicated: bool,
+}
+
 impl From<AppNotificationView> for AppNotificationObject {
 	fn from(view: AppNotificationView) -> Self {
 		Self {
@@ -1985,9 +1994,9 @@ impl MutationRoot {
 		body: String,
 		link: Option<String>,
 		idempotency_key: Option<String>,
-	) -> async_graphql::Result<AppNotificationObject> {
+	) -> async_graphql::Result<NoticeReceiptObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let notice = aidash_data::send_notification(
+		let receipt = aidash_data::send_notification(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -1998,7 +2007,11 @@ impl MutationRoot {
 		)
 		.await
 		.map_err(app_api_script::gql_error)?;
-		Ok(AppNotificationObject::from(notice))
+		Ok(NoticeReceiptObject {
+			id: ID(receipt.id.to_string()),
+			created_at: receipt.created_at.to_rfc3339(),
+			deduplicated: receipt.deduplicated,
+		})
 	}
 
 	/// Marks one of the acting person's notifications as read.

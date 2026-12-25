@@ -18,7 +18,11 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { Alert, Hint, Loading } from "./components/patterns";
-import { followInvocation, type InvocationStatus } from "./script-invocation";
+import {
+  followInvocation,
+  InvocationGone,
+  type InvocationStatus,
+} from "./script-invocation";
 import { apiFetch, ApiError } from "./transport";
 import { useI18n } from "./ui";
 
@@ -243,6 +247,18 @@ export function ScriptToolPanel({
     setInvocations(res.invocations);
   }, [basePath]);
 
+  // The try's own result stands whether or not the list can be read again.
+  const showHistory = async (turn: object) => {
+    try {
+      const res = await apiFetch<ScriptToolInvocationsResponse>(
+        `${basePath}/invocations?limit=50&offset=0`,
+      );
+      if (followed.current === turn) setInvocations(res.invocations);
+    } catch (err) {
+      console.warn("The invocation history was not refreshed.", err);
+    }
+  };
+
   const handleTrySubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setRunError(null);
@@ -294,29 +310,40 @@ export function ScriptToolPanel({
       );
       if (followed.current !== turn) return;
       setRunResult(response);
+      void showHistory(turn);
+      // A repeated key can answer with a call that ended long ago.
+      if (response.status !== "running") return;
       const ended = await followInvocation({
-        id: response.invocation_id,
         load: async () =>
           (
             await apiFetch<ScriptToolInvocationsResponse>(
-              `${basePath}/invocations?limit=200&offset=0`,
+              `${basePath}/invocations?invocation=${encodeURIComponent(response.invocation_id)}`,
             )
-          ).invocations,
-        onPage: (page) => setInvocations(page.slice(0, 50)),
+          ).invocations[0],
         active: () => followed.current === turn,
         wait: () => new Promise((resolve) => setTimeout(resolve, 1000)),
       });
-      if (ended)
-        setRunResult({
-          ...response,
-          status: ended.status,
-          image_digest: ended.image_digest,
-          output: ended.output,
-          error: ended.error,
-          logs: ended.logs,
-        });
+      if (!ended) return;
+      setRunResult({
+        ...response,
+        status: ended.status,
+        image_digest: ended.image_digest,
+        output: ended.output,
+        error: ended.error,
+        logs: ended.logs,
+      });
+      void showHistory(turn);
     } catch (err) {
-      if (followed.current === turn) setRunError(errorText(err));
+      if (followed.current !== turn) return;
+      if (err instanceof InvocationGone) {
+        setRunResult(null);
+        setRunError(
+          isJa
+            ? "この呼び出しは読めなくなりました。削除されたか、閲覧できる権限がなくなっています。"
+            : "This invocation can no longer be read. It was removed, or you may no longer see it.",
+        );
+        void showHistory(turn);
+      } else setRunError(errorText(err));
     } finally {
       if (followed.current === turn) setRunning(false);
     }

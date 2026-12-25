@@ -1117,6 +1117,7 @@ export async function notify(
       notify(title: $title, body: $body, link: $link, idempotencyKey: $idempotencyKey) {
         id
         createdAt
+        deduplicated
       }
     }`,
     { title, body, link, idempotencyKey: options.idempotencyKey },

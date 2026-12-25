@@ -6,7 +6,9 @@ use aidash_application::preview::{AppUpstream, Authority, MAX_PAGE_BYTES, Proxy}
 use aidash_domain::preview::{COOKIE, TICKET_PATH, content_security_policy};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{
+	BodyExt, Empty, Full, LengthLimitError, Limited, StreamBody, combinators::UnsyncBoxBody,
+};
 use hyper::{Request, Response, StatusCode, body::Frame, header, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
@@ -42,6 +44,22 @@ const REFUSAL_WINDOW: Duration = Duration::from_secs(2);
 const RETRY_AFTER_SECONDS: &str = "5";
 /// The largest request or buffered response the Preview gateway forwards.
 const MAX_FORWARD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reads the body a request forwards. Reading stops at `limit` bytes, so nobody
+/// fills the gateway's memory with more.
+async fn bounded<B>(body: B, limit: usize) -> Result<Bytes, (StatusCode, &'static str)>
+where
+	B: hyper::body::Body,
+	B::Error: Into<BoxError>,
+{
+	match Limited::new(body, limit).collect().await {
+		Ok(collected) => Ok(collected.to_bytes()),
+		Err(error) if error.is::<LengthLimitError>() => {
+			Err((StatusCode::PAYLOAD_TOO_LARGE, "preview request too large"))
+		}
+		Err(_) => Err((StatusCode::BAD_REQUEST, "preview forbidden")),
+	}
+}
 
 // Observe payload bytes in either direction, excluding the opening handshake.
 struct ActiveStream<T> {
@@ -316,13 +334,10 @@ async fn live_http(
 			forwarded = forwarded.header(name.as_str(), value);
 		}
 	}
-	let collected = match request.into_body().collect().await {
-		Ok(collected) => collected.to_bytes(),
-		Err(_) => return plain(StatusCode::BAD_REQUEST, "preview forbidden"),
+	let collected = match bounded(request.into_body(), MAX_FORWARD_BYTES).await {
+		Ok(collected) => collected,
+		Err((status, reason)) => return plain(status, reason),
 	};
-	if collected.len() > MAX_FORWARD_BYTES {
-		return plain(StatusCode::PAYLOAD_TOO_LARGE, "preview request too large");
-	}
 	let upstream = match forwarded.body(collected).send().await {
 		Ok(upstream) => upstream,
 		Err(error) => {

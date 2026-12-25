@@ -27,4 +27,6 @@ mod app_reach_tests;
 #[cfg(test)]
 mod app_trials_tests;
 #[cfg(test)]
+mod script_dispatch_tests;
+#[cfg(test)]
 mod tests;

@@ -13,6 +13,7 @@ import {
   APP_IFRAME_SANDBOX,
   appTicketErrorKey,
   isSafeAppOrigin,
+  normalizeAppSubPath,
   opensPage,
   type AppPlacement,
   type BridgeCookieDroppedMessage,
@@ -69,7 +70,6 @@ function openTicketInNewTab(url: string) {
 function TenantAppFrame({
   placement,
   node,
-  initialSubPath,
   currentSubPath,
   theme,
   locale,
@@ -82,7 +82,6 @@ function TenantAppFrame({
 }: {
   placement: AppPlacement;
   node: string;
-  initialSubPath: string;
   currentSubPath: string;
   theme: Theme;
   locale: Locale;
@@ -104,16 +103,21 @@ function TenantAppFrame({
     onOpen: (message: BridgeOpenMessage) => void;
     onCookieDropped: (message: BridgeCookieDroppedMessage) => void;
     onRejectedBridgeMessage?: (reason: string, origin: string) => void;
+    reopen: () => void;
   }>({
     onNavigate,
     onOpen: () => {},
     onCookieDropped: () => {},
     onRejectedBridgeMessage,
+    reopen: () => {},
   });
   const issuedRef = useRef<{
     key: string;
     promise: Promise<{ url: string }>;
   } | null>(null);
+
+  // What the frame shows: where it was opened, then what it reports.
+  const shownPathRef = useRef(currentSubPath);
 
   const [retryToken, setRetryToken] = useState(0);
   const [ticket, setTicket] = useState<TicketState>(
@@ -182,12 +186,34 @@ function TenantAppFrame({
     }
   };
 
+  // The app tells every path it shows, also one it went back to itself. Only a
+  // new one is a step for the dashboard's history.
+  const handleNavigate = (path: string) => {
+    const shown = normalizeAppSubPath(path);
+    if (shown === null || shown === shownPathRef.current) return;
+    shownPathRef.current = shown;
+    onNavigate(shown);
+  };
+
+  const reopen = () => {
+    if (placement.pod_status === "withdrawn") return;
+    issuedRef.current = null;
+    setFrameLoads(0);
+    setShowCookieHint(false);
+    setFrameCookieDropped(false);
+    setCookieDropPath(null);
+    setNewTabError("");
+    setTicket({ status: "loading" });
+    setRetryToken((value) => value + 1);
+  };
+
   useEffect(() => {
     callbacksRef.current = {
-      onNavigate,
+      onNavigate: handleNavigate,
       onOpen: handleOpen,
       onCookieDropped: handleCookieDropped,
       onRejectedBridgeMessage,
+      reopen,
     };
   });
 
@@ -199,7 +225,7 @@ function TenantAppFrame({
       issuedRef.current = {
         key,
         promise: issueAppPlacementTicket(placement.id, {
-          subPath: initialSubPath,
+          subPath: shownPathRef.current,
         }),
       };
     }
@@ -220,7 +246,6 @@ function TenantAppFrame({
     placement.id,
     placement.pod_status,
     placement.serving_version,
-    initialSubPath,
     retryToken,
   ]);
 
@@ -252,22 +277,19 @@ function TenantAppFrame({
     });
   }, [frameLoads, theme, locale, node, placement.id]);
 
+  // Back and Forward change the address without the app: the frame opens again
+  // at that path. A new frame, unlike a new address in the old one, adds no step
+  // to the browser's history, so Forward still works.
+  useEffect(() => {
+    if (currentSubPath === shownPathRef.current) return;
+    shownPathRef.current = currentSubPath;
+    callbacksRef.current.reopen();
+  }, [currentSubPath]);
+
   const handleLoad = () => {
     // Each document in the frame, such as the app after its waiting page, gets
     // the context itself.
     setFrameLoads((count) => count + 1);
-  };
-
-  const retryTicket = () => {
-    if (placement.pod_status === "withdrawn") return;
-    issuedRef.current = null;
-    setFrameLoads(0);
-    setShowCookieHint(false);
-    setFrameCookieDropped(false);
-    setCookieDropPath(null);
-    setNewTabError("");
-    setTicket({ status: "loading" });
-    setRetryToken((value) => value + 1);
   };
 
   const statusLabel = {
@@ -376,7 +398,7 @@ function TenantAppFrame({
                     placement.pod_status === "withdrawn" ||
                     (ticket.status === "error" && ticket.kind === "withdrawn")
                   }
-                  onClick={retryTicket}
+                  onClick={reopen}
                 >
                   <RefreshCw aria-hidden />
                   {copy.reload}
@@ -422,7 +444,7 @@ function TenantAppFrame({
         ) : ticket.status === "error" && ticket.kind !== "cookie_dropped" ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <div className="grid max-w-md gap-3">
-              <Alert retry={retryTicket} retryLabel={copy.retry}>
+              <Alert retry={reopen} retryLabel={copy.retry}>
                 {errorMessage}
               </Alert>
             </div>
@@ -447,7 +469,7 @@ function TenantAppFrame({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={retryTicket}
+                  onClick={reopen}
                 >
                   <RefreshCw aria-hidden />
                   {copy.reload}
@@ -516,7 +538,6 @@ export function TenantAppHost(props: TenantAppHostProps) {
       key={`${props.placement.id}:${props.placement.origin}:${props.placement.serving_version ?? ""}:${props.placement.pod_status === "withdrawn" ? "withdrawn" : "active"}`}
       placement={props.placement}
       node={props.node}
-      initialSubPath={props.subPath ?? "/"}
       currentSubPath={props.subPath ?? "/"}
       theme={props.theme}
       locale={props.locale}
