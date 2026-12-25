@@ -2294,13 +2294,13 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	)
 	.await
 	.unwrap();
-	let woken = serde_json::to_value(&woken.events).unwrap();
-	assert!(
-		woken
-			.to_string()
-			.contains(r#""trigger":"conductor_result""#),
-		"{woken}"
-	);
+	let kinds: Vec<&Value> = woken
+		.events
+		.iter()
+		.filter_map(|event| event.duty_event.as_ref())
+		.map(|event| &event["trigger"])
+		.collect();
+	assert_eq!(kinds, [&json!("conductor_result")], "{:?}", woken.events);
 	c.close().await;
 }
 
