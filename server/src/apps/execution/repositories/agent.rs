@@ -1344,6 +1344,19 @@ impl Authority<'_> {
 			.expect("recheck drain supervisor advances once after draining");
 		*slot = next;
 	}
+	async fn release_if_held(&self) -> Result<bool> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard.release().await.map_err(Into::into)
+	}
+	async fn rejoin(&self) -> Result<()> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard
+			.rejoin(&self.federation.store)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 async fn run_recheck_once(
@@ -2013,11 +2026,15 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
-		self.federation
-			.store
-			.stdio_sessions
-			.close(outside, run.id)
-			.await;
+		let stdio_sessions = self.federation.store.stdio_sessions.clone();
+		let run_id = run.id;
+		beside_step(move |outside| {
+			Box::pin(async move {
+				stdio_sessions.close(outside, run_id).await;
+				Ok(())
+			})
+		})
+		.await?;
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
@@ -2066,18 +2083,36 @@ impl ExecutionEnvironment for Environment<'_> {
 		goal: Option<&str>,
 		attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
-		super::goal_evidence::collect(
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
+		let collected = super::goal_evidence::collect(
 			outside,
 			&self.federation.store,
 			&self.run_store.scope,
-			self.authority
-				.as_ref()
-				.map(|authority| authority.guard.authority()),
+			None,
 			run,
 			goal,
-			attachments,
+			&[],
 		)
-		.await
+		.await;
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
+		let mut evidence = collected?;
+		if !attachments.is_empty() && evidence.veto().is_none() {
+			evidence.attachments = self
+				.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority())
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
+				.goal_attachments(outside, &self.federation.store, run, attachments)
+				.await?;
+		}
+		Ok(evidence)
 	}
 	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
 		use crate::apps::identity::repositories::goal_judge;
@@ -2414,21 +2449,17 @@ impl ExecutionEnvironment for Environment<'_> {
 		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
 		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
 		// the browser's supervisor included, and its state could no longer be exported.
-		self.federation
-			.store
-			.browser_sessions
-			.close(outside, run)
-			.await;
-		self.federation
-			.store
-			.plugin_sessions
-			.close(outside, run)
-			.await;
-		self.federation
-			.store
-			.stdio_sessions
-			.close(outside, run)
-			.await;
+		let _ = outside;
+		let store = self.federation.store.clone();
+		let _ = beside_step(move |outside| {
+			Box::pin(async move {
+				store.browser_sessions.close(outside, run).await;
+				store.plugin_sessions.close(outside, run).await;
+				store.stdio_sessions.close(outside, run).await;
+				Ok(())
+			})
+		})
+		.await;
 	}
 	async fn approval_decider(
 		&self,
