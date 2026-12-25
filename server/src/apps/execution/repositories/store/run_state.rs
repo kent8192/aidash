@@ -135,20 +135,22 @@ impl Store {
 				&RunState::Waiting(wait.clone()),
 				raw.causes.ended_by(),
 			);
-			let Ok(delivery_slot) = aidash_domain::settlement::FailureDeliverySlot::from_settlement(
-				settlement,
-				raw.id,
-				raw.control,
-				raw.control_source,
-				wake_at,
-				last_delivery_error.clone(),
-				None,
-			) else {
+			let Ok(delivery_slot) =
+				aidash_domain::card_settlement::FailureDeliverySlot::from_settlement(
+					settlement,
+					raw.id,
+					raw.control,
+					raw.control_source,
+					wake_at,
+					last_delivery_error.clone(),
+					None,
+				)
+			else {
 				continue;
 			};
-			if aidash_domain::settlement::failure_delivery_next(
+			if aidash_domain::card_settlement::failure_delivery_next(
 				delivery_slot,
-				aidash_domain::settlement::FailureDeliveryEvent::Claim {
+				aidash_domain::card_settlement::FailureDeliveryEvent::Claim {
 					worker,
 					lease_until: now + chrono::Duration::seconds(i64::from(seconds)),
 					run_control: raw.control,
@@ -216,9 +218,9 @@ impl Store {
 		result: Result<TaskStatus>,
 	) -> Result<()> {
 		let now = Utc::now();
-		let delivery_slot = aidash_domain::settlement::FailureDeliverySlot {
+		let delivery_slot = aidash_domain::card_settlement::FailureDeliverySlot {
 			run_id: delivery.metadata.id,
-			state: aidash_domain::settlement::FailureDeliveryState::Claimed {
+			state: aidash_domain::card_settlement::FailureDeliveryState::Claimed {
 				target: delivery.target,
 				worker,
 				lease_until: now + chrono::Duration::seconds(30),
@@ -227,9 +229,12 @@ impl Store {
 		};
 		let (state, error, kind, cancel_subnodes) = match result {
 			Ok(status) => {
-				let transitioned = aidash_domain::settlement::failure_delivery_next(
+				let transitioned = aidash_domain::card_settlement::failure_delivery_next(
 					delivery_slot,
-					aidash_domain::settlement::FailureDeliveryEvent::Complete { worker, status },
+					aidash_domain::card_settlement::FailureDeliveryEvent::Complete {
+						worker,
+						status,
+					},
 					now,
 				)?;
 				let (state, kind) = match transitioned.effects.delivered {
@@ -259,19 +264,19 @@ impl Store {
 				(state, error, kind, transitioned.effects.cancel_subnodes)
 			}
 			Err(error) => {
-				let transitioned = aidash_domain::settlement::failure_delivery_next(
+				let transitioned = aidash_domain::card_settlement::failure_delivery_next(
 					delivery_slot,
-					aidash_domain::settlement::FailureDeliveryEvent::Fail {
+					aidash_domain::card_settlement::FailureDeliveryEvent::Fail {
 						worker,
 						error: error.to_string(),
-						retry_delay_secs: aidash_domain::settlement::FAILURE_RETRY_SECONDS,
+						retry_delay_secs: aidash_domain::card_settlement::FAILURE_RETRY_SECONDS,
 					},
 					now,
 				)?;
-				let text = aidash_domain::settlement::truncate_error(&error.to_string());
+				let text = aidash_domain::card_settlement::truncate_error(&error.to_string());
 				let wake_at = transitioned.effects.retry_at.unwrap_or_else(|| {
 					now + chrono::Duration::seconds(
-						aidash_domain::settlement::FAILURE_RETRY_SECONDS,
+						aidash_domain::card_settlement::FAILURE_RETRY_SECONDS,
 					)
 				});
 				(

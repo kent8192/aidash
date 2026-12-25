@@ -1,15 +1,15 @@
 //! Cross-boundary Stateright model: `Run × Card Writer` (ADR 0226 §4, ADR 0228 §1.2).
 use aidash_domain::{
 	ControlSource, ResumeState, RunControl, RunState, TaskStatus, ThinkingState, WaitingState,
-	intervention,
-	run_state::{
-		FailureTarget, RunEvent, RunSlot, TerminalCause, TerminalKind, machine::next as run_next,
-	},
-	settlement::{
+	card_settlement::{
 		CardDispatchScheduler, DispatchKind, FAILURE_RETRY_SECONDS, FailureDeliveryEvent,
 		FailureDeliverySlot, FailureDeliveryState, GIVE_UP_AFTER, HandBackReason,
 		SettleRequestEffect, SettleRequestEvent, SettleRequestSlot, SettleRequestState,
 		dispatch::DispatchAction, failure_delivery_next, settle_next,
+	},
+	intervention,
+	run_state::{
+		FailureTarget, RunEvent, RunSlot, TerminalCause, TerminalKind, machine::next as run_next,
 	},
 };
 use chrono::{DateTime, Duration, Utc};

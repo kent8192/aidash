@@ -13,13 +13,13 @@ use crate::database::native;
 use crate::domain::{Run, TaskStatus};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::deliverable::Completion;
-use aidash_domain::run_state::{TerminalCause, TerminalKind};
-use aidash_domain::settlement::{
+use aidash_domain::card_settlement::{
 	CardDispatchScheduler, DispatchKind, FIRST_BACKOFF_MS, GIVE_UP_AFTER as DOMAIN_GIVE_UP_AFTER,
 	MAX_BACKOFF_MS, SettleRequestEffect, SettleRequestEvent, SettleRequestSlot,
 	dispatch::DispatchAction, settle_next, truncate_error,
 };
+use aidash_domain::deliverable::Completion;
+use aidash_domain::run_state::{TerminalCause, TerminalKind};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,

@@ -13543,7 +13543,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 ) {
 	let fixture = fresh_database.await;
 	fixture
-		.migrate_excluding(&[("execution", "0319_explicit_run_control_provenance")])
+		.migrate_excluding(&[("execution", "0336_explicit_run_control_provenance")])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let history =
@@ -13556,7 +13556,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 	let target = migration_in(
 		&history,
 		"execution",
-		"0319_explicit_run_control_provenance",
+		"0336_explicit_run_control_provenance",
 	);
 
 	let tenant = "acme";
