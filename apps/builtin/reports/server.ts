@@ -749,6 +749,46 @@ class ReportsRequest {
         throw err;
       }
     }
+    await this.refreshPaceThreshold(collection);
+  }
+
+  /** Gives this Placement's threshold to the viewer's follows opened on it. */
+  private async refreshPaceThreshold(collection: {
+    node: string;
+    id: string;
+  }): Promise<void> {
+    if (!this.placement.placementId) return;
+    const { default_pace_threshold_ratio } = this.settings.default_follow_rules;
+    const link = this.pageLink();
+    for (const { record, data } of this.ownFollows()) {
+      if (
+        data.link !== link ||
+        data.rules.default_pace_threshold_ratio === default_pace_threshold_ratio
+      ) {
+        continue;
+      }
+      try {
+        await updateRecord(this.client, collection, record, {
+          rules: { default_pace_threshold_ratio },
+        });
+      } catch (err) {
+        // The next opening tries again.
+        if (
+          !(err instanceof AppApiError) ||
+          (err.status !== 409 && err.status !== 403)
+        ) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  /** Where the dashboard shows this Placement. */
+  private pageLink(): string {
+    const { node, placementId } = this.placement;
+    // A Tenant-wide Placement has no Node; the dashboard shows it on any.
+    const pageNode = node ?? (this.state.viewer.defaultNode as string);
+    return `/nodes/${encodeURIComponent(pageNode)}/apps/${encodeURIComponent(placementId as string)}`;
   }
 
   // --- KGIs ---
@@ -1143,10 +1183,8 @@ class ReportsRequest {
     if ([...name].length > MAX_NAME_CHARS) {
       throw invalid((m) => m.nameTooLong(MAX_NAME_CHARS));
     }
-    const { tenant_kgis, administered_node_kgis, requested_duties } =
+    const { default_batch_minutes: _, ...rules } =
       this.settings.default_follow_rules;
-    // A Tenant-wide Placement has no Node; the dashboard shows it on any.
-    const pageNode = this.placement.node ?? (viewer.defaultNode as string);
     return {
       recordKind: FOLLOW_RECORD_KIND,
       subject: viewer.subject,
@@ -1155,10 +1193,10 @@ class ReportsRequest {
       kgiIds,
       nodeIds,
       dutyIds,
-      rules: { tenant_kgis, administered_node_kgis, requested_duties },
+      rules,
       batchMinutes,
       timeZone: effectiveTimeZone(viewer),
-      link: `/nodes/${encodeURIComponent(pageNode)}/apps/${encodeURIComponent(this.placement.placementId as string)}`,
+      link: this.pageLink(),
       status: "active",
     };
   }
@@ -1359,13 +1397,9 @@ export function createHandler(
       if (method !== "GET" && method !== "POST") {
         throw new Refusal((m) => m.methodNotAllowed, "INVALID", 405);
       }
-      // The document that loads the styles and scripts, and then the Report.
       if (method === "GET" && pathname === "/") {
-        return htmlResponse(
-          await Deno.readTextFile(
-            new URL("./static/index.html", import.meta.url),
-          ),
-        );
+        const { readPage } = await import("./page.ts");
+        return htmlResponse(await readPage());
       }
       const form = method === "POST" ? await readForm(request) : null;
       const page = await ReportsRequest.open(

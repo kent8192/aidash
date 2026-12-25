@@ -1763,6 +1763,23 @@ function pendingCards(
   );
 }
 
+/** `record` as it stood at `moment`, or null when it was not written yet. */
+function asOf<T>(record: RecordEntry<T>, moment: Date): RecordEntry<T> | null {
+  const by = (at: string) => Date.parse(at) <= moment.getTime();
+  if (!by(record.createdAt)) return null;
+  const versions = record.versions.filter((v) => by(v.changedAt));
+  // Without the versions of then, today's is the nearest there is.
+  if (versions.length === 0) return record;
+  const [latest] = versions;
+  return {
+    ...record,
+    version: latest.version,
+    data: latest.data as T,
+    updatedAt: latest.changedAt,
+    versions,
+  };
+}
+
 export function buildReport(input: ReportInputs): FullReport {
   const { viewer, now } = input;
   const settings = normalizeSettings(input.settings);
@@ -1808,9 +1825,7 @@ export function buildReport(input: ReportInputs): FullReport {
         ? at(
             previousAt,
             // The earlier Report saw only what had been written by then.
-            measurements.filter(
-              (m) => Date.parse(m.createdAt) <= previousAt.getTime(),
-            ),
+            measurements.flatMap((m) => asOf(m, previousAt) ?? []),
           ).currentValue
         : null;
     return {

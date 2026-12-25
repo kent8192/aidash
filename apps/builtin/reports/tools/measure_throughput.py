@@ -37,6 +37,7 @@ TICK = timedelta(microseconds=1)
 PAGE = 1000
 VERSION_PAGE = 100
 PAGING_ATTEMPTS = 3
+WRITE_ATTEMPTS = 10
 DELETE_BATCH = 200
 
 records = aidash_data.records
@@ -64,6 +65,10 @@ REPORTS_VERSION_IDS = frozenset(builtin_version_id(r) for r in REPORTS_RELEASES)
 def parse_time(raw: str) -> datetime:
     at = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def to_millisecond(at: datetime) -> datetime:
+    return at.replace(microsecond=at.microsecond // 1000 * 1000)
 
 
 def is_time(raw: Any) -> bool:
@@ -299,7 +304,10 @@ def windows(indicator: dict[str, Any], last_good: datetime | None, now: datetime
     current = period_start(period, now, zone)
     after_last = last_good + TICK if last_good else None
     if current is None:
-        return [Window(created, after_last or created, now + TICK, now)]
+        # The Report counts a cumulative value up to its deadline, included.
+        end = min(now, to_millisecond(parse_time(data["deadline"]))) if data.get("deadline") else now
+        since = after_last or created
+        return [Window(created, since, end + TICK, end)] if since <= end else []
     start = period_start(period, last_good, zone) if last_good else current
     assert start is not None
     result: list[Window] = []
@@ -415,7 +423,7 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
     if not isinstance(payload, dict):
         raise Refused("The input must be a JSON object.")
     # Records keep milliseconds; counting finer would count a Task twice.
-    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+    now = to_millisecond(now)
     node, indicator_id, kind = (payload.get(k) for k in ("node", "indicator_id", "indicator_kind"))
     if not (isinstance(node, str) and node and isinstance(indicator_id, str) and indicator_id):
         raise Refused("node and indicator_id are required.")
@@ -431,6 +439,26 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
     if TOOL_VERSION not in tools_of(indicator["data"]):
         raise Refused(f"The {kind.upper()} is not measured by {TOOL_VERSION}.")
 
+    for attempt in range(WRITE_ATTEMPTS):
+        try:
+            return measure_once(client, kind, indicator, indicators, measurements, now, attempt)
+        except AidashError as err:
+            # Another run wrote it, or it was written before and deleted since.
+            if err.code != "DUPLICATE_KEY":
+                raise
+    raise Refused("The measurement kept colliding with others.")
+
+
+def measure_once(
+    client: AppClient,
+    kind: str,
+    indicator: dict[str, Any],
+    indicators: Collection,
+    measurements: Collection,
+    now: datetime,
+    attempt: int,
+) -> dict[str, Any]:
+    indicator_id, node = indicator["id"], indicators.node
     everything = [record for record in measurements.query() if is_measurement(record)]
     history = [r for r in everything if r["data"]["indicatorId"] == indicator_id]
     versions = list(indicators.history(indicator_id))
@@ -459,6 +487,8 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
                 'aggregation "count" counts measurements, not Tasks; use "sum" or "latest"'
             )
         spans = windows(indicator, last_good, now)
+        if not spans:
+            return {"status": "skipped", "reason": "measured up to its deadline"}
         completed, undated = completion_times(client, indicator, kind, node)
         written = []
         for window in spans:
@@ -473,7 +503,17 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
         written = [
             {**common, "status": "failed", "value": None, "error": reason[:500], "measuredAt": format_time(now)}
         ]
-    measurements.batch([{"op": "insert", "data": entry} for entry in written])
+    # Runs that saw the same last measurement ask for the same Record ID, so
+    # only one of them writes. The others look again.
+    follows = f"{indicator_id}/{last['id'] if last else 'first'}/{attempt}"
+    first_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{TOOL_VERSION}/{follows}"))
+    first, *others = written
+    measurements.batch(
+        [
+            {"op": "insert", "id": first_id, "data": first},
+            *({"op": "insert", "data": entry} for entry in others),
+        ]
+    )
 
     result = {
         "status": written[-1]["status"],

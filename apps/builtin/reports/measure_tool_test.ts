@@ -26,6 +26,8 @@ import {
 const TOOL = new URL("./tools/measure_throughput.py", import.meta.url).pathname;
 const SDK = new URL("../../../runner/sdk/python", import.meta.url).pathname;
 const MINUTE = 60_000;
+/** The SDK's name for a batch of writes. */
+const BATCH = "BatchWriteRecords";
 const script = (subject: string): FakeCaller => ({
   subject,
   scriptToolVersion: MEASURE_TOOL,
@@ -264,6 +266,86 @@ Deno.test(
       }),
     );
     assertEquals([...values(api), ...values(api, "default")], []);
+  },
+);
+
+const measured = (kgi: string) =>
+  ({ node: "eng", indicator_id: kgi, indicator_kind: "kgi" }) as const;
+
+Deno.test("two measurements at once count the same Tasks once", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob");
+  addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+  // Neither writes before both have read.
+  let waiting = 0;
+  let release = () => {};
+  const both = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  api.beforeRequest = (name) => {
+    if (name !== BATCH || waiting === 2) return;
+    waiting += 1;
+    if (waiting === 2) release();
+    return both;
+  };
+  const runs = await Promise.all([
+    run(api, "bob", measured(kgi)),
+    run(api, "bob", measured(kgi)),
+  ]);
+  assertEquals(runs.map(({ result }) => result.status).sort(), [
+    "ok",
+    "skipped",
+  ]);
+  assertEquals(
+    values(api).map((r) => r.value),
+    [1],
+  );
+});
+
+Deno.test("a measurement whose answer was lost is not made twice", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob");
+  addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+  api.afterRequest = (name) => {
+    if (name === BATCH) throw new Error("the answer was lost");
+  };
+  assertEquals((await run(api, "bob", measured(kgi))).code, 1);
+  api.afterRequest = null;
+  assertEquals((await run(api, "bob", measured(kgi))).result.status, "skipped");
+  assertEquals(values(api).length, 1);
+});
+
+Deno.test("a deleted measurement can be made again", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob");
+  addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+  await run(api, "bob", measured(kgi));
+  api.remove(values(api)[0].id, viaReports("bob"));
+  const { result } = await run(api, "bob", measured(kgi));
+  assertEquals([result.status, result.value], ["ok", 1]);
+});
+
+Deno.test(
+  "what finished before the deadline counts though it is measured after",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob", { deadline: ago(api, 60) });
+    addTask(api, "in time", "eng", { endedAt: ago(api, 90) });
+    addTask(api, "late", "eng", { endedAt: ago(api, 30) });
+    const { result } = await run(api, "bob", measured(kgi));
+    assertEquals([result.status, result.value], ["ok", 1]);
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(card(html, "kgi", kgi), "1 <small>tasks</small>");
+
+    // Nothing is left to measure after the deadline.
+    const [stored] = values(api);
+    api.record(stored.id).createdAt = ago(api, 20);
+    assertEquals(
+      (await run(api, "bob", measured(kgi))).result.status,
+      "skipped",
+    );
+    assertEquals(values(api).length, 1);
   },
 );
 

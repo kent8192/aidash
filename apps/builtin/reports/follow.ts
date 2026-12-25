@@ -35,7 +35,11 @@ export interface FollowData {
   /** Which defaults "everything followed" means, fixed when it was chosen. */
   rules: Pick<
     DefaultFollowRules,
-    "tenant_kgis" | "administered_node_kgis" | "requested_duties"
+    | "tenant_kgis"
+    | "administered_node_kgis"
+    | "requested_duties"
+    // The Router cannot read the Placement, so the page keeps this one current.
+    | "default_pace_threshold_ratio"
   >;
   /** Null notifies on every Duty completion. */
   batchMinutes: number | null;
@@ -57,8 +61,11 @@ export interface RouterState {
   comparedAt: string;
   batchDeliverAt: string | null;
   lastPaceOn: string | null;
-  /** Changes compared but not yet told, after a failed `notify`. */
-  untold: number;
+  /**
+   * Changes compared but perhaps not told yet. A firing that finds them sends
+   * their notice again under the same key, and Aidash rings once per key.
+   */
+  pending: { count: number; key: string } | null;
 }
 
 const FOLLOW_FIELDS = [
@@ -82,17 +89,23 @@ function isTextList(value: unknown): value is string[] {
   );
 }
 
+function isPending(value: unknown): value is RouterState["pending"] {
+  if (value === null) return true;
+  const { count, key } = value as Record<string, unknown>;
+  return Number.isInteger(count) && typeof key === "string";
+}
+
 /** Reads stored state. A merge patch drops nulls, so absent means null here. */
 function parseRouterState(value: unknown): RouterState | null {
   if (typeof value !== "object" || value === null) return null;
   const state = value as Record<string, unknown>;
-  const { batchDeliverAt = null, lastPaceOn = null } = state;
+  const { batchDeliverAt = null, lastPaceOn = null, pending = null } = state;
   if (
     !isTextList(state.seen) ||
     typeof state.comparedAt !== "string" ||
     !(batchDeliverAt === null || typeof batchDeliverAt === "string") ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
-    !Number.isInteger(state.untold)
+    !isPending(pending)
   ) {
     return null;
   }
@@ -101,7 +114,7 @@ function parseRouterState(value: unknown): RouterState | null {
     comparedAt: state.comparedAt,
     batchDeliverAt,
     lastPaceOn,
-    untold: state.untold as number,
+    pending,
   };
 }
 
@@ -440,6 +453,6 @@ export async function initialRouterState(
     comparedAt: now.toISOString(),
     batchDeliverAt: null,
     lastPaceOn: null,
-    untold: 0,
+    pending: null,
   };
 }

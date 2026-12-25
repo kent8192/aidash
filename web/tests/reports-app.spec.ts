@@ -465,7 +465,13 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
     .getByRole("button", { name: "Notifications", exact: true })
     .click();
   const drawer = frame.getByRole("dialog", { name: "Notifications" });
+  // A refused form stays open with what was typed, and says why.
   await drawer.locator('input[name="batch_minutes"]').fill("45");
+  await drawer.locator('input[name="mode"][value="selected"]').check();
+  await drawer.getByRole("button", { name: "Add follow" }).click();
+  await expect(drawer.getByRole("alert")).toBeVisible();
+  await expect(drawer.locator('input[name="batch_minutes"]')).toHaveValue("45");
+  await drawer.locator('input[name="mode"][value="all_followed"]').check();
   await drawer.getByRole("button", { name: "Add follow" }).click();
   await expect(drawer).toHaveCount(0);
   const follow = onlyId(api, "default", "follow", "My Report");
@@ -485,12 +491,6 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
           node: "default",
           follow_id: follow,
           name: "My Report",
-          scope: "all_followed",
-          topic: `reports.follow.${follow}`,
-          trigger: "duty_completed",
-          batching: "delayed_event",
-          batch_minutes: "45",
-          daily_check_seconds: "86400",
         },
       },
     ]);

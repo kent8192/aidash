@@ -211,6 +211,74 @@ Deno.test("two firings at once tell a change once", async () => {
   assertEquals(api.notices.length, 1);
 });
 
+Deno.test(
+  "a firing between another's save and its notice does not ring twice",
+  async () => {
+    const { api, kgi } = await reportDuty();
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    let reached = () => {};
+    let release = () => {};
+    const atNotice = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    api.beforeRequest = async (name) => {
+      if (name !== "Reports_notify") return;
+      api.beforeRequest = null;
+      reached();
+      await held;
+    };
+    const slow = fire(api);
+    await atNotice;
+    await fire(api);
+    release();
+    await slow;
+    assertEquals(api.notices.length, 1);
+    assertEquals(await fire(api), { action: "drop" });
+
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices.map((n) => n.body).slice(1), [
+      "KGI Throughput: 70 tasks",
+    ]);
+  },
+);
+
+Deno.test("a notice whose answer was lost does not ring again", async () => {
+  const { api, kgi } = await reportDuty();
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  api.afterRequest = (name) => {
+    if (name === "Reports_notify") throw new Error("the answer was lost");
+  };
+  await refusal(fire(api));
+  api.afterRequest = null;
+  // What changed meanwhile rings on its own.
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  await fire(api);
+  assertEquals(await fire(api), { action: "drop" });
+  assertEquals(
+    api.notices.map((n) => n.body),
+    ["KGI Throughput: 65 tasks", "KGI Throughput: 70 tasks"],
+  );
+});
+
+Deno.test("a firing that lost a race looks again", async () => {
+  const { api, kgi, follow } = await reportDuty();
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  api.beforeRequest = (name) => {
+    if (name !== "Reports_saveState") return;
+    api.beforeRequest = null;
+    api.update(follow, { name: "Renamed" }, viaReports("bob"));
+  };
+  assertEquals(await fire(api), { action: "act" });
+  assertEquals(
+    api.notices.map((n) => n.title),
+    ["Renamed: 1 change"],
+  );
+});
+
 Deno.test("a notice that failed is counted in the next one", async () => {
   const { api, kgi } = await reportDuty();
   addMeasurement(api, "eng", kgi, 5, script("bob"));
@@ -259,6 +327,73 @@ Deno.test(
     api.now = new Date("2026-12-16T12:31:00Z");
     assertEquals(await fire(api), { action: "act" });
     assertEquals(api.events[0].deliverAt, "2026-12-16T13:01:00.000Z");
+  },
+);
+
+Deno.test(
+  "a completion after the interval's end tells it instead of putting it off",
+  async () => {
+    const { api, kgi } = await reportDuty({ batch_minutes: 30 });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    await fire(api);
+    const [opened] = api.events;
+
+    // The Delayed Event is late; another completion comes first.
+    api.now = new Date("2026-12-16T12:30:01Z");
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.events, [opened]);
+    assertEquals(
+      api.notices.map((n) => n.body),
+      ["KGI Throughput: 65 tasks"],
+    );
+    assertEquals(await fire(api, DELIVERED), { action: "drop" });
+    assertEquals(api.notices.length, 1);
+  },
+);
+
+Deno.test(
+  "the daily check uses the pace threshold the Placement sets",
+  async () => {
+    const api = createFakeTenant({
+      settings: {
+        default_follow_rules: { default_pace_threshold_ratio: 0.05 },
+      },
+    });
+    const kgi = addKgi(api, "eng", {
+      aggregation: "latest",
+      paceThreshold: undefined,
+    });
+    addMeasurement(api, "eng", kgi, 90, script("bob"));
+    await visit(api, "bob").post("/follows", {
+      name: "My Report",
+      mode: "all_followed",
+      every_time: "true",
+    });
+    const [{ id }] = api
+      .live("default", "follow")
+      .filter((r) => r.name === "My Report");
+    addDuty(api, "d-report", "default", "bob", {
+      triggers: [
+        {
+          id: "t-topic",
+          kind: "topic",
+          topic: `reports.follow.${id}`,
+          everySeconds: null,
+        },
+      ],
+    });
+    assertEquals(await fire(api, DAILY), { action: "act" });
+    assertIncludes(api.notices[0].body, "Throughput is below target by 10%");
+
+    // Another threshold since then counts from the next time bob looks.
+    const viewer = api.callers.get("viewer-bob");
+    assert(viewer?.placement);
+    viewer.placement.settings = {
+      default_follow_rules: { default_pace_threshold_ratio: 0.5 },
+    };
+    await visit(api, "bob").post("/open");
+    api.now = new Date("2026-12-17T12:00:00Z");
+    assertEquals(await fire(api, DAILY), { action: "drop" });
   },
 );
 

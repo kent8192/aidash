@@ -333,6 +333,8 @@ export class FakeAppApi {
     body: string;
     link: string | null;
   }> = [];
+  /** The notice of each subject and idempotency key, by its ID. */
+  private keyedNotices = new Map<string, string>();
   events: Array<{
     node: string;
     topic: string;
@@ -343,7 +345,9 @@ export class FakeAppApi {
   /** Every request's operation name and root fields, in order. */
   requests: Array<{ name: string; fields: string[] }> = [];
   /** Runs before each request, to change data in the middle of a read. */
-  beforeRequest: ((name: string) => void) | null = null;
+  beforeRequest: ((name: string) => void | Promise<void>) | null = null;
+  /** Runs once a request is carried out; an error here is a lost answer. */
+  afterRequest: ((name: string) => void) | null = null;
   private ids = 0;
 
   id(): string {
@@ -492,10 +496,12 @@ export class FakeAppApi {
       query: string;
       variables?: Obj;
     };
+    const name = /^\s*(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? "";
     try {
-      return Response.json({
-        data: this.execute(query, variables ?? {}, caller),
-      });
+      await this.beforeRequest?.(name);
+      const data = this.execute(name, query, variables ?? {}, caller);
+      this.afterRequest?.(name);
+      return Response.json({ data });
     } catch (err) {
       const refused = err instanceof Refusal;
       return Response.json({
@@ -510,10 +516,13 @@ export class FakeAppApi {
     }
   };
 
-  private execute(query: string, variables: Obj, caller: FakeCaller): Obj {
+  private execute(
+    name: string,
+    query: string,
+    variables: Obj,
+    caller: FakeCaller,
+  ): Obj {
     const operation = new Parser(query).operation();
-    const name = /^\s*(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? "";
-    this.beforeRequest?.(name);
     this.requests.push({ name, fields: operation.fields.map((f) => f.name) });
     for (const [variable, type] of operation.variables) {
       if (type.endsWith("!") && (variables[variable] ?? null) === null) {
@@ -805,6 +814,10 @@ export class FakeAppApi {
   ): { changeKind: string; record: StoredRecord } {
     if (operation.op === "insert") {
       const id = operation.id as string | undefined;
+      // A deleted Record keeps its ID.
+      if (id && this.records.some((r) => r.id === id)) {
+        throw new Refusal("DUPLICATE_KEY", `record ${id} already exists`);
+      }
       return {
         changeKind: "INSERTED",
         record: this.append(collection.id, operation.data as Obj, caller, {
@@ -841,14 +854,21 @@ export class FakeAppApi {
       changedFields: this.latest(record).changedFields,
     });
     switch (name) {
-      case "notify":
+      case "notify": {
+        const key = args.idempotencyKey as string | null | undefined;
+        const kept = key ? `${caller.subject}\n${key}` : null;
+        const first = kept && this.keyedNotices.get(kept);
+        if (first) return { id: first };
+        const id = this.id();
+        if (kept) this.keyedNotices.set(kept, id);
         this.notices.push({
           subject: caller.subject,
           title: args.title as string,
           body: args.body as string,
           link: (args.link as string) ?? null,
         });
-        return { id: this.id() };
+        return { id };
+      }
       case "emitEvent": {
         this.require(caller, node, "use");
         const event = {

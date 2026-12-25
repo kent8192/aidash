@@ -1397,6 +1397,24 @@ Deno.test(
   },
 );
 
+Deno.test("a correction since the previous Report is a change", async () => {
+  const api = createFakeTenant();
+  const kgi = addKgi(api, "eng");
+  const value = addMeasurement(api, "eng", kgi, 10, script("bob"));
+  await visit(api, "dave").post("/open");
+  api.now = new Date("2026-12-16T13:00:00Z");
+  api.update(value, { value: 20 }, viaReports("bob"));
+  const { html } = await visit(api, "dave").post("/open");
+  assertIncludes(card(html, "kgi", kgi), "+10 since the last Report");
+});
+
+Deno.test("the app opens as a page that loads its Report", async () => {
+  const { status, html } = await visit(createFakeTenant(), "bob").get("/");
+  assertEquals(status, 200);
+  assertIncludes(html, 'id="app-content"');
+  assertIncludes(html, 'id="drawer-slot"');
+});
+
 Deno.test("the previous Report is read again with today's access", async () => {
   const api = createFakeTenant();
   addKgi(api, "eng", { name: "Eng only" });

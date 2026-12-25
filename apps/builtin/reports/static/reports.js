@@ -248,16 +248,24 @@
     }
   });
 
+  /** Repeats a refusal inside the open form, which covers the page's own. */
+  function explainRefusal(form, html) {
+    form.querySelector(":scope > .rp-alert")?.remove();
+    const alert = new DOMParser()
+      .parseFromString(html, "text/html")
+      .querySelector(".rp-alert");
+    if (alert) form.prepend(document.adoptNode(alert));
+  }
+
   // A saved form is done with; a refused one stays, with what was typed.
+  // htmx calls a refusal the page asked it to swap in successful too.
   document.addEventListener("htmx:afterRequest", (event) => {
-    const { elt, successful } = event.detail ?? {};
+    const { elt, xhr } = event.detail ?? {};
     elt?.removeAttribute?.("aria-busy");
-    if (
-      successful &&
-      elt?.matches?.("[hx-post]") &&
-      elt.closest("#drawer-slot")
-    ) {
-      closeDrawer();
+    if (!elt?.matches?.("[hx-post]") || !elt.closest("#drawer-slot")) return;
+    if (xhr?.status >= 200 && xhr.status < 300) closeDrawer();
+    else if (xhr?.responseText) {
+      explainRefusal(elt.closest("form") ?? elt, xhr.responseText);
     }
   });
 

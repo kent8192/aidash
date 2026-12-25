@@ -29,10 +29,11 @@ import {
   ownFollow,
   type RouterState,
 } from "./follow.ts";
-import { messages } from "./i18n.ts";
+import { type Messages, messages } from "./i18n.ts";
 import { accumulates, DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
 
 const MAX_LISTED_CHANGES = 6;
+const MAX_RACES = 5;
 const MAX_TITLE_CHARS = 120;
 const MAX_BODY_CHARS = 900;
 
@@ -184,28 +185,87 @@ async function saveState(
   }
 }
 
+/** The Report as the follow's page shows it, pace threshold included. */
+function loadFollowed(client: AppApiClient, data: FollowData, now: Date) {
+  return loadReport(client, {
+    now,
+    settings: {
+      ...DEFAULT_PLACEMENT_SETTINGS,
+      default_follow_rules: {
+        ...DEFAULT_PLACEMENT_SETTINGS.default_follow_rules,
+        default_pace_threshold_ratio: data.rules.default_pace_threshold_ratio,
+      },
+    },
+  });
+}
+
+/** Rings the follower's bell, once per `key` however often it is sent. */
+async function ring(
+  client: AppApiClient,
+  { data }: StoredFollow,
+  m: Messages,
+  { count, key }: { count: number; key: string },
+  lines: readonly string[],
+): Promise<void> {
+  const shown = lines.slice(0, MAX_LISTED_CHANGES);
+  if (lines.length > shown.length) {
+    shown.push(m.noticeMore(lines.length - shown.length));
+  }
+  await client.graphql(
+    `mutation Reports_notify($title: String!, $body: String!, $link: String, $key: String) {
+      notify(title: $title, body: $body, link: $link, idempotencyKey: $key) { id }
+    }`,
+    {
+      title: clip(m.noticeTitle(data.name, count), MAX_TITLE_CHARS),
+      body: clip(shown.join("; "), MAX_BODY_CHARS),
+      link: data.link,
+      key,
+    },
+  );
+}
+
 export async function routeReport(
   input: RouterInput,
   client: AppApiClient,
   now: Date,
 ): Promise<RouterAction> {
+  for (let race = 0; race < MAX_RACES; race += 1) {
+    const action = await routeOnce(input, client, now);
+    if (action) return action;
+  }
+  throw new Error("The follow kept changing while it was compared.");
+}
+
+/** Null when the follow changed meanwhile: nothing is decided then. */
+async function routeOnce(
+  input: RouterInput,
+  client: AppApiClient,
+  now: Date,
+): Promise<RouterAction | null> {
   const { follow, topicTriggerId } = await findFollow(client, input.trigger);
   // An ended follow, or one its owner did not write, tells nobody anything.
   if (!follow || follow.data.status === "ended") return DROP;
 
   const { data } = follow;
-  const delivery = input.trigger.id === topicTriggerId;
+  const before = data.router;
+  // A completion after the interval's end does the late Delayed Event's work:
+  // another interval would only put the notice off.
+  const overdue =
+    typeof before?.batchDeliverAt === "string" &&
+    Date.parse(before.batchDeliverAt) <= now.getTime();
+  const delivery = input.trigger.id === topicTriggerId || overdue;
   const daily = input.trigger.kind === "watcher";
 
   if (!delivery && !daily && data.batchMinutes !== null) {
     return await openBatch(client, follow, data.batchMinutes, now);
   }
 
-  const loaded = await loadReport(client, {
-    now,
-    settings: DEFAULT_PLACEMENT_SETTINGS,
-  });
-  const before = data.router;
+  const loaded = await loadFollowed(client, data, now);
+  const m = messages(loaded.viewer.locale);
+  const pending = before?.pending ?? null;
+  if (pending) {
+    await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+  }
   const compared = await compareItems(
     before?.seen ?? null,
     followedItems(data, loaded),
@@ -221,24 +281,27 @@ export async function routeReport(
       : [];
 
   const fresh = compared.changed.length + compared.gone + behind.length;
-  const untold = before?.untold ?? 0;
   const batchDeliverAt = delivery ? null : (before?.batchDeliverAt ?? null);
-  const quiet = fresh === 0 && untold === 0;
-  if (quiet && before && batchDeliverAt === before.batchDeliverAt) return DROP;
+  const quiet = fresh === 0;
+  if (quiet && before && !pending && batchDeliverAt === before.batchDeliverAt) {
+    return DROP;
+  }
 
   // The new comparison is saved before the bell rings: two firings at once
-  // tell a change once, and a failed notice stays counted for the next one.
+  // tell a change once, and a failed notice stays pending for the next one.
+  // The version this save makes is made only once, so it can name the notice.
+  const notice = { count: fresh, key: `${follow.id}:${follow.version + 1}` };
   const saved = await saveState(client, follow, {
     seen: compared.seen,
     comparedAt: now.toISOString(),
     batchDeliverAt,
     lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
-    untold: untold + fresh,
+    pending: quiet ? null : notice,
   });
-  if (!saved || quiet) return DROP;
+  if (!saved) return null;
+  if (quiet) return pending ? ACT : DROP;
 
-  const m = messages(loaded.viewer.locale);
-  const lines = [
+  await ring(client, follow, m, notice, [
     ...behind.map((k) =>
       m.noticePace(
         k.name,
@@ -249,26 +312,11 @@ export async function routeReport(
     ),
     ...compared.changed,
     ...(compared.gone > 0 ? [m.noticeGone(compared.gone)] : []),
-    ...(untold > 0 ? [m.noticeUntold(untold)] : []),
-  ];
-  const shown = lines.slice(0, MAX_LISTED_CHANGES);
-  if (lines.length > shown.length) {
-    shown.push(m.noticeMore(lines.length - shown.length));
-  }
-  const total = fresh + untold;
-  await client.graphql(
-    `mutation Reports_notify($title: String!, $body: String!, $link: String) {
-      notify(title: $title, body: $body, link: $link) { id }
-    }`,
-    {
-      title: clip(m.noticeTitle(data.name, total), MAX_TITLE_CHARS),
-      body: clip(shown.join("; "), MAX_BODY_CHARS),
-      link: data.link,
-    },
-  );
+  ]);
+  // Should this fail, the next firing repeats the notice under its key.
   await saveState(client, follow, {
     ...(data.router as RouterState),
-    untold: 0,
+    pending: null,
   });
   return ACT;
 }
@@ -282,14 +330,9 @@ async function openBatch(
   follow: StoredFollow,
   minutes: number,
   now: Date,
-): Promise<RouterAction> {
+): Promise<RouterAction | null> {
   const before = follow.data.router;
-  if (
-    before?.batchDeliverAt &&
-    Date.parse(before.batchDeliverAt) > now.getTime()
-  ) {
-    return DROP;
-  }
+  if (before?.batchDeliverAt) return DROP;
   const deliverAt = new Date(now.getTime() + minutes * 60_000).toISOString();
   await client.graphql(
     `mutation Reports_openBatch($node: String!, $topic: String!, $payload: JSON!, $key: String, $deliverAt: String) {
@@ -309,9 +352,12 @@ async function openBatch(
     before ??
     (await initialRouterState(
       follow.data,
-      await loadReport(client, { now, settings: DEFAULT_PLACEMENT_SETTINGS }),
+      await loadFollowed(client, follow.data, now),
       now,
     ));
-  await saveState(client, follow, { ...state, batchDeliverAt: deliverAt });
-  return ACT;
+  const saved = await saveState(client, follow, {
+    ...state,
+    batchDeliverAt: deliverAt,
+  });
+  return saved ? ACT : null;
 }

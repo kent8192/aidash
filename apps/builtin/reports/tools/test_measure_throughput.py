@@ -98,6 +98,17 @@ class WindowTest(unittest.TestCase):
         [later] = tool.windows(indicator(period="cumulative"), utc(2026, 12, 1), now)
         self.assertEqual((later.start, later.since), (utc(2026, 10, 15), utc(2026, 12, 1) + tool.TICK))
 
+    def test_a_cumulative_indicator_closes_at_its_deadline(self) -> None:
+        deadline = utc(2026, 12, 16)
+        kgi = indicator(period="cumulative", deadline="2026-12-16T00:00:00.000Z")
+        before, after = utc(2026, 12, 15, 3), utc(2026, 12, 16, 3)
+        [open_window] = tool.windows(kgi, None, before)
+        self.assertEqual(open_window.measured_at, before)
+        [last] = tool.windows(kgi, before, after)
+        self.assertEqual((last.since, last.until), (before + tool.TICK, deadline + tool.TICK))
+        self.assertEqual(last.measured_at, deadline)
+        self.assertEqual(tool.windows(kgi, deadline, after), [])
+
     def test_an_unknown_time_zone_cannot_be_measured(self) -> None:
         with self.assertRaises(tool.Unmeasurable):
             tool.windows(indicator(timeZone="Mars/Olympus"), None, utc(2026, 12, 16))
