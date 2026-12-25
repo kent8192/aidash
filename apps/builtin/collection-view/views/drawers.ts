@@ -136,7 +136,7 @@ export function renderRecordDrawer(
       <h2 id="drawer-title" class="cv-title cv-mono">${record.id}</h2>
       <span class="cv-badge cv-badge-brand tabular">v${record.version}</span>
     `)}
-    <div id="drawer-error" data-aidash-notice role="alert">${banner}</div>
+    <div id="drawer-error" data-aidash-notice>${banner}</div>
     <dl class="cv-meta-grid">
       <div>
         <dt class="cv-meta-label">Created by</dt>

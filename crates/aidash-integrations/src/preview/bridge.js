@@ -170,7 +170,10 @@
       document.querySelector("dialog[open] [data-aidash-notice]") ??
       document.querySelector("[data-aidash-notice]");
     if (!notice) return;
-    notice.append(text(key));
+    const said = document.createElement("span");
+    said.setAttribute("role", "alert");
+    said.textContent = text(key);
+    notice.append(said);
     if (!reload || notice.closest("dialog")) return;
     const button = document.createElement("button");
     button.type = "button";
@@ -219,6 +222,30 @@
     applyFolds(event.target),
   );
   applyFolds(document);
+
+  // A dialog gives the keyboard back to the button that opened it. When that
+  // button sat in a popover, it is gone by then: the popover's own button gets it.
+  let openedFrom = null;
+  document.addEventListener(
+    "click",
+    (event) => {
+      const button = event.target.closest?.('[command="show-modal"]');
+      if (button) openedFrom = button.closest("[popover]")?.id ?? null;
+    },
+    true,
+  );
+  document.addEventListener(
+    "close",
+    (event) => {
+      if (event.target.localName !== "dialog" || !openedFrom) return;
+      const from = `[popovertarget="${CSS.escape(openedFrom)}"]`;
+      openedFrom = null;
+      const { activeElement, body } = document;
+      if (activeElement === body || event.target.contains(activeElement))
+        document.querySelector(from)?.focus();
+    },
+    true,
+  );
 
   // `HX-Trigger: aidash:close` on the answer to a form closes the dialog it is in.
   document.addEventListener("aidash:close", (event) => {
