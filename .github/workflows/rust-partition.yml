@@ -72,6 +72,8 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
+      - name: Verify swap and disk reserve after Docker cache and archive restore
+        run: scripts/setup-ci-swap.sh --verify
       - name: Test the selected partition with shared disposable services
         # A retry whose archive expired builds here.
         run: |

@@ -760,6 +760,8 @@ jobs:
           load: true
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
+      - name: Verify swap and disk reserve after Docker cache restore
+        run: scripts/setup-ci-swap.sh --verify
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -258,6 +259,42 @@ class SetupCISwapTests(unittest.TestCase):
         self.assertNotEqual(undersized_verify.returncode, 0)
         self.assertIn("below minimum", undersized_verify.stderr)
         self.assertEqual(undersized_state["events"], [])
+
+    def test_workflows_verify_reserve_after_docker_cache_and_artifact_restore(self):
+        # ADR 0264: a successful pre-cache admission cannot authorize a build
+        # after the Docker layer cache or restored artifacts consume the reserve.
+        # The workflow layout is fixed; no PyYAML dependency is needed in CI.
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        for filename, job, last_restore, compiler in (
+            (
+                "rust-partition.yml", "test", "scripts/restore-rust-partition.sh",
+                "scripts/measure-server-rustc.py scripts/test-rust.sh",
+            ),
+            (
+                "ci.yml", "enterprise", "cache-to: type=gha,mode=max,scope=aidash-test-postgres",
+                "cargo test --locked --manifest-path enterprise/Cargo.toml",
+            ),
+        ):
+            with self.subTest(workflow=filename):
+                content = (workflows / filename).read_text()
+                block = re.search(rf"^  {job}:\n((?:    .*\n|\n)+)", content, re.MULTILINE)
+                self.assertIsNotNone(block)
+                steps = re.split(r"^      - ", block.group(1), flags=re.MULTILINE)
+                docker_cache = next(
+                    i for i, step in enumerate(steps)
+                    if "cache-from: type=gha,scope=aidash-test-postgres" in step
+                )
+                restore = next(i for i, step in enumerate(steps) if last_restore in step)
+                build = next(i for i, step in enumerate(steps) if compiler in step)
+                checks = [
+                    i for i, step in enumerate(steps)
+                    if re.search(r"^        run: scripts/setup-ci-swap\.sh --verify\s*$", step, re.MULTILINE)
+                    and not re.search(r"^        (?:if|continue-on-error):", step, re.MULTILINE)
+                ]
+                self.assertTrue(
+                    any(max(docker_cache, restore) < check < build for check in checks),
+                    f"{filename}: verify swap and disk reserve after the last cache/restore, before compile",
+                )
 
     def test_idempotent_path_verifies_active_size_and_recreates_undersized_swap(self):
         # Already-active 16 GiB swap: passes without touching swapfile.
