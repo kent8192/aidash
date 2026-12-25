@@ -228,6 +228,46 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             self.assertTrue(hits)
             self.assertTrue(all(count > 0 for count in hits))
 
+            # Independently execute both shards through Cargo's runner and keep
+            # exact dependency hit maps for the shared archive consumers.
+            runner = Path(temporary) / "runner"
+            runner.write_text('#!/bin/sh\nexec python3 "$AIDASH_RUST_TEST_SHARD_RUNNER" "$@"\n')
+            runner.chmod(0o755)
+            host = subprocess.check_output(["rustc", "-vV"], text=True)
+            host = next(line.removeprefix("host: ") for line in host.splitlines() if line.startswith("host: "))
+            key = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"
+            reference_env = {
+                **env,
+                key: str(runner),
+                "AIDASH_RUST_TEST_SHARD_RUNNER": str(ROOT / "scripts/rust-test-shard.py"),
+            }
+
+            def dependency_hits(report):
+                records = [r for r in report.read_text().split("end_of_record") if dependency in r]
+                self.assertEqual(len(records), 1)
+                return {
+                    int(line.split(",")[0].removeprefix("DA:")): int(line.split(",")[1])
+                    for line in records[0].splitlines() if line.startswith("DA:")
+                }
+
+            reference_trace = {}
+            reference_hits = {}
+            for shard in PARTITIONS.SHARDS:
+                trace = root / f"reference-{shard}.log"
+                report = root / f"reference-{shard}.lcov"
+                run_env = {**reference_env, "AIDASH_RUST_TEST_SHARD": str(shard), "AIDASH_SHARD_TRACE": str(trace)}
+                completed = subprocess.run(
+                    ["cargo", "llvm-cov", "--locked", *arguments, "--lcov", "--output-path", str(report)],
+                    cwd=root, env=run_env, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                reference_trace[shard] = trace.read_text().splitlines()
+                reference_hits[shard] = dependency_hits(report)
+                self.assertTrue(reference_hits[shard])
+                self.assertTrue(any(count > 0 for count in reference_hits[shard].values()))
+            self.assertEqual(reference_hits[1].keys(), reference_hits[2].keys())
+            self.assertTrue(all(reference_hits[1][line] + reference_hits[2][line] > 0 for line in reference_hits[1]))
+
             # Verify shared server build -> pack-partition -> shard run-archive flow.
             scripts = root / "scripts"
             scripts.mkdir()
@@ -247,28 +287,57 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                 cwd=root, env=env, text=True,
             )
             build_env = json.loads(cov_env_json)
+            # Trace the actual Cargo invocations: a separate dev-profile build
+            # would recompile the server library and replace its test-profile
+            # CARGO_BIN_EXE helpers.
+            cargo_trace = root / "cargo-invocations.jsonl"
+            cargo_wrapper = Path(temporary) / "cargo"
+            cargo_wrapper.write_text(r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["AIDASH_CARGO_INVOCATIONS"], "a") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\n")
+os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys.argv[1:]])
+""")
+            cargo_wrapper.chmod(0o755)
+            tracked_env = {
+                **build_env,
+                "PATH": str(Path(temporary)) + os.pathsep + build_env["PATH"],
+                "AIDASH_REAL_CARGO": shutil.which("cargo"),
+                "AIDASH_CARGO_INVOCATIONS": str(cargo_trace),
+            }
             index_file = root / "server-index.json"
             subprocess.run(
                 ["python3", scripts / "rust-test-archive.py", "build-server-shared", str(index_file)],
-                cwd=root, env=build_env, check=True,
+                cwd=root, env=tracked_env, check=True,
             )
+            commands = [json.loads(line) for line in cargo_trace.read_text().splitlines()]
+            compilation = [command for command in commands if command[0] in ("test", "build")]
+            self.assertEqual(len(compilation), 1, compilation)
+            self.assertEqual(compilation[0][0], "test")
+            index = json.loads(index_file.read_text())
+            self.assertTrue({"aidash", "manage"}.issubset({Path(binary).name for binary in index["helper_bins"]}))
             subprocess.run(
                 ["python3", scripts / "rust-test-archive.py", "pack-partition", str(index_file), "identity", str(root / "rust-tests-identity.tar.gz")],
                 cwd=root, env=build_env, check=True,
             )
             executed = []
-            for shard in PARTITIONS.SHARDS:
+            for attempt, shard in [(1, number) for number in PARTITIONS.SHARDS] + [(2, 1)]:
                 shutil.rmtree(shared)
-                trace = root / f"shared-{shard}.log"
-                run_env = {**env, "AIDASH_SHARD_TRACE": str(trace), "GITHUB_RUN_ATTEMPT": "1"}
+                trace = root / f"shared-{attempt}-{shard}.log"
+                report = root / "coverage" / f"rust-identity-{shard}.lcov"
+                if attempt == 2:
+                    (root / "rust-tests-identity.tar.gz").unlink()
+                    report.unlink()
+                run_env = {**env, "AIDASH_SHARD_TRACE": str(trace), "GITHUB_RUN_ATTEMPT": str(attempt)}
                 subprocess.run(
                     [scripts / "test-rust.sh", "--coverage", "--partition", "identity", "--run-archive", "--shard", str(shard)],
                     cwd=root, env=run_env, check=True,
                 )
-                executed.append(trace.read_text().splitlines())
-                report = root / "coverage" / f"rust-identity-{shard}.lcov"
-                records = [r for r in report.read_text().split("end_of_record") if dependency in r]
-                self.assertEqual(len(records), 1)
+                actual_trace = trace.read_text().splitlines()
+                self.assertCountEqual(actual_trace, reference_trace[shard])
+                self.assertEqual(dependency_hits(report), reference_hits[shard])
+                if attempt == 1:
+                    executed.append(actual_trace)
             cases = ["authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2"]
             self.assertCountEqual(executed[0] + executed[1], [
                 f"{target} 4 {case}"

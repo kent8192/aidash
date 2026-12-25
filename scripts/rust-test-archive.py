@@ -110,12 +110,20 @@ def build_server_shared(index_path):
         "cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
         *build_args,
     ])
-    # Ensure every server binary referenced via CARGO_BIN_EXE_* (aidash, manage, local-dev-db) is present.
-    app_bins, _ = collect_cargo_executables([
-        "cargo", "build", "--locked", "-p", "aidash-server", "--bins",
-        "--message-format=json-render-diagnostics",
-    ])
-    all_helpers = sorted(set(helper_bins) | set(app_bins))
+    # Cargo already builds the application binaries referenced via CARGO_BIN_EXE_*
+    # alongside integration tests. A second cargo build would use the dev profile
+    # instead of test and recompile the server's dependency graph.
+    required_bins = {
+        target["name"]
+        for package in metadata["packages"] if package["name"] == "aidash-server"
+        for target in package["targets"] if target["kind"] == ["bin"]
+    }
+    present_bins = {
+        Path(binary).name.removesuffix(".exe")
+        for binary in helper_bins if (TARGET / binary).is_file()
+    }
+    if missing := required_bins - present_bins:
+        raise SystemExit(f"Shared server build did not produce required application binaries: {sorted(missing)}")
     test_env_bin = build_test_env_if_present()
 
     by_target = {}
@@ -138,7 +146,7 @@ def build_server_shared(index_path):
     Path(index_path).write_text(json.dumps({
         "root": str(ROOT),
         "target": str(TARGET),
-        "helper_bins": all_helpers,
+        "helper_bins": helper_bins,
         "test_env_bin": test_env_bin,
         "partitions": partition_tests,
     }, indent=2))
