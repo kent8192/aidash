@@ -470,40 +470,37 @@ pub(crate) async fn open_tasks(
 	requester: Option<&str>,
 ) -> Result<Vec<OpenTask>> {
 	let ticks = Alias::new("duty_ticks");
-	let mut acting = Condition::all();
+	let mut open = Query::select();
+	open.column((Alias::new("t"), Alias::new("id")))
+		.column((Alias::new("t"), Alias::new("title")))
+		.from(ticks.clone())
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+			Condition::all()
+				.add(
+					Expr::col((Alias::new("t"), Alias::new("tenant")))
+						.equals((ticks.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((Alias::new("t"), Alias::new("id")))
+						.equals((ticks.clone(), Alias::new("task_id"))),
+				),
+		)
+		.and_where(Expr::col((ticks.clone(), Alias::new("tenant"))).eq(tenant.to_owned()))
+		.and_where(Expr::col((ticks.clone(), Alias::new("duty_id"))).eq(Expr::value(duty)))
+		.and_where(Expr::col((ticks.clone(), Alias::new("status"))).eq("started"))
+		.and_where(Expr::col((Alias::new("t"), Alias::new("status"))).is_in(OPEN))
+		.order_by((ticks, Alias::new("recorded_at")), Order::Asc);
 	if let Some(requester) = requester {
-		acting = acting
-			.add(Expr::col((Alias::new("t"), Alias::new("created_by"))).eq(requester.to_owned()));
+		open.and_where(
+			Expr::col((Alias::new("t"), Alias::new("created_by"))).eq(requester.to_owned()),
+		);
 	}
-	let rows: Vec<(Uuid, String)> = native::query_as(
-		&Query::select()
-			.column((Alias::new("t"), Alias::new("id")))
-			.column((Alias::new("t"), Alias::new("title")))
-			.from(ticks.clone())
-			.join(
-				JoinType::InnerJoin,
-				TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
-				Condition::all()
-					.add(
-						Expr::col((Alias::new("t"), Alias::new("tenant")))
-							.equals((ticks.clone(), Alias::new("tenant"))),
-					)
-					.add(
-						Expr::col((Alias::new("t"), Alias::new("id")))
-							.equals((ticks.clone(), Alias::new("task_id"))),
-					),
-			)
-			.and_where(Expr::col((ticks.clone(), Alias::new("tenant"))).eq(tenant.to_owned()))
-			.and_where(Expr::col((ticks.clone(), Alias::new("duty_id"))).eq(Expr::value(duty)))
-			.and_where(Expr::col((ticks.clone(), Alias::new("status"))).eq("started"))
-			.and_where(Expr::col((Alias::new("t"), Alias::new("status"))).is_in(OPEN))
-			.cond_where(acting)
-			.order_by((ticks, Alias::new("recorded_at")), Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["id", "title"])
-	.fetch_all(&mut *tx)
-	.await?;
+	let rows: Vec<(Uuid, String)> = native::query_as(&open.to_string(PostgresQueryBuilder))
+		.columns(&["id", "title"])
+		.fetch_all(&mut *tx)
+		.await?;
 	Ok(rows
 		.into_iter()
 		.map(|(task_id, title)| OpenTask { task_id, title })
