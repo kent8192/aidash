@@ -98,6 +98,37 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => format!("subject:{subject}"),
 	};
+	id_of(kind, &caller, scope, parts)
+}
+
+/// The ID of the notice a key names. The key belongs to its recipient and to the
+/// Duty that sends, not to one script call: the Duty's next firing finds the
+/// notice an earlier one sent (#1868 d15).
+pub(super) fn notice_id(
+	scope: &AppCallerScope,
+	tenant: &str,
+	recipient: &str,
+	key: &str,
+) -> Result<Uuid> {
+	check_key(key)?;
+	let sender = match (scope.duty_id, scope.run_id) {
+		(Some(duty), _) => format!("duty:{duty}"),
+		(None, Some(run)) => format!("run:{run}"),
+		(None, None) => "person".to_owned(),
+	};
+	Ok(id_of("notice", &sender, scope, &[tenant, recipient, key]))
+}
+
+fn check_key(key: &str) -> Result<()> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"an idempotency key must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	Ok(())
+}
+
+fn id_of(kind: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uuid {
 	// A person uses many apps, and each may pick the same key. One Placement
 	// keeps its keys when its app is updated.
 	let app = scope.app.as_ref().map_or("", |app| app.id.as_str());
@@ -108,7 +139,7 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 		.map(|id| id.to_string())
 		.unwrap_or_default();
 	let mut name = vec![];
-	for part in ["aidash-app-api", kind, &caller, app, &placement]
+	for part in ["aidash-app-api", kind, caller, app, &placement]
 		.iter()
 		.chain(parts)
 	{
@@ -128,11 +159,7 @@ fn request_key(
 	key: &str,
 	request: &Value,
 ) -> Result<RequestKey> {
-	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
-		return Err(Error::Invalid(
-			"an idempotency key must be 1..=256 bytes without NUL".into(),
-		));
-	}
+	check_key(key)?;
 	let mut digest = Sha256Writer::new();
 	write_canonical_value(&mut digest, request)?;
 	Ok(RequestKey {

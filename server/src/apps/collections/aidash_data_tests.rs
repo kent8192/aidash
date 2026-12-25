@@ -1336,6 +1336,21 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	.await;
 	assert!(script_sent["errors"].is_null(), "{script_sent}");
 	assert_eq!(script_sent["data"]["notify"]["sourceKind"], "script_run");
+	// Two at once under one key, and a later one that says something else, ring once.
+	let keyed = |title: &str| {
+		format!(
+			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id title }} }}"#
+		)
+	};
+	let first = keyed("First");
+	let ((_, one), (_, two)) = tokio::join!(
+		graphql_token(&env, &script_notify_token, &first, json!({})),
+		graphql_token(&env, &script_notify_token, &first, json!({}))
+	);
+	let (_, late) = graphql_token(&env, &script_notify_token, &keyed("Second"), json!({})).await;
+	assert_eq!(one["data"]["notify"]["title"], "First", "{one}");
+	assert_eq!(one, two);
+	assert_eq!(one, late);
 
 	let alice_notes = env
 		.graphql(
@@ -1352,7 +1367,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			.as_array()
 			.unwrap()
 			.len(),
-		2
+		3
 	);
 	assert_eq!(
 		bob_notes["data"]["myNotifications"]
