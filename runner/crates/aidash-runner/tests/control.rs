@@ -876,7 +876,7 @@ async fn a_failed_document_reports_its_cause() {
 		ended.stderr.data = [vec![b'x'; 5000], b"broken font\n".to_vec()].concat();
 		ended
 	}
-	let cases: [(fn() -> Execution, &str, &str); 2] = [
+	let cases: [(cluster::Ending, &str, &str); 2] = [
 		(late, "DEADLINE_EXPIRED", "time limit"),
 		(broken, "COMMAND_FAILED", "broken font"),
 	];
