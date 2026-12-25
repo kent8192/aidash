@@ -181,6 +181,19 @@ impl ReceiptRefusal {
 			.join("\n")
 	}
 
+	/// Whether a read refused to show a record of a Thread that the reader does not reach.
+	/// A caller that leaves such a record out reads this like a record that does not exist.
+	pub fn hides_record(&self) -> bool {
+		use crate::coordination::{Refusal as Coordination, TeamToolRefusal};
+		matches!(
+			self,
+			Self::Coordination(Coordination::TeamTool(
+				TeamToolRefusal::RecordOutsideThread { .. }
+					| TeamToolRefusal::RecordInCreatorThread
+			))
+		)
+	}
+
 	/// Whether something the call depends on did not answer, rather than the call being refused.
 	fn outage(&self) -> bool {
 		match self {

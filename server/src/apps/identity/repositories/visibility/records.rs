@@ -101,16 +101,9 @@ pub(crate) fn creator_thread_boundary() -> crate::Error {
 /// Whether `error` is an answer to a reader who may not see the record, or for
 /// whom it does not exist: a tool's read explains that with a refusal of its own.
 pub(crate) fn hides_record(error: &crate::Error) -> bool {
-	use aidash_domain::{coordination::Refusal, tool::ReceiptRefusal};
 	match error {
 		crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_) => true,
-		crate::Error::ToolRefused(refusal) => matches!(
-			**refusal,
-			ReceiptRefusal::Coordination(Refusal::TeamTool(
-				TeamToolRefusal::RecordOutsideThread { .. }
-					| TeamToolRefusal::RecordInCreatorThread
-			))
-		),
+		crate::Error::ToolRefused(refusal) => refusal.hides_record(),
 		_ => false,
 	}
 }
