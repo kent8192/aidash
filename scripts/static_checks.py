@@ -4808,6 +4808,9 @@ STEP_TOOL_CALLS = frozenset(
         "tenancy",
     }
 )
+STEP_FILE_CALLS = frozenset(
+    {"call", "outside_lease", "run_without_pod_file_authority", "without_pod_file_authority"}
+)
 STEP_LEASE_SITES = (
     (
         "server/src/apps/execution/repositories/agent.rs",
@@ -4839,6 +4842,17 @@ STEP_LEASE_SITES = (
         "server/src/apps/execution/repositories/worker.rs",
         "async fn invoke",
         frozenset({"advance", "open_stint"}),
+    ),
+    # File calls take the lease first; their visibility check reads beside it.
+    (
+        "server/src/apps/identity/services/execution.rs",
+        "async fn copy_thread_attachment",
+        STEP_FILE_CALLS,
+    ),
+    (
+        "server/src/apps/identity/services/execution.rs",
+        "async fn pod_file_tool",
+        STEP_FILE_CALLS,
     ),
 )
 STEP_TOKEN_CLOSURE = re.compile(r"\|[^|;{}]*\boutside\|\s*\{")

@@ -1860,7 +1860,7 @@ impl WorkerAuthority {
 		};
 		let mut call = self.call(outside).await?;
 		let result = async {
-			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
+			let mut visibility = VisibilityEpoch::begin_beside(store, "tool").await?;
 			// Placing the Task Pod runs with the lease released; the copy is
 			// then checked again under a new fork. So does reading the attachment.
 			// The file is written with the lease released too, and recorded under
@@ -3913,7 +3913,7 @@ impl WorkerAuthority {
 		// restores the authority after the Runner call.
 		let mut call = self.call(outside).await?;
 		let result = async {
-			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
+			let mut visibility = VisibilityEpoch::begin_beside(store, "tool").await?;
 			if call.opened() {
 				Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 			}
