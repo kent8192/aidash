@@ -331,8 +331,30 @@ async fn duty_node(
 		.to_string())
 }
 
-/// Adds a checked trigger to a Duty the scope's person may edit. A webhook
-/// still needs its secret.
+/// Takes the subscription fence of every Collection these triggers watch, for
+/// readers of its Node. A caller does this before it locks or registers the
+/// Duty, so that each Record write commits wholly before or after it (#1655).
+pub(crate) async fn fence_data_changes(
+	scope: &mut Adapter<'_>,
+	triggers: &[CreateTrigger],
+) -> Result<()> {
+	let mut watched = Vec::new();
+	for trigger in triggers {
+		if let TriggerKind::DataChange {
+			node, collection, ..
+		} = &trigger.kind
+		{
+			let node = check_node_permission(scope.access, node, "node.read").await?;
+			watched.push((node, collection.as_str()));
+		}
+	}
+	let tenant = scope.access.identity.tenant.clone();
+	repository::lock_data_change_subscriptions_exclusive(&mut *scope.access.tx, &tenant, &watched)
+		.await
+}
+
+/// Adds a checked trigger to a Duty the scope's person may edit, after
+/// [`fence_data_changes`]. A webhook still needs its secret.
 pub(crate) async fn add_trigger(
 	scope: &mut Adapter<'_>,
 	duty: &Duty,
@@ -362,7 +384,52 @@ pub(crate) async fn add_trigger(
 	};
 	let tenant = scope.access.identity.tenant.clone();
 	repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger).await?;
+	#[cfg(test)]
+	if let TriggerKind::DataChange {
+		node, collection, ..
+	} = &trigger.kind
+	{
+		repository::test_hooks::pause(
+			repository::test_hooks::Point::AfterTriggerInsert,
+			&tenant,
+			node,
+			collection,
+		)
+		.await;
+	}
 	Ok(trigger)
+}
+
+/// Unlocked authorization precheck matching `app::editable`, run before taking
+/// an exclusive `AdvisoryDataChangeSubscription` fence so an unauthorized
+/// caller cannot block writers on a Collection. Callers still re-verify under
+/// the `Duties` row lock via `app::editable`.
+async fn precheck_editable_unlocked(scope: &mut Adapter<'_>, id: Uuid) -> Result<()> {
+	use aidash_application::duties::DutyScope as _;
+	let tenant = scope.access.identity.tenant.clone();
+	let Some(duty) = duty_repository::load(&mut *scope.access.tx, &tenant, id, false).await? else {
+		return Err(Error::NotFound("duty not found".into()));
+	};
+	let subject = scope.access.identity.subject.clone();
+	let visible = duty.requester == subject
+		|| duty.successor.as_deref() == Some(subject.as_str())
+		|| scope.sees_thread(duty.thread_id).await?
+		|| match duty.origin_thread_id {
+			Some(origin) => scope.sees_thread(origin).await?,
+			None => false,
+		} || scope.administers().await?;
+	if !visible {
+		return Err(Error::NotFound("duty not found".into()));
+	}
+	aidash_domain::duties::permit(
+		aidash_domain::duties::Actor {
+			subject: &subject,
+			administers: false,
+		},
+		duty.standing(),
+		aidash_domain::duties::Change::Edit,
+	)?;
+	Ok(())
 }
 
 /// Runs one person's trigger operation. Only the Requester adds or removes a
@@ -427,6 +494,10 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				};
 				match op {
 					Operation::Create(id, input) => {
+						if matches!(input.kind, TriggerKind::DataChange { .. }) {
+							precheck_editable_unlocked(&mut scope, id).await?;
+						}
+						fence_data_changes(&mut scope, std::slice::from_ref(&input)).await?;
 						let setup = if matches!(input.kind, TriggerKind::Webhook) {
 							crate::authorization::execution::conductor::plan::DutySetup::lock(
 								scope.access,
@@ -520,6 +591,23 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 						))?)
 					}
 					Operation::Delete(id, trigger) => {
+						if let Some((node, collection)) = repository::data_change_trigger_target(
+							&mut *scope.access.tx,
+							&tenant,
+							id,
+							trigger,
+						)
+						.await?
+						{
+							precheck_editable_unlocked(&mut scope, id).await?;
+							repository::lock_data_change_subscription_exclusive(
+								&mut *scope.access.tx,
+								&tenant,
+								&node,
+								&collection,
+							)
+							.await?;
+						}
 						let duty = app::editable(&mut scope, id).await?;
 						repository::delete_trigger(
 							&mut *scope.access.tx,

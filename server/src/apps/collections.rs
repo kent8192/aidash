@@ -23,6 +23,8 @@ mod app_agents_tests;
 #[cfg(test)]
 mod app_changes_tests;
 #[cfg(test)]
+mod app_duties_tests;
+#[cfg(test)]
 mod app_listings_tests;
 #[cfg(test)]
 mod app_reach_tests;
