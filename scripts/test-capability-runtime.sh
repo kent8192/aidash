@@ -8,10 +8,9 @@ export RUSTC_WRAPPER=
 scripts/build-test-postgres.sh
 # Each case owns up to two independent twelve-connection pools.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
-# Scoped remote execution polls the full two-node HTTP/worker stack on each
-# integration-test thread. Give that deep async call path room beyond Rust's
-# 2 MiB default, which overflows on Linux in the lost-reply reconciliation case.
-export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
+# Scoped remote execution and core capability tests poll the full two-node
+# HTTP/worker stack on each integration-test thread and exceed 8 MiB on Linux.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
 exec python3 - "$@" <<'PY'
 import json, os, urllib.request, sys
 import pathlib, socket, subprocess, time

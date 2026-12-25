@@ -368,6 +368,86 @@ class RustPartitionCoverageTests(unittest.TestCase):
                 ["image inspect aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"],
             )
 
+    def test_server_partitions_and_capability_runtime_raise_min_stack_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            scripts = temp / "scripts"
+            scripts.mkdir()
+            shutil.copy(ROOT / "scripts/test-rust.sh", scripts / "test-rust.sh")
+            shutil.copy(
+                ROOT / "scripts/test-capability-runtime.sh",
+                scripts / "test-capability-runtime.sh",
+            )
+            (scripts / "build-test-postgres.sh").write_text("#!/bin/sh\nexit 0\n")
+            (scripts / "build-test-postgres.sh").chmod(0o755)
+            (scripts / "rust-test-partitions.py").write_text("print('--lib')\n")
+            stack_out = temp / "stack.txt"
+            (scripts / "rust-test-archive.py").write_text(
+                "import os, pathlib\n"
+                f"pathlib.Path({str(stack_out)!r}).write_text(os.environ['RUST_MIN_STACK'])\n"
+            )
+            bin_dir = temp / "bin"
+            bin_dir.mkdir()
+            cargo_stub = bin_dir / "cargo"
+            cargo_stub.write_text("#!/bin/sh\nexit 0\n")
+            cargo_stub.chmod(0o755)
+            base_env = {k: v for k, v in os.environ.items() if k != "RUST_MIN_STACK"}
+            base_env["PATH"] = f"{bin_dir}{os.pathsep}{base_env.get('PATH', '')}"
+
+            def observed_stack(*extra_args: str, override: str | None = None) -> str:
+                run_env = dict(base_env)
+                if override is not None:
+                    run_env["RUST_MIN_STACK"] = override
+                stack_out.unlink(missing_ok=True)
+                completed = subprocess.run(
+                    [str(scripts / "test-rust.sh"), *extra_args, "--build-archive"],
+                    cwd=temp, env=run_env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                return stack_out.read_text().strip()
+
+            for partition in PARTITIONS.SERVER_PARTITIONS:
+                with self.subTest(mode="coverage", partition=partition):
+                    self.assertEqual(
+                        observed_stack("--coverage", "--partition", partition),
+                        "33554432",
+                    )
+                with self.subTest(mode="plain", partition=partition):
+                    self.assertEqual(
+                        observed_stack("--partition", partition),
+                        "33554432",
+                    )
+            self.assertEqual(
+                observed_stack("--coverage", "--partition", "foundation"),
+                "8388608",
+            )
+            self.assertEqual(
+                observed_stack("--partition", "foundation"),
+                "8388608",
+            )
+            self.assertEqual(
+                observed_stack(
+                    "--coverage", "--partition", "collaboration", override="67108864"
+                ),
+                "67108864",
+            )
+
+            # Capability runtime script must also set 32 MiB before delegating to python3.
+            py_stub = bin_dir / "python3"
+            py_stub.write_text(
+                f"#!/bin/sh\nprintf '%s' \"$RUST_MIN_STACK\" > {str(stack_out)!r}\nexit 0\n"
+            )
+            py_stub.chmod(0o755)
+            stack_out.unlink(missing_ok=True)
+            cap = subprocess.run(
+                [str(scripts / "test-capability-runtime.sh"), "--core-capabilities"],
+                cwd=temp,
+                env={**base_env, "AIDASH_CAPABILITY_PROFILE": "/nonexistent/profile.json"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(cap.returncode, 0, cap.stderr)
+            self.assertEqual(stack_out.read_text().strip(), "33554432")
+
     def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "collaboration-1234"

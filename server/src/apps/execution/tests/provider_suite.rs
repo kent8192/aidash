@@ -18,6 +18,7 @@ mod provider_runs;
 mod provider_streams;
 #[path = "provider_timeouts.rs"]
 mod provider_timeouts;
+#[allow(clippy::module_inception)] // Preserve historical providers::providers path inside persistence.
 #[path = "providers.rs"]
 mod providers;
 #[allow(unused_imports)]

@@ -380,7 +380,7 @@ jobs:
       - name: Repeat concurrent file calls during verification
         if: github.event_name == 'pull_request'
         env:
-          RUST_MIN_STACK: "8388608"
+          RUST_MIN_STACK: "33554432"
           AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
         run: |
           # Recheck the cross-database race when its fixture or blob writer changes.
