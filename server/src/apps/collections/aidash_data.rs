@@ -18,15 +18,17 @@ use crate::{
 	Error, Result,
 	apps::{
 		drives::repository as drive_repo,
-		execution::capabilities::services::{
-			approvals as cap_approvals, records::Record as CapRecord,
+		execution::{
+			capabilities::services::{approvals as cap_approvals, records::Record as CapRecord},
+			repositories::settlement,
 		},
 		identity::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
+		registry::{repositories::script_tools, services::script_calls::DUTY_CALLER},
 		workspaces::{
-			models::Thread,
+			models::{Task as TaskRecord, Thread},
 			repositories::{duties as duty_repo, kanban, reports},
 		},
 	},
@@ -37,7 +39,7 @@ use crate::{
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	RunMetadata, Task,
+	RunMetadata, Task, TaskStatus,
 	app_api::{
 		AidashDataKind, AppCallerKind, AppCallerScope, DeclaredEffect, flows::FlowDestination,
 		validate_notification_link, validate_notification_text,
@@ -47,6 +49,7 @@ use aidash_domain::{
 		extract_path, matches_filter,
 	},
 	duties::{Halt, Trigger as DutyTrigger},
+	goal::{Verdict, VerdictRecord},
 	identity::{
 		tenancy::TENANT_UPDATE,
 		tenant_administration::{
@@ -61,9 +64,9 @@ use aidash_domain::{
 };
 use chrono::{DateTime, SubsecRound, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{Model, execution::convert_values};
+use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
+	Alias, ColumnRef, Condition, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
 };
 use serde::{Deserialize, Serialize};
@@ -225,6 +228,14 @@ pub struct AidashTaskItem {
 	pub assigned_agent: Option<String>,
 	pub created_by: String,
 	pub started_by_duty: Option<Uuid>,
+	/// The Task only runs a script, or only holds the one a Duty started: it is
+	/// how a Router, a Watcher or a tool works, no work of its own.
+	pub runs_script: bool,
+	/// The latest judgment of the Goal it has now; None while nothing judged it.
+	pub goal_judgment: Option<Verdict>,
+	/// When it was settled as completed; None for any other Task, and for one
+	/// whose result still waits for its wave.
+	pub completed_at: Option<String>,
 	pub deadline: Option<String>,
 	pub created_at: String,
 	pub updated_at: String,
@@ -1050,19 +1061,21 @@ pub async fn list_tasks(
 				}
 
 				let thread_ids: Vec<Uuid> = threads.keys().copied().collect();
-				let task_sql = Query::select()
-					.expr(Expr::cust("*"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(
-						Expr::col("thread_id").is_in(thread_ids.iter().copied().map(Expr::value)),
-					)
-					.order_by(Alias::new("created_at"), Order::Desc)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_string(PostgresQueryBuilder);
-				let tasks: Vec<Task> = crate::database::query_as(&task_sql)
-					.fetch_all(&mut **access.tx)
-					.await?;
+				let records = TaskRecord::objects()
+					.filter(TaskRecord::field_tenant().eq(tenant.clone()))
+					.filter(TaskRecord::field_thread_id().is_in(thread_ids))
+					.order_by(&["-created_at", "id"])
+					.all_with_executor(&mut **access.tx)
+					.await
+					.map_err(framework)?;
+				let mut verdicts: BTreeMap<Uuid, Vec<VerdictRecord>> = BTreeMap::new();
+				let mut tasks = Vec::with_capacity(records.len());
+				for mut record in records {
+					if let Some(stored) = record.goal_verdicts.take() {
+						verdicts.insert(record.id, serde_json::from_value(stored.0)?);
+					}
+					tasks.push(Task::from(record));
+				}
 
 				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
 				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -1073,6 +1086,18 @@ pub async fn list_tasks(
 							.or_insert(task.id);
 					}
 				}
+
+				// The settlement knows the end of every Task, also of one whose Run
+				// worked at another Deployment or is hidden from this person.
+				let completed: Vec<Uuid> = tasks
+					.iter()
+					.filter(|task| task.status == TaskStatus::Completed)
+					.map(|task| task.id)
+					.collect();
+				let settled =
+					settlement::latest_of_tasks_in(&mut **access.tx, &tenant, &completed).await?;
+
+				let scripted = script_tasks(access, &tenant, threads.keys().copied()).await?;
 
 				let mut items = Vec::new();
 				for task in tasks {
@@ -1095,6 +1120,14 @@ pub async fn list_tasks(
 						None
 					};
 					let updated_at = task.created_at;
+					// A verdict on an earlier Goal says nothing about this one.
+					let goal_judgment = verdicts.get(&task.id).and_then(|records| {
+						records
+							.iter()
+							.rev()
+							.find(|record| task.goal.as_deref() == Some(record.goal.as_str()))
+							.map(|record| record.judgment.verdict)
+					});
 					items.push(AidashTaskItem {
 						id: task.id,
 						thread_id: task.thread_id,
@@ -1108,6 +1141,12 @@ pub async fn list_tasks(
 						assigned_agent: task.owner,
 						created_by: task.created_by,
 						started_by_duty: task.started_by_duty,
+						runs_script: scripted.contains(&task.id),
+						goal_judgment,
+						completed_at: settled
+							.get(&task.id)
+							.filter(|end| end.record.outcome().is_completed())
+							.map(|end| end.record.settled_at().to_rfc3339()),
 						deadline: None,
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),
@@ -1145,6 +1184,66 @@ pub async fn list_tasks(
 		},
 	)
 	.await
+}
+
+/// The Tasks of `threads` that only run a script. A Duty starts its Router or
+/// Watcher as a Card of its own, whose root Task waits for the one with the
+/// script, so both count. An Agent that calls a Script tool, or that a script
+/// asked for, does work.
+async fn script_tasks(
+	access: &mut Access,
+	tenant: &str,
+	threads: impl Iterator<Item = Uuid>,
+) -> Result<BTreeSet<Uuid>> {
+	let (tasks, calls) = (Alias::new("tasks"), Alias::new("script_tool_invocations"));
+	let caller = Expr::col((calls.clone(), Alias::new("caller_kind")));
+	let rows = native::query(
+		&Query::select()
+			.columns(
+				["id", "parent_id", "duty_script"].map(|name| (tasks.clone(), Alias::new(name))),
+			)
+			.column((calls.clone(), Alias::new("caller_kind")))
+			.from(tasks.clone())
+			.join(
+				JoinType::LeftJoin,
+				calls.clone(),
+				Condition::all()
+					.add(
+						Expr::col((calls.clone(), Alias::new("task_id")))
+							.equals((tasks.clone(), Alias::new("id"))),
+					)
+					.add(
+						Expr::col((calls.clone(), Alias::new("tenant")))
+							.equals((tasks.clone(), Alias::new("tenant"))),
+					)
+					.add(caller.clone().ne(script_tools::AGENT_CALLER)),
+			)
+			.and_where(Expr::col((tasks.clone(), Alias::new("tenant"))).eq(tenant.to_owned()))
+			.and_where(
+				Expr::col((tasks.clone(), Alias::new("thread_id"))).is_in(threads.map(Expr::value)),
+			)
+			.and_where(
+				Expr::col((tasks, Alias::new("duty_script")))
+					.eq(Expr::value(true))
+					.or(caller.is_not_null()),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut found = BTreeSet::new();
+	for row in rows {
+		found.insert(row.try_get("id")?);
+		let caller: Option<String> = row.try_get("caller_kind")?;
+		let of_duty = row.try_get::<bool>("duty_script")? || caller.as_deref() == Some(DUTY_CALLER);
+		if let Some(root) = row
+			.try_get::<Option<Uuid>>("parent_id")?
+			.filter(|_| of_duty)
+		{
+			found.insert(root);
+		}
+	}
+	Ok(found)
 }
 
 async fn load_run_costs_and_outputs(
@@ -2969,6 +3068,10 @@ pub async fn get_settings(
 				let identity_row = native::query(
 					&Query::select()
 						.expr_as(
+							Expr::col((Alias::new("i"), Alias::new("id"))),
+							Alias::new("id"),
+						)
+						.expr_as(
 							Expr::col((Alias::new("i"), Alias::new("display_name"))),
 							Alias::new("display_name"),
 						)
@@ -3002,25 +3105,50 @@ pub async fn get_settings(
 				)
 				.fetch_optional(&mut **access.tx)
 				.await?;
-				let display_name = match identity_row {
+				let (identity_id, display_name) = match identity_row {
 					Some(row) => {
+						let id: Uuid = row.try_get("id")?;
 						let erased: Option<DateTime<Utc>> = row.try_get("display_erased_at")?;
-						if erased.is_some() {
+						let name = if erased.is_some() {
 							None
 						} else {
 							row.try_get("display_name")?
-						}
+						};
+						(Some(id), name)
+					}
+					None => (None, None),
+				};
+				let tenant_tz_stored = crate::apps::identity::repositories::time_zones::tenant(
+					&mut **access.tx,
+					&tenant,
+				)
+				.await?;
+				let own_tz_stored = match identity_id {
+					Some(id) => {
+						crate::apps::identity::repositories::time_zones::person(
+							&mut **access.tx,
+							id,
+						)
+						.await?
 					}
 					None => None,
 				};
+				let tenant_tz = aidash_domain::identity::time_zones::tenant_default(
+					tenant_tz_stored.as_deref(),
+				)
+				.to_owned();
+				let viewer_tz = aidash_domain::identity::time_zones::effective(
+					own_tz_stored.as_deref(),
+					tenant_tz_stored.as_deref(),
+				)
+				.to_owned();
 				let nodes: Vec<AidashSettingsNode> = readable
 					.iter()
 					.map(|node| AidashSettingsNode {
 						name: node.name.as_str().to_owned(),
 						label: node.label.clone(),
 						is_default: node.is_default,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						default_time_zone: "UTC".to_owned(),
+						default_time_zone: tenant_tz.clone(),
 					})
 					.collect();
 				let budgets: Vec<AidashSettingsBudget> = if selection.budgets {
@@ -3064,15 +3192,13 @@ pub async fn get_settings(
 					viewer: AidashSettingsViewer {
 						subject: viewer,
 						display_name,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						time_zone: "UTC".to_owned(),
+						time_zone: viewer_tz,
 						locale,
 					},
 					tenant: AidashSettingsTenant {
 						name: tenant,
 						label: tenant_label,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						default_time_zone: "UTC".to_owned(),
+						default_time_zone: tenant_tz,
 					},
 					nodes,
 					budgets,

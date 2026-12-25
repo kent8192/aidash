@@ -89,6 +89,17 @@ pub enum Verdict {
 	Impossible,
 }
 
+impl Verdict {
+	/// Its name in stored and served JSON.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Met => "met",
+			Self::NotYet => "not_yet",
+			Self::Impossible => "impossible",
+		}
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Judgment {

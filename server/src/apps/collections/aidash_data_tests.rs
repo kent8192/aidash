@@ -363,9 +363,32 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		.unwrap()
 		.to_owned();
 
+	// Only a judgment of the Goal the Task has now is served.
+	let verdict = |goal: &str, verdict: &str| {
+		json!({
+			"run_id": run_alpha,
+			"response_epoch": 0,
+			"goal": goal,
+			"judgment": { "verdict": verdict, "reason": "checked" },
+			"model": null,
+			"cost_nanocredits": null,
+			"judged_at": Utc::now(),
+		})
+	};
+	sqlx::query("UPDATE tasks SET goal = 'Now', goal_verdicts = $1 WHERE thread_id = $2")
+		.bind(json!([
+			verdict("Now", "not_yet"),
+			verdict("Now", "impossible"),
+			verdict("Before", "met"),
+		]))
+		.bind(thread_alpha)
+		.execute(env.driver())
+		.await
+		.unwrap();
+
 	// Browser session queries all 8 typed kinds + RecordVersion.evidenceDriveVersions.
 	let query_all = r#"query($recId: ID!, $node: String!) {
-		tasks { items { id node kanbanColumn } total }
+		tasks { items { id node threadId kanbanColumn goalJudgment } total }
 		runs { items { id node costNanocredits outputsHidden } total }
 		drive { files { id node path contentUrl } versions { id version node } total }
 		people { members { subject displayName isTenantAdministrator nodeRoles } agents { node id version } }
@@ -383,6 +406,18 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		.await;
 	assert!(alice_all["errors"].is_null(), "{alice_all}");
 	assert_eq!(alice_all["data"]["tasks"]["total"], 2);
+	for task in alice_all["data"]["tasks"]["items"].as_array().unwrap() {
+		let judged = task["threadId"] == thread_alpha.to_string();
+		assert_eq!(
+			task["goalJudgment"],
+			if judged {
+				json!("impossible")
+			} else {
+				Value::Null
+			},
+			"{task}"
+		);
+	}
 	assert_eq!(alice_all["data"]["runs"]["total"], 2);
 	assert_eq!(alice_all["data"]["drive"]["total"], 2);
 	assert_eq!(alice_all["data"]["duties"]["total"], 1);
@@ -2165,4 +2200,74 @@ async fn off_page_thread_revocation_affects_selected_totals_only(
 			"{result}"
 		);
 	}
+}
+
+/// The time belongs to the Task, whoever may see the Run that ended it.
+#[rstest]
+#[tokio::test]
+async fn a_completed_task_tells_when_it_was_settled(#[from(database)] database: DatabaseFuture) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (_, run) = env.seed_run("acme", &node, &alice).await;
+	let completed_at = async || {
+		let answer = env
+			.graphql(
+				&alice,
+				"{ tasks { items { status completedAt } } }",
+				json!({}),
+			)
+			.await;
+		assert!(answer["errors"].is_null(), "{answer}");
+		answer["data"]["tasks"]["items"][0].clone()
+	};
+	// Completed as far as its status goes, but nothing settled it.
+	assert_eq!(
+		completed_at().await,
+		json!({ "status": "COMPLETED", "completedAt": null })
+	);
+
+	let store = &env.federation.store;
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let mut running = reinhardt::query::Query::update();
+	running
+		.value(reinhardt::query::Alias::new("status"), "RUNNING")
+		.value(reinhardt::query::Alias::new("owner"), "alice")
+		.and_where(
+			reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.task_id)),
+		);
+	let _: Option<aidash_domain::Task> = crate::database::lock_order::execute_built_row_update(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		run.task_id,
+		&mut running,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(completed_at().await["completedAt"], Value::Null);
+	let before = Utc::now();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let task = store.task(&scope, run.task_id).await.unwrap();
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::apps::workspaces::models::Task::complete(tx.as_mut(), &task, "Done", "done")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let completed = completed_at().await;
+	let at = chrono::DateTime::parse_from_rfc3339(completed["completedAt"].as_str().unwrap());
+	assert!(
+		(before..=Utc::now()).contains(&at.unwrap().to_utc()),
+		"{completed}"
+	);
 }

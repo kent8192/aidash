@@ -4,7 +4,10 @@
 //! HMAC-SHA256 key derived from `Config::transaction_seed_key`. Viewer Tokens
 //! (#1658) and Script call tokens (#1657) reuse this exact authorization path.
 use crate::{Error, Result, authorization::identity::SubjectIdentity, federation::Federation};
-use aidash_domain::app_api::{AppCallerKind, AppCallerScope, AppTokenClaims};
+use aidash_domain::{
+	app_api::{AppCallerKind, AppCallerScope, AppTokenClaims},
+	registry::EntityRef,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -13,6 +16,7 @@ use uuid::Uuid;
 
 pub const TOKEN_PREFIX: &str = "aidash_app_";
 const KEY_LABEL: &[u8] = b"aidash/app-api-scope-token/1";
+const PERSON_KEY_LABEL: &[u8] = b"aidash/app-person-key/1";
 const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -60,6 +64,19 @@ fn signing_key_of(dedicated: Option<&str>, seed: &[u8]) -> Result<[u8; 32]> {
 
 fn signing_key(f: &Federation) -> Result<[u8; 32]> {
 	signing_key_from_seed(&f.config.transaction_seed_key)
+}
+
+/// The key that `app`, in whatever version, gets while it acts for this person.
+pub fn person_key(f: &Federation, person: &SubjectIdentity, app: &EntityRef) -> Result<String> {
+	person_key_of(&signing_key(f)?, &person.tenant, &person.subject, &app.id)
+}
+
+fn person_key_of(key: &[u8], tenant: &str, subject: &str, app_id: &str) -> Result<String> {
+	let mut mac = HmacSha256::new_from_slice(key)
+		.map_err(|_| Error::Invalid("invalid signing key".into()))?;
+	mac.update(PERSON_KEY_LABEL);
+	mac.update(&serde_json::to_vec(&(tenant, subject, app_id))?);
+	Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
 }
 
 /// Returns whether a bearer token uses the App API scoped-token format.
@@ -197,6 +214,23 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_person_key_belongs_to_one_person_and_one_app() {
+		let key =
+			|key: &[u8], tenant, subject, app| person_key_of(key, tenant, subject, app).unwrap();
+		let bob = key(&[1; 32], "acme", "bob", "aidash.reports");
+		assert_eq!(URL_SAFE_NO_PAD.decode(&bob).unwrap().len(), 32);
+		assert_eq!(bob, key(&[1; 32], "acme", "bob", "aidash.reports"));
+		for other in [
+			key(&[2; 32], "acme", "bob", "aidash.reports"),
+			key(&[1; 32], "other", "bob", "aidash.reports"),
+			key(&[1; 32], "acme", "carol", "aidash.reports"),
+			key(&[1; 32], "acme", "bob", "aidash.collection-view"),
+		] {
+			assert_ne!(bob, other);
+		}
+	}
 
 	#[test]
 	fn a_dedicated_key_replaces_the_one_from_the_secret_key() {

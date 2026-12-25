@@ -836,7 +836,7 @@ fn parse_allowed_nodes_opt(raw: &[String]) -> Result<Option<BTreeSet<NodeName>>>
 	Ok(Some(out))
 }
 
-fn summarize_change(
+pub(super) fn summarize_change(
 	action: PlacementAuditAction,
 	settings_changed: bool,
 	restriction_changed: bool,

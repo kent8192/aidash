@@ -520,6 +520,31 @@ pub async fn restore_collection<'a>(
 	finish_access(access, result).await
 }
 
+pub async fn update_collection_retention<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_id: Uuid,
+	retention_days: Option<i32>,
+) -> CollectionsResult<CollectionView> {
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let tenant = access.identity.tenant.clone();
+	let result: CollectionsResult<CollectionView> = async {
+		let updated = repository::update_collection_retention(
+			&mut **access.tx,
+			&tenant,
+			node_name.as_str(),
+			collection_id,
+			retention_days,
+		)
+		.await?;
+		record_admin_audit(&mut access, &node_name, "collection.retention.update").await?;
+		Ok(updated)
+	}
+	.await;
+	finish_access(access, result).await
+}
+
 pub async fn list_rules<'a>(
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,

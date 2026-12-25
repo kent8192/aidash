@@ -902,3 +902,97 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	);
 	common::cleanup(f, &url, &schema).await;
 }
+
+impl World {
+	/// Decides the approval of `id@1.0.0` on the default Node, as an administrator does.
+	async fn decide(&self, id: &str, enabled: bool, subjects: Option<&[&str]>) {
+		let node = common::default_node(&self.f.store, "acme").await;
+		let revision = aidash_server::authorization::Authorization {
+			pool: self.f.store.pool.clone(),
+		}
+		.catalog("acme", &node.node)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| binding.entry_id == id && binding.entry_version == "1.0.0")
+		.map_or(0, |binding| binding.revision);
+		let mut decision = json!({"node":node.node,"entry":{"id":id,"version":"1.0.0"},
+			"enabled":enabled,"expected_revision":revision});
+		if let Some(subjects) = subjects {
+			decision["restriction"] = json!({"subjects":subjects,"groups":[]});
+		}
+		let (status, body) = common::post(
+			&self.app,
+			&self.alice,
+			"/api/authorization/acme/catalog",
+			decision,
+		)
+		.await;
+		assert_eq!(status, 200, "{id}: {body}");
+	}
+
+	async fn definition(&self, id: &str) -> u16 {
+		common::get(&self.app, &self.alice, &format!("/api/registry/{id}/1.0.0"))
+			.await
+			.0
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_bundled_tool_follows_its_apps_approval_and_restriction(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const APP: &str = "acme.board";
+	const TOOL: &str = "acme.board.count-rows";
+	let w = world(fixture).await;
+	w.add_policies(Some("carol"), vec![]).await;
+	let stored = serde_json::from_value(json!({
+		"version_id": Uuid::now_v7(), "source": "marketplace", "approved": false,
+		"created_at": "2026-12-23T00:00:00Z",
+		"manifest": {
+			"schema_version": 1, "id": APP, "version": "1.0.0", "name": "Board",
+			"source": "marketplace", "entry": "server.ts", "settings_schema": {"type": "object"},
+			"bundled_tools": [{
+				"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
+				"declared_effects": ["records:read"],
+				"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
+			}],
+		},
+		"bundled_tool_sources": {"tools/count.py": "raise SystemExit('node')"},
+	}))
+	.unwrap();
+	let mut tx = w.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	assert!(
+		aidash_server::apps::tenant_apps::repository::insert_app_version(&mut *tx, "acme", &stored)
+			.await
+			.unwrap()
+	);
+	tx.commit().await.unwrap();
+	assert_ne!(w.definition(TOOL).await, 200, "nobody approved the app");
+
+	// One approval covers the app version and its tools.
+	w.decide(APP, true, None).await;
+	assert_eq!(w.definition(APP).await, 200);
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// Whoever the app leaves out may not use its tool either.
+	w.decide(APP, true, Some(&["carol"])).await;
+	assert_eq!(w.definition(APP).await, 403);
+	assert_eq!(w.definition(TOOL).await, 403);
+	w.decide(APP, true, Some(&["alice"])).await;
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// Withdrawing the tool alone holds beside the approved app.
+	w.decide(TOOL, false, None).await;
+	assert_eq!(w.definition(APP).await, 200);
+	assert_eq!(w.definition(TOOL).await, 403);
+	w.decide(TOOL, true, None).await;
+	assert_eq!(w.definition(TOOL).await, 200);
+
+	// The app's restriction still holds for a tool approved by itself.
+	w.decide(APP, true, Some(&["carol"])).await;
+	assert_eq!(w.definition(TOOL).await, 403);
+}

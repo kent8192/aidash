@@ -4258,15 +4258,15 @@ DA_MUTATING_ROUTE_CHECKS = {
         "server/src/apps/identity/services/tenant_administration.rs",
         "impl TenantAdministrations::administrator",
     ),
-    ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
-        "rejects-da",
-        "server/src/apps/identity/services/tenants.rs",
-        "impl Tenants::relabel",
-    ),
     ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
         "rejects-da",
         "server/src/apps/identity/services/time_zones.rs",
         "impl TimeZoneSettings::set_tenant_default",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenants.rs",
+        "impl Tenants::relabel",
     ),
     ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
         "checks-da",
@@ -5136,6 +5136,7 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
     "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
     # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
+    "server/src/apps/collections/aidash_data_tests.rs v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing UPDATEtasks": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,

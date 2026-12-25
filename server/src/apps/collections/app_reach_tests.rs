@@ -212,6 +212,55 @@ fn claims(placement: &Value, subject: &str) -> AppTokenClaims {
 	}
 }
 
+/// The token of a Script tool that alice's Run calls, brought by `app` if any.
+fn script_claims(run: &aidash_domain::Run, node: &str, app: Option<&str>) -> AppTokenClaims {
+	AppTokenClaims {
+		caller_kind: AppCallerKind::ScriptRun,
+		app_version_id: None,
+		app: app.map(|id| EntityRef {
+			id: id.into(),
+			version: "1.0.0".into(),
+		}),
+		placement: None,
+		node: Some(NodeName::parse(node).unwrap()),
+		run_id: Some(run.id),
+		run_task_id: Some(run.task_id),
+		script_tool_version: Some("tool@1.0.0".into()),
+		invocation_id: Some(Uuid::now_v7()),
+		..claims(&json!({ "id": Uuid::now_v7() }), "alice")
+	}
+}
+
+/// What the App API gives the holder of `claims`: the settings of the Placement
+/// `id`, or of its own without one, and the key of the app for this person.
+async fn settings_and_key(
+	env: &TestEnv,
+	claims: &AppTokenClaims,
+	id: Option<&Value>,
+) -> [Value; 2] {
+	let token = scope_token::mint(&env.federation, claims).unwrap();
+	let answer: Value = env
+		.http
+		.post(format!("{}/api/app", env.server.url))
+		.bearer_auth(token)
+		.json(&json!({
+			"query": "query($id: ID) { me { appKey } placementSettings(id: $id) { settings } }",
+			"variables": { "id": id },
+		}))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert!(answer["errors"].is_null(), "{answer}");
+	let data = &answer["data"];
+	[
+		data["placementSettings"]["settings"].clone(),
+		data["me"]["appKey"].clone(),
+	]
+}
+
 /// What the app's own server reads of `node` through `placement`.
 async fn records(
 	env: &TestEnv,
@@ -510,6 +559,37 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	let (status, shown) = place(&env, &alice, view.clone()).await;
 	assert_eq!(status, 201, "{shown}");
 	assert_eq!(records(&env, &shown, "bob", &b).await, Ok(1));
+
+	// A Script tool the built-in app brought has no Placement. It reads the
+	// settings of one of its own app, and gets the key its page gets.
+	let (_, run) = env.seed_run(TENANT, &a, &alice).await;
+	let (own, other) = (&shown["id"], &in_b["id"]);
+	let brought = script_claims(&run, &a, Some(BUILT_IN));
+	let [settings, key] = settings_and_key(&env, &brought, Some(own)).await;
+	assert_eq!(settings, view["settings"]);
+	assert!(key.is_string(), "{key}");
+	let page = claims(&shown, "alice");
+	assert_eq!(
+		settings_and_key(&env, &page, None).await,
+		[settings, key.clone()]
+	);
+	// Neither names a Placement of another app, nor a page any but its own.
+	for caller in [&brought, &page] {
+		let [settings, _] = settings_and_key(&env, caller, Some(other)).await;
+		assert_eq!(settings, Value::Null);
+	}
+	let [_, carols] = settings_and_key(&env, &claims(&shown, "carol"), None).await;
+	assert!(carols.is_string() && carols != key, "{carols}");
+	// Only built-in apps have either.
+	for app in [None, Some(APP)] {
+		let tool = script_claims(&run, &a, app);
+		assert_eq!(
+			settings_and_key(&env, &tool, Some(own)).await,
+			[Value::Null, Value::Null]
+		);
+	}
+	let [_, none] = settings_and_key(&env, &claims(&in_b, "carol"), None).await;
+	assert_eq!(none, Value::Null);
 	records(&env, &shown, "carol", &a).await.unwrap_err();
 	let id = shown["id"].as_str().unwrap();
 	sqlx::query("UPDATE app_placements SET viewer_restriction = $2 WHERE id = $1::uuid")
@@ -520,6 +600,16 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		.unwrap();
 	records(&env, &shown, "bob", &b).await.unwrap_err();
 	assert_eq!(records(&env, &shown, "carol", &b).await, Ok(1));
+	// A Script of the built-in app tells the settings only to whom it opens for.
+	let [settings, _] = settings_and_key(&env, &brought, Some(own)).await;
+	assert_eq!(settings, Value::Null, "alice is not among its viewers");
+	let (_, run) = env.seed_run(TENANT, &a, &carol).await;
+	let carols = AppTokenClaims {
+		subject: "carol".into(),
+		..script_claims(&run, &a, Some(BUILT_IN))
+	};
+	let [settings, _] = settings_and_key(&env, &carols, Some(own)).await;
+	assert_eq!(settings, view["settings"]);
 	// Taking the Placement away waits for a request it already let through.
 	let scope = claims(&shown, "carol").into_scope();
 	let admitted = reach::current_scope(&env.federation.store, &carol.identity, scope)

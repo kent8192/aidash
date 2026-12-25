@@ -55,12 +55,25 @@ def package(version):
                 "declared_effects": [], "bundled_tools": [
                     {"name": "double", "runtime": "python", "entry": "tools/double.py", "declared_effects": [],
                      "input_schema": schema, "output_schema": schema}]}
+    return packed({"app.json": json.dumps(manifest).encode(), "server.ts": SERVER.encode(),
+                   "tools/double.py": TOOL.encode()})
+
+
+def shipped(app):
+    """The package of a built-in app, without its tests."""
+    root = ROOT / "apps/builtin" / app
+    names = [path.relative_to(root) for path in sorted(root.rglob("*")) if path.is_file()]
+    return packed({str(name): (root / name).read_bytes() for name in names
+                   if not {"testing", "__pycache__"} & set(name.parts) and "test" not in name.stem.split("_")})
+
+
+def packed(files):
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as archive:
-        for name, text in {"app.json": json.dumps(manifest), "server.ts": SERVER, "tools/double.py": TOOL}.items():
+        for name, content in files.items():
             info = tarfile.TarInfo(name)
-            info.size = len(text.encode())
-            archive.addfile(info, io.BytesIO(text.encode()))
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
     return out.getvalue()
 
 
@@ -98,12 +111,14 @@ class Cluster:
             time.sleep(0.25)
         raise SystemExit("the app did not open within 120 seconds")
 
-    def fetch(self, pod, address):
+    def fetch(self, pod, address, path="/"):
         """What a Pod of the application namespace gets from the App Pod."""
-        program = ("import sys, urllib.request as u; r = u.Request('http://' + sys.argv[1] + '/', "
-                   "headers={'x-aidash-viewer-token': 'aidash_app_check'}); print(u.urlopen(r, timeout=20).read().decode())")
-        done = self.kubectl("-n", GATEWAYS, "exec", pod, "--", "python3", "-I", "-c", program, address, check=False)
-        return json.loads(done.stdout) if done.returncode == 0 else None
+        program = ("import sys, urllib.request as u, urllib.error as e\n"
+                   "r = u.Request('http://' + sys.argv[1], headers={'x-aidash-viewer-token': 'aidash_app_check'})\n"
+                   "try: print(u.urlopen(r, timeout=20).read().decode())\n"
+                   "except e.HTTPError as answer: print(answer.read().decode())")
+        done = self.kubectl("-n", GATEWAYS, "exec", pod, "--", "python3", "-I", "-c", program, address + path, check=False)
+        return done.stdout.strip() if done.returncode == 0 else None
 
     def policy(self):
         values = {"deployment": {"id": "aidash://local"}, "existingSecret": "runtime",
@@ -137,7 +152,7 @@ def main():
     address, cold = cluster.opened(key, archive)
     # The stub Egress gateway knows no such path, so its 404 shows that the request arrived.
     expected = {"app_api": "404", "outside": "refused", "disk": "read-only"}
-    page = cluster.fetch("preview", address)
+    page = json.loads(cluster.fetch("preview", address) or "null")
     assert page == expected, page
     log = cluster.kubectl("-n", GATEWAYS, "logs", "pod/gateway").stdout
     log += cluster.kubectl("-n", GATEWAYS, "logs", "pod/gateway", "--tail=50").stderr
@@ -153,7 +168,7 @@ def main():
     (name,) = pods()
     cluster.kubectl("-n", SANDBOX, "delete", name, "--wait=true", "--timeout=90s")
     address, again = cluster.opened(key, archive)
-    assert cluster.fetch("preview", address) == expected, "the app did not come back"
+    assert json.loads(cluster.fetch("preview", address) or "null") == expected, "the app did not come back"
 
     # A withdrawn version is gone within a minute (#1658 d13).
     named = {field: key[field] for field in ("tenant", "app", "version")}
@@ -162,9 +177,22 @@ def main():
     while pods():
         assert time.monotonic() - asked < 60, "the withdrawn app still runs"
         time.sleep(1)
+    ended = time.monotonic() - asked
+
+    # The shipped Reports app starts too. Its Report passes on the 404 of the stub (#1868).
+    archive = shipped("reports")
+    key = {"tenant": "acme", "app": "aidash.reports", "version": "1.0.0", "package": hashlib.sha256(archive).hexdigest()}
+    address, reports = cluster.opened(key, archive)
+    page = cluster.fetch("preview", address)
+    assert page and 'id="app-content"' in page, page
+    page = cluster.fetch("preview", address, "/view")
+    assert page and 'class="rp-alert"' in page and "404" in page, page
+    reply = cluster.post("/v3/app-pods/tools/call", dict(
+        key, tool="report-clock", input={}, token="aidash_app_check", seconds=30))
+    assert reply == {"outcome": "succeeded", "output": [{"kind": "daily_pace_check"}]}, reply
     cluster.kubectl("-n", GATEWAYS, "delete", "pod", "preview", "stranger", "--wait=false")
-    print(json.dumps({"cold_seconds": round(cold, 1), "reopened_seconds": round(again, 1),
-                      "ended_seconds": round(time.monotonic() - asked, 1)}))
+    print(json.dumps({"cold_seconds": round(cold, 1), "reopened_seconds": round(again, 1), "reports_seconds": round(reports, 1),
+                      "ended_seconds": round(ended, 1)}))
 
 
 if __name__ == "__main__":
