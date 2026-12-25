@@ -4,6 +4,7 @@
 //! (#1866 V1–V6).
 #![allow(clippy::disallowed_methods)] // Fixtures inspect/seed rows outside a tenancy scope.
 
+use super::data_flow_tests as flows;
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
@@ -38,7 +39,12 @@ fn all_aidash_effects() -> DeclaredEffects {
 	)
 }
 
-async fn graphql_token(env: &TestEnv, token: &str, query: &str, variables: Value) -> (u16, Value) {
+pub(super) async fn graphql_token(
+	env: &TestEnv,
+	token: &str,
+	query: &str,
+	variables: Value,
+) -> (u16, Value) {
 	let resp = env
 		.http
 		.post(format!("{}/api/app", env.server.url))
@@ -788,7 +794,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	.unwrap();
 
 	// A tool of the Tenant's own reaches its Run's Node and no other.
-	let walled = script_token(&env, &bob, &run_beta, &alpha, None);
+	let walled = script_token(&env, &bob, &run_beta, &alpha);
 	let read_beta = "query($n: String!) { drive(node: $n) { total } }";
 	let (_, refused) = graphql_token(&env, &walled, read_beta, json!({"n": beta})).await;
 	assert!(refused["errors"].is_array(), "{refused}");
@@ -800,7 +806,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.await,
 		0
 	);
-	let run_token = script_token(&env, &bob, &run_beta, &alpha, Some(reports_app()));
+	let run_token = script_token(&env, &bob, &run_beta, &alpha);
 	let (_st, read_res) = graphql_token(
 		&env,
 		&run_token,
@@ -1509,24 +1515,34 @@ async fn board_placement(
 }
 
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
-	script_token(env, owner, run, run.node.as_str(), None)
+	script_token(env, owner, run, run.node.as_str())
 }
 
-fn reports_app() -> aidash_domain::registry::EntityRef {
-	aidash_domain::registry::EntityRef {
-		id: "aidash.reports".into(),
-		version: "1.0.0".into(),
+/// The token of a tool in `node` that may also read `sources` for a notice.
+async fn reaching_token(
+	env: &TestEnv,
+	owner: &BrowserPerson,
+	run: &aidash_domain::Run,
+	node: &str,
+	sources: &[&str],
+) -> String {
+	let version = Uuid::now_v7().as_u128() % 1_000_000;
+	let tool = ("acme.reader", format!("1.0.{version}"));
+	let tool = (tool.0, tool.1.as_str());
+	let reads = ["tasks", "runs", "spend", "settings"].map(|kind| format!("aidash:{kind}"));
+	flows::seed_tool(env, node, tool, json!([{ "read": reads, "to": "bell" }])).await;
+	for source in sources {
+		flows::approve(env, node, tool, (source, "bell"), None).await;
 	}
+	flows::token_of(env, owner, run, node, tool, flows::DUTY).await
 }
 
-/// The token of a Script tool's command in `node`. `app` is the built-in app
-/// that brought the tool.
+/// The token of a Script tool's command in `node`.
 fn script_token(
 	env: &TestEnv,
 	owner: &BrowserPerson,
 	run: &aidash_domain::Run,
 	node: &str,
-	app: Option<aidash_domain::registry::EntityRef>,
 ) -> String {
 	scope_token::mint(
 		&env.federation,
@@ -1535,7 +1551,7 @@ fn script_token(
 			subject: owner.identity.subject.clone(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
-			app,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
 			node: Some(NodeName::parse(node).unwrap()),
@@ -1674,7 +1690,7 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 			let (_, result) = graphql_token(&env, &walled, query, json!({})).await;
 			assert_eq!(result["data"][kind]["items"], json!([]), "{result}");
 		}
-		let token = script_token(&env, &alice, &run, node.as_str(), Some(reports_app()));
+		let token = reaching_token(&env, &alice, &run, &node, &["tenant"]).await;
 		let (_, result) = graphql_token(&env, &token, query, json!({})).await;
 		let field = if kind == "settings" {
 			"budgets"
@@ -1957,7 +1973,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let walled = script_run_token(&env, &alice, &consumer);
 	let (_, refused) = graphql_token(&env, &walled, query, json!({"node":alpha})).await;
 	assert!(refused["errors"].is_array(), "{refused}");
-	let script = script_token(&env, &alice, &consumer, &beta, Some(reports_app()));
+	let script = reaching_token(&env, &alice, &consumer, &beta, &[&alpha]).await;
 	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
 	assert!(report["errors"].is_null(), "{report}");
 	assert_eq!(

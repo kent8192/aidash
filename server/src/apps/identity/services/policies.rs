@@ -980,6 +980,11 @@ impl PolicyAdministration {
 				.await?;
 				access.set_node(node.clone());
 				let node_address = f.config.deployment.node(node.clone());
+				if !input.installations.is_empty() {
+					// The activation needs this lock, which ranks before the Registry
+					// rows that the review reads (ADR 0256).
+					crate::apps::marketplace::services::storage::lock(&mut access.tx, true).await?;
+				}
 				let current = {
 					let mut scope = ReviewScope {
 						access,

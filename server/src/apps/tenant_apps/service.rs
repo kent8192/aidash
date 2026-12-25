@@ -27,7 +27,9 @@ use aidash_application::{
 	preview::ticket_url,
 };
 use aidash_domain::{
-	app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
+	app_api::{
+		AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects, flows::DeclaredFlow,
+	},
 	apps::{
 		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, ListingOrigin,
 		PlacementScopeKind, PlacementSpec, ServingVersionDecision, SettingsValidationError,
@@ -160,6 +162,8 @@ pub struct BundledScriptToolDto {
 	pub runtime: String,
 	pub description: BTreeMap<String, String>,
 	pub declared_effects: Vec<String>,
+	/// What the tool may send past its Node once each flow is approved.
+	pub data_flows: Vec<DeclaredFlow>,
 }
 
 /// DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.
@@ -429,6 +433,7 @@ fn bundled_tool_dtos(manifest: &AppManifest) -> Vec<BundledScriptToolDto> {
 			},
 			description: localized(&tool.description),
 			declared_effects: tool.declared_effects.clone(),
+			data_flows: tool.data_flows.clone(),
 		})
 		.collect()
 }
@@ -519,13 +524,13 @@ pub(crate) async fn readable_local_nodes(access: &mut Access) -> Result<Vec<Node
 	Ok(readable)
 }
 
-async fn require_tenant_admin(access: &mut Access) -> Result<()> {
+pub(crate) async fn require_tenant_admin(access: &mut Access) -> Result<()> {
 	let resource = access.resource("policy", COLLECTION, json!({}));
 	access.require(&resource, POLICY_UPDATE).await
 }
 
 /// Whether the caller is a Tenant Administrator, as a hint for what to show.
-pub(super) async fn administers(access: &mut Access) -> Result<bool> {
+pub(crate) async fn administers(access: &mut Access) -> Result<bool> {
 	let resource = access.resource("policy", COLLECTION, json!({}));
 	access.decide_hint(&resource, POLICY_UPDATE).await
 }

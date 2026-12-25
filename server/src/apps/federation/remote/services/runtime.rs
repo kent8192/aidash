@@ -1447,7 +1447,7 @@ impl Home {
 						.scoped_with(outside, &scope, async |tx| {
 							let card =
 								crate::authorization::execution::conductor::settlement::lock_card(
-									&mut **tx, task_id,
+									tx, task_id,
 								)
 								.await?;
 							let mut ended = store

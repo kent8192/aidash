@@ -47,12 +47,13 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
     );
     if (Object.keys(patch).length === 0) {
       const record = await deps.api.record(viewerToken, placement, id);
-      return htmlResponse(
+      return htmxResponse(
         renderRecordDrawer(
           placement,
           record,
           renderAlertBanner("Nothing was changed."),
         ),
+        { retarget: "#drawer" },
       );
     }
     const { record, version } = await deps.api.update(
@@ -69,6 +70,7 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
     );
     return htmxResponse(renderRecordDrawer(placement, record, banner), {
       trigger: "cv-refresh",
+      retarget: "#drawer",
     });
   });
 

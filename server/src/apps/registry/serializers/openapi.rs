@@ -12,6 +12,7 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::serializers::knowledge::PersonalAgent;
 use crate::apps::registry::serializers::skill_import::ImportRequest;
 use crate::apps::registry::serializers::skill_import::ImportResult;
+use crate::apps::registry::services::script_data_flows;
 use crate::{Result, config::openapi::Contracts};
 use aidash_application::tenant_secrets::readiness::Fact;
 use reinhardt::rest::openapi::OpenApiSchema;
@@ -198,6 +199,31 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(
+		document,
+		views::script_tools::data_flows,
+		&["String", "String"],
+	)?;
+	contracts.query::<_, views::script_tools::DataFlowsQuery>(
+		document,
+		views::script_tools::data_flows,
+	)?;
+	contracts.response::<_, script_data_flows::ScriptDataFlowsResponse>(
+		document,
+		views::script_tools::data_flows,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::script_tools::decide_data_flow,
+		&["String", "String"],
+	)?;
+	contracts.request::<_, script_data_flows::DecideDataFlowRequest>(
+		document,
+		views::script_tools::decide_data_flow,
+	)?;
+	contracts.empty(document, views::script_tools::decide_data_flow, 204)?;
 	contracts.path(
 		document,
 		views::script_tools::try_script,

@@ -1,6 +1,7 @@
 //! Caller identity shape, Placement-scoped Node narrowing, token claims, and
 //! notification validation for the App API (#1866 d4, d6, d13, d16).
 use super::effects::{AidashDataKind, DeclaredEffect, DeclaredEffects};
+use super::flows::{ApprovedFlow, FlowSource};
 use crate::{Error, Result, nodes::NodeName, registry::EntityRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,14 +78,13 @@ pub struct AppCallerScope {
 	pub caller_kind: AppCallerKind,
 	pub app_version_id: Option<Uuid>,
 	/// The app version `app_version_id` stands for, set by the server that
-	/// issued the token. Tools an app brings may only be called with it. On a
-	/// Script Run it names the built-in app whose own tool is running.
+	/// issued the token. Tools an app brings may only be called with it.
 	pub app: Option<EntityRef>,
 	pub placement: Option<PlacementScope>,
 	pub placement_settings: Value,
 	/// The Node a command's Run works on. The caller changes no other Node,
-	/// whatever the acting person may reach (#1657), and reads no other one
-	/// unless a built-in app brought the tool ([`Self::reads_node`]).
+	/// whatever the acting person may reach (#1657), and reads in another one
+	/// only what `data_flows` name ([`Self::reads_node`]).
 	pub node: Option<NodeName>,
 	/// `None` means no effect manifest restriction (direct browser session).
 	pub declared_effects: Option<DeclaredEffects>,
@@ -94,6 +94,9 @@ pub struct AppCallerScope {
 	pub script_tool_version: Option<String>,
 	/// The running Script tool call this command belongs to.
 	pub invocation_id: Option<Uuid>,
+	/// The data flows approved now for the running tool version. The server
+	/// loads them for each request; no token carries them.
+	pub data_flows: Vec<ApprovedFlow>,
 }
 
 impl AppCallerScope {
@@ -112,6 +115,7 @@ impl AppCallerScope {
 			duty_id: None,
 			script_tool_version: None,
 			invocation_id: None,
+			data_flows: Vec::new(),
 		}
 	}
 
@@ -135,6 +139,7 @@ impl AppCallerScope {
 			duty_id,
 			script_tool_version: None,
 			invocation_id: None,
+			data_flows: Vec::new(),
 		}
 	}
 
@@ -228,32 +233,16 @@ impl AppCallerScope {
 				.is_none_or(|placement| placement.allows_node(node))
 	}
 
-	/// Whether this is the Run of a Script tool that a built-in app brought.
-	/// Only the server that issues the token sets `app`, and only for those.
-	fn of_builtin_app(&self) -> bool {
-		self.caller_kind == AppCallerKind::ScriptRun
-			&& self
-				.app
-				.as_ref()
-				.is_some_and(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
+	/// Whether this caller may ask for `effect` data of `node`. A Script tool
+	/// reads past its Run's Node only what an approved data flow names; where
+	/// that may go is decided for every output. Everything a caller changes goes
+	/// by [`Self::allows_node`] instead.
+	pub fn reads_node(&self, node: &NodeName, effect: &DeclaredEffect) -> bool {
+		self.allows_node(node) || self.has_flow(&FlowSource::Node(node.clone()), effect)
 	}
 
-	/// Whether this caller may ask to read `node`. The Script tools of built-in
-	/// apps read every Node their person can read, because a Tenant-wide Report
-	/// is about more than the Node its Duty runs on. Everything a caller changes
-	/// goes by [`Self::allows_node`] instead.
-	pub fn reads_node(&self, node: &NodeName) -> bool {
-		if self.of_builtin_app() {
-			return self
-				.placement
-				.as_ref()
-				.is_none_or(|placement| placement.allows_node(node));
-		}
-		self.allows_node(node)
-	}
-
-	pub fn require_node_read(&self, node: &NodeName) -> Result<()> {
-		if self.reads_node(node) {
+	pub fn require_node_read(&self, node: &NodeName, effect: &DeclaredEffect) -> Result<()> {
+		if self.reads_node(node, effect) {
 			Ok(())
 		} else {
 			Err(Error::Invalid(format!(
@@ -262,15 +251,18 @@ impl AppCallerScope {
 		}
 	}
 
-	/// The one Node this caller reads, when its scope leaves it only one.
-	pub fn only_node_read(&self) -> Option<&NodeName> {
-		if self.of_builtin_app() {
-			return match &self.placement {
-				Some(PlacementScope::Node { node, .. }) => Some(node),
-				_ => None,
-			};
-		}
-		self.only_node()
+	/// Whether this caller sees only what belongs to one Node, and not the
+	/// `effect` data of the Tenant itself.
+	pub fn reads_one_node(&self, effect: &DeclaredEffect) -> bool {
+		self.only_node().is_some() && !self.has_flow(&FlowSource::Tenant, effect)
+	}
+
+	fn has_flow(&self, source: &FlowSource, effect: &DeclaredEffect) -> bool {
+		self.caller_kind == AppCallerKind::ScriptRun
+			&& self
+				.node
+				.as_ref()
+				.is_some_and(|own| super::flows::may_read(own, source, effect, &self.data_flows))
 	}
 
 	/// The one Node this caller acts in, when its scope names one.
@@ -350,6 +342,7 @@ impl AppTokenClaims {
 			duty_id: self.duty_id,
 			script_tool_version: self.script_tool_version,
 			invocation_id: self.invocation_id,
+			data_flows: Vec::new(),
 		}
 	}
 }

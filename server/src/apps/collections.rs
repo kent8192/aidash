@@ -4,6 +4,7 @@ pub mod aidash_audit;
 pub mod aidash_data;
 pub mod aidash_models;
 pub mod app_api_script;
+pub(crate) mod data_flows;
 pub mod drive_content;
 pub mod graphql;
 pub mod maintenance;
@@ -30,6 +31,8 @@ mod app_listings_tests;
 mod app_reach_tests;
 #[cfg(test)]
 mod app_trials_tests;
+#[cfg(test)]
+mod data_flow_tests;
 #[cfg(test)]
 mod script_dispatch_tests;
 #[cfg(test)]

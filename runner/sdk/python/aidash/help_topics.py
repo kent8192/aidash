@@ -19,6 +19,7 @@ Sub-namespaces:
 
 CLI:
   aidash data <tasks|runs|duties|decisions|spend> [--node NODE] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
+  aidash data tasks --coverage COMPLETE   every Task of the Tenant or a refusal (no --node, --filter or --sort)
   aidash data drive [--node NODE] [--version N] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
   aidash data <people|settings> [--node NODE] [--selection GQL]
   aidash data drive-content --path PATH [--node NODE] [--version N] [--out PATH]

@@ -186,7 +186,7 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
     "tasks": {
         "op": "query",
         "required_args": set(),
-        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "allowed_args": {"node", "filter", "sort", "limit", "offset", "coverage"},
         "fields": {
             "items": {
                 "id": None,
@@ -1100,6 +1100,12 @@ class ScriptSdkTest(unittest.TestCase):
                 res = getattr(aidash.data, kind)(limit=10, sort=sort_spec)
                 self.assertEqual(res["total"], 1)
                 self.assertEqual(len(res["items"]), 1)
+            # Every Task of the Tenant is no Node's, not even the command's own.
+            aidash.data.tasks(coverage="COMPLETE", limit=10)
+            self.assertEqual(
+                self.api.requests[-1]["body"]["variables"],
+                {"limit": 10, "coverage": "COMPLETE"},
+            )
             drive_res = aidash.data.drive(version=3, limit=10, sort=sort_spec)
             self.assertEqual(drive_res["total"], 1)
             self.assertEqual(drive_res["files"][0]["version"], 3)
@@ -1456,6 +1462,15 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(r_tasks.returncode, 0, r_tasks.stderr)
         self.assertEqual(json.loads(r_tasks.stdout)["total"], 1)
 
+        r_all = subprocess.run(
+            [str(SDK_BIN), "data", "tasks", "--coverage", "COMPLETE"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stderr)
+        self.assertEqual(self.api.requests[-1]["body"]["variables"], {"coverage": "COMPLETE"})
+
         r_log = subprocess.run(
             [str(SDK_BIN), "log", "warn", "low confidence", "--data", '{"score":0.4}'],
             env=base_env,
@@ -1481,6 +1496,7 @@ class ScriptSdkTest(unittest.TestCase):
             "const notice = await aidash.notify('Hi', 'Done', '/app');\n"
             "const page = await aidash.data.records.query('invoices', { limit: 10 });\n"
             "const tasks = await aidash.data.tasks({ limit: 5, sort: [{ field: 'id', valueType: 'TEXT', direction: 'ASC' }] });\n"
+            "await aidash.data.tasks({ coverage: 'COMPLETE' });\n"
             "const runs = await aidash.data.runs({ limit: 5 });\n"
             "const drive = await aidash.data.drive({ version: 2, limit: 5 });\n"
             "const people = await aidash.data.people();\n"
@@ -1530,6 +1546,10 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(payload["me"], {"tenant": "acme", "subject": "alice"})
         self.assertEqual(payload["total"], 1)
         self.assertEqual(payload["tasks"], 1)
+        self.assertIn(
+            {"coverage": "COMPLETE"},
+            [(request.get("body") or {}).get("variables") for request in self.api.requests],
+        )
         self.assertEqual(payload["runs"], 1)
         self.assertEqual(payload["driveFileVersion"], 2)
         self.assertEqual(payload["member"], "alice")

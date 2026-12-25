@@ -273,6 +273,15 @@ export interface AidashDataQueryOptions {
   selection?: string;
 }
 
+/** Options for `data.tasks`. */
+export interface AidashTaskQueryOptions extends AidashDataQueryOptions {
+  /**
+   * `COMPLETE` gives every Task of the Tenant or is refused. It takes no
+   * `node`, `filter` or `sort`.
+   */
+  coverage?: "VISIBLE" | "COMPLETE";
+}
+
 /** Options for `data.drive`. */
 export interface AidashDriveQueryOptions extends AidashDataQueryOptions {
   version?: number;

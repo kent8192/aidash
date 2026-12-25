@@ -198,7 +198,8 @@ impl DeploymentAdministratorScope for NativeDeploymentAdministrator<'_> {
 				name
 			}
 		};
-		Ok(crate::database::lock_order::scalar_optional(
+		// A review has read the Registry by now, so this lock can come late.
+		Ok(crate::database::lock_order::late::scalar_optional(
 			&mut **self.staging.tx,
 			crate::database::lock_order::LockResource::AuthorizationCatalog,
 			vec![crate::database::lock_order::LockKey::Text(format!(
@@ -206,7 +207,6 @@ impl DeploymentAdministratorScope for NativeDeploymentAdministrator<'_> {
 				reference.id, reference.version
 			))],
 			crate::database::lock_order::LockMode::Share,
-			None,
 			Query::select()
 				.column(Alias::new("revision"))
 				.from(Alias::new("authorization_catalog"))

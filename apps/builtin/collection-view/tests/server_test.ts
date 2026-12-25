@@ -464,7 +464,7 @@ Deno.test(
 
     const landing = await open("/", page);
     assert(landing.includes("<!doctype html>"));
-    assert(landing.includes('id="drawer-slot"'));
+    assert(landing.includes('id="drawer"'));
     assert(landing.includes("htmx.min.js"));
     assertEquals(mock.calls.length, 0, "the document reads no data");
 

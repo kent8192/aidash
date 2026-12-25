@@ -167,17 +167,21 @@ pub(crate) async fn open_by_root(
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	let keys = vec![LockKey::Text(format!(
+		"{}:{}@{}",
+		node.as_str(),
+		root.id,
+		root.version
+	))];
+	// The request a review answers is locked by its id already, and the roots of
+	// one Node do not come in key order.
+	let behavior = lock_order::late(tx, LockResource::CatalogApprovalRequests, &keys);
 	lock_order::queries::query_all_as::<RequestRow>(
 		&mut **tx,
 		LockResource::CatalogApprovalRequests,
-		vec![LockKey::Text(format!(
-			"{}:{}@{}",
-			node.as_str(),
-			root.id,
-			root.version
-		))],
+		keys,
 		LockMode::Update,
-		None,
+		behavior,
 		query,
 		Some("id"),
 	)

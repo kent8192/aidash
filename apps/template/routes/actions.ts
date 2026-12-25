@@ -1,15 +1,16 @@
 /**
  * HTMX mutation routes (`POST`, `PATCH`, `DELETE`).
  *
- * On success, return only the updated partial fragment, clear `#drawer-slot`
- * out-of-band, and emit `HX-Trigger: app-refresh` so the shell can reconcile
- * counts without forcing every mutation to re-render the full page inline.
+ * A form's own target is `#drawer-error`, so a refusal shows beside what was
+ * typed. On success, retarget the updated partial fragment to the list, close
+ * the drawer with `aidash:close`, and emit `app-refresh` so the shell can
+ * reconcile counts without re-rendering the full page inline.
  */
 
 import { ITEM_STATUSES } from "../domain/model.ts";
 import { AppApiError } from "../lib/app_api.ts";
 import { FormParser } from "../lib/forms.ts";
-import { clearSlot, htmxResponse } from "../lib/htmx.ts";
+import { htmxResponse } from "../lib/htmx.ts";
 import type { Router } from "../lib/router.ts";
 import { renderItemCard } from "../views/main.ts";
 import type { AppDeps } from "./index.ts";
@@ -42,8 +43,9 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
 
     return htmxResponse(renderItemCard(created, viewer), {
       status: 201,
-      trigger: "app-refresh",
-      oob: [clearSlot("drawer-slot")],
+      trigger: "aidash:close, app-refresh",
+      retarget: "#items-list",
+      reswap: "beforeend",
     });
   });
 }

@@ -2015,6 +2015,20 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 			.unwrap();
 	aidash_server::database::lock_order::execute_update_for_mode(
 		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(router)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "FAILED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(router)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,
 		vec![aidash_server::database::lock_order::LockKey::All],
 		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
@@ -2032,20 +2046,6 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 					reinhardt::query::Expr::col("task_id")
 						.eq(reinhardt::query::Expr::value(router)),
 				);
-		},
-	)
-	.await
-	.unwrap();
-	aidash_server::database::lock_order::execute_update_for_mode(
-		&mut *tx,
-		aidash_server::database::lock_order::LockResource::Tasks,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(router)],
-		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update.value("status", "FAILED").and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(router)),
-			);
 		},
 	)
 	.await
@@ -2324,6 +2324,82 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 		.unwrap();
 	assert_eq!(recorded["outcome"], "failed", "{recorded}");
 	assert_eq!(recorded["reason"], unreadable, "{recorded}");
+	c.close().await;
+}
+
+/// Results are routed before older observations, so what reached open work last is
+/// not what was recorded last. A plan that waits for the Duty's Watcher does not
+/// take the result for an observation (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_older_observation_routed_after_a_result_is_the_last_the_open_work_read(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work that ends while two equal observations wait behind it.
+	let c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let own: Uuid = serde_json::from_value(duty["thread_id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (url, secret) = (
+		trigger["url"].as_str().unwrap().to_owned(),
+		trigger["secret"].as_str().unwrap().to_owned(),
+	);
+	let watching = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_status(&c, watching.task_id, "RUNNING").await;
+	let wait = Uuid::now_v7();
+	intake_fixtures::insert_observation_wait(&c, wait, own, &watching, id, id, json!({})).await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let send = async |body: &str, delivery: &str| {
+		let (status, receipt) =
+			send_delivery(&c, &url, Some(&secret), body.as_bytes(), Some(delivery)).await;
+		assert_eq!(status, 200, "{receipt}");
+		receipt["event_id"].clone()
+	};
+	let route = async || {
+		let (router, stdin) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		serde_json::from_str::<Value>(&stdin).unwrap()
+	};
+	let first = send(r#"{"shelf":7,"count":0}"#, "first").await;
+	route().await;
+	let older = send(r#"{"shelf":7,"count":2}"#, "second").await;
+	let newer = send(r#"{"count":2,"shelf":7}"#, "third").await;
+	let find = async |event: &Value| {
+		events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|found| found["id"] == *event)
+			.unwrap()
+	};
+	let work: Uuid = serde_json::from_value(find(&first).await["task_id"].clone()).unwrap();
+	finish_task(&c, work).await;
+	route().await;
+	assert_eq!(find(&older).await["outcome"], "pending");
+
+	// Act: the result starts the next work, then the older observation reaches it.
+	let read = route().await;
+	assert_eq!(read["trigger"]["kind"], "conductor_result", "{read}");
+	let read = route().await;
+	assert_eq!(read["event"], json!({"shelf": 7, "count": 2}), "{read}");
+	let delivered = find(&older).await;
+	assert_eq!(delivered["outcome"], "delivered", "{delivered}");
+	let read = route().await;
+	assert_eq!(read["event"], json!({"shelf": 7, "count": 2}), "{read}");
+
+	// Assert: the equal one says nothing new, though the result was recorded later
+	// than what the work read last.
+	let same = find(&newer).await;
+	assert_eq!(same["outcome"], "skipped", "{same}");
+	assert_eq!(same["reason"], aidash_domain::duties::skip::UNCHANGED);
+	assert_eq!(
+		intake_fixtures::observation_wait_event_id(&c, wait).await,
+		None,
+		"a result is not the Watcher's observation"
+	);
 	c.close().await;
 }
 
@@ -8332,6 +8408,128 @@ async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
 		assert_eq!(events.len(), 1, "{events:?}");
 		assert_eq!(events[0]["payload"], payload, "{events:?}");
 	}
+	c.close().await;
+}
+
+/// Waits until `count` connections of this database wait for an advisory lock.
+async fn wait_for_key_waiters(c: &CoreFixture, count: i64) {
+	tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		loop {
+			let waiting: i64 = sqlx::query_scalar(
+				"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory'",
+			)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			if waiting >= count {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the changes of one delayed event wait at its key");
+}
+
+/// The first transaction of a delayed event has no committed row that others
+/// could wait for. They wait at its key, and so never for the row with the
+/// Tenant's quota held, which a firing event takes after its row (ADR 0256).
+#[rstest::rstest]
+#[tokio::test]
+async fn changes_of_one_delayed_event_wait_at_its_key_and_not_behind_the_quota(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread_id = thread(&c).await;
+	let run = intake_fixtures::admit_new_run(&c).await;
+	let mut body = definition("Delayed race", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty: Uuid =
+		serde_json::from_value(register(&c, thread_id, body).await["id"].clone()).unwrap();
+	add_trigger(
+		&c,
+		duty,
+		json!({"kind": "topic", "node": run.node.to_string(), "topic": "race"}),
+	)
+	.await;
+	let baseline = intake_fixtures::quota_usage(&c)
+		.await
+		.map_or(0, |(used, reserved)| used + reserved);
+	intake_fixtures::set_retained_bytes_limit(&c, Some(baseline + 4096)).await;
+	let hold_quota = async || {
+		let mut held = c.f.store.pool.fixture_driver().begin().await.unwrap();
+		sqlx::query(
+			"INSERT INTO core_quotas (tenant) VALUES ('acme') ON CONFLICT (tenant) DO UPDATE SET tenant = EXCLUDED.tenant",
+		)
+		.execute(&mut *held)
+		.await
+		.unwrap();
+		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+			.fetch_one(&mut *held)
+			.await
+			.unwrap();
+		(held, pid)
+	};
+	let emit = |call: &'static str, key: &'static str, step: i32, deliver_at: DateTime<Utc>| {
+		let (f, run) = (c.f.clone(), run.clone());
+		tokio::task::spawn_local(async move {
+			common::duty_tools::emit(
+				&f,
+				&run,
+				call,
+				json!({"topic": "race", "key": key, "deliver_at": deliver_at, "payload": {"step": step}}),
+			)
+			.await
+		})
+	};
+	let pool = c.f.store.pool.fixture_driver();
+
+	// Each change is a task of its own, as in a server.
+	tokio::task::LocalSet::new()
+		.run_until(async {
+			// The event does not exist: its creation reaches the quota with the key held.
+			let later = Utc::now() + Span::seconds(600);
+			let (quota, holder) = hold_quota().await;
+			let created = emit("race-1", "new", 1, later);
+			super::lifecycle_tests::wait_for_blocked_connection(pool, holder).await;
+			let replaced = emit("race-2", "new", 2, later);
+			wait_for_key_waiters(&c, 1).await;
+			let cancelled = {
+				let (f, run) = (c.f.clone(), run.clone());
+				tokio::task::spawn_local(async move {
+					common::duty_tools::cancel(&f, &run, json!({"topic": "race", "key": "new"}))
+						.await
+				})
+			};
+			wait_for_key_waiters(&c, 2).await;
+			quota.rollback().await.unwrap();
+			created.await.unwrap().unwrap();
+			replaced.await.unwrap().unwrap();
+			assert_eq!(cancelled.await.unwrap().unwrap()["cancelled"], true);
+			assert_eq!(intake_fixtures::total_retained_bytes(&c).await, 0);
+
+			// A due event fires while it is being replaced: the firing waits, and
+			// delivers what replaced it, once.
+			let due = Utc::now();
+			emit("race-3", "due", 3, due).await.unwrap().unwrap();
+			let (quota, holder) = hold_quota().await;
+			let replaced = emit("race-4", "due", 4, due);
+			super::lifecycle_tests::wait_for_blocked_connection(pool, holder).await;
+			let fired = {
+				let f = c.f.clone();
+				tokio::task::spawn_local(async move { pass(&f, due + Span::seconds(1)).await })
+			};
+			wait_for_key_waiters(&c, 1).await;
+			quota.rollback().await.unwrap();
+			replaced.await.unwrap().unwrap();
+			fired.await.unwrap().unwrap();
+		})
+		.await;
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 0);
+	let events = events_of(&c, duty).await;
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert_eq!(events[0]["event_key"], "due");
+	assert_eq!(events[0]["payload"]["step"], 4, "{events:?}");
 	c.close().await;
 }
 

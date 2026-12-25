@@ -31,6 +31,8 @@ use uuid::Uuid;
 /// `caller_kind` of a call an Agent makes with its own Script tool. It runs in
 /// that Agent's Run; every other kind gets a Run of the Script Runner.
 pub(crate) const AGENT_CALLER: &str = "agent";
+/// `caller_kind` of a call an app's screen makes, which runs in the App Pod.
+pub(crate) const SCREEN_CALLER: &str = "viewer_token";
 
 /// Pinned dependency lock bundle stored at registration time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -690,6 +692,12 @@ pub(crate) async fn mark_dispatched(
 	} else {
 		Dispatch::Repeated
 	})
+}
+
+/// Whether nothing but the called script runs in the call's Run and Pod. An
+/// Agent's own call shares them with the Agent, and an app's call with its server.
+pub(crate) fn runs_alone(record: &InvocationRecord) -> bool {
+	record.caller_kind != AGENT_CALLER && record.caller_kind != SCREEN_CALLER
 }
 
 /// The invocation a script-runner Task was made for. A Tool call an Agent

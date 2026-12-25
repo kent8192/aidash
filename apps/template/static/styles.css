@@ -262,24 +262,44 @@ body {
   color: var(--muted-foreground);
 }
 
-.app-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--scrim);
-  z-index: 40;
+/* Something to say only once there is something in it. */
+[data-aidash-notice]:empty {
+  display: none;
+}
+
+.app-notice {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--warning);
+  border-radius: 6px;
 }
 
 .app-drawer {
   position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0 0 0 auto;
   width: min(440px, 100vw);
-  background: var(--surface);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  padding: 0;
+  border: 0;
   border-left: 1px solid var(--border-strong);
-  z-index: 50;
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+.app-drawer[open] {
   display: grid;
   grid-template-rows: auto 1fr;
+}
+
+.app-drawer::backdrop {
+  background: var(--scrim);
+}
+
+/* What it showed last stays out of sight until the new content is there. */
+.app-drawer.htmx-request > * {
+  visibility: hidden;
 }
 
 .app-drawer-header {

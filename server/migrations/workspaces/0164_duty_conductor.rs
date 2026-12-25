@@ -1,12 +1,13 @@
 // reinhardt-migration-source: 1
 // A Duty may hand its work to the Conductor (#1659): the target on the Duty, the
-// mark on the tick whose result comes back, and the event that brings it. The
-// ORM state is 0164.
+// mark on the tick whose result comes back, and the event that brings it. An event
+// keeps when it reached its Task, since results are routed before older events. The
+// ORM state is 0165.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0163_duty_conductor", "workspaces")
-		.add_dependency("workspaces", "0162_app_trials")
+	Migration::new("0164_duty_conductor", "workspaces")
+		.add_dependency("workspaces", "0163_duty_app_placement")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
@@ -21,6 +22,11 @@ pub(super) fn migration() -> Migration {
 			column: ColumnDefinition::new("conductor", FieldType::Boolean)
 				.with_not_null(true)
 				.with_default(Some("false".into())),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "duty_events".into(),
+			column: ColumnDefinition::new("delivered_at", FieldType::TimestampTz),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddConstraintDefinition {
