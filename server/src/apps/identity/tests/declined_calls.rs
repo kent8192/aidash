@@ -6,12 +6,8 @@ use aidash_domain::{
 	run_state::{PausedCall, RecoveryState, RunState, ToolCallState, encode},
 	tool::RefusalKind,
 };
-use aidash_server::{
-	apps::identity::models::{AuthorizationRunInput, states::AuthorizationRunReadResourceKind},
-	federation::Federation,
-	harness::Harness,
-};
-use reinhardt::{db::orm::Model as _, query::ExprTrait as _};
+use aidash_server::{federation::Federation, harness::Harness};
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -538,26 +534,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 			)
 			.await
 			.unwrap();
-	// The Run may name only a Task that reached it (ADR 0221).
-	let input = AuthorizationRunInput::build()
-		.run_id(w.run)
-		.resource_kind(AuthorizationRunReadResourceKind::Task)
-		.resource_id(child.id)
-		.tenant("acme")
-		.thread_id(child.thread_id)
-		.walk("producer")
-		.finish();
-	w.f.store
-		.pool
-		.atomic(&TEST_FIXTURE, async |db| {
-			AuthorizationRunInput::objects()
-				.create_with_conn(db, &input)
-				.await
-				.unwrap();
-			Ok::<_, aidash_server::Error>(())
-		})
-		.await
-		.unwrap();
+	common::deliver_task(&w.f, w.run, child.thread_id, child.id).await;
 	let parent_call = w.script_call(w.run, EPOCH + 1, child.id).await;
 	w.worker().await;
 	let delegation: (String, Option<Value>) =

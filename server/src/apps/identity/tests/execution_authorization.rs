@@ -140,6 +140,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 	.await;
 	assert_eq!(status, 200, "{child}");
 	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	common::deliver_task(&f, run.id, run.thread_id, child_id).await;
 	let destination = if mode == "unreachable" {
 		aidash_domain::nodes::NodeAddress::derived("aidash://unreachable", "other").to_string()
 	} else {
@@ -452,7 +453,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&result["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["text"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -1296,6 +1297,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	)
 	.await;
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"child","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -5927,6 +5929,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	.await;
 	assert_eq!(status, 200, "{task}");
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"delegate","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -8107,10 +8110,17 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		recorded_run_read(reviewer, creator).await,
 		"reviewer read creator"
 	);
-	assert!(
-		recorded_run_read(leader, member).await,
-		"leader read member"
-	);
+	// Observing a Thread records the message it delivered, not its author (ADR 0221).
+	let read_member_message: bool = sqlx::query_scalar(
+		"SELECT EXISTS (SELECT 1 FROM authorization_run_reads r JOIN messages m ON m.id = r.resource_id \
+		 WHERE r.run_id = $1 AND r.resource_kind = 'message' AND m.run_id = $2)",
+	)
+	.bind(leader)
+	.bind(member)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert!(read_member_message, "leader read the member's message");
 	let notes = ["Review started", "Review findings"];
 	for content in notes {
 		rig.call(
