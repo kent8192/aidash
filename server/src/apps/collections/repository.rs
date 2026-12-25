@@ -1504,8 +1504,10 @@ async fn insert_version_row(
 	Ok(())
 }
 
-/// Locks the Duties that watch the Collection. Every record write calls this
-/// first, since Duties rank before a Collection (ADR 0256).
+/// Takes the shared per-Collection subscription fence and locks the Duties
+/// that watch the Collection. Every record write calls this first, since
+/// `AdvisoryDataChangeSubscription` and `Duties` rank before `Collections`
+/// (ADR 0256).
 async fn lock_watching_duties(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

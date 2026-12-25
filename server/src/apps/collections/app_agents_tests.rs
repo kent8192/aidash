@@ -7,6 +7,7 @@
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
+use crate::authorization::Authorization;
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffects, PlacementScope};
 use aidash_domain::nodes::{NodeAddress, NodeName};
 use aidash_domain::qualified_agent;
@@ -170,7 +171,7 @@ async fn set_agent_approval(env: &TestEnv, person: &BrowserPerson, node: &str, e
 	set_approval(env, person, node, "checker", enabled).await;
 }
 
-async fn set_approval(
+pub(super) async fn set_approval(
 	env: &TestEnv,
 	person: &BrowserPerson,
 	node: &str,
@@ -201,31 +202,22 @@ async fn set_approval(
 	assert_eq!(status, 200, "{body}");
 }
 
-#[rstest]
-#[tokio::test]
-async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
-	#[from(database)] database: DatabaseFuture,
+/// Registers the Agent `checker`, which nothing approves yet, with its Model.
+pub(super) async fn register_checker(
+	env: &TestEnv,
+	auth: &Authorization,
+	alice: &BrowserPerson,
+	node: &str,
 ) {
-	let env = TestEnv::new(database.await).await;
-	let (node, auth) = env
-		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
-		.await;
-	// Starting an Agent reads the built-in definitions a real Tenant is born with.
-	env.federation
-		.registry
-		.seed(&TenantName::new(TENANT).unwrap())
-		.await
-		.unwrap();
-	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	// An Agent works as a subject of its own, which the Tenant's policy names.
 	let mut policy = full_policy(TENANT, &["alice"]);
 	let address = NodeAddress {
 		deployment: env.federation.config.deployment.clone(),
-		node: NodeName::parse(&node).unwrap(),
+		node: NodeName::parse(node).unwrap(),
 	};
 	policy["subjects"][qualified_agent(&address, "checker", "1.0.0")] =
 		json!({ "kind": "agent", "node": node });
-	env.replace_policy(&auth, TENANT, policy).await;
+	env.replace_policy(auth, TENANT, policy).await;
 	for (kind, entry) in [
 		(
 			"model",
@@ -257,8 +249,8 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		.unwrap();
 	}
 	let (status, body) = call(
-		&env,
-		&alice,
+		env,
+		alice,
 		reqwest::Method::POST,
 		&format!("/api/authorization/{TENANT}/catalog"),
 		json!({
@@ -268,6 +260,25 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
+		.await;
+	// Starting an Agent reads the built-in definitions a real Tenant is born with.
+	env.federation
+		.registry
+		.seed(&TenantName::new(TENANT).unwrap())
+		.await
+		.unwrap();
+	let alice = env.browser_person(&auth, TENANT, "alice").await;
+	register_checker(&env, &auth, &alice, &node).await;
 
 	let install = |version: &'static str| {
 		let (env, alice) = (&env, &alice);
