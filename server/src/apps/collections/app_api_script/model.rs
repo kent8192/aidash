@@ -281,6 +281,7 @@ pub async fn generate_with_model(
 			access: aidash_application::provider_access::Context {
 				tenant: tenant.clone(),
 				maintenance: Some(MaintenancePurpose::ScriptTool),
+				asked_by: scope.run_id,
 				provider_credential_id,
 				..Default::default()
 			},

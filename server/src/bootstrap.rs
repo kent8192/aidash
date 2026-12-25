@@ -3839,6 +3839,7 @@ pub(crate) fn admitted_model_provider_with_media(
 		),
 		aidash_application::provider_access::Context {
 			data_protection: Default::default(),
+			asked_by: None,
 			tenant,
 			run,
 			maintenance,
@@ -3865,6 +3866,7 @@ pub(crate) fn admitted_semantic_transport(
 	);
 	transport.embedding.context = aidash_application::provider_access::Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant,
 		run,
 		maintenance,
