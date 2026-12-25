@@ -1022,15 +1022,12 @@ impl StepAuthority {
 	}
 }
 
-/// A Subnode tool names several Agents, so its refusal repeats the one that
-/// could not be used. An unregistered Agent and one this Run may not see read
-/// alike (ADR 0258).
+/// A Subnode tool names several Agents, so a lookup that found nothing repeats
+/// the one that was named. A refusal of the Catalog stays one: an exact version
+/// without a Catalog Approval pauses the Run, as for any other tool.
 fn member_unavailable<T>(named: &EntityRef, looked_up: Result<T>) -> Result<T> {
 	match looked_up {
-		Err(
-			Error::NotFound(_)
-			| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
-		) => Err(Error::ToolRefused(
+		Err(Error::NotFound(_)) => Err(Error::ToolRefused(
 			aidash_domain::coordination::Refusal::Subnode(
 				aidash_domain::subnodes::Refusal::MemberUnavailable(format!(
 					"{}@{}",

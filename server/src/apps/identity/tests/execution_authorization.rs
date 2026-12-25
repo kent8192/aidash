@@ -7791,18 +7791,19 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		result.to_string().contains("subnode-second@2.0.0"),
 		"{result}"
 	);
-	// An Agent the Run may not see reads as one that is not registered.
+	// Without a version, an Agent the Run may not use reads as one that is not
+	// registered.
 	let absent = rig
 		.inject(
 			"subnode_add_member",
-			json!({"subnode_id":subnode_id,"agent":"subnode-absent@1.0.0"}),
+			json!({"subnode_id":subnode_id,"agent":"subnode-absent"}),
 			"add-absent-member",
 		)
 		.await;
 	let hidden = rig
 		.inject(
 			"subnode_add_member",
-			json!({"subnode_id":subnode_id,"agent":"subnode-hidden@1.0.0"}),
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden"}),
 			"add-hidden-member",
 		)
 		.await;
@@ -7820,6 +7821,23 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		)
 		.await;
 	assert_eq!(added["added"], true, "{added}");
+	// An exact version without a Catalog Approval is an authority pause.
+	assert!(
+		rig.script(
+			rig.creator_run,
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden@1.0.0"}),
+			"add-unapproved-member",
+		)
+		.await
+	);
+	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	assert_eq!(
+		run.control,
+		aidash_domain::RunControl::Paused,
+		"{:?}",
+		run.causes
+	);
 	cleanup(f, &url, &schema).await;
 }
 
