@@ -24,7 +24,7 @@ use crate::apps::execution::capabilities::models::egress::{
 use crate::database::native::Transaction;
 use crate::{Error, Result, store::Store};
 
-mod accounting;
+pub(crate) mod accounting;
 mod authority;
 use accounting::Traffic;
 pub use authority::ScratchAuthority;

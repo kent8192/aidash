@@ -96,19 +96,26 @@ pub(super) async fn record_claim(
 	seconds: i32,
 	source: &str,
 ) -> Result<()> {
+	let claim_source = aidash_domain::activation::ClaimSource::parse(source)?;
 	let mut query = Query::update();
 	query
 		.table(a("run_activations"))
-		.value(a("state"), "claimed")
+		.value(
+			a("state"),
+			aidash_domain::activation::ObligationState::Claimed.as_str(),
+		)
 		.value(a("lease_token"), token)
 		.value_expr(a("claimed_at"), Expr::current_timestamp())
 		.value_expr(a("due_at"), crate::database::lease_deadline(seconds))
-		.value(a("claim_source"), source)
+		.value(a("claim_source"), claim_source.as_str())
 		.value(a("worker_pid"), i64::from(std::process::id()))
-		.value(a("disposition"), "lease_committed")
+		.value(
+			a("disposition"),
+			aidash_domain::activation::Disposition::LeaseCommitted.as_str(),
+		)
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	// Recovery inserts the current revision; notifications replace the earlier one.
-	if source == "notification" {
+	if claim_source == aidash_domain::activation::ClaimSource::Notification {
 		query.value(a("run_revision"), run.revision);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);

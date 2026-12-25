@@ -1501,6 +1501,56 @@ class RunFsmGuardTests(unittest.TestCase):
                 self.assertTrue(any(expected in err for err in errors), errors)
 
 
+class RunLifecycleWritesTests(unittest.TestCase):
+    def test_forbids_direct_gateway_lifecycle_writes_and_implicit_trigger_transitions(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/store/run_state.rs",
+            'Query::update().table(Alias::new("task_executions")).value("control", "PAUSED").to_string(b);\n',
+        )
+        tree.write(
+            "server/migrations/execution/sql/forward/0076_run_control_trigger.sql",
+            "NEW.control_source := 'system';\n",
+        )
+        tree.write(
+            "server/migrations/execution/sql/forward/0319_explicit_run_control_provenance.sql",
+            "IF NEW.control_revision < OLD.control_revision THEN RAISE EXCEPTION 'bad'; END IF;\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_run_lifecycle_writes(tree.root), [])
+
+        for path, bad, expected in [
+            (
+                "server/src/apps/execution/repositories/scope_egress/accounting.rs",
+                'Query::update().table(Alias::new("task_executions")).value_expr(Alias::new("causes"), "jsonb_set(causes, \'{current_wait}\', x)").to_string(b);\n',
+                "authorized transition entry points",
+            ),
+            (
+                "server/src/apps/execution/repositories/live_previews.rs",
+                'Query::update().table(Alias::new("task_executions")).value(Alias::new("control"), "PAUSED").to_string(b);\n',
+                "authorized transition entry points",
+            ),
+            (
+                "server/src/apps/identity/repositories/tenant_deletions.rs",
+                'sqlx::query("UPDATE task_executions SET control = \'PAUSED\' WHERE id = $1");\n',
+                "authorized transition entry points",
+            ),
+            (
+                "server/migrations/execution/sql/forward/0320_bad_trigger.sql",
+                "NEW.control_source := 'system';\n",
+                "implicitly mutate NEW.control_source",
+            ),
+        ]:
+            with self.subTest(path=path):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                bad_tree.commit()
+                errors = static_checks.check_run_lifecycle_writes(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

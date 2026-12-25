@@ -1118,24 +1118,8 @@ pub(crate) async fn start_with(
 		cursor: 0,
 		resume,
 	})?;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let changed = crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(run.revision))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **access.tx)
-	.await?;
-	if changed.rows_affected() != 1 {
-		return Err(Error::Conflict("Duty Run changed".into()));
-	}
+	crate::apps::execution::repositories::store::run_state::park_duty_wait(&mut **access.tx, &run)
+		.await?;
 	Ok(task.id)
 }
 

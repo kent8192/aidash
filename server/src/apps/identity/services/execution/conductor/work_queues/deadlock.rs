@@ -1,9 +1,17 @@
 use super::super::Saved;
 use super::{OpenRequestKind, queue_members_in_doc};
+use crate::Result;
+use aidash_domain::run_state::{ProgressContext, ProgressContract};
 use aidash_domain::topology::team::deadlock::{
-	WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items, format_cycle,
+	ProgressOwner, UnownedWait, WaitEdge, WaitGraph, WaitKind, WaitNode, affected_items,
+	format_cycle, format_unowned_wait,
 };
-use std::collections::BTreeSet;
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// Build the full cross-boundary wait graph covering parent team work,
 /// per-item internal `Work`, wave waiters, and cross-boundary `ask` requests.
@@ -208,4 +216,253 @@ pub(super) fn detect_runtime_cycles(state: &Saved) -> Vec<(String, BTreeSet<(Str
 			(format_cycle(&cycle), items)
 		})
 		.collect()
+}
+
+fn owner_from_progress(progress: Option<&ProgressContract>) -> ProgressOwner {
+	match progress {
+		Some(
+			ProgressContract::AutoRecovering(_)
+			| ProgressContract::Ending
+			| ProgressContract::TenantDeletionOwned { .. },
+		) => ProgressOwner::AutoProgressing,
+		Some(ProgressContract::NeedsIntervention { resolvers, .. }) => {
+			if resolvers.is_empty() {
+				ProgressOwner::Unowned {
+					reason: "Intervention has no eligible resolver".into(),
+				}
+			} else {
+				ProgressOwner::Resolver {
+					resolvers: resolvers.clone(),
+				}
+			}
+		}
+		Some(ProgressContract::Terminal) => ProgressOwner::Unowned {
+			reason: "Run ended while still waited on".into(),
+		},
+		None => ProgressOwner::Unowned {
+			reason: "tracked Run missing".into(),
+		},
+	}
+}
+
+/// Build the wait graph annotated with each node's [`ProgressOwner`] derived
+/// from PR 2's [`ProgressContract`] (ADR 0227 §5).
+pub(super) fn build_wait_graph_with_owners(
+	state: &Saved,
+	run_progress: &BTreeMap<Uuid, ProgressContract>,
+) -> WaitGraph {
+	let mut graph = build_wait_graph(state);
+	let team_stopped = state.runtime.stopped.is_some() || state.state.stopped.is_some();
+
+	for (name, member) in state
+		.runtime
+		.members
+		.iter()
+		.chain(state.runtime.draining_members.iter())
+	{
+		let node = WaitNode::TeamParticipant {
+			participant: name.clone(),
+		};
+		let owner = match member.run {
+			Some(run_id) => {
+				let progress = run_progress.get(&run_id);
+				if member.returned && matches!(progress, Some(ProgressContract::Terminal) | None) {
+					continue;
+				}
+				owner_from_progress(progress)
+			}
+			None if !member.pending.is_empty() && !team_stopped => ProgressOwner::AutoProgressing,
+			None if member.returned => continue,
+			None => ProgressOwner::Unowned {
+				reason: "participant has no active Run or pending work".into(),
+			},
+		};
+		graph.set_owner(node, owner);
+	}
+
+	for (queue_name, queue_rt) in &state.runtime.queues {
+		let queue_stopped = team_stopped || queue_rt.state.stopped;
+		for item in queue_rt.state.items.values() {
+			if item.status.is_terminal() {
+				continue;
+			}
+			let item_node = WaitNode::QueueItem {
+				queue: queue_name.clone(),
+				item_id: item.item_id.clone(),
+			};
+			if !queue_rt.executions.contains_key(&item.item_id) {
+				let owner = if queue_stopped {
+					ProgressOwner::Unowned {
+						reason: "queue stopped with unfinished item".into(),
+					}
+				} else {
+					ProgressOwner::AutoProgressing
+				};
+				graph.set_owner(item_node, owner);
+			}
+		}
+		for (item_id, exec) in &queue_rt.executions {
+			if exec.phase.is_terminal() {
+				continue;
+			}
+			let item_node = WaitNode::QueueItem {
+				queue: queue_name.clone(),
+				item_id: item_id.clone(),
+			};
+			let mut has_live_participant = false;
+			for (part_name, part) in &exec.participants {
+				if part.status.is_terminal() {
+					continue;
+				}
+				has_live_participant = true;
+				let node = WaitNode::ItemParticipant {
+					queue: queue_name.clone(),
+					item_id: item_id.clone(),
+					participant: part_name.clone(),
+				};
+				let owner = match part.run {
+					Some(run_id) => owner_from_progress(run_progress.get(&run_id)),
+					None if queue_stopped => ProgressOwner::Unowned {
+						reason: "queue stopped before item participant started".into(),
+					},
+					None => ProgressOwner::AutoProgressing,
+				};
+				graph.set_owner(node, owner);
+			}
+			if !has_live_participant {
+				let owner = if queue_stopped {
+					ProgressOwner::Unowned {
+						reason: "queue stopped with no live item participant".into(),
+					}
+				} else {
+					ProgressOwner::AutoProgressing
+				};
+				graph.set_owner(item_node, owner);
+			}
+		}
+	}
+
+	graph
+}
+
+fn tracked_run_ids(state: &Saved) -> BTreeSet<Uuid> {
+	let mut ids = BTreeSet::new();
+	for member in state
+		.runtime
+		.members
+		.values()
+		.chain(state.runtime.draining_members.values())
+	{
+		if let Some(run_id) = member.run {
+			ids.insert(run_id);
+		}
+	}
+	for queue_rt in state.runtime.queues.values() {
+		for exec in queue_rt.executions.values() {
+			if exec.phase.is_terminal() {
+				continue;
+			}
+			for part in exec.participants.values() {
+				if !part.status.is_terminal()
+					&& let Some(run_id) = part.run
+				{
+					ids.insert(run_id);
+				}
+			}
+		}
+	}
+	ids
+}
+
+/// Evaluate non-cyclic unowned waits for `saved` using non-locking MVCC reads
+/// of `task_executions` and `run_interventions` (ADR 0227 §5).
+pub(crate) async fn detect_unowned_waits_for_saved(
+	tx: &mut dyn TransactionExecutor,
+	saved: &Saved,
+	card: Uuid,
+	trigger: &str,
+) -> Result<Vec<UnownedWait>> {
+	let run_ids: Vec<Uuid> = tracked_run_ids(saved).into_iter().collect();
+	let mut run_progress = BTreeMap::new();
+	if !run_ids.is_empty() {
+		let open_interventions =
+			crate::apps::execution::repositories::interventions::summaries(tx, &run_ids).await?;
+		let rows: Vec<aidash_domain::run_state::RawRun> = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").is_in(run_ids.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for raw in rows {
+			let Ok((state, recovery, tenant_deletion)) =
+				aidash_domain::run_state::decode_with_deletion(raw.metadata.phase, raw.pending)
+			else {
+				run_progress.insert(
+					raw.metadata.id,
+					ProgressContract::NeedsIntervention {
+						kind: aidash_domain::intervention::Kind::ContextRecovery,
+						origin: aidash_domain::ControlSource::System,
+						protection: aidash_domain::intervention::Protection::None,
+						resolvers: vec![aidash_domain::intervention::Resolver::RunControl],
+					},
+				);
+				continue;
+			};
+			let active_intervention = open_interventions
+				.get(&raw.metadata.id)
+				.map(|summary| summary.kind);
+			let slot = aidash_domain::run_state::RunSlot {
+				state,
+				recovery,
+				control: raw.metadata.control,
+				control_revision: raw.metadata.control_revision,
+				control_source: raw.metadata.control_source,
+				causes: raw.metadata.causes,
+				tenant_deletion,
+				active_intervention,
+				step: raw.metadata.step,
+				observed_input_seq: raw.metadata.observed_input_seq,
+				lease_owner: raw.metadata.lease_owner,
+			};
+			let progress = slot.progress(ProgressContext {
+				conducted_child: true,
+				..ProgressContext::default()
+			});
+			run_progress.insert(raw.metadata.id, progress);
+		}
+	}
+	let graph = build_wait_graph_with_owners(saved, &run_progress);
+	let unowned = graph.find_unowned_waits();
+	for wait in &unowned {
+		metrics::counter!(
+			"aidash_wait_graph_unowned_total",
+			"trigger" => trigger.to_owned()
+		)
+		.increment(1);
+		tracing::warn!(
+			%card,
+			trigger,
+			wait = %format_unowned_wait(wait),
+			"Non-cyclic wait graph node has no progress owner or resolver"
+		);
+	}
+	Ok(unowned)
+}
+
+/// Evaluate non-cyclic unowned waits for `card` on a non-locking MVCC read.
+/// Called only on significant Card Writer transitions (Intervention enter/clear,
+/// Stop, Settle) and during the 30-second reconcile sweep (never on routine steps
+/// or heartbeats).
+pub(crate) async fn detect_card_unowned_waits(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+	trigger: &str,
+) -> Result<Vec<UnownedWait>> {
+	let Some(saved) = super::super::journal::read(tx, card).await? else {
+		return Ok(Vec::new());
+	};
+	detect_unowned_waits_for_saved(tx, &saved, card, trigger).await
 }

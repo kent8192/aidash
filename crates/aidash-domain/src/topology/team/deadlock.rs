@@ -69,14 +69,71 @@ pub struct WaitEdge {
 	pub detail: String,
 }
 
+/// Who owns making the next step of progress for a node in [`WaitGraph`] (ADR 0227 §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProgressOwner {
+	/// Active execution, bounded wait/retry, or unclaimed runnable work owns progress.
+	AutoProgressing,
+	/// At least one eligible resolver can act on an open Intervention or decision.
+	Resolver {
+		resolvers: Vec<crate::intervention::Resolver>,
+	},
+	/// No automatic progress condition and no eligible resolver exists.
+	Unowned { reason: String },
+}
+
+impl ProgressOwner {
+	pub fn is_owned(&self) -> bool {
+		match self {
+			Self::AutoProgressing => true,
+			Self::Resolver { resolvers } => !resolvers.is_empty(),
+			Self::Unowned { .. } => false,
+		}
+	}
+
+	pub fn unowned_reason(&self) -> Option<&str> {
+		match self {
+			Self::AutoProgressing => None,
+			Self::Resolver { resolvers } if resolvers.is_empty() => {
+				Some("Intervention has no eligible resolver")
+			}
+			Self::Resolver { .. } => None,
+			Self::Unowned { reason } => Some(reason.as_str()),
+		}
+	}
+}
+
+/// A non-cyclic wait whose terminal node has no automatic progress or resolver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnownedWait {
+	pub terminal: WaitNode,
+	pub waiters: Vec<WaitNode>,
+	pub path: Vec<WaitEdge>,
+	pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaitGraph {
 	edges: Vec<WaitEdge>,
+	owners: BTreeMap<WaitNode, ProgressOwner>,
 }
 
 impl WaitGraph {
 	pub fn edges(&self) -> &[WaitEdge] {
 		&self.edges
+	}
+
+	pub fn set_owner(&mut self, node: WaitNode, owner: ProgressOwner) {
+		self.owners.insert(node, owner);
+	}
+
+	pub fn owner(&self, node: &WaitNode) -> Option<&ProgressOwner> {
+		self.owners.get(node)
+	}
+
+	pub fn owners(&self) -> &BTreeMap<WaitNode, ProgressOwner> {
+		&self.owners
 	}
 
 	pub fn add_edge(
@@ -423,6 +480,102 @@ impl WaitGraph {
 		}
 		None
 	}
+
+	/// Return every non-cyclic wait whose terminal node has no automatic progress
+	/// and no eligible resolver (ADR 0227 §5).
+	pub fn find_unowned_waits(&self) -> Vec<UnownedWait> {
+		let cyclic: BTreeSet<WaitNode> = self
+			.find_cycles()
+			.into_iter()
+			.flatten()
+			.flat_map(|edge| [edge.waiter, edge.blocker])
+			.collect();
+		let mut outgoing: BTreeMap<&WaitNode, Vec<&WaitEdge>> = BTreeMap::new();
+		let mut incoming: BTreeMap<&WaitNode, Vec<&WaitEdge>> = BTreeMap::new();
+		let mut all_nodes: BTreeSet<&WaitNode> = BTreeSet::new();
+		for edge in &self.edges {
+			all_nodes.insert(&edge.waiter);
+			all_nodes.insert(&edge.blocker);
+			outgoing.entry(&edge.waiter).or_default().push(edge);
+			incoming.entry(&edge.blocker).or_default().push(edge);
+		}
+		for node in self.owners.keys() {
+			all_nodes.insert(node);
+		}
+		for list in incoming.values_mut() {
+			list.sort_by(|a, b| a.waiter.cmp(&b.waiter));
+		}
+
+		let mut unowned = Vec::new();
+		for node in all_nodes {
+			if cyclic.contains(node) {
+				continue;
+			}
+			let has_out = outgoing.get(node).is_some_and(|edges| !edges.is_empty());
+			if has_out {
+				continue;
+			}
+			let has_in = incoming.get(node).is_some_and(|edges| !edges.is_empty());
+			let reason = match self.owners.get(node) {
+				Some(owner) => match owner.unowned_reason() {
+					Some(reason) => reason.to_owned(),
+					None => continue,
+				},
+				None if has_in => "no registered progress owner".to_owned(),
+				None => continue,
+			};
+			// Collect transitive waiters and one deterministic edge path to `node`.
+			let mut waiters = BTreeSet::new();
+			let mut next_hop: BTreeMap<&WaitNode, &WaitEdge> = BTreeMap::new();
+			let mut queue = VecDeque::new();
+			queue.push_back(node);
+			while let Some(cur) = queue.pop_front() {
+				if let Some(in_edges) = incoming.get(cur) {
+					for edge in in_edges {
+						if waiters.insert(edge.waiter.clone()) {
+							next_hop.insert(&edge.waiter, edge);
+							queue.push_back(&edge.waiter);
+						}
+					}
+				}
+			}
+			let mut path = Vec::new();
+			if let Some(start) = waiters.iter().next() {
+				let mut cur = start;
+				let mut guard = 0;
+				while cur != node && guard <= waiters.len() {
+					if let Some(edge) = next_hop.get(cur) {
+						path.push((*edge).clone());
+						cur = &edge.blocker;
+						guard += 1;
+					} else {
+						break;
+					}
+				}
+			}
+			unowned.push(UnownedWait {
+				terminal: node.clone(),
+				waiters: waiters.into_iter().collect(),
+				path,
+				reason,
+			});
+		}
+		unowned
+	}
+}
+
+/// Format an unowned non-cyclic wait into a concise human-readable diagnostic.
+pub fn format_unowned_wait(wait: &UnownedWait) -> String {
+	if wait.path.is_empty() {
+		return format!(
+			"{} has no progress owner: {}",
+			wait.terminal.label(),
+			wait.reason
+		);
+	}
+	let mut out = format_cycle(&wait.path);
+	out.push_str(&format!(" (unowned: {})", wait.reason));
+	out
 }
 
 /// Format a wait cycle into a concise human-readable wait path.

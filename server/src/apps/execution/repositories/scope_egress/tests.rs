@@ -484,14 +484,24 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	assert!(budget_refused(&result), "{result:?}");
 
 	sqlx::query(
-		"UPDATE task_executions SET control = 'PAUSED', causes = jsonb_set(causes, '{current_wait}', \
+		"UPDATE task_executions SET control = 'PAUSED', control_source = 'system', \
+		 control_revision = control_revision + 1, causes = jsonb_set(causes, '{current_wait}', \
 		 jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true) \
 		 WHERE id = $1",
 	)
-		.bind(rig.sibling)
-		.execute(rig.pool())
-		.await
-		.unwrap();
+	.bind(rig.sibling)
+	.execute(rig.pool())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO run_interventions (intervention_id, tenant, run_id, generation, state, kind, origin, protection, resolvers, detail) \
+		 VALUES ($1, 'acme', $2, 1, 'open', 'budget_stop', 'system', 'budget', '[\"budget_authority\",\"run_control\"]'::jsonb, 'Budget is at its Hard Limit; raise it, then resume the Run')",
+	)
+	.bind(Uuid::new_v4())
+	.bind(rig.sibling)
+	.execute(rig.pool())
+	.await
+	.unwrap();
 	let credential = rig
 		.authority
 		.credential("acme", rig.space, rig.sibling)

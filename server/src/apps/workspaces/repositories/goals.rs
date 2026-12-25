@@ -431,32 +431,7 @@ pub(crate) async fn restart(
 	// The Run goes on with the edited goal: it neither waits nor has ended (#1848).
 	run.causes.current_wait = None;
 	run.causes.terminal_cause = None;
-	let next = run.step.saturating_add(1);
-	let changed = native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("phase"), Expr::value("THINKING"))
-			.value_expr(Alias::new("step"), Expr::value(next))
-			.value_expr(Alias::new("pending"), Expr::value(run.stored_pending()?))
-			.value_expr(
-				Alias::new("context"),
-				Expr::value(serde_json::to_value(&run.context)?),
-			)
-			.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-			.value_expr(
-				Alias::new("causes"),
-				Expr::value(serde_json::to_value(&run.causes)?),
-			)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(run.revision))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	if changed.rows_affected() != 1 {
-		return Err(Error::Conflict("Execution changed".into()));
-	}
+	crate::apps::execution::repositories::store::run_state::restart_run_for_goal(tx, &run).await?;
 	crate::apps::execution::repositories::interventions::transition(
 		tx,
 		run.id,

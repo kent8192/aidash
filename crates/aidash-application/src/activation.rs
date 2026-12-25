@@ -81,12 +81,16 @@ pub async fn due(
 	};
 	let scheduling = slot.scheduling();
 	let retry_at = slot.recovery.retry.map(|r| r.at).filter(|d| *d > now);
-	let due = match scheduling {
-		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
-		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),
-		aidash_domain::run_state::SchedulingContract::WorkerNow => Some(now),
-		aidash_domain::run_state::SchedulingContract::Deadline { wake_at } => Some(wake_at),
-		aidash_domain::run_state::SchedulingContract::Activation(trigger) => match trigger {
+	let due = match aidash_domain::activation::evaluate_scheduling(
+		&scheduling,
+		now,
+		m.control == RunControl::Cancelled,
+	) {
+		aidash_domain::activation::SchedulingDecision::CardWriterOwned { .. } => return Ok(None),
+		aidash_domain::activation::SchedulingDecision::DeferUntil(None) => return Ok(None),
+		aidash_domain::activation::SchedulingDecision::DeferUntil(Some(wake_at)) => Some(wake_at),
+		aidash_domain::activation::SchedulingDecision::ClaimableNow => Some(now),
+		aidash_domain::activation::SchedulingDecision::CheckTrigger(trigger) => match trigger {
 			aidash_domain::run_state::ActivationTrigger::TaskWait {
 				wake_at,
 				cursor,
@@ -424,21 +428,43 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
-	let Some(run) = run else {
-		scope.settle(row.id, "run_removed").await?;
-		scope.commit().await?;
-		return Ok(Handoff::Recorded);
+	let now = scope.now().await?;
+	let obligation_state = row.obligation_state()?;
+	let slot = aidash_domain::activation::ObligationSlot {
+		id: row.id,
+		generation: row.generation,
+		run_id: row.run_id,
+		run_revision: row.run_revision,
+		state: obligation_state,
+		due_at: Some(now),
+		lease_token: None,
+		claim_source: None,
+		disposition: None,
+		publication: aidash_domain::activation::PublicationState::initial(row.publication_epoch),
 	};
-	if run.phase().is_terminal() {
-		scope.settle(row.id, "terminal").await?;
+	let has_newer = match &run {
+		Some(run) if !run.phase().is_terminal() && run.revision > row.run_revision => {
+			scope.newer_transition(&row, run).await?
+		}
+		_ => false,
+	};
+	let evaluation = aidash_domain::activation::next(
+		slot,
+		aidash_domain::activation::ObligationEvent::EvaluateRun {
+			run_exists: run.is_some(),
+			run_terminal: run.as_ref().is_some_and(|r| r.phase().is_terminal()),
+			run_revision: run.as_ref().map_or(row.run_revision, |r| r.revision),
+			has_newer_transition: has_newer,
+		},
+		now,
+	)?;
+	if let Some(reason) = evaluation.effects.settled {
+		scope.settle(row.id, reason.as_str()).await?;
 		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
-	if run.revision > row.run_revision && scope.newer_transition(&row, &run).await? {
-		scope.settle(row.id, "newer_transition").await?;
-		scope.commit().await?;
-		return Ok(Handoff::Recorded);
-	}
+	let run = run.expect("run_exists already checked by EvaluateRun");
+	let slot = evaluation.slot;
 	let token = Uuid::new_v4();
 	if let Some(claimed) = lease(
 		scope.as_mut(),
@@ -450,6 +476,16 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 	)
 	.await?
 	{
+		let _ = aidash_domain::activation::next(
+			slot,
+			aidash_domain::activation::ObligationEvent::Claim {
+				token,
+				run_revision: claimed.revision,
+				lease_until: now + chrono::Duration::seconds(i64::from(repository.lease_seconds())),
+				source: aidash_domain::activation::ClaimSource::Notification,
+			},
+			now,
+		)?;
 		scope
 			.record_claim(row.id, &claimed, token, repository.lease_seconds())
 			.await?;
@@ -462,15 +498,15 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 	let now = scope.now().await?;
 	let refreshed = scope.read_run(run.id).await?;
 	let unmet = capability_gap(&refreshed, scope.capabilities());
-	if !unmet.is_empty() {
+	let (reason, due) = if !unmet.is_empty() {
 		// Deferring to `now` would renotify this incapable worker in a tight loop.
 		skipped_for_capability(run.id, &unmet);
 		let retry = scope.now().await? + chrono::Duration::seconds(CAPABILITY_RETRY_SECONDS);
-		scope.defer(row.id, Some(retry)).await?;
-		scope.commit().await?;
-		return Ok(Handoff::Recorded);
-	}
-	if scope.holds_recoveries()
+		(
+			aidash_domain::activation::DeferReason::CapabilityMismatch,
+			Some(retry),
+		)
+	} else if scope.holds_recoveries()
 		&& refreshed.metadata.control != RunControl::Cancelled
 		&& refreshed.metadata.lease_owner.is_some()
 		&& scope
@@ -481,12 +517,29 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 		// `lease` left this expired lease for its owner after an outage. Come back
 		// once the hold is over instead of renotifying at once (#786).
 		let retry = now + chrono::Duration::seconds(i64::from(repository.lease_seconds()));
-		scope.defer(row.id, Some(retry)).await?;
-		scope.commit().await?;
-		return Ok(Handoff::Recorded);
-	}
-	let due = due(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
-	scope.defer(row.id, due).await?;
+		(
+			aidash_domain::activation::DeferReason::OutageHold,
+			Some(retry),
+		)
+	} else {
+		let due = due(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
+		(aidash_domain::activation::DeferReason::SchedulingWait, due)
+	};
+	let deferred = aidash_domain::activation::next(
+		slot,
+		aidash_domain::activation::ObligationEvent::Defer {
+			reason,
+			due_at: due,
+		},
+		now,
+	)?;
+	scope
+		.defer_with_reason(
+			row.id,
+			deferred.slot.due_at,
+			deferred.effects.deferred.unwrap_or(reason),
+		)
+		.await?;
 	scope.commit().await?;
 	metrics::counter!("aidash_activation_deferred_total").increment(1);
 	Ok(Handoff::Recorded)

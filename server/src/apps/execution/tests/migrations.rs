@@ -1098,7 +1098,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0318_settle_wait_state"]);
+	assert_eq!(head("execution"), ["0319_explicit_run_control_provenance"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -2431,12 +2431,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0319_policy_probe")
+		.get_migration("execution", "0320_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0318_settle_wait_state".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0319_explicit_run_control_provenance".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -13531,4 +13534,143 @@ async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
 	assert_eq!(restored_phase, "THINKING");
 	assert_eq!(restored_pending, legacy_thinking);
 	assert_eq!(restored_causes["current_wait"]["kind"], "settle");
+}
+
+#[rstest]
+#[tokio::test]
+async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0319_explicit_run_control_provenance")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = migration_in(
+		&history,
+		"execution",
+		"0319_explicit_run_control_provenance",
+	);
+
+	let tenant = "acme";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let card_id = Uuid::new_v4();
+	let task_id = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) \
+		 VALUES ($1, $2, $3, 'Control Guard Card', 0, $4, 'alice')",
+	)
+	.bind(card_id)
+	.bind(tenant)
+	.bind(&node)
+	.bind(scratch)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, owner, revision, created_by) \
+		 VALUES ($1, $2, $3, 'Control Guard Task', 'desc', 'RUNNING', 'alice', 0, 'alice')",
+	)
+	.bind(task_id)
+	.bind(tenant)
+	.bind(card_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, \
+		 phase, control, control_source, control_revision, context, pending) \
+		 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', 'READY', 'ACTIVE', 'tenant', 2, '[]'::jsonb, '{}'::jsonb)",
+	)
+	.bind(run_id)
+	.bind(tenant)
+	.bind(task_id)
+	.bind(card_id)
+	.bind(&node)
+	.bind(&home)
+	.execute(&pool)
+	.await
+	.unwrap();
+
+	// Apply forward migration 0319.
+	fixture.migrate().await;
+
+	// Implicit control update without incrementing control_revision is rejected.
+	let implicit_err = sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
+		.bind(run_id)
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		implicit_err.as_database_error().and_then(|e| e.code()),
+		Some(std::borrow::Cow::Borrowed("23514")),
+		"expected check_violation for implicit control update: {implicit_err:?}"
+	);
+
+	// Decreasing control_revision is rejected.
+	let regress_err = sqlx::query("UPDATE task_executions SET control_revision = 1 WHERE id = $1")
+		.bind(run_id)
+		.execute(&pool)
+		.await
+		.unwrap_err();
+	assert_eq!(
+		regress_err.as_database_error().and_then(|e| e.code()),
+		Some(std::borrow::Cow::Borrowed("23514")),
+		"expected check_violation for non-monotonic control_revision: {regress_err:?}"
+	);
+
+	// Explicit control_source and incremented control_revision succeed.
+	sqlx::query(
+		"UPDATE task_executions SET control = 'PAUSED', control_source = 'system', \
+		 control_revision = control_revision + 1 WHERE id = $1",
+	)
+	.bind(run_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+	let (control, source, rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(control.as_str(), source.as_str(), rev),
+		("PAUSED", "system", 3)
+	);
+
+	// Rollback restores 0076's legacy trigger behavior.
+	executor.rollback_migrations(&[target]).await.unwrap();
+	sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
+		.bind(run_id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let (restored_ctrl, restored_source, restored_rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(
+			restored_ctrl.as_str(),
+			restored_source.as_str(),
+			restored_rev
+		),
+		("ACTIVE", "system", 4)
+	);
 }

@@ -2,7 +2,7 @@
 #[path = "work_queues/admission.rs"]
 mod admission;
 #[path = "work_queues/deadlock.rs"]
-mod deadlock;
+pub(crate) mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
 #[path = "work_queues/deliveries.rs"]

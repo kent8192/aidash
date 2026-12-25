@@ -112,42 +112,10 @@ impl DashboardExecutionOrigin {
 		// worker's lease is fenced by the input ledger. Keep the lease so an
 		// already-admitted short operation may finish; the next boundary sees
 		// PAUSED, and its stale Run revision cannot overwrite this stop.
-		Run::worker_context(db).await?;
-		let update = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "PAUSED").value(Alias::new("control_source"),"system")
-			// A disabled identity does not come back by itself: a person decides (#1848).
-			.value_expr(
-				Alias::new("causes"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
-					vec![
-						Expr::value(serde_json::to_value(
-							aidash_domain::run_state::CurrentWait {
-								kind: aidash_domain::run_state::WaitKind::Person,
-								detail: "external identity disabled".to_owned(),
-							},
-						)?)
-						.into(),
-					],
-				),
+		for id in
+			crate::apps::execution::repositories::store::run_state::pause_runs_for_disabled_identity(
+				db, saved, legacy,
 			)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col("id").in_subquery(saved))
-					.add(Expr::col("id").in_subquery(legacy)),
-			)
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").eq("ACTIVE"))
-            .returning([Alias::new("id")])
-            .to_string(PostgresQueryBuilder);
-		for id in crate::database::native::query_scalar::<Uuid>(&update)
-			.scalar_all(&mut *db)
 			.await?
 		{
 			crate::apps::execution::repositories::interventions::transition(

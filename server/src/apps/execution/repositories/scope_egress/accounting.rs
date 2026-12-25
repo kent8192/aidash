@@ -5,13 +5,11 @@ use aidash_domain::egress::{
 	ScopeId,
 	price::{EgressPrices, cost_increase},
 };
-use aidash_domain::entities::{ControlSource, RunControlAction};
-use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -25,9 +23,9 @@ const BUDGET_PAUSE: &str = "Egress Budget Hard Limit reached; raise the limit, t
 /// Whether a Run's credential may open or keep Host traffic. The Budgets'
 /// Hard Limit decides, whatever the Run's phase or why it is paused: a Run's
 /// Background processes outlive it (ADR 0148), and a Run paused by its model
-/// calls has the same exhausted Budget. An egress Pause also holds until a
-/// person resumes the Run, even after its limit is raised.
-pub(super) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
+/// calls has the same exhausted Budget. An open `budget_stop` Intervention on
+/// a paused Run also holds until a person resumes it, even after its limit is raised.
+pub(crate) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
 	if paused(tx, scope, run).await? {
 		return Ok(true);
 	}
@@ -47,15 +45,25 @@ async fn gate(tx: &mut Transaction, charge: &budgets::Charge) -> Result<Gate> {
 async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
 	Ok(native::query_scalar::<Uuid>(
 		&Query::select()
-			.column(Alias::new("id"))
+			.column(("task_executions", "id"))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
-			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(SimpleExpr::CustomWithExpr(
-				"causes->'current_wait'->>'detail' = ?".into(),
-				vec![Expr::value(BUDGET_PAUSE).into()],
-			))
+			.inner_join(
+				Alias::new("run_interventions"),
+				Expr::col(("run_interventions", "run_id"))
+					.equals(("task_executions", "id"))
+					.and(
+						Expr::col(("run_interventions", "tenant"))
+							.equals(("task_executions", "tenant")),
+					),
+			)
+			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+			.and_where(
+				Expr::col(("task_executions", "tenant")).eq(Expr::value(scope.tenant.clone())),
+			)
+			.and_where(Expr::col(("task_executions", "control")).eq("PAUSED"))
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.and_where(Expr::col(("run_interventions", "kind")).eq("budget_stop"))
+			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())
@@ -178,22 +186,6 @@ impl Traffic {
 		let Some(run) = run else {
 			return Ok(Posted::default());
 		};
-		let active = native::query_scalar::<String>(
-			&Query::select()
-				.column(Alias::new("control"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(
-					Expr::col("phase")
-						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
-				)
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(tx.as_mut())
-		.await?
-		.is_some_and(|control| control == "ACTIVE");
 		let Some(charge) = budgets::charge_of(tx.as_mut(), run).await? else {
 			return Ok(Posted::default());
 		};
@@ -213,55 +205,12 @@ impl Traffic {
 		// by `refused` until the Budget has room.
 		let paused = match gate(tx, &charge).await? {
 			Gate::Open => return Ok(Posted::default()),
-			Gate::Stop { .. } => active,
+			Gate::Stop { .. } => store
+				.pause_for_budget_in(tx.as_mut(), run, tenant, BUDGET_PAUSE, "egress")
+				.await?
+				.is_some(),
 			Gate::Sleep { .. } => false,
 		};
-		if paused {
-			let control = store
-				.control_one_in_as(
-					tx.as_mut(),
-					run,
-					RunControlAction::Pause,
-					ControlSource::System,
-				)
-				.await?;
-			native::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value_expr(
-						Alias::new("causes"),
-						SimpleExpr::CustomWithExpr(
-							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
-							vec![
-								Expr::value(serde_json::to_value(CurrentWait {
-									kind: WaitKind::Budget,
-									detail: BUDGET_PAUSE.into(),
-								})?)
-								.into(),
-							],
-						),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(tx.as_mut())
-			.await?;
-
-			store
-				.run_event(
-					tx,
-					run,
-					control
-						.is_local(store.deployment.as_str())
-						.then_some(control.thread_id),
-					"execution.budget_exhausted",
-					serde_json::json!({
-						"run_id": run, "task_id": control.task_id,
-						"message": BUDGET_PAUSE, "source": "egress",
-					}),
-				)
-				.await?;
-		}
 		Ok(Posted { stop: true, paused })
 	}
 

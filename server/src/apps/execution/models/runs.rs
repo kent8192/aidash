@@ -220,6 +220,8 @@ impl Run {
 			let mut causes = row.run_causes();
 			causes.current_wait = None;
 			row.control = RunControl::Active;
+			row.control_source = ControlSource::System;
+			row.control_revision += 1;
 			row.causes = Json(serde_json::to_value(causes)?);
 			row.revision += 1;
 			row.updated_at = Utc::now();

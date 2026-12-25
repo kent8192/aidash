@@ -2,6 +2,13 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod machine;
+pub use machine::{
+	ClaimSource, DeferReason, Disposition, ObligationEffects, ObligationEvent, ObligationSlot,
+	ObligationState, ObligationTransition, PublicationState, SchedulingDecision, SettleReason,
+	StreamView, evaluate_scheduling, next,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
@@ -71,11 +78,16 @@ impl Obligation {
 		self.run_id == envelope.run_id && self.generation == envelope.generation
 	}
 
+	pub fn obligation_state(&self) -> crate::Result<ObligationState> {
+		ObligationState::parse(&self.state)
+	}
+
 	/// A delivery that finds its obligation claimed, settled or deferred was already judged.
 	/// Republication returns a deferred obligation to `pending` first, so a delivery that
 	/// still finds it deferred was published before that deferral and carries nothing new.
 	pub fn recorded(&self) -> bool {
-		matches!(self.state.as_str(), "settled" | "claimed" | "deferred")
+		self.obligation_state()
+			.is_ok_and(ObligationState::is_recorded)
 	}
 }
 

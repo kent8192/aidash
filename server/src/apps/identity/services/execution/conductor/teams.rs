@@ -1289,17 +1289,11 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("observed_input_seq"), observed)
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	crate::apps::execution::repositories::store::run_state::park_team_wait(
+		&mut **access.tx,
+		&run,
+		observed,
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	f.store
 		.run_event(

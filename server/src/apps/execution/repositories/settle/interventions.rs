@@ -29,7 +29,7 @@ pub(super) fn recipient_run(
 		.to_owned()
 }
 
-pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
+pub(crate) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<bool> {
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(tenant) = scope.tenant_name() else {
 		return Err(Error::Forbidden);
@@ -79,7 +79,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 	.fetch_all(&mut *tx)
 	.await?;
 	if rows.is_empty() {
-		return Ok(());
+		return Ok(false);
 	}
 	let mut obsolete = Vec::new();
 	let mut latest = BTreeMap::new();
@@ -119,6 +119,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 	let current = interventions::summaries(&mut *tx, &ids).await?;
 	let mut batch = Vec::new();
 	let mut receipts = Vec::new();
+	let mut rerouted = false;
 	for (run, ((_, terminal), id, intervention, delivered)) in latest {
 		if terminal || (delivered.is_some() && delivered == recipient) {
 			continue;
@@ -143,6 +144,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			)
 			.execute(&mut *tx)
 			.await?;
+			rerouted = true;
 			continue;
 		}
 		if !child || recipient == Some(run) {
@@ -154,6 +156,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 			receipts.push(id);
 		}
 	}
+	let progressed = !obsolete.is_empty() || !receipts.is_empty() || rerouted;
 	if !obsolete.is_empty() {
 		native::query(
 			&Query::update()
@@ -198,5 +201,6 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 		)
 		.await?;
 	}
-	tx.commit().await
+	tx.commit().await?;
+	Ok(progressed)
 }

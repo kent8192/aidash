@@ -124,12 +124,39 @@ impl Store {
 				continue;
 			};
 			let WaitingState::FailureDelivery {
-				target, wake_at, ..
+				target,
+				wake_at,
+				ref last_delivery_error,
 			} = *wait
 			else {
 				continue;
 			};
-			if wake_at > now && raw.control != RunControl::Cancelled {
+			let settlement = aidash_domain::run_state::contracts::derive_settlement(
+				&RunState::Waiting(wait.clone()),
+				raw.causes.ended_by(),
+			);
+			let Ok(delivery_slot) = aidash_domain::settlement::FailureDeliverySlot::from_settlement(
+				settlement,
+				raw.id,
+				raw.control,
+				raw.control_source,
+				wake_at,
+				last_delivery_error.clone(),
+				None,
+			) else {
+				continue;
+			};
+			if aidash_domain::settlement::failure_delivery_next(
+				delivery_slot,
+				aidash_domain::settlement::FailureDeliveryEvent::Claim {
+					worker,
+					lease_until: now + chrono::Duration::seconds(i64::from(seconds)),
+					run_control: raw.control,
+				},
+				now,
+			)
+			.is_err()
+			{
 				continue;
 			}
 			// The lease row first: a renewal that won since the scan keeps the
@@ -188,27 +215,39 @@ impl Store {
 		worker: Uuid,
 		result: Result<TaskStatus>,
 	) -> Result<()> {
-		let (state, error, kind) = match result {
+		let now = Utc::now();
+		let delivery_slot = aidash_domain::settlement::FailureDeliverySlot {
+			run_id: delivery.metadata.id,
+			state: aidash_domain::settlement::FailureDeliveryState::Claimed {
+				target: delivery.target,
+				worker,
+				lease_until: now + chrono::Duration::seconds(30),
+				last_delivery_error: None,
+			},
+		};
+		let (state, error, kind, cancel_subnodes) = match result {
 			Ok(status) => {
-				let (state, kind) = match status {
-					TaskStatus::Completed => (
+				let transitioned = aidash_domain::settlement::failure_delivery_next(
+					delivery_slot,
+					aidash_domain::settlement::FailureDeliveryEvent::Complete { worker, status },
+					now,
+				)?;
+				let (state, kind) = match transitioned.effects.delivered {
+					Some(aidash_domain::run_state::TerminalOutcome::Completed) => (
 						RunState::Completed(TerminalState {}),
 						aidash_domain::run_state::RunEventKind::Completed,
 					),
-					TaskStatus::Failed => (
+					Some(aidash_domain::run_state::TerminalOutcome::Failed) => (
 						RunState::Failed(TerminalState {}),
 						aidash_domain::run_state::RunEventKind::Failed,
 					),
-					TaskStatus::Cancelled | TaskStatus::Abandoned => (
+					Some(aidash_domain::run_state::TerminalOutcome::Cancelled) => (
 						RunState::Cancelled(TerminalState {}),
 						aidash_domain::run_state::RunEventKind::Cancelled,
 					),
-					TaskStatus::Open
-					| TaskStatus::Claimed
-					| TaskStatus::Running
-					| TaskStatus::Blocked => {
+					None => {
 						return Err(Error::Invalid(
-							"terminal delivery returned an executable task".into(),
+							"terminal delivery returned no outcome".into(),
 						));
 					}
 				};
@@ -217,18 +256,33 @@ impl Store {
 				} else {
 					None
 				};
-				(state, error, kind)
+				(state, error, kind, transitioned.effects.cancel_subnodes)
 			}
 			Err(error) => {
-				let text: String = error.to_string().chars().take(512).collect();
+				let transitioned = aidash_domain::settlement::failure_delivery_next(
+					delivery_slot,
+					aidash_domain::settlement::FailureDeliveryEvent::Fail {
+						worker,
+						error: error.to_string(),
+						retry_delay_secs: aidash_domain::settlement::FAILURE_RETRY_SECONDS,
+					},
+					now,
+				)?;
+				let text = aidash_domain::settlement::truncate_error(&error.to_string());
+				let wake_at = transitioned.effects.retry_at.unwrap_or_else(|| {
+					now + chrono::Duration::seconds(
+						aidash_domain::settlement::FAILURE_RETRY_SECONDS,
+					)
+				});
 				(
 					RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 						target: delivery.target,
-						wake_at: Utc::now() + chrono::Duration::seconds(5),
+						wake_at,
 						last_delivery_error: Some(text.clone()),
 					})),
 					Some(text),
 					aidash_domain::run_state::RunEventKind::FailurePending,
+					false,
 				)
 			}
 		};
@@ -300,7 +354,7 @@ impl Store {
 		.await?;
 		// Failure delivery can itself be the terminal transition.
 		// Only a cancellation ends what the creator built (#1012).
-		if state.phase() == aidash_domain::RunPhase::Cancelled {
+		if cancel_subnodes {
 			self.subnode_control_in(
 				&mut tx,
 				m.id,
@@ -352,4 +406,413 @@ impl Store {
 		.await?;
 		Ok(rows.into_iter().map(RawRun::inspect).collect())
 	}
+
+	/// Authorized gateway pause entry point for Budget Hard Limit exhaustion
+	/// (ADR 0226 §3). Runs the canonical `RunSlot` transition, increments
+	/// `control_revision`, sets `control_source = 'system'`, opens a
+	/// `budget_stop` Intervention, detaches outages, and emits the event.
+	pub(crate) async fn pause_for_budget_in(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: Uuid,
+		tenant: &str,
+		detail: &str,
+		source_label: &str,
+	) -> Result<Option<RunMetadata>> {
+		let raw: Option<RawRun> = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(a("task_executions"))
+				.and_where(Expr::col(a("id")).eq(Expr::value(run)))
+				.and_where(Expr::col(a("tenant")).eq(Expr::value(tenant)))
+				.and_where(
+					Expr::col(a("phase"))
+						.is_not_in(["COMPLETED", "FAILED", "CANCELLED"].map(Expr::value)),
+				)
+				.and_where(Expr::col(a("control")).eq("ACTIVE"))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?;
+		let Some(raw) = raw else {
+			return Ok(None);
+		};
+		let (state, recovery, tenant_deletion) =
+			aidash_domain::run_state::decode_with_deletion(raw.metadata.phase, raw.pending)?;
+		let slot = aidash_domain::run_state::RunSlot {
+			state,
+			recovery,
+			control: raw.metadata.control,
+			control_revision: raw.metadata.control_revision,
+			control_source: raw.metadata.control_source,
+			causes: raw.metadata.causes.clone(),
+			tenant_deletion,
+			active_intervention: None,
+			step: raw.metadata.step,
+			observed_input_seq: raw.metadata.observed_input_seq,
+			lease_owner: raw.metadata.lease_owner,
+		};
+		let mut transition = aidash_domain::run_state::machine::next(
+			slot,
+			aidash_domain::run_state::RunEvent::ControlApplied {
+				action: aidash_domain::RunControlAction::Pause,
+				source: aidash_domain::ControlSource::System,
+				detail: Some(detail.to_owned()),
+			},
+			Utc::now(),
+		)?;
+		transition
+			.slot
+			.causes
+			.wait(aidash_domain::run_state::WaitKind::Budget, detail, None);
+		crate::apps::execution::models::Run::worker_context(tx).await?;
+		let causes = serde_json::to_value(&transition.slot.causes)?;
+		let updated: Option<RawRun> = crate::database::query_as(
+			&Query::update()
+				.table(a("task_executions"))
+				.value(a("control"), transition.slot.control.as_str())
+				.value(a("control_source"), transition.slot.control_source.as_str())
+				.value(a("control_revision"), transition.slot.control_revision)
+				.value(a("causes"), causes)
+				.value_expr(
+					a("revision"),
+					Expr::col(a("revision")).add(Expr::value(1_i64)),
+				)
+				.value_expr(a("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col(a("id")).eq(Expr::value(run)))
+				.and_where(Expr::col(a("tenant")).eq(Expr::value(tenant)))
+				.and_where(Expr::col(a("control")).eq("ACTIVE"))
+				.returning_all()
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut *tx)
+		.await?;
+		let Some(updated) = updated else {
+			return Ok(None);
+		};
+		super::super::interventions::apply_effect(tx, run, &transition.effects.intervention)
+			.await?;
+		super::outages::detach(tx, run).await?;
+		event_records::append_run(
+			tx,
+			run,
+			updated
+				.metadata
+				.is_local(self.deployment.as_str())
+				.then_some(updated.metadata.thread_id),
+			"execution.budget_exhausted",
+			json!({
+				"run_id": run,
+				"task_id": updated.metadata.task_id,
+				"message": detail,
+				"source": source_label,
+			}),
+		)
+		.await?;
+		Ok(Some(updated.metadata))
+	}
+}
+
+/// Authorized bulk Tenant Deletion pause transition (ADR 0060, ADR 0226 §3, ADR 0227 §3).
+/// Sets `control_source = 'system'` and increments `control_revision` explicitly
+/// without walking `card_heads` or opening `run_interventions`.
+pub(crate) async fn pause_runs_for_tenant_deletion(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	deletion_id: Uuid,
+	tenant: &str,
+	run_filter: &str,
+	reason: &str,
+) -> Result<()> {
+	crate::apps::execution::models::Run::worker_context(tx).await?;
+	let (sql, values) = Query::update()
+		.table(a("task_executions"))
+		.value_expr(a("control"), Expr::value("PAUSED"))
+		.value_expr(
+			a("control_source"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+		)
+		.value_expr(
+			a("control_revision"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+		)
+		.value_expr(
+			a("pending"),
+			SimpleExpr::CustomWithExpr(
+				"jsonb_set(pending, '{tenant_deletion}', to_jsonb(?::uuid))".into(),
+				vec![Expr::value(deletion_id).into()],
+			),
+		)
+		.value_expr(
+			a("causes"),
+			SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+				vec![
+					Expr::value(serde_json::to_value(
+						aidash_domain::run_state::CurrentWait::paused(reason),
+					)?)
+					.into(),
+				],
+			),
+		)
+		.value_expr(a("revision"), Expr::cust("revision + 1"))
+		.value_expr(a("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
+		.and_where(SimpleExpr::CustomWithExpr(
+			format!("({run_filter})"),
+			vec![Expr::value(tenant).into(), Expr::value(tenant).into()],
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await?;
+	Ok(())
+}
+
+/// Authorized bulk Tenant Deletion restore cancellation transition (ADR 0060, ADR 0226 §3).
+/// Explicitly sets `control_source = 'system'` and increments `control_revision`,
+/// matching the typed `pending->'tenant_deletion'` marker rather than `causes`.
+pub(crate) async fn cancel_runs_for_tenant_deletion(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	deletion_id: Uuid,
+	tenant: &str,
+	run_filter: &str,
+) -> Result<Vec<Uuid>> {
+	crate::apps::execution::models::Run::worker_context(tx).await?;
+	let (sql, values) = Query::update()
+		.table(a("task_executions"))
+		.value_expr(a("control"), Expr::value("CANCELLED"))
+		.value_expr(a("control_source"), Expr::value("system"))
+		.value_expr(a("control_revision"), Expr::cust("control_revision + 1"))
+		.value_expr(a("revision"), Expr::cust("revision + 1"))
+		.value_expr(a("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
+		.and_where(SimpleExpr::CustomWithExpr(
+			// Deletion stopped this entire set. A missing marker is possible
+			// for deletions recorded before the typed marker existed.
+			format!(
+				"({run_filter}) AND control = 'PAUSED' AND (pending->'tenant_deletion' IS NULL OR pending->'tenant_deletion' = to_jsonb(?::uuid))"
+			),
+			vec![
+				Expr::value(tenant).into(),
+				Expr::value(tenant).into(),
+				Expr::value(deletion_id).into(),
+			],
+		))
+		.returning([a("id")])
+		.build(PostgresQueryBuilder);
+	let mut ids = Vec::new();
+	for row in tx
+		.fetch_all(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await?
+	{
+		ids.push(
+			row.get("id")
+				.map_err(reinhardt::core::exception::Error::from)?,
+		);
+	}
+	Ok(ids)
+}
+
+/// Authorized pause transition for disabled External Identities (ADR 0132, ADR 0226 §3).
+pub(crate) async fn pause_runs_for_disabled_identity(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	saved: reinhardt::query::SelectStatement,
+	legacy: reinhardt::query::SelectStatement,
+) -> Result<Vec<Uuid>> {
+	crate::apps::execution::models::Run::worker_context(tx).await?;
+	let update = Query::update()
+		.table(a("task_executions"))
+		.value(a("control"), "PAUSED")
+		.value(
+			a("control_source"),
+			aidash_domain::ControlSource::System.as_str(),
+		)
+		.value_expr(
+			a("control_revision"),
+			Expr::col(a("control_revision")).add(Expr::value(1_i64)),
+		)
+		.value_expr(
+			a("causes"),
+			SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+				vec![
+					Expr::value(serde_json::to_value(
+						aidash_domain::run_state::CurrentWait {
+							kind: aidash_domain::run_state::WaitKind::Person,
+							detail: "external identity disabled".to_owned(),
+						},
+					)?)
+					.into(),
+				],
+			),
+		)
+		.value_expr(
+			a("revision"),
+			Expr::col(a("revision")).add(Expr::value(1_i64)),
+		)
+		.value_expr(a("updated_at"), Expr::current_timestamp())
+		.and_where(
+			Condition::any()
+				.add(Expr::col(a("id")).in_subquery(saved))
+				.add(Expr::col(a("id")).in_subquery(legacy)),
+		)
+		.and_where(Expr::col(a("phase")).is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+		.and_where(Expr::col(a("control")).eq("ACTIVE"))
+		.returning([a("id")])
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_scalar::<Uuid>(&update)
+		.scalar_all(tx)
+		.await
+}
+
+/// Authorized transition restarting a completed Root Task's Run on goal continuation.
+pub(crate) async fn restart_run_for_goal(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+) -> Result<()> {
+	let next = run.step.saturating_add(1);
+	let changed = crate::database::native::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value_expr(a("phase"), Expr::value("THINKING"))
+			.value_expr(a("step"), Expr::value(next))
+			.value_expr(a("pending"), Expr::value(run.stored_pending()?))
+			.value_expr(a("context"), Expr::value(serde_json::to_value(&run.context)?))
+			.value_expr(a("control"), Expr::value("ACTIVE"))
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'tenant' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+			)
+			.value_expr(a("causes"), Expr::value(serde_json::to_value(&run.causes)?))
+			.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1_i64)))
+			.and_where(Expr::col(a("id")).eq(Expr::value(run.id)))
+			.and_where(Expr::col(a("revision")).eq(run.revision))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	if changed.rows_affected() != 1 {
+		return Err(Error::Conflict("Execution changed".into()));
+	}
+	Ok(())
+}
+
+/// Authorized cancellation transition for unsettled Duty script Runs (#1011).
+pub(crate) async fn cancel_duty_script_runs(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<Vec<Uuid>> {
+	crate::database::native::query_scalar::<Uuid>(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("control"), "CANCELLED")
+			.value(
+				a("control_source"),
+				aidash_domain::entities::ControlSource::System.as_str(),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::col(a("control_revision")).add(Expr::value(1_i64)),
+			)
+			.value_expr(a("updated_at"), Expr::current_timestamp())
+			.and_where(Expr::col(a("tenant")).eq(tenant.to_owned()))
+			.and_where(
+				Expr::col(a("task_id")).in_subquery(
+					Query::select()
+						.column(a("task_id"))
+						.from(a("duty_script_runs"))
+						.and_where(Expr::col(a("tenant")).eq(tenant.to_owned()))
+						.and_where(Expr::col(a("duty_id")).eq(Expr::value(duty)))
+						.and_where(Expr::col(a("settled_at")).is_null())
+						.to_owned(),
+				),
+			)
+			.and_where(Expr::col(a("phase")).is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col(a("control")).ne("CANCELLED"))
+			.returning([a("id")])
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await
+}
+
+/// Authorized transition parking a Duty Run in `WAITING`.
+pub(crate) async fn park_duty_wait(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+) -> Result<()> {
+	let changed = crate::database::native::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("phase"), "WAITING")
+			.value(a("pending"), run.stored_pending()?)
+			.value_expr(
+				a("revision"),
+				Expr::col(a("revision")).add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col(a("id")).eq(Expr::value(run.id)))
+			.and_where(Expr::col(a("revision")).eq(run.revision))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	if changed.rows_affected() != 1 {
+		return Err(Error::Conflict("Duty Run changed".into()));
+	}
+	Ok(())
+}
+
+/// Authorized transition parking a team member Run in `WAITING`.
+pub(crate) async fn park_team_wait(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+	observed_input_seq: i64,
+) -> Result<()> {
+	crate::database::native::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("phase"), "WAITING")
+			.value(a("observed_input_seq"), observed_input_seq)
+			.value(a("pending"), run.stored_pending()?)
+			.value(a("context"), serde_json::to_value(&run.context)?)
+			.and_where(Expr::col(a("id")).eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
+/// Authorized transition yielding a worker lease while recording a placement wait.
+pub(crate) async fn yield_placement_wait(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+	token: Uuid,
+) -> Result<bool> {
+	crate::apps::execution::models::Run::worker_context(tx).await?;
+	let changed = crate::database::native::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(a("pending"), run.stored_pending()?)
+			.value_expr(a("lease_owner"), Expr::null())
+			.value_expr(
+				a("revision"),
+				Expr::col(a("revision")).add(Expr::value(1_i64)),
+			)
+			.value_expr(a("updated_at"), Expr::current_timestamp())
+			.and_where(Expr::col(a("id")).eq(Expr::value(run.id)))
+			.and_where(Expr::col(a("revision")).eq(Expr::value(run.revision)))
+			.and_where(Expr::col(a("lease_owner")).eq(Expr::value(token)))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
+			.and_where(Expr::col(a("control")).eq("ACTIVE"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(changed.rows_affected() == 1)
 }
