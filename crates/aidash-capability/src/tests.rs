@@ -228,6 +228,82 @@ async fn signed_output_authority_is_explicit_unambiguous_and_operation_specific(
 }
 
 #[tokio::test]
+async fn script_tool_subject_round_trips_only_single_question_or_catalog_scope() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+	let subject = serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"});
+	let subject: TokenSubject = serde_json::from_value(subject).unwrap();
+	for (operation, max_output_tokens) in [(Operation::Chat, 100), (Operation::Discovery, 1)] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		value.ops = vec![operation];
+		value.max_output_tokens = Some(max_output_tokens);
+		let token = mint(&value, &signer).await.unwrap();
+		let verified = keys
+			.verify(token.expose_secret(), "worker", "environment", 100)
+			.unwrap();
+		assert_eq!(verified.sub, subject);
+		assert_eq!(verified.ops, vec![operation]);
+		assert_eq!(
+			serde_json::to_value(verified.sub).unwrap(),
+			serde_json::json!({"maintenance":"script_tool","tenant":"tenant-a"})
+		);
+	}
+	for operations in [
+		vec![Operation::Embeddings],
+		vec![Operation::Decision],
+		vec![Operation::Chat, Operation::Discovery],
+	] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		value.ops = operations;
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100)
+				.unwrap_err(),
+			Failure::Operation,
+		);
+	}
+	for (change, expected) in [
+		(0, Failure::Tenant),
+		(1, Failure::ClaimViolation),
+		(2, Failure::ClaimViolation),
+		(3, Failure::ClaimViolation),
+		(4, Failure::ClaimViolation),
+		(5, Failure::ClaimViolation),
+	] {
+		let mut value = claims();
+		value.sub = subject.clone();
+		match change {
+			0 => value.tenant = "tenant-b".into(),
+			1 => value.provider_tools.push(ProviderTool {
+				tool_type: "openrouter:web_search".into(),
+				parameters_digest: format!("sha256:{}", "0".repeat(64)),
+				max_tool_calls: 1,
+			}),
+			2 => {
+				value.max_output_tokens = None;
+				value.output_limit = Some(OutputLimit::ModelDefault);
+			}
+			3 => {
+				value.ops = vec![Operation::Discovery];
+				value.max_output_tokens = Some(2);
+			}
+			4 => value.cache_breakpoints = true,
+			5 => value.hosts = vec!["host".into()],
+			_ => unreachable!(),
+		}
+		let token = mint(&value, &signer).await.unwrap();
+		assert_eq!(
+			keys.verify(token.expose_secret(), "worker", "environment", 100)
+				.unwrap_err(),
+			expected,
+		);
+	}
+}
+
+#[tokio::test]
 async fn maintenance_subject_records_purpose_separately_from_operation() {
 	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
 	let mut keys = PublicKeys::default();

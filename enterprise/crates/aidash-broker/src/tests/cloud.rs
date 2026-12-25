@@ -1705,6 +1705,65 @@ async fn reference_maintenance_mints_only_the_embedding_operation() {
 }
 
 #[tokio::test]
+async fn script_tool_inference_mints_its_own_subject_and_keeps_admitted_credential() {
+	let c = Cloud::new(false).await;
+	let id = c.context.provider_credential_id.unwrap();
+	*c.repo.bindings.lock().unwrap() = vec![Binding {
+		tenant: "tenant-a".into(),
+		provider: Provider::Openrouter,
+		provider_credential_id: Some(id),
+		revision: 1,
+	}];
+	let mut context = c.context.clone();
+	context.asked_by = context.run.take();
+	context.maintenance = Some(MaintenancePurpose::ScriptTool);
+	let provider = aidash_integrations::inference::provider(
+		clients(reqwest::Client::new()),
+		c.config(),
+		c.access.clone(),
+		context,
+	)
+	.unwrap();
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await,
+		))
+		.await
+		.unwrap();
+	assert_eq!(response.text, "ok");
+	let claims = c.signer.claims.lock().unwrap();
+	assert!(!claims.is_empty());
+	assert_eq!(
+		claims
+			.iter()
+			.filter(|claim| claim.ops == [aidash_capability::Operation::Chat])
+			.count(),
+		1,
+	);
+	for claim in claims.iter() {
+		assert_eq!(
+			serde_json::to_value(&claim.sub).unwrap(),
+			json!({"maintenance":"script_tool","tenant":"tenant-a"})
+		);
+		assert_eq!(claim.credential, id);
+		assert!(claim.provider_tools.is_empty());
+		assert!(!claim.cache_breakpoints);
+		assert!(claim.hosts.is_empty());
+		if claim.ops == [aidash_capability::Operation::Chat] {
+			assert_eq!(
+				claim.generative_limit(),
+				Some(aidash_capability::OutputLimit::Capped(10))
+			);
+		} else {
+			assert_eq!(claim.ops, [aidash_capability::Operation::Discovery]);
+			assert_eq!(claim.max_output_tokens, Some(1));
+		}
+	}
+	assert_eq!(c.fixture.provider.chats.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 	let c = Cloud::new(false).await;
 	let id = c.context.provider_credential_id.unwrap();

@@ -34,6 +34,8 @@ pub enum Maintenance {
 	MemoryRetention,
 	MemoryReflection,
 	MemoryRetrieval,
+	/// One approved question from a Script tool or an app (#1657 d17).
+	ScriptTool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +351,32 @@ impl PublicKeys {
 		) && claims.ops.as_slice() != [Operation::Embeddings]
 		{
 			return Err(Failure::Operation);
+		}
+		if matches!(
+			claims.sub,
+			TokenSubject::Maintenance {
+				maintenance: Maintenance::ScriptTool,
+				..
+			}
+		) {
+			// The Script SDK asks a bounded question. Its catalog lookups are
+			// separate Discovery tokens, never extra operations on a Chat token.
+			if !matches!(
+				claims.ops.as_slice(),
+				[Operation::Chat] | [Operation::Discovery]
+			) {
+				return Err(Failure::Operation);
+			}
+			let valid_scope = match claims.ops.as_slice() {
+				[Operation::Chat] => {
+					matches!(claims.generative_limit(), Some(OutputLimit::Capped(_)))
+				}
+				[Operation::Discovery] => claims.max_output_tokens == Some(1),
+				_ => false,
+			};
+			if !valid_scope || claims.cache_breakpoints {
+				return Err(Failure::ClaimViolation);
+			}
 		}
 		if claims.model.split('/').any(|s| {
 			s.is_empty()
