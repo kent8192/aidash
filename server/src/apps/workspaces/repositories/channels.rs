@@ -374,7 +374,7 @@ impl ChannelScope for NativeChannels<'_, '_> {
 			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
 			.order_by(Alias::new("id"), Order::Asc);
 		let sorted = crate::database::lock_order::SortedIds::new(ids.iter().copied());
-		let records: Vec<LinkRecord> = crate::database::lock_order::queries::query_all_as(
+		let records: Vec<LinkRecord> = crate::database::lock_order::late::query_all_as(
 			&mut **self.lease.tx(),
 			crate::database::lock_order::LockResource::ChannelAttachments,
 			sorted
@@ -383,7 +383,6 @@ impl ChannelScope for NativeChannels<'_, '_> {
 				.map(crate::database::lock_order::LockKey::Uuid)
 				.collect(),
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 			Some("id"),
 		)
@@ -534,12 +533,11 @@ impl ChannelScope for NativeChannels<'_, '_> {
 			.and_where(Expr::col(Alias::new("uploaded_by")).eq(Expr::value(uploader)))
 			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
 			.to_owned();
-		let existing: AttachmentRecord = crate::database::lock_order::queries::query_one_record(
+		let existing: AttachmentRecord = crate::database::lock_order::late::query_one_record(
 			&mut **self.lease.tx(),
 			crate::database::lock_order::LockResource::ChannelAttachments,
 			vec![crate::database::lock_order::LockKey::Uuid(key)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			select,
 		)
 		.await?;
