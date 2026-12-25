@@ -78,7 +78,10 @@ export function renderMainView(vm: MainViewModel): SafeHtml {
           type="button"
           class="app-btn app-btn-sm app-btn-primary"
           hx-get="/forms/item"
-          hx-target="#drawer-slot"
+          hx-target="#drawer"
+          hx-indicator="#drawer"
+          command="show-modal"
+          commandfor="drawer"
         >
           New item
         </button>

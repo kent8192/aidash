@@ -391,27 +391,47 @@ pre,
 }
 
 /* Detail & edit drawer */
-.cv-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--scrim);
-  display: flex;
-  justify-content: flex-end;
-  z-index: 50;
-}
-
 .cv-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
   width: min(520px, 100vw);
-  height: 100vh;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
   overflow-y: auto;
   background: var(--popover);
   color: var(--popover-foreground);
+  border: 0;
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--overlay-shadow);
   padding: 18px;
+}
+
+.cv-drawer[open] {
   display: grid;
   align-content: start;
   gap: 14px;
+}
+
+.cv-drawer::backdrop {
+  background: var(--scrim);
+}
+
+/* What it showed last stays out of sight until the new content is there. */
+.cv-drawer.htmx-request > * {
+  visibility: hidden;
+}
+
+/* Something to say only once there is something in it. */
+[data-aidash-notice]:empty {
+  display: none;
+}
+
+.cv-notice {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--warning);
+  border-radius: var(--rounded-btn);
 }
 
 .cv-drawer-header {

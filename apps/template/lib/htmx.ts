@@ -118,8 +118,8 @@ export function oobSwap(
 }
 
 /**
- * Emit an OOB fragment that clears a slot (for example `#drawer-slot` after a
- * successful form submission).
+ * Emit an OOB fragment that clears a slot. A drawer is a `<dialog>` instead,
+ * which `HX-Trigger: aidash:close` closes.
  */
 export function clearSlot(elementId: string): SafeHtml {
   const id = elementId.replace(/^#/, "");

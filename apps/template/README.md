@@ -47,7 +47,6 @@ scripts/new-app.sh my-app --name "My App" --source marketplace --dir private/app
     actions.ts
   static/               # Gateway-served shell assets
     index.html          # HTMX 2.0.4 + htmx-ext-sse 2.2.4 + /_aidash/theme.css
-    app.js              # Bridge navigation, theme/locale sync, drawer close, fold state
     styles.css          # Night Ops dark/light stylesheet
   tests/                # Deno unit and HTTP handler tests
     lib_test.ts
@@ -60,8 +59,10 @@ scripts/new-app.sh my-app --name "My App" --source marketplace --dir private/app
 - Always build HTML with `` html`...` `` from `lib/html.ts` so every interpolated value is escaped automatically. Never build HTML via raw template strings with manual `escapeHtml(...)` calls.
 - Register routes on `Router` (`lib/router.ts`, backed by `URLPattern`) instead of regex `if` chains.
 - Load only the data each route needs (for example, `GET /forms/*` should not reload full list views).
-- Prefer partial HTMX swaps + `clearSlot("drawer-slot")` OOB + `HX-Trigger` over re-rendering the entire page on every mutation.
+- Prefer partial HTMX swaps + `HX-Trigger` over re-rendering the entire page on every mutation.
 - Fix a helper in `lib/` here first, then copy it: `static_checks.py tenant-apps` keeps the built-in apps' copies the same bytes as these. An app's own helpers go beside them under other names.
+- Write no script. `/_aidash/bridge.js`, which every page loads, opens dashboard screens for `data-open-target`/`data-open-id`/`data-open-params` (JSON), keeps `<details data-section-id>` as the viewer left them, says in `[data-aidash-notice]` when a request got no answer, and closes the dialog a form is in on `HX-Trigger: aidash:close`. HTML and CSS do the rest: `<dialog>` with `command`/`commandfor` for a drawer, `popover` for a menu, `form:has(...)` for fields that depend on a choice.
+- A form's `hx-target` is the place for its errors; the route retargets what it returns on success.
 - Never add `.graphql` or `.gql` files inside an app package (`app-check` rejects them).
 
 ## Verification
