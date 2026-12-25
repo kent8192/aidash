@@ -2248,6 +2248,82 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	c.close().await;
 }
 
+/// An event that waits again is checked again: a topic event the Router gave to
+/// work that ended without reading it stays closed to a Requester who lost
+/// `node.read` in between (#1656, #1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work open under a key, and a second topic event delivered to it.
+	let c = capability_fixture.await;
+	let run = intake_fixtures::admit_new_run(&c).await;
+	let node = run.node.to_string();
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	add_trigger(
+		&c,
+		id,
+		json!({"kind": "topic", "node": node, "topic": "shelves", "while_busy": "all"}),
+	)
+	.await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let mut tasks = Vec::new();
+	for (call, count, outcome) in [("first", 0, "started"), ("second", 2, "delivered")] {
+		let sent = common::duty_tools::emit(
+			&c.f,
+			&run,
+			call,
+			json!({"topic": "shelves", "payload": {"shelf": 7, "count": count}}),
+		)
+		.await
+		.unwrap();
+		let (router, _) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["event_id"] == sent["event_id"])
+			.unwrap();
+		assert_eq!(event["outcome"], outcome, "{event}");
+		assert_eq!(event["payload_visible"], true, "{event}");
+		tasks.push((event["id"].clone(), event["task_id"].clone()));
+	}
+	let (unread, task) = tasks.pop().unwrap();
+	// Act: the Requester loses the Node, and the work ends without the event.
+	let mut no_read = c.policy.clone();
+	no_read["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-node-read",
+		"effect": "deny",
+		"subjects": {"ids": ["alice"]},
+		"actions": ["node.read"],
+		"resources": {"kinds": ["node"], "ids": [node]},
+	}));
+	common::replace_policy(&c.f.store, "acme", no_read).await;
+	finish_task(&c, serde_json::from_value(task).unwrap()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let waiting = events_of(&c, id).await;
+	let waiting = waiting.iter().find(|event| event["id"] == unread).unwrap();
+	assert_eq!(waiting["payload_visible"], false, "{waiting}");
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
+	finish_script(&c, router, r#"{"action":"act"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	// Assert: no Router read it again.
+	let refused = events_of(&c, id).await;
+	let refused = refused.iter().find(|event| event["id"] == unread).unwrap();
+	assert_eq!(refused["outcome"], "failed", "{refused}");
+	assert_eq!(refused["payload_visible"], false, "{refused}");
+	assert_eq!(refused["payload"], Value::Null, "{refused}");
+	assert_eq!(ticks(&c, id).await.len(), 1, "nothing started again");
+	c.close().await;
+}
+
 /// The Router of a Duty that names an Agent hands one case to the Conductor with
 /// its own Goal; the Duty's other work keeps its Agent (#1659 decision 1).
 #[rstest::rstest]
@@ -2309,14 +2385,14 @@ async fn a_router_reads_no_result_the_requester_may_not_read(
 	let mut c = capability_fixture.await;
 	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
 	let model = body.as_object_mut().unwrap().remove("task_model").unwrap();
-	let (status, stored) = request(
-		&c.app,
-		&c.token,
-		"PUT",
-		"/api/tenants/acme/conductor-model",
-		json!({"task_model": model}),
-	)
-	.await;
+	let (status, stored) = common::BrowserMapping::new(&c.f, "acme", "alice")
+		.await
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model": model}),
+		)
+		.await;
 	assert_eq!(status, 200, "{stored}");
 	body["router"] = json!({"language": "python", "source": "print('{}')"});
 	let duty = register(&c, thread(&c).await, body).await;

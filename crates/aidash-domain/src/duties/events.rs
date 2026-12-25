@@ -292,6 +292,13 @@ impl EventSource {
 		})
 	}
 
+	/// Whether the Requester may read the payload as it arrives. The others wait
+	/// for a check of the current Requester's `node.read`, each time they wait to
+	/// be handled.
+	pub fn readable_on_arrival(self) -> bool {
+		!matches!(self, Self::Topic | Self::Delayed | Self::DataChange)
+	}
+
 	pub fn from_trigger_kind(kind: &TriggerKind) -> Self {
 		match kind {
 			TriggerKind::Webhook => Self::Webhook,
