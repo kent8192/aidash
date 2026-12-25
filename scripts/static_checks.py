@@ -2552,11 +2552,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
-    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
-    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
-    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "sweep"): 1,
@@ -2578,7 +2574,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
-    ("server/src/bootstrap.rs", "start"): 7,
+    ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
@@ -4168,6 +4164,55 @@ def check_outside_deadlines(root):
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
+STOP_SIGNAL = re.compile(r"\bwatch::Receiver\s*<\s*bool\s*>")
+WAITING_LOOP = re.compile(r"\b(?:loop|while\b[^{;]*)\s*\{")
+TOKEN_REFUSAL = re.compile(r"\b(?:require_disposed|is_usable|continue_after)\s*\(")
+STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
+# These start their loops over themselves.
+RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+
+
+def check_service_loops(root):
+    """A process-long loop does not outlive its refused OutsideTx (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "OutsideTx" not in raw and "run_root" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for name, start, end in _function_spans(clean):
+            header = clean[clean.rfind(f"fn {name}", 0, start) : start]
+            body = clean[start:end]
+            if (
+                "OutsideTx" in header
+                and WAITING_LOOP.search(body)
+                and (STOP_SIGNAL.search(header) or "Passes::new" in body)
+                and not TOKEN_REFUSAL.search(body)
+                and not RESTARTS.search(body)
+            ):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} goes on after its OutsideTx refused further work, so it never works again; "
+                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
+                )
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            depth, end = 0, match.end()
+            for end in range(clean.index("(", match.start()), len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            work = clean[match.end() : end]
+            if STOP_ARGUMENT.search(work) and not RESTARTS.search(work):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a service on one root ends the process when a database session is lost; "
+                    "use provider_io::run_service (#2015, ADR 0234)"
                 )
     return errors
 
@@ -6571,6 +6616,7 @@ CHECKS = {
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
+    "service-loops": check_service_loops,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
