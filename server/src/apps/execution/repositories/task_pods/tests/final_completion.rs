@@ -1246,25 +1246,31 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 	let mut retry = f.store.pool.begin(&f.scope).await.unwrap();
 	f.complete_in(&mut retry, a).await;
 	f.complete_in(&mut retry, b).await;
+	// On tasks of their own: this one holds the completions.
+	let (delivering, sent) = (f.store.clone(), ticket.clone());
 	assert!(
 		tokio::time::timeout(
 			Duration::from_secs(3),
-			crate::database::test_root(async |outside| crate::marketplace::deliver(
-				outside, &f.store, &ticket
-			)
-			.await)
+			tokio::spawn(test_root(async move |outside| {
+				crate::marketplace::deliver(outside, &delivering, &sent).await
+			}))
 		)
 		.await
 		.expect("pending completions must not block Marketplace")
 		.unwrap()
+		.unwrap()
 	);
 	assert!(f.completions().await.is_empty());
-	let copies = test_root(async |outside| f.store.events(outside, &f.scope, 0, None, 1000).await)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| event.kind.starts_with("marketplace."))
-		.collect::<Vec<_>>();
+	let (reading, scope) = (f.store.clone(), f.scope.clone());
+	let copies = tokio::spawn(test_root(async move |outside| {
+		reading.events(outside, &scope, 0, None, 1000).await
+	}))
+	.await
+	.unwrap()
+	.unwrap()
+	.into_iter()
+	.filter(|event| event.kind.starts_with("marketplace."))
+	.collect::<Vec<_>>();
 	assert_eq!(
 		copies
 			.iter()

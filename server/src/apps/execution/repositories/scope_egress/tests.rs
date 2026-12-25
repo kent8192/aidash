@@ -727,7 +727,10 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 		.get("pid")
 		.unwrap();
 
-	let purge = async {
+	// The purge has a task of its own: this one holds the charge.
+	let purging = store.clone();
+	let purge = tokio::spawn(async move {
+		let store = &purging;
 		if whole_tenant {
 			let deletion = crate::database::test_root(async |outside| {
 				tenant_purge::claim(outside, store).await
@@ -754,7 +757,7 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 			))
 			.await;
 		}
-	};
+	});
 	let finish_charge = async {
 		tokio::time::timeout(std::time::Duration::from_secs(30), async {
 			while !sqlx::query_scalar::<_, bool>(
@@ -772,7 +775,8 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 		.expect("purge must wait for the in-flight charge");
 		charge.commit().await.unwrap();
 	};
-	tokio::join!(purge, finish_charge);
+	let (purged, ()) = tokio::join!(purge, finish_charge);
+	purged.unwrap();
 	for table in ["egress_scope_daily", "egress_scope_state"] {
 		let remaining: i64 =
 			sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE scope_id = $1"))
@@ -1485,22 +1489,27 @@ async fn a_credential_needs_no_second_connection_of_the_work_pool(
 		.await
 		.unwrap();
 
-	let issued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-		(
-			test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+	// On a task of its own: this one holds the pool's only connection.
+	let issued = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		tokio::spawn(async move {
+			(
+				test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+					.await
+					.unwrap(),
+				test_root(async |outside| {
+					authority
+						.browser_credential(outside, "acme", space, run)
+						.await
+				})
 				.await
 				.unwrap(),
-			test_root(async |outside| {
-				authority
-					.browser_credential(outside, "acme", space, run)
-					.await
-			})
-			.await
-			.unwrap(),
-		)
-	})
+			)
+		}),
+	)
 	.await
-	.expect("a credential waited for the connection its caller holds");
+	.expect("a credential waited for the connection its caller holds")
+	.unwrap();
 
 	assert_ne!(issued.0, issued.1);
 	held.rollback().await.unwrap();
