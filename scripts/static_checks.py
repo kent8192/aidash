@@ -4176,6 +4176,18 @@ STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
 RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
 
 
+def _loops_until_stopped(body):
+    for match in WAITING_LOOP.finditer(body):
+        depth = 0
+        for end in range(match.end() - 1, len(body)):
+            depth += {"{": 1, "}": -1}.get(body[end], 0)
+            if depth == 0:
+                break
+        if STOP_ARGUMENT.search(body[match.start() : end]):
+            return True
+    return False
+
+
 def check_service_loops(root):
     """A process-long loop does not outlive its refused OutsideTx (#2015, ADR 0234)."""
     errors = []
@@ -4191,8 +4203,7 @@ def check_service_loops(root):
             body = clean[start:end]
             if (
                 "OutsideTx" in header
-                and WAITING_LOOP.search(body)
-                and (STOP_SIGNAL.search(header) or "Passes::new" in body)
+                and (_loops_until_stopped(body) if STOP_SIGNAL.search(header) else "Passes::new" in body)
                 and not TOKEN_REFUSAL.search(body)
                 and not RESTARTS.search(body)
             ):
