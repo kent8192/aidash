@@ -658,7 +658,7 @@ async fn apply_to(
 	report: &Report,
 ) {
 	let subject = layer.or(pod).unwrap_or_default();
-	if batch.blocked.contains(&subject) {
+	if batch.blocked.contains(&subject) || !outside.is_usable() {
 		return;
 	}
 	let result = sweep::attempt("pod_observation", subject, async {

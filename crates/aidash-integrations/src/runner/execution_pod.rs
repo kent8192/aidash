@@ -182,6 +182,9 @@ impl tokio::io::AsyncRead for SnapshotStream<'_> {
 		buf: &mut tokio::io::ReadBuf<'_>,
 	) -> std::task::Poll<std::io::Result<()>> {
 		let this = self.get_mut();
+		if let Err(refusal) = this.outside.require_disposed("SnapshotStream::poll_read") {
+			return std::task::Poll::Ready(Err(std::io::Error::other(refusal)));
+		}
 		this.outside
 			.assert_current_task("SnapshotStream::poll_read");
 		std::pin::Pin::new(&mut this.reader).poll_read(cx, buf)

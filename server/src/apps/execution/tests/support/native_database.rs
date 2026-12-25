@@ -288,13 +288,8 @@ impl DatabaseFixture {
 		let url = url.to_string();
 		let pool = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 			loop {
-				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
-					.max_connections(12)
-					.acquire_timeout(std::time::Duration::from_secs(1))
-					.connect(&url)
-					.await
-				{
-					break pool;
+				if let Ok(connection) = aidash_server::database::runtime::connect(&url, 12).await {
+					break connection.into_postgres().unwrap();
 				}
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 			}
@@ -348,10 +343,9 @@ pub fn database(postgres_container: PostgresFuture, temp_dir: TempDir) -> Databa
 				.await
 				.expect("migrations are idempotent");
 		assert!(repeated.applied.is_empty());
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&logins.server_url, Some(12))
-				.await
-				.expect("connect Reinhardt to the isolated test database as the server");
+		let connection = aidash_server::database::runtime::connect(&logins.server_url, 12)
+			.await
+			.expect("connect Reinhardt to the isolated test database as the server");
 		// The lease is the fixture's own handle for seeding and inspecting rows of
 		// every Tenant, so its sessions hold the test-fixture Deployment Scope.
 		// The connection stays strict: server code under test opens its own scopes.

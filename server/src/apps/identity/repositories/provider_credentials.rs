@@ -1132,6 +1132,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		context: &aidash_application::provider_access::Context,
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
+		outside.require_disposed("AdmittedAccess::provider_container")?;
 		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1156,6 +1157,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
+		outside.require_disposed("AdmittedAccess::data_protection")?;
 		outside.assert_current_task("AdmittedAccess::data_protection");
 		super::data_protection::current(outside, &self.store, context)
 			.await
@@ -1168,6 +1170,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
+		outside.require_disposed("AdmittedAccess::resolve")?;
 		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1224,6 +1227,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
+		outside.require_disposed("AdmittedAccess::check")?;
 		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
 			return Err(Error::ForbiddenBecause(
@@ -1258,6 +1262,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		context: &aidash_application::provider_access::Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
+		outside.require_disposed("AdmittedAccess::plan_rejected")?;
 		outside.assert_current_task("AdmittedAccess::plan_rejected");
 		use aidash_domain::plan_connections::Disposition;
 		use aidash_domain::provider_credentials::Provider;

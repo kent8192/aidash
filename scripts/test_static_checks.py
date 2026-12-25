@@ -3461,6 +3461,20 @@ class ServiceLoopTests(unittest.TestCase):
             "server/src/apps/drives/maintenance.rs:6",
         ])
 
+    def test_rejects_fallible_assert_current_task_without_require_disposed(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/repositories/provider_credentials.rs",
+            "async fn bad(outside: &mut OutsideTx) -> Result<()> { outside.assert_current_task(\"op\"); Ok(()) }\n"
+            "async fn ok(outside: &mut OutsideTx) -> Result<()> { outside.require_disposed(\"op\")?; outside.assert_current_task(\"op\"); Ok(()) }\n"
+            "fn drain(outside: &mut OutsideTx) -> std::result::Result<(), DrainError> { outside.assert_current_task(\"spawn\"); Ok(()) }\n"
+            "fn void(outside: &mut OutsideTx) { outside.assert_current_task(\"spawn\"); }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/identity/repositories/provider_credentials.rs:1",
+        ])
+
 
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):

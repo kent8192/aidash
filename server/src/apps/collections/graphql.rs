@@ -94,7 +94,12 @@ async fn audit_records_denial(
 			let _ = access.finish(Ok(())).await;
 			rev
 		}
-		Err(_) => 0,
+		Err(_) => {
+			if !outside.is_usable() {
+				return;
+			}
+			0
+		}
 	};
 	aidash_data::audit_denial(
 		outside,
