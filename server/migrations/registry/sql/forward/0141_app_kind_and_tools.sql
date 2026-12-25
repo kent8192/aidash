@@ -1,5 +1,6 @@
 -- PostgreSQL NOT VALID checks and function bodies are DDL outside Reinhardt's typed operations.
--- Add the 'app' Registry kind and allow core.apps@1 Configurator tools (#1658).
+-- Add the 'app' Registry kind, and allow core.apps@1 Configurator tools and the
+-- data flows of Script tools (#1658, #1657 d7).
 ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind;
 ALTER TABLE public.registry DROP CONSTRAINT registry_kind_check;
 ALTER TABLE public.registry DROP CONSTRAINT registry_kind_model_enum_check;
@@ -55,6 +56,13 @@ BEGIN
  END IF;
  IF value->>'operation' IN ('app_find', 'app_request', 'app_place', 'app_scaffold', 'app_validate', 'app_register') THEN
   RETURN false;
+ END IF;
+ -- A Script tool may declare what it sends past its Node (#1657 d7).
+ IF value->>'provider' = 'integration.script@1' AND value->'transport' ? 'data_flows' THEN
+  IF jsonb_typeof(value #> '{transport,data_flows}') IS DISTINCT FROM 'array' THEN
+   RETURN false;
+  END IF;
+  RETURN public.aidash_descriptor_before_apps_0140(value #- '{transport,data_flows}');
  END IF;
  RETURN public.aidash_descriptor_before_apps_0140(value);
 EXCEPTION WHEN OTHERS THEN RETURN false;

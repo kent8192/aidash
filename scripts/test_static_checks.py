@@ -4391,6 +4391,67 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
+
+
+class ScriptDescriptorTests(unittest.TestCase):
+    FORWARD = "server/migrations/registry/sql/forward/"
+    BASE = "0137_script_tools_descriptor.sql"
+    WRAPPER = "0141_app_kind_and_tools.sql"
+
+    def check(self, transform_base=lambda sql: sql, transform_wrapper=lambda sql: sql,
+              extra=None, field="data_flows"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.SCRIPT_TRANSPORT, f"""\
+pub enum ToolConfig {{
+\tScript {{
+\t\tsource: String,
+\t\t/// What it may send.
+\t\t{field}: Vec<Flow>,
+\t}},
+}}
+""")
+        for name, transform in [(self.BASE, transform_base), (self.WRAPPER, transform_wrapper)]:
+            path = self.FORWARD + name
+            sql = transform((ROOT / path).read_text(encoding="utf-8"))
+            if sql is not None:
+                tree.write(path, sql)
+        if extra is not None:
+            tree.write(self.FORWARD + "0146_unknown.sql", extra)
+        return static_checks.check_script_descriptor(tree.commit().root)
+
+    def test_accepts_actual_guard_and_strip_delegate(self):
+        self.assertEqual(self.check(), [])
+
+    def test_refuses_unrelated_sql_and_comments(self):
+        errors = self.check(extra="SELECT 'integration.script@1', 'unapproved';",
+                            field="unapproved")
+        self.assertTrue(any("`unapproved`" in error for error in errors), errors)
+        errors = self.check(transform_wrapper=lambda sql: None,
+                            extra="-- integration.script@1 data_flows\n"
+                                  "SELECT 'integration.script@1', '{transport,data_flows}';")
+        self.assertTrue(any("`data_flows`" in error for error in errors), errors)
+
+    def test_refuses_forged_guard_and_strip(self):
+        self.assertTrue(self.check(transform_base=lambda sql: sql.replace(
+            "OR (transport - ARRAY", "-- OR (transport - ARRAY")))
+        self.assertTrue(self.check(transform_wrapper=lambda sql: sql.replace(
+            "RETURN public.aidash_descriptor_before_apps_0140(value #-",
+            "-- RETURN public.aidash_descriptor_before_apps_0140(value #-")))
+
+    def test_refuses_overridden_validator(self):
+        self.assertTrue(self.check(extra="""\
+CREATE OR REPLACE FUNCTION public.aidash_descriptor_is_valid(value jsonb)
+RETURNS boolean LANGUAGE sql AS $$ SELECT false $$;
+"""))
+        self.assertEqual(self.check(extra="-- CREATE OR REPLACE FUNCTION aidash_descriptor_is_valid()"), [])
+
+    def test_accepts_a_new_key_in_actual_allowlist_only(self):
+        self.assertEqual(self.check(transform_base=lambda sql: sql.replace(
+            "'bundled_app','image']", "'bundled_app','image','another_key']"),
+            field="another_key"), [])
+
+
 class OrmQueryTests(unittest.TestCase):
     MODEL = textwrap.dedent(
         """\

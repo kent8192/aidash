@@ -34,7 +34,7 @@ A Router answers `{"action": "task", "title": "...", "description": "...", "key"
 - If the event says the same as the last one that work received, it is recorded and wakes no model. So put **no observation time, counter or request id** in the event: keep those on the Record.
 - Add `"conductor": {"goal": "..."}` to give this work to the Conductor, which chooses the team. Nobody is asked to approve the start, and the cost counts against the Duty's Budget. Set a Budget on the Duty.
 - An event under a `key` whose work just ended waits until the Router has read the result, and an event that work ended without reading comes back to the Router. So the Router may be asked about the same event again: give every write it makes an idempotency key or a Record version.
-- Write the Goal as fixed text in the Router. Text that came from the event belongs in `description`, which the Conductor reads as data.
+- Write the Goal as fixed text in the Router. Text that came from the event belongs in `description`, which the Conductor reads as data. The `episode` of the Record may stand in the Goal, since it is a number your own check wrote: the result brings the Goal back, and so tells which episode the work was for.
 
 A Duty whose own target is the Conductor (`"conductor": true` with a `goal`, on `POST /api/threads/{thread}/duties` or `PATCH /api/duties/{id}`) sends all its work there. It has no Agent, so its scripts run in Script Runner. It needs a model for the Conductor: the Tenant's choice, or the Duty's `task_model`.
 
@@ -63,13 +63,13 @@ When work the Conductor did for the Duty ends, the Duty's Router gets an event w
 
 Work can end well every time and leave the item broken, and then every check would start it again. Aidash cannot see that, so the Router must count:
 
-1. On `conductor_result`, add its `task_id` to the list `tried` on the item's Record, unless it is there already or the item is fine. Do not start work from this event; the next check decides.
+1. On `conductor_result`, add its `task_id` to the list `tried` on the item's Record, unless it is there already, the item is fine, or the Goal names an earlier episode. Count a result whose Goal you do not know, since a person may have edited it. Do not start work from this event; the next check decides.
 2. On a mismatch with three or more Tasks in `tried`, start nothing. Tell a person with `aidash.notify`, and mark the Record so that you do not tell them at every check.
 3. The check empties `tried` when the item is fine.
 
 Keep the Task IDs, not a number. The same result can come twice: a person may redeliver it, or the Router may stop after it wrote the Record. An idempotency key does not help here, because it holds within one run of the script only.
 
-The result of the third piece of work always reaches the Router before a mismatch that was seen while it ran, so no fourth one starts.
+The result of the third piece of work always reaches the Router before a mismatch that was seen while it ran, so no fourth one starts. A result of an earlier episode may still come late or be redelivered. It says nothing about the tries of this one.
 
 `aidash.notify` takes no idempotency key. The Router below tells the person first and marks the Record after, so a script that is interrupted between the two tells them again. The other order could tell nobody.
 
@@ -90,6 +90,10 @@ GOAL = "The item named in the request matches what is expected, confirmed by rea
 MAX_TRIES = 3
 
 
+def goal_of(episode: int) -> str:
+    return f"{GOAL} (Episode {episode})"
+
+
 def find(item: str) -> dict:
     page = aidash.data.records.query(
         COLLECTION,
@@ -106,8 +110,10 @@ def decide(event: dict, kind: str) -> dict:
         if not event["key"]:
             return {"action": "drop"}
         record = find(event["key"])
-        tried = record["data"].get("tried", [])
-        if record["data"]["state"] != "fine" and event["task_id"] not in tried:
+        data = record["data"]
+        tried = data.get("tried", [])
+        earlier = event["goal"] in [goal_of(episode) for episode in range(data["episode"])]
+        if data["state"] != "fine" and not earlier and event["task_id"] not in tried:
             aidash.data.records.update(
                 COLLECTION,
                 record["id"],
@@ -130,7 +136,7 @@ def decide(event: dict, kind: str) -> dict:
         "title": f"Correct {event['item']}",
         "description": json.dumps(event),
         "key": event["item"],
-        "conductor": {"goal": GOAL},
+        "conductor": {"goal": goal_of(data["episode"])},
     }
 
 
@@ -147,4 +153,4 @@ The check sets `state`, `tried` and `told` back when the item is fine, and count
 
 ## Before you report it ready
 
-Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, a mismatch that is routed only after the correction, and the same item broken again.
+Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, a mismatch that is routed only after the correction, the same item broken again, and a result of the earlier episode redelivered after that.
