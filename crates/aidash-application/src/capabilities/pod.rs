@@ -36,7 +36,6 @@ pub mod version;
 
 pub const SHELL: &str = "shell";
 pub const PYTHON: &str = "code_interpreter";
-/// Leads a cell's output when its interpreter was started afresh.
 
 /// Admit a command or Python cell in the Run’s Scratch Space directory.
 /// Timed Background processes use the Deployment’s separate time ceiling.
@@ -69,7 +68,7 @@ pub async fn accept<O: Send>(
 		limits.maximum_seconds = scope.background_maximum_seconds().await?;
 		let requested = input
 			.timeout_seconds
-			.ok_or_else(|| PodFault::BackgroundTimeLimitRequired)?;
+			.ok_or(PodFault::BackgroundTimeLimitRequired)?;
 		if requested > limits.maximum_seconds {
 			return Err(PodFault::BackgroundTimeLimitExceeded {
 				maximum: limits.maximum_seconds,

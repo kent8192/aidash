@@ -764,7 +764,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 		);
 	}
 	use aidash_server::apps::identity::models::{
-		AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
+		AuthorizationRunInput, AuthorizationRunRead, states::AuthorizationRunReadResourceKind,
 	};
 	use reinhardt::db::orm::Model;
 
@@ -778,12 +778,15 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 			},
 		);
 	}
-	let runs = f
-		.store
+	let mut runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	// The transaction below locks them in this order (ADR 0256).
+	runs.sort_by_key(|run| run.id);
+	assert_eq!(runs.len(), 2);
+	f.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |db| {
 			let mut updated = 0;
-			for run in f.store.runs(&TEST_FIXTURE).await.unwrap() {
+			for run in &runs {
 				let mut context = run.context.clone();
 				context.history = journal.history.clone();
 				context.journal = journal.journal;
@@ -810,8 +813,6 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 				updated, 2,
 				"both valid Run contexts retain the cyclic journal fixture"
 			);
-			let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
-			assert_eq!(runs.len(), 2);
 			// Build the cycle in the current schema. Existing-data migration is outside
 			// this reset migration, but recursive visibility and revocation remain required.
 			for (run, source) in [(runs[0].id, runs[1].id), (runs[1].id, runs[0].id)] {
@@ -826,6 +827,20 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 					.create_with_conn(db, &read)
 					.await
 					.unwrap();
+				// A read counts only if its Run received the content, and a reader
+				// then follows it to the Run that wrote it.
+				let input = AuthorizationRunInput::build()
+					.run_id(run)
+					.resource_kind(AuthorizationRunReadResourceKind::Run)
+					.resource_id(source)
+					.tenant("acme")
+					.thread_id(thread)
+					.walk("producer")
+					.finish();
+				AuthorizationRunInput::objects()
+					.create_with_conn(db, &input)
+					.await
+					.unwrap();
 			}
 			assert_eq!(
 				AuthorizationRunRead::objects()
@@ -838,7 +853,7 @@ async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
 					.unwrap(),
 				2
 			);
-			Ok(runs)
+			Ok(())
 		})
 		.await
 		.unwrap();

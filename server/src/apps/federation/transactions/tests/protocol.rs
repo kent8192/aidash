@@ -882,7 +882,9 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	b.stop().await;
 	// Act: start recovery after submitting the committed transaction and partitioning its peer.
 	let mut worker = WorkerProcess::start(&a, worker_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	// The worker is a debug build of the whole server, which alone can take most
+	// of this time to start.
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			worker.assert_running();
 			let state = AtomicParticipant::objects()
@@ -913,7 +915,7 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	// Act: replace killed workers with fresh declared process directories.
 	let mut restarted_a = WorkerProcess::start(&a, restart_a_directory).await;
 	let mut restarted_b = WorkerProcess::start(&b, restart_b_directory).await;
-	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			restarted_a.assert_running();
 			restarted_b.assert_running();
