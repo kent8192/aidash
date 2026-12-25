@@ -14,6 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	TableRef,
+	types::{OrderExpr, WindowStatement},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,9 +24,13 @@ use uuid::Uuid;
 /// far. No transaction that writes a Record lives longer: PostgreSQL stops each
 /// of its few statements, waits for locks included, after five minutes.
 const LOOK_BACK_MINUTES: i64 = 15;
-/// The notices one look gives of each Collection, the newest ones. The bound is
-/// for each of them, so a busy one never hides another's change.
-const MAX_NOTICES: usize = 1_000;
+/// The changes one look reads of each Collection, the newest ones. The bound is
+/// for each of them, so a busy one never hides another's change. A page that
+/// hears of these refetches the Collection anyway.
+const MAX_ROWS: i64 = 1_000;
+/// The versions remembered as told. One that is forgotten is told again, which
+/// costs a page one more look at its data.
+const MAX_TOLD: usize = 10_000;
 
 /// The data every event of a Node's work may have changed.
 const WORK: [AidashDataKind; 5] = [
@@ -72,7 +77,7 @@ pub struct Position {
 	/// have no such sequence, but what was not visible then is not older.
 	running: Option<String>,
 	/// The versions told of that are not older either.
-	told_records: BTreeSet<Uuid>,
+	told_records: Vec<Uuid>,
 	/// Marks that grow or change with a Node's data, by kind and Node.
 	stamps: BTreeMap<(AidashDataKind, String), i64>,
 }
@@ -189,25 +194,32 @@ impl Position {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let Some(last) = self.running.replace(running) else {
+		let Some(last) = self.running.replace(running.clone()) else {
 			return Ok(Vec::new());
 		};
 		let version = |name: &'static str| Expr::col((Alias::new("v"), Alias::new(name)));
 		let collection = |name: &'static str| Expr::col((Alias::new("c"), Alias::new(name)));
+		// A savepoint writes under a younger ID than its transaction's own, so what
+		// is older than every transaction that ran then was committed then.
+		let since = |running: &str| Expr::cust(format!("age(v.xmin) <= age('{running}'::xid)"));
 		// Through its Collections, so the versions are found by their index.
 		let mut query = Query::select();
 		query
 			.columns(
-				[
-					"id",
-					"node",
-					"record_id",
-					"version",
-					"change_kind",
-				]
-				.map(|name| (Alias::new("v"), Alias::new(name))),
+				["id", "node", "record_id", "version", "change_kind"]
+					.map(|name| (Alias::new("v"), Alias::new(name))),
 			)
 			.expr_as(collection("name"), Alias::new("collection"))
+			.expr_as(
+				Expr::row_number().over(WindowStatement {
+					partition_by: vec![version("collection_id").into()],
+					order_by: vec![
+						OrderExpr::new_table_column("v", "changed_at").order(Order::Desc),
+					],
+					frame: None,
+				}),
+				Alias::new("place"),
+			)
 			.from_as(Alias::new("collections"), Alias::new("c"))
 			.inner_join(
 				TableRef::table_alias(Alias::new("collection_record_versions"), Alias::new("v")),
@@ -218,13 +230,13 @@ impl Position {
 			)
 			.and_where(collection("tenant").eq(Expr::value(stream.tenant.as_str())))
 			.and_where(collection("node").is_in(nodes.to_vec()))
-			.and_where(version("changed_at").gt(Expr::value(
-				now - Duration::minutes(LOOK_BACK_MINUTES),
-			)))
-			// A savepoint writes under a younger ID than its transaction's own, so
-			// what is older than every transaction of then was committed then.
-			.and_where(Expr::cust(format!("age(v.xmin) <= age('{last}'::xid)")))
-			.order_by((Alias::new("v"), Alias::new("changed_at")), Order::Desc);
+			.and_where(
+				version("changed_at").gt(Expr::value(now - Duration::minutes(LOOK_BACK_MINUTES))),
+			)
+			.and_where(since(&last));
+		if !self.told_records.is_empty() {
+			query.and_where(version("id").is_not_in(told(&self.told_records)));
+		}
 		const COLUMNS: [&str; 6] = [
 			"id",
 			"node",
@@ -233,34 +245,46 @@ impl Position {
 			"change_kind",
 			"collection",
 		];
-		let rows: Vec<RecordRow> = native::query_as(&query.to_string(PostgresQueryBuilder))
+		let newest = Query::select()
+			.columns(COLUMNS.map(Alias::new))
+			.from_subquery(query, Alias::new("ranked"))
+			.and_where(Expr::col("place").lte(Expr::value(MAX_ROWS)))
+			.order_by(Alias::new("place"), Order::Desc)
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<RecordRow> = native::query_as(&newest)
 			.columns(&COLUMNS)
 			.fetch_all(&mut *tx)
 			.await?;
-		let told = std::mem::take(&mut self.told_records);
-		self.told_records = rows.iter().map(|row| row.id).collect();
-		let mut of_collection: BTreeMap<(String, String), usize> = BTreeMap::new();
-		let mut notices = Vec::new();
-		for row in rows.into_iter().filter(|row| !told.contains(&row.id)) {
-			let given = of_collection
-				.entry((row.node.clone(), row.collection.clone()))
-				.or_default();
-			*given += 1;
-			if *given <= MAX_NOTICES {
-				notices.push(AppNotice {
-					kind: None,
-					pointer: json!({
-						"node": row.node,
-						"collection": row.collection,
-						"record_id": row.record_id,
-						"version": row.version,
-						"change": row.change_kind,
-					}),
-				});
-			}
+		self.told_records.extend(rows.iter().map(|row| row.id));
+		if !self.told_records.is_empty() {
+			// Only these can show up again at the next look.
+			self.told_records = native::query_scalar(
+				&Query::select()
+					.expr(version("id"))
+					.from_as(Alias::new("collection_record_versions"), Alias::new("v"))
+					.and_where(version("tenant").eq(Expr::value(stream.tenant.as_str())))
+					.and_where(version("id").is_in(told(&self.told_records)))
+					.and_where(since(&running))
+					.order_by((Alias::new("v"), Alias::new("changed_at")), Order::Desc)
+					.limit(MAX_TOLD as u64)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut *tx)
+			.await?;
 		}
-		notices.reverse();
-		Ok(notices)
+		Ok(rows
+			.into_iter()
+			.map(|row| AppNotice {
+				kind: None,
+				pointer: json!({
+					"node": row.node,
+					"collection": row.collection,
+					"record_id": row.record_id,
+					"version": row.version,
+					"change": row.change_kind,
+				}),
+			})
+			.collect())
 	}
 
 	/// Those of `nodes` whose mark is another one than at the last look. A Node
@@ -280,6 +304,10 @@ impl Position {
 			})
 			.collect()
 	}
+}
+
+fn told(ids: &[Uuid]) -> Vec<Expr> {
+	ids.iter().copied().map(Expr::value).collect()
 }
 
 async fn stamps(tx: &mut Transaction, query: String) -> Result<BTreeMap<String, i64>> {

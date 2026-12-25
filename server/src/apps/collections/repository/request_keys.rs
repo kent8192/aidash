@@ -1,13 +1,17 @@
-//! Requests that happen once under an idempotency key although their effect
-//! leaves no trace that outlives them (#1657, ADR 0106).
+//! Requests that happen once under an idempotency key (#1657, ADR 0106). The key
+//! stays known when nothing else shows the request any more.
 use crate::apps::collections::models::AppRequestKeyRow;
-use crate::database::native;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native,
+};
 use crate::{Error, Result};
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -28,8 +32,9 @@ pub(crate) enum Claim {
 }
 
 /// Takes `key` in the caller's transaction, so a request that fails gives it
-/// back. Of two equal requests at once the second waits for the first. Another
-/// request under the same key is refused.
+/// back. Of two equal requests at once, first ones or repeats, the second waits
+/// for the first and sees what it kept. Another request under the same key is
+/// refused.
 pub(crate) async fn claim(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -62,7 +67,7 @@ pub(crate) async fn claim(
 	if taken == 1 {
 		return Ok(Claim::New);
 	}
-	let known = find(tx, tenant, key.id)
+	let known = hold(tx, tenant, key.id)
 		.await?
 		.filter(|row| row.request_digest == key.digest)
 		.ok_or_else(|| {
@@ -71,13 +76,13 @@ pub(crate) async fn claim(
 	Ok(Claim::Repeated(known.result.map(|result| result.0)))
 }
 
-/// What is stored under a claimed key.
+/// What is stored under a claimed key, which this transaction then holds.
 pub(crate) async fn kept(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<Value>> {
-	Ok(find(tx, tenant, id)
+	Ok(hold(tx, tenant, id)
 		.await?
 		.and_then(|row| row.result)
 		.map(|result| result.0))
@@ -104,16 +109,26 @@ pub(crate) async fn keep(
 	Ok(())
 }
 
-async fn find(
+/// Locks the row of a key. Someone who took it earlier may still change it.
+async fn hold(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<AppRequestKeyRow>> {
-	Ok(AppRequestKeyRow::objects()
-		.filter(AppRequestKeyRow::field_tenant().eq(tenant.to_owned()))
-		.filter(AppRequestKeyRow::field_id().eq(id))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop())
+	Ok(lock_order::late::query_all_models(
+		tx,
+		LockResource::AppRequestKeys,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		// orm-query-exception: the ranked row lock takes a built query
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(AppRequestKeyRow::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.pop())
 }

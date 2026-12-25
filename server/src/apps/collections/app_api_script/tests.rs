@@ -64,13 +64,24 @@ fn a_key_belongs_to_its_caller_and_its_target() {
 		invocation_id: Some(invocation),
 		..script(&["records:read"])
 	};
-	let id =
-		|scope: &AppCallerScope, topic| keyed_id("event", scope, "alice", &["default", topic, "k"]);
+	let id = |scope: &AppCallerScope, topic| {
+		keyed_id("event", scope, ("acme", "alice"), &["default", topic, "k"])
+	};
 	let (first, second) = (caller(Uuid::from_u128(1)), caller(Uuid::from_u128(2)));
 
 	assert_eq!(id(&first, "sales"), id(&first, "sales"));
 	assert_ne!(id(&first, "sales"), id(&second, "sales"));
 	assert_ne!(id(&first, "sales"), id(&first, "stock"));
+	let person = AppCallerScope::browser_session();
+	let of = |tenant| {
+		keyed_id(
+			"event",
+			&person,
+			(tenant, "alice"),
+			&["default", "sales", "k"],
+		)
+	};
+	assert_ne!(of("acme"), of("globex"), "alice is another person there");
 }
 
 #[rstest]
@@ -106,7 +117,9 @@ fn a_viewers_key_belongs_to_one_app_and_one_placement() {
 		}),
 		..script(&["agent:*"])
 	};
-	let id = |scope: &AppCallerScope| keyed_id("agent-thread", scope, "alice", &["default", "k"]);
+	let id = |scope: &AppCallerScope| {
+		keyed_id("agent-thread", scope, ("acme", "alice"), &["default", "k"])
+	};
 	let first = id(&screen("acme.board", "1.0.0", 1));
 
 	assert_eq!(first, id(&screen("acme.board", "1.1.0", 1)));

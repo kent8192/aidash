@@ -4,7 +4,10 @@
 
 use super::service::{self, CallContext};
 use super::tests::{TestEnv, full_policy};
-use crate::apps::execution::test_database::{DatabaseFuture, database};
+use crate::apps::execution::{
+	models::event_records,
+	test_database::{DatabaseFuture, database},
+};
 use crate::apps::tenant_apps::events_sse::Position;
 use aidash_application::preview::{AppEventStream, AppNotice};
 use aidash_application::tenancy::TenancyScope;
@@ -107,11 +110,13 @@ async fn a_change_committed_late_is_still_told_once(#[from(database)] database: 
 	assert_eq!(look(&env, &mut position, &stream).await, []);
 
 	// Work is one notice for each kind the app declares.
-	env.seed_run(TENANT, &node, &alice).await;
-	sqlx::query("INSERT INTO events (id, tenant, node, kind, data) VALUES (gen_random_uuid(), $1, $2, 'task.updated', '{}')")
-		.bind(TENANT)
-		.bind(&node)
-		.execute(env.driver())
+	let (_, run) = env.seed_run(TENANT, &node, &alice).await;
+	env.federation
+		.store
+		.pool
+		.scoped(&TenancyScope::tenant(TENANT).unwrap(), async |tx| {
+			event_records::append_for_run(tx.as_mut(), run.id, "task.updated", json!({})).await
+		})
 		.await
 		.unwrap();
 	let work = look(&env, &mut position, &stream).await;
