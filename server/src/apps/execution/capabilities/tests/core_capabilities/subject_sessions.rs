@@ -195,9 +195,9 @@ async fn inherited_child_admission_waits_for_deletion_and_rechecks_tombstone(
 	let (status, deleted) = deleting.await.unwrap();
 	assert_eq!(status, 200, "{deleted}");
 	let (status, denied) = admitting.await.unwrap();
-	assert_eq!(status, 404, "{denied}");
 	// Once the deletion has committed the Thread is gone, so the refusal may
 	// come from its hidden Thread before any tombstone check.
+	assert!(matches!(status, 403 | 404), "{status}: {denied}");
 	let (status, denied) = common::post(&f.c.app, &f.bob, &child_path, child_input).await;
 	assert!(
 		matches!(status, 403 | 404),

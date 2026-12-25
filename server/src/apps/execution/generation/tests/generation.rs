@@ -1962,8 +1962,9 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	.unwrap();
 	assert_eq!(used, 12, "stale output still records reported usage");
 	// Await persisted retry eligibility instead of assuming a fixed sleep crosses
-	// the deadline measured by PostgreSQL's clock.
-	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// the deadline measured by PostgreSQL's clock. The step that claims it also
+	// calls the provider, which takes a debug build more than 10 seconds.
+	tokio::time::timeout(std::time::Duration::from_secs(60), async {
 		loop {
 			if worker.worker_once().await.unwrap() {
 				break;
