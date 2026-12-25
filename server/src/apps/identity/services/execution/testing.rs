@@ -102,6 +102,21 @@ pub async fn start_conducted_handoff(
 					)
 					.await
 					.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
+					// The Run is parked below, after the hand-over took locks that rank
+					// later (ADR 0256).
+					crate::database::lock_order::query_one(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_owned(),
+					)
+					.await?;
 					let book = conductor::validated_playbook(access, &f.store, reference).await?;
 					let key = format!("test-handoff:{}", thread.id);
 					let handoff = if let Some(document) = book.single_topology() {
@@ -187,6 +202,25 @@ pub async fn start_conducted_handoff(
 	})
 }
 
+/// Hand `task` to an External Agent seat as a person's own request. Only a
+/// Topology hands one out in production, from inside its own transaction, so no
+/// route reaches this admission with an existing Subnode (#2243).
+#[doc(hidden)]
+pub async fn delegate_external(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	task: Uuid,
+	seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+) -> Result<aidash_domain::federation::Delegation> {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &f.store, identity, async |access| {
+			super::delegate_external_in(f, access, task, seat).await
+		})
+		.await
+	}))
+	.await
+}
+
 impl super::StepAuthority {
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.
@@ -199,7 +233,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
@@ -265,7 +301,9 @@ impl super::StepAuthority {
 				| "report_invalid_input"
 				| "request_reply"
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		{
 			let mut slot = self.0.access.write().await;
@@ -805,8 +843,16 @@ pub async fn replace_projected_topology(
 				.scoped_with(outside, &scope, async |tx| {
 					let mut saved = conductor::journal::read(&mut **tx, thread)
 						.await?
-						.ok_or(Error::Forbidden)?;
-					let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
+					let mut applied = saved.state.topology.clone().ok_or_else(|| {
+						Error::Internal(
+							"the queue journal the test helper stages is missing".into(),
+						)
+					})?;
 					applied.document = document;
 					applied.links = links;
 					let key = format!("graph-revision-{}", saved.revision + 1);
@@ -843,7 +889,11 @@ pub async fn stage_queue_correction(
 				.scoped_with(outside, &scope, async |tx| {
 					let mut saved = conductor::journal::read(&mut **tx, thread)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
 					journal_item_phase(
 						&f.store,
 						&mut **tx,
@@ -858,17 +908,27 @@ pub async fn stage_queue_correction(
 						.runtime
 						.queues
 						.get_mut(queue)
-						.ok_or(Error::Forbidden)?
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?
 						.update_progress(item, |progress| {
 							for name in &progress.entries {
 								progress.pending_notices.push(PendingItemNotice {
 									recipient: Some(name.clone()),
-									messages: vec![format!("Correct {item} for {name}")],
+									messages: vec![aidash_domain::agent_result::NoticeText::agent(
+										format!("Correct {item} for {name}"),
+									)],
 									pieces: Vec::new(),
 								});
 							}
 						})
-						.ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
 					saved.persist_in(&mut **tx, thread).await
 				})
 				.await
@@ -893,7 +953,9 @@ pub async fn recheck_admitting_run(
 		&parent_run.metadata(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
 	// The scope ends with an error, so a refusal rolls back as it does in `require`.
@@ -907,7 +969,9 @@ pub async fn recheck_admitting_run(
 					parent::check_in(f, owner, parent_run.id, Some(prepared)).await
 				{
 					failure = Some(refused);
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				if owner.subjects != subjects
 					|| owner.context != context
@@ -1009,7 +1073,7 @@ pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str)
 		&f.store,
 		&mut *tx,
 		run,
-		content,
+		&[aidash_domain::agent_result::NoticeText::agent(content)],
 		format!("team-notice:test:{key}"),
 		None,
 		None,

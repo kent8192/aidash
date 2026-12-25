@@ -2,19 +2,28 @@
 use super::entry_inputs::PlanInputsSpec;
 use super::*;
 use crate::apps::execution::models::RunInput;
-use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
+use crate::apps::execution::models::subnodes::{SubnodeOperationReceipt, SubnodeRecord};
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
+use aidash_domain::agent_result::{
+	ExchangedFile, NoticeText, Notify, TeamNotice, render_quoted, render_texts,
+};
+use aidash_domain::coordination::call::CallRefusal;
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::topology::{
 	EntryPoint,
 	journal::{AppliedTopology, Change as JournalChange, ParticipantBinding, Route},
 };
 use aidash_domain::{
 	HandoffOutcome, Task, TeamActionOutcome, ToolContinuation, ToolOutcome, WorkReturnOutcome,
+	agent_result::PART_COMMITTED,
+	coordination,
 	federation::execution::node_handoff::ConfirmedInput,
 	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
+	tool::ReceiptRefusal,
 	topology::team::{Notice, NoticePart, Work},
 };
+use reinhardt::db::orm::Model as _;
 use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -263,14 +272,18 @@ async fn root_available(
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
 	if !root_available(access, root, true, false, None).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let context = access.context.clone();
 	access.context["subnode_read_threads"] = json!([root]);
 	let allowed = access.allowed(root, "thread.read").await;
 	access.context = context;
 	if !allowed? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
 }
@@ -598,21 +611,30 @@ async fn conduct_inner(
 		.collect();
 
 	if op == "work_handoff" {
-		let mut state = previous.ok_or(Error::Forbidden)?;
+		let mut state = previous.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		if state.runtime.conductor != Some(run.id) {
-			return Err(Error::Refused(format!(
-				"The team on Thread {} belongs to another Conductor Run. Reapply its current document (revision {}) before handing work over.",
-				task.thread_id, state.revision
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TeamOfOtherConductor {
+					thread: task.thread_id,
+					revision: state.revision,
+				}
+				.refused(),
+			));
 		}
 		if let Some(member) = ended_member(access, &state.runtime).await? {
 			// Name the team: a Conductor that also runs Task Plan entries
 			// otherwise reads this as a refusal for the entry it just applied
 			// and rebuilds its plan (#1409).
-			return Err(Error::Refused(format!(
-				"The team placed directly on Thread {} has an ended member, `{member}`. Reapply that Thread's current document (revision {}) before handing work over to it. Task Plan entries are separate: their members and Work Queue items start with task_plan_apply and need no work_handoff.",
-				task.thread_id, state.revision
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TeamHasEndedMember {
+					thread: task.thread_id,
+					revision: state.revision,
+					words: member.to_string(),
+				}
+				.refused(),
+			));
 		}
 		let text = content(input, "instruction")?;
 		let received = if run.is_local(f.config.deployment.as_str()) {
@@ -673,16 +695,17 @@ async fn conduct_inner(
 					{
 						member.receives_node_inputs = true;
 						for result in &handoff.inputs {
-							use std::fmt::Write as _;
-							let mut text = format!("Confirmed input Message {}", result.message);
-							for file in &result.attachments {
-								let _ = write!(
-									text,
-									"\n- Attachment {} SHA-256 {}",
-									file.id, file.sha256
-								);
-							}
-							notice.messages.push(text);
+							notice.messages.push(
+								TeamNotice::ConfirmedInput {
+									message: result.message,
+									attachments: result
+										.attachments
+										.iter()
+										.map(|file| (file.id, file.sha256.clone()))
+										.collect(),
+								}
+								.into(),
+							);
 						}
 					}
 				}
@@ -722,7 +745,7 @@ async fn conduct_inner(
 		return super::record_receipt(access, run, op, input, key, result).await;
 	}
 	if op != "topology_apply" {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal("a team operation has no handler".into()));
 	}
 	let previous_links = previous.as_ref().map(link_memberships).unwrap_or_default();
 	let revision = previous.as_ref().map_or(0, |s| s.revision);
@@ -821,7 +844,9 @@ async fn conduct_inner(
 			}
 		}
 		if let Some(old_id) = state.subnode {
-			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
+			let mut old = management.lock(old_id).await?.ok_or_else(|| {
+				Error::Internal("the Subnode a team was applied to is missing".into())
+			})?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
 				&& ((same_document
@@ -1061,10 +1086,13 @@ async fn conduct_inner(
 			}
 			updates.push(Notice {
 				recipient: Some(id.clone()),
-				messages: vec![format!(
-					"The team changed to revision {}. The current Topology is {document}.",
-					revision + 1,
-				)],
+				messages: vec![
+					TeamNotice::TopologyRevised {
+						revision: (revision + 1) as u64,
+						document: document.to_string(),
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			});
 			members.insert(id, m);
@@ -1072,13 +1100,18 @@ async fn conduct_inner(
 		}
 		management.access.subjects = subjects.clone();
 		let external_snapshot = t.external_snapshot(&id, (revision + 1) as u64);
-		let instruction = format!(
-			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
-		);
+		let instruction = TeamNotice::SeatAssigned {
+			participant: id.to_string(),
+			document: document.to_string(),
+		}
+		.notice()
+		.render();
 		let (child, agent) = if let Some(snapshot) = external_snapshot.as_ref() {
 			management
 				.task_for_external(
-					subnode.as_ref().ok_or(Error::Forbidden)?,
+					subnode
+						.as_ref()
+						.ok_or_else(|| Error::Internal("an applied team has no Subnode".into()))?,
 					snapshot,
 					&run.metadata(),
 					&format!("{key}:{id}"),
@@ -1089,7 +1122,9 @@ async fn conduct_inner(
 		} else {
 			management
 				.task_for(
-					subnode.as_ref().ok_or(Error::Forbidden)?,
+					subnode
+						.as_ref()
+						.ok_or_else(|| Error::Internal("an applied team has no Subnode".into()))?,
 					t.entry(),
 					&run.metadata(),
 					&format!("{key}:{id}"),
@@ -1108,6 +1143,7 @@ async fn conduct_inner(
 			if let Some(notice) =
 				task_pods::inspection::restart_notice(&mut **management.access.tx, old).await?
 			{
+				let notice = aidash_domain::agent_result::Notify::notice(&notice).render();
 				if !fresh {
 					return Err(Error::Conflict(format!(
 						"Participant {id} cannot continue from Task {old}. {notice} Final writes cannot be verified. Choose from: \"fresh\" to start from the Space Base."
@@ -1136,7 +1172,9 @@ async fn conduct_inner(
 			.as_ref()
 			.map(|prompt| RolePrompt::new(prompt.requester(), participant_position(&doc, &id)));
 		let Some(run) = receiver else {
-			return Err(Error::Forbidden);
+			return Err(Error::Internal(
+				"a team seat was applied without a receiver Run".into(),
+			));
 		};
 		park(management.access, f, run, role_prompt.clone()).await?;
 		members.insert(
@@ -1197,11 +1235,39 @@ async fn conduct_inner(
 		.filter_map(work_queues::ItemExecution::pinned_document)
 		.flat_map(|d| d.threads.iter().map(|t| t.id.clone()))
 		.collect();
+	let mut dropped = Vec::new();
 	for (thread_name, id) in std::mem::take(&mut runtime.links) {
 		if active_pinned_threads.contains(&thread_name) {
 			links.insert(thread_name, id);
-			continue;
+		} else {
+			dropped.push(id);
 		}
+	}
+	let dropped = crate::database::lock_order::SortedIds::new(dropped);
+	if !dropped.is_empty() {
+		// The document names these Threads only after later rows are locked, so
+		// they are not waited for (ADR 0256 section 1.8).
+		// orm-query-exception: `lock_order` adds the row locks to this query
+		crate::database::lock_order::late::query_all(
+			&mut **management.access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			dropped
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").is_in(dropped.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.to_owned(),
+			None,
+		)
+		.await?;
+	}
+	for id in dropped.iter().copied() {
 		// A link the new document drops becomes read-only from now on:
 		// `conducted::read_only` refuses every write to a closed nested Thread,
 		// and its Card's archive and deletion carry it. Keep the first drop time.
@@ -1254,12 +1320,16 @@ async fn conduct_inner(
 		.collect();
 	for (id, task) in departed {
 		if restarted.contains(&id) {
-			let replacement = state.runtime.members.get(&id).ok_or(Error::Forbidden)?;
+			let replacement = state.runtime.members.get(&id).ok_or_else(|| {
+				Error::Internal("a restarted team member has no replacement Run".into())
+			})?;
 			let change = JournalChange::MemberRestarted {
 				participant: id,
 				previous: task,
 				task: replacement.task,
-				run: replacement.run.ok_or(Error::Forbidden)?,
+				run: replacement.run.ok_or_else(|| {
+					Error::Internal("a restarted team member has no replacement Run".into())
+				})?,
 			};
 			state
 				.change(
@@ -1406,14 +1476,26 @@ async fn conduct_inner(
 }
 
 fn refusal(reason: &str) -> Error {
-	Error::Refused(reason.into())
+	Error::ToolRefused(
+		TeamToolRefusal::Rejected {
+			words: reason.into(),
+		}
+		.refused(),
+	)
 }
 
 fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 	input[key]
 		.as_str()
 		.filter(|s| !s.trim().is_empty())
-		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
+		.ok_or_else(|| {
+			Error::ToolRefused(
+				CallRefusal::FieldEmpty {
+					words: key.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
@@ -1509,11 +1591,12 @@ pub(crate) async fn start_script(
 		.runtime
 		.members
 		.get(&entry)
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?
 		.task;
 	let notice = Notice {
 		recipient: Some(entry),
-		messages: vec![task.description.clone()],
+		// A Duty script Task's description is a sentence of this Node, not an Agent's words.
+		messages: vec![NoticeText::records(task.description.clone())],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
@@ -1557,9 +1640,10 @@ async fn instruct_seat(
 		&& state.runtime.work.unfinished(who)
 		&& let Some(instruction) = state.state.playbook_instructions.get(who)
 	{
-		notice.messages.push(format!(
-			"Playbook instruction for seat {who}\n\n{instruction}"
-		));
+		notice.messages.extend([
+			TeamNotice::PlaybookInstruction { seat: who.clone() }.into(),
+			NoticeText::unrecorded(instruction.clone()),
+		]);
 		state
 			.change(
 				&mut **tx,
@@ -1628,7 +1712,9 @@ async fn deliver(
 				.map(|name| {
 					EntityRef::parse_short(name)
 						.filter(|reference| !reference.is_latest())
-						.ok_or(Error::Forbidden)
+						.ok_or_else(|| {
+							Error::Internal("a pinned Participant reference does not parse".into())
+						})
 				})
 				.transpose()?;
 			let request = format!("team-node:{}:{key}:{i}", sender.id);
@@ -1642,7 +1728,7 @@ async fn deliver(
 				root,
 				&target,
 				&request,
-				&notice.messages.join("\n\n"),
+				&render_texts(&notice.messages),
 				who,
 				state.revision,
 				// A Host Return pins its Completion Message for the Node (ADR 0216).
@@ -2020,14 +2106,18 @@ async fn deliver_queue_part(
 	key: String,
 	producer: Option<Uuid>,
 ) -> Result<()> {
-	let content = notice.messages.join("\n\n");
+	let texts = notice.messages;
+	let content = render_texts(&texts);
 	let Some(who) = notice.recipient else {
-		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let conductor = state
+			.runtime
+			.conductor
+			.ok_or_else(|| Error::Internal("a team has no Conductor Run".into()))?;
 		return work_queues::deliver_notice_in(
 			store,
 			tx,
 			conductor,
-			&content,
+			&texts,
 			key,
 			producer,
 			state.cause(),
@@ -2043,7 +2133,7 @@ async fn deliver_queue_part(
 		let delivery = work_queues::PendingNode::Notice {
 			seat: who,
 			target: aidash_domain::nodes::NodeAddress::parse(node)?,
-			content,
+			content: texts,
 		};
 		// The Fold releases the Node's pieces into runtime work. Journal that
 		// change in this transaction before NodeDelivery binds them by key.
@@ -2065,7 +2155,7 @@ async fn deliver_queue_part(
 		.members
 		.get(&who)
 		.or_else(|| state.runtime.draining_members.get(&who))
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?;
 	let receives_node_inputs = member.receives_node_inputs;
 	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
 	let pending = if let Some(run) = member.run {
@@ -2073,7 +2163,7 @@ async fn deliver_queue_part(
 			store,
 			tx,
 			run,
-			&content,
+			&texts,
 			key.clone(),
 			producer,
 			state.cause(),
@@ -2146,7 +2236,7 @@ pub(super) async fn wake(
 		.members
 		.get_mut(&who)
 		.or_else(|| state.runtime.draining_members.get_mut(&who))
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?;
 	member.returned = false;
 	if journaled_member {
 		member
@@ -2169,17 +2259,19 @@ pub(super) fn exchange_summary(
 	files: &[ChannelAttachment],
 	id: impl Fn(&ChannelAttachment) -> Uuid,
 ) -> String {
-	use std::fmt::Write as _;
-	let mut content = String::from("\n\nThread Attachments:");
-	for file in files {
-		let attachment = id(file);
-		let _ = write!(
-			content,
-			"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
-			file.filename, file.sha256, file.size_bytes
-		);
-	}
-	content
+	let files = files
+		.iter()
+		.map(|file| ExchangedFile {
+			filename: file.filename.clone(),
+			attachment: id(file),
+			sha256: file.sha256.clone(),
+			bytes: file.size_bytes,
+		})
+		.collect();
+	format!(
+		"\n\n{}",
+		TeamNotice::ThreadAttachments { files }.notice().render()
+	)
 }
 
 #[expect(
@@ -2317,12 +2409,17 @@ async fn deliver_local_part(
 				.members
 				.get(who)
 				.or_else(|| state.runtime.draining_members.get(who))
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::Internal("a team member is missing from the runtime".into())
+				})?;
 			let task = goals::task(&mut **access.tx, member.task, false).await?;
 			(member.run, task.thread_id)
 		}
 		None => {
-			let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
+			let id = state
+				.runtime
+				.conductor
+				.ok_or_else(|| Error::Internal("a team has no Conductor Run".into()))?;
 			let run = RunInput::queue_receiver(&mut **access.tx, id).await?;
 			// An admitted Conductor uses its private receiving Card here.
 			let source = if run.is_local(f.config.deployment.as_str()) {
@@ -2330,13 +2427,18 @@ async fn deliver_local_part(
 			} else {
 				crate::apps::workspaces::repositories::conducted::received_root(access, id)
 					.await?
-					.ok_or(Error::Forbidden)?
+					.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?
 					.thread_id
 			};
 			(Some(id), source)
 		}
 	};
-	let mut content = notice.messages.join("\n\n");
+	// When the Aidash file list follows, the words before it are marked.
+	let mut content = if matches!(origin, NoticeOrigin::Exchange(..)) {
+		render_quoted(&notice.messages)
+	} else {
+		render_texts(&notice.messages)
+	};
 	let mut key = key;
 	if let NoticeOrigin::Exchange(_, files, link) = origin {
 		if let Some(link) = link {
@@ -2387,7 +2489,7 @@ async fn deliver_local_part(
 			.members
 			.get(&participant)
 			.or_else(|| state.runtime.draining_members.get(&participant))
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?
 			.task;
 		work_queues::deliveries::bind_member(
 			&mut state.runtime,
@@ -2401,7 +2503,7 @@ async fn deliver_local_part(
 			.members
 			.get_mut(&participant)
 			.or_else(|| state.runtime.draining_members.get_mut(&participant))
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?;
 		let pending = id.is_none().then(|| (message.id, key.clone()));
 		if let Some(item) = &pending {
 			m.pending.push(item.clone());
@@ -2450,12 +2552,19 @@ pub(crate) async fn in_team(access: &mut Access, run: &Run) -> Result<bool> {
 
 /// Refuse a direct seat's Run whose Topology no longer gives it that seat.
 pub(crate) async fn require_current_seat(access: &mut Access, run: &Run) -> Result<()> {
-	let seat = run.context.external_agent_seat().ok_or(Error::Forbidden)?;
+	let seat = run
+		.context
+		.external_agent_seat()
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
 		seat_id, ..
 	} = &seat.authorization
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	};
 	seat_team(access, run)
 		.await?
@@ -2464,7 +2573,9 @@ pub(crate) async fn require_current_seat(access: &mut Access, run: &Run) -> Resu
 				.seats_external_agent(run.id, seat_id, &seat.entry)
 		})
 		.then_some(())
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))
 }
 
 /// What waits for this seat's answer: its item's work, or its team's work and the
@@ -2579,7 +2690,14 @@ fn find_external_item_request(
 				request_id: Some(&r.request_id),
 			})),
 	)
-	.map_err(|e| Error::Refused(e.message().into()))?;
+	.map_err(|e| {
+		Error::ToolRefused(
+			TeamToolRefusal::ExternalItemUnanswerable {
+				words: e.message().into(),
+			}
+			.refused(),
+		)
+	})?;
 	let link_thread = exec
 		.links
 		.get(&req.thread)
@@ -2618,7 +2736,7 @@ fn parse_named_result(input: &Value) -> Result<Option<&str>> {
 			result
 				.as_str()
 				.filter(|name| !name.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("Name the confirmed result.".into()))
+				.ok_or_else(|| Error::ToolRefused(CallRefusal::ConfirmedResultMissing.refused()))
 		})
 		.transpose()
 }
@@ -2706,11 +2824,11 @@ async fn stage_and_archive_exchange(
 			.await?;
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
 	let root_task = if let Some(plan_root) = plan_root {
 		crate::apps::workspaces::repositories::conducted::latest_root(access, plan_root)
 			.await?
-			.ok_or(Error::Forbidden)?
+			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?
 			.id
 	} else {
 		task.id
@@ -2765,8 +2883,8 @@ async fn participate_external_item_reply(
 	let named_result = parse_named_result(input)?;
 	let exit_return = state.document.exit_points.contains(&who.to_owned());
 	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
-		return Err(Error::Refused(
-			"Only a planned Task's Exit Point can confirm a result.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::ResultNotFromExitPoint.refused(),
 		));
 	}
 	let board_readers: Vec<String> = {
@@ -2810,18 +2928,19 @@ async fn participate_external_item_reply(
 	if file_exchange.is_some() || named_result.is_some() {
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
-				Error::Refused(
-					"The file exchange requires a local recipient on a declared relationship."
-						.into(),
-				)
+				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
 			})?;
 			let receiver_run = target.asker_run.ok_or_else(|| {
-				Error::Refused(format!(
-					"The file recipient {} has no local Run.",
-					target.asker
-				))
+				Error::ToolRefused(
+					TeamToolRefusal::FileRecipientWithoutRun {
+						words: target.asker.to_string(),
+					}
+					.refused(),
+				)
 			})?;
-			let receiver_agent = target.asker_agent.as_ref().ok_or(Error::Forbidden)?;
+			let receiver_agent = target.asker_agent.as_ref().ok_or_else(|| {
+				Error::Internal("a queued question has no asker to receive its files".into())
+			})?;
 			check_file_exchange_recipient(
 				access,
 				run,
@@ -2839,9 +2958,16 @@ async fn participate_external_item_reply(
 					.or_else(|| state.runtime.draining_members.get(reader))
 					.filter(|member| member.run.is_some())
 					.ok_or_else(|| {
-						Error::Refused(format!("The file recipient {reader} has no local Run."))
+						Error::ToolRefused(
+							TeamToolRefusal::FileRecipientWithoutRun {
+								words: reader.to_string(),
+							}
+							.refused(),
+						)
 					})?;
-				let member_run = member.run.ok_or(Error::Forbidden)?;
+				let member_run = member
+					.run
+					.ok_or_else(|| Error::Internal("a team member has no Run".into()))?;
 				check_file_exchange_recipient(
 					access,
 					run,
@@ -2903,11 +3029,15 @@ async fn participate_external_item_reply(
 		}
 		work_queues::answer_external_item_request(access, f, state, run, who, &target, text).await?
 	} else {
-		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
+		let link_thread = target.link_thread.ok_or_else(|| {
+			Error::Internal("a queued question has no asker to receive its files".into())
+		})?;
 		let item_audience = item_task_id
 			.map(aidash_domain::provenance::Audience::Item)
 			.ok_or_else(|| Error::Conflict("a started Work Queue item has no child Task".into()))?;
-		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
+		let receiver_run = target.asker_run.ok_or_else(|| {
+			Error::Internal("a queued question has no asker to receive its files".into())
+		})?;
 		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
 		let receiver_run_row = RunInput::queue_receiver(&mut **access.tx, receiver_run).await?;
 		let receiver_live = !receiver_task.status.is_terminal()
@@ -2921,7 +3051,9 @@ async fn participate_external_item_reply(
 				.queues
 				.get(&target.queue)
 				.and_then(|q| q.executions.get(&target.item))
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::Internal("the Queue journal lacks an item execution".into())
+				})?;
 			let doc = exec.pinned_document().unwrap_or(&state.document).clone();
 			let mut preview_work = exec.work.clone();
 			let preview_notices = preview_work
@@ -2970,7 +3102,9 @@ async fn participate_external_item_reply(
 						Ok::<_, Error>(notices)
 					})
 				})
-				.ok_or(Error::Forbidden)??;
+				.ok_or_else(|| {
+					Error::Internal("the Queue journal lacks an item progress".into())
+				})??;
 			let exchange_key = format!(
 				"{}{}:{key}:0{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -2980,8 +3114,8 @@ async fn participate_external_item_reply(
 			let mut exchange_content = notices
 				.iter()
 				.find(|n| n.recipient.as_deref() == Some(target.asker.as_str()))
-				.map(|n| n.messages.join("\n\n"))
-				.unwrap_or_else(|| text.to_owned());
+				.map(|n| render_quoted(&n.messages))
+				.unwrap_or_else(|| render_quoted(&[NoticeText::agent(text)]));
 			append_exchange_summary(&mut exchange_content, &files, &exchange_key);
 			let exchange_audience = aidash_domain::provenance::Audience::Run(receiver_run);
 			let (exchange_msg, inserted) = Message::publish_message_keyed(
@@ -3048,7 +3182,7 @@ async fn participate_external_item_reply(
 				.await?;
 			}
 		} else {
-			let mut post_text = text.to_owned();
+			let mut post_text = render_quoted(&[NoticeText::agent(text)]);
 			append_exchange_summary(&mut post_text, &files, &post_key);
 			let (post_msg, inserted) = post_to_thread(
 				access,
@@ -3147,7 +3281,14 @@ async fn participate_external_item_reply(
 				state,
 				Notice {
 					recipient: Some(reader),
-					messages: vec![format!("Board note from {who}: {text}")],
+					messages: vec![
+						TeamNotice::BoardNote {
+							from: who.to_string(),
+							thread: None,
+						}
+						.into(),
+						NoticeText::agent(text.to_owned()),
+					],
 					pieces: Vec::new(),
 				},
 				&sender_subject,
@@ -3173,10 +3314,15 @@ async fn participate_external_item_reply(
 			state,
 			Notice {
 				recipient: None,
-				messages: vec![format!(
-					"Exit Point {who} confirmed result {name}. Thread {} Message {version}.",
-					run.thread_id
-				)],
+				messages: vec![
+					TeamNotice::ResultConfirmed {
+						participant: who.to_owned(),
+						name: name.to_owned(),
+						thread: run.thread_id,
+						message: version,
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			},
 			&sender_subject,
@@ -3256,11 +3402,14 @@ pub(super) async fn notify_send_hold(
 	Ok(())
 }
 
+/// The receipt of a call the team's journal refused.
 pub(super) fn send_refusal(reason: &topology::journal::Refusal) -> Value {
+	let refusal = ReceiptRefusal::Team(reason.clone());
 	if *reason == topology::journal::Refusal::SendHeld {
-		json!({"status":"refused","code":"send_held","reason":"send_held"})
+		// Readers of the receipt match this code.
+		json!({"status":"refused","code":"send_held","reason":"send_held","refusal":refusal})
 	} else {
-		json!({"status":"refused","code":"refused","reason":format!("{reason:?}")})
+		json!({"status":"refused","code":"refused","reason":reason.to_string(),"refusal":refusal})
 	}
 }
 
@@ -3289,7 +3438,9 @@ async fn participate_inner(
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let plan_root = parent_thread(access, root).await?;
 	for card in plan_root.into_iter().chain([root]) {
 		if matches!(op, "queue_delivery_read" | "queue_wave_read") {
@@ -3304,23 +3455,27 @@ async fn participate_inner(
 			"The Participant's Run no longer accepts work.".into(),
 		));
 	}
-	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	let mut state = saved(access, root).await?.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	if state.runtime.stopped.is_some() {
-		return Err(Error::Refused("This team has stopped.".into()));
+		return Err(Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()));
 	}
 	// Only a member of the Topology's live Subnode, in its Thread, may act.
-	native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("state").eq("active"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **access.tx)
-	.await?
-	.ok_or(Error::Forbidden)?;
+	let subnode = state
+		.subnode
+		.ok_or_else(|| Error::Internal("the Subnode a team was applied to is missing".into()))?
+		.0;
+	SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_id().eq(subnode))
+		.filter(SubnodeRecord::field_thread_id().eq(run.thread_id))
+		.filter(SubnodeRecord::field_state().eq("active"))
+		.all_with_executor(access.tx.native_mut())
+		.await
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(Error::from)?
+		.pop()
+		.ok_or_else(|| Error::Internal("the Subnode a team was applied to is missing".into()))?;
 	let (who, in_queue_item) = if let Some(id) = state
 		.runtime
 		.members
@@ -3336,8 +3491,9 @@ async fn participate_inner(
 	{
 		(id, false)
 	} else {
-		let id = work_queues::participant_for_task(&state.runtime, run.task_id)
-			.ok_or(Error::Forbidden)?;
+		let id = work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+		)?;
 		(id, true)
 	};
 	// Reads always re-evaluate authority, even when the caller reuses a call key.
@@ -3397,7 +3553,7 @@ async fn participate_inner(
 	if in_queue_item {
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
 		let result = work_queues::participate_in_item(
 			access,
 			f,
@@ -3499,8 +3655,8 @@ async fn participate_inner(
 				.get("question")
 				.is_some_and(|question| !question.is_null()))
 	{
-		return Err(Error::Invalid(
-			"Name the result to confirm while work continues.".into(),
+		return Err(Error::ToolRefused(
+			CallRefusal::ConfirmedResultMissing.refused(),
 		));
 	}
 	if op == "work_return"
@@ -3509,7 +3665,7 @@ async fn participate_inner(
 		let target = question["task"]
 			.as_str()
 			.and_then(|id| Uuid::parse_str(id).ok())
-			.ok_or_else(|| Error::Invalid("question.task must name the Node Task".into()))?;
+			.ok_or_else(|| Error::ToolRefused(CallRefusal::QuestionTaskMissing.refused()))?;
 		let (event, _) = state
 			.append(
 				&mut **access.tx,
@@ -3547,10 +3703,15 @@ async fn participate_inner(
 	if op == "topology_request"
 		&& let Some(change) = input.get("task_plan")
 	{
-		let plan_root = plan_root.ok_or(Error::Forbidden)?;
+		let plan_root = plan_root.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let proposal = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		let sender = run.executor_subject(f.config.deployment.as_str());
-		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let reviewer = state
+			.runtime
+			.conductor
+			.ok_or_else(|| Error::Internal("a team has no Conductor Run".into()))?;
 		let held = state.state.send_holds.contains_key(&who);
 		let mut review = if held {
 			Value::Null
@@ -3588,6 +3749,10 @@ async fn participate_inner(
 				.await?;
 			if let JournalChange::Refused(reason) = &event.change {
 				review = send_refusal(reason);
+				// The proposal is already saved, unless a send hold kept it from being made.
+				if !held {
+					review[PART_COMMITTED] = json!(true);
+				}
 			}
 			if event.send_hold.is_some() {
 				notices.pop();
@@ -3627,7 +3792,9 @@ async fn participate_inner(
 	let written = input["thread"].as_str().unwrap_or("");
 	let link = match op {
 		"ask" | "write_note" => state.runtime.links.get(written).copied(),
-		_ if input.get("thread").is_some() => return Err(Error::Forbidden),
+		_ if input.get("thread").is_some() => {
+			return Err(Error::Invalid("this team operation takes no thread".into()));
+		}
 		_ => None,
 	};
 	let request_id = input
@@ -3686,7 +3853,11 @@ async fn participate_inner(
 			None => state.runtime.work.return_links(&who),
 		};
 		for (written, askers) in return_links {
-			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
+			let id = *state
+				.runtime
+				.links
+				.get(&written)
+				.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 			return_threads.insert(id);
 			posts.insert(id, askers.into_iter().collect());
 		}
@@ -3702,10 +3873,7 @@ async fn participate_inner(
 		"ask" => {
 			let to = content(&input, "to")?;
 			if work_queues::queued_member_ids(&state.runtime).contains(to) {
-				return Err(Error::Refused(
-					"Cannot ask into a Work Queue from outside; use pass or queue_enqueue instead."
-						.into(),
-				));
+				return Err(Error::ToolRefused(TeamToolRefusal::AskIntoQueue.refused()));
 			}
 			if !state.state.send_holds.contains_key(&who)
 				&& let Err(cycle) = work_queues::check_outside_ask(&state, &who, to)
@@ -3713,6 +3881,12 @@ async fn participate_inner(
 				let notice = format!(
 					"The ask from {who} to {to} on {written} would deadlock with outstanding work: {cycle}"
 				);
+				let told = TeamNotice::AskDeadlock {
+					from: who.to_string(),
+					to: to.to_owned(),
+					thread: written.to_owned(),
+					cycle: Some(cycle.to_string()),
+				};
 				deliver_local(
 					access,
 					f,
@@ -3720,7 +3894,7 @@ async fn participate_inner(
 					&mut state,
 					Notice {
 						recipient: None,
-						messages: vec![notice.clone()],
+						messages: vec![told.into()],
 						pieces: Vec::new(),
 					},
 					&run.executor_subject(f.config.deployment.as_str()),
@@ -3731,7 +3905,13 @@ async fn participate_inner(
 					),
 				)
 				.await?;
-				let result = json!({"status":"refused","code":"circular_wait","reason":notice});
+				let refusal =
+					ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+						words: notice.clone(),
+						notified: true,
+					});
+				let result = json!({"status":"refused","code":"circular_wait","reason":notice,
+					"refusal":refusal,PART_COMMITTED:true});
 				SubnodeOperationReceipt::save(
 					&mut **access.tx,
 					&access.identity.tenant,
@@ -3755,9 +3935,8 @@ async fn participate_inner(
 			let choice = input
 				.get("loop")
 				.map(|choice| {
-					serde_json::from_value(choice.clone()).map_err(|_| {
-						Error::Invalid("Choose loop: \"continue\" or \"break\".".into())
-					})
+					serde_json::from_value(choice.clone())
+						.map_err(|_| Error::ToolRefused(CallRefusal::LoopChoiceInvalid.refused()))
 				})
 				.transpose()?;
 			let max_rounds = u64::from(
@@ -3775,8 +3954,8 @@ async fn participate_inner(
 					.map(|item| (name.clone(), item.item_id.clone()))
 			}) {
 				if file_exchange.is_some() {
-					return Err(Error::Refused(
-						"Write Work Queue outputs in the item's assigned directory.".into(),
+					return Err(Error::ToolRefused(
+						TeamToolRefusal::OutputOutsideItem.refused(),
 					));
 				}
 				// Record the intent now. Only settlement of this item's Goal can
@@ -3866,12 +4045,14 @@ async fn participate_inner(
 		},
 		"topology_request" => Route::TopologyRequested {
 			from: who.clone(),
-			message: request.ok_or(Error::Forbidden)?,
+			message: request.ok_or_else(|| {
+				Error::Internal("a Topology request has no request message".into())
+			})?,
 			reason: text.into(),
 			request_id: None,
 			item: None,
 		},
-		_ => return Err(Error::Forbidden),
+		_ => return Err(Error::Internal("a team operation has no handler".into())),
 	};
 	let (event, mut notices) = state
 		.append(
@@ -3886,10 +4067,16 @@ async fn participate_inner(
 		let mut output = send_refusal(reason);
 		if matches!(reason,topology::journal::Refusal::Invalid(detail) if detail == topology::team::CIRCULAR_WAIT)
 		{
+			let to = content(&input, "to")?;
 			let notice = format!(
-				"The ask from {who} to {to} on {written} would deadlock with outstanding work.",
-				to = content(&input, "to")?
+				"The ask from {who} to {to} on {written} would deadlock with outstanding work."
 			);
+			let told = TeamNotice::AskDeadlock {
+				from: who.to_string(),
+				to: to.to_owned(),
+				thread: written.to_owned(),
+				cycle: None,
+			};
 			deliver_local(
 				access,
 				f,
@@ -3897,7 +4084,7 @@ async fn participate_inner(
 				&mut state,
 				Notice {
 					recipient: None,
-					messages: vec![notice.clone()],
+					messages: vec![told.into()],
 					pieces: Vec::new(),
 				},
 				&run.executor_subject(f.config.deployment.as_str()),
@@ -3908,7 +4095,12 @@ async fn participate_inner(
 				),
 			)
 			.await?;
-			output = json!({"status":"refused","code":"circular_wait","reason":notice});
+			let refusal = ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+				words: notice.clone(),
+				notified: true,
+			});
+			output = json!({"status":"refused","code":"circular_wait","reason":notice,
+				"refusal":refusal,PART_COMMITTED:true});
 		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3930,15 +4122,30 @@ async fn participate_inner(
 		post_body = prior.render_pass(&who, text);
 		let pass = prior
 			.pass(&state.document, &who, text, choice, max_rounds)
-			.map_err(|reason| Error::Refused(reason.into()))?;
+			.map_err(|reason| {
+				Error::ToolRefused(
+					TeamToolRefusal::Rejected {
+						words: reason.into(),
+					}
+					.refused(),
+				)
+			})?;
 		for (thread, recipients) in pass.destinations {
-			let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+			let id = *state
+				.runtime
+				.links
+				.get(&thread)
+				.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 			posts.insert(id, recipients.into_iter().collect());
 		}
 		if let Some(links) = pass.returned_links {
 			returned_work = true;
 			for (thread, askers) in links {
-				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+				let id = *state
+					.runtime
+					.links
+					.get(&thread)
+					.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
 				return_threads.insert(id);
 				let readers = posts.entry(id).or_default();
 				readers.extend(askers);
@@ -3951,8 +4158,9 @@ async fn participate_inner(
 				.runtime
 				.links
 				.get(&stop.thread)
-				.ok_or(Error::Forbidden)?;
-			let notice = stop.message();
+				.ok_or_else(|| Error::Internal("a routed link has no Thread".into()))?;
+			let stopped = stop.notice();
+			let notice = stopped.notice().render();
 			let audience = aidash_domain::provenance::Audience::Thread(thread);
 			let sender = run.executor_subject(f.config.deployment.as_str());
 			let stop_key = format!("team-round-ceiling:{key}:{i}");
@@ -3971,7 +4179,7 @@ async fn participate_inner(
 			.await?;
 			ceiling_notices.push(Notice {
 				recipient: None,
-				messages: vec![notice],
+				messages: vec![stopped.into()],
 				pieces: Vec::new(),
 			});
 		}
@@ -4033,17 +4241,21 @@ async fn participate_inner(
 			.threads
 			.iter()
 			.find(|thread| state.runtime.links.get(&thread.id) == Some(id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		if !thread.writers.contains(&who) {
 			if !return_threads.contains(id) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			relay_threads.insert(*id);
 		}
 	}
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
@@ -4051,8 +4263,8 @@ async fn participate_inner(
 	let named_result = parse_named_result(&input)?;
 	let exit_return = op == "work_return" && state.document.exit_points.contains(&who);
 	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
-		return Err(Error::Refused(
-			"Only a planned Task's Exit Point can confirm a result.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::ResultNotFromExitPoint.refused(),
 		));
 	}
 	if file_exchange.is_some() || named_result.is_some() {
@@ -4067,16 +4279,16 @@ async fn participate_inner(
 			&& !to_conductor
 			&& named_result.is_none()
 		{
-			return Err(Error::Refused(
-				"The file exchange requires a local recipient on a declared relationship.".into(),
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::FileRecipientNotRelated.refused(),
 			));
 		}
 		for (recipient, thread) in &recipients {
 			// An exchange publishes attachments under the sending Run.
 			if file_exchange.is_some() && relay_threads.contains(thread) {
-				return Err(Error::Refused(
-                    "Only a Thread writer can attach files to this reply. Return the answer without files.".into(),
-                ));
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::ReplyCannotAttach.refused(),
+				));
 			}
 			let member = state
 				.runtime
@@ -4085,9 +4297,16 @@ async fn participate_inner(
 				.or_else(|| state.runtime.draining_members.get(recipient))
 				.filter(|member| member.run.is_some())
 				.ok_or_else(|| {
-					Error::Refused(format!("The file recipient {recipient} has no local Run."))
+					Error::ToolRefused(
+						TeamToolRefusal::FileRecipientWithoutRun {
+							words: recipient.to_string(),
+						}
+						.refused(),
+					)
 				})?;
-			let member_run = member.run.ok_or(Error::Forbidden)?;
+			let member_run = member
+				.run
+				.ok_or_else(|| Error::Internal("a team member has no Run".into()))?;
 			check_file_exchange_recipient(
 				access,
 				run,
@@ -4122,19 +4341,22 @@ async fn participate_inner(
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
 			dispatch =
 				super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
-			let text = format!(
-				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
-				run.thread_id, message.id
-			);
+			let told: NoticeText = TeamNotice::ResultConfirmed {
+				participant: who.to_owned(),
+				name: name.to_owned(),
+				thread: run.thread_id,
+				message: message.id,
+			}
+			.into();
 			if let Some(notice) = notices.iter_mut().find(|notice| notice.recipient.is_none()) {
-				notice.messages.push(text);
+				notice.messages.push(told);
 			} else {
 				if let Some(exchange) = &mut exchange {
 					exchange.conductor = true;
 				}
 				notices.push(Notice {
 					recipient: None,
-					messages: vec![text],
+					messages: vec![told],
 					pieces: Vec::new(),
 				});
 			}
@@ -4175,7 +4397,14 @@ async fn participate_inner(
 					{
 						notices.push(Notice {
 							recipient: Some(reader),
-							messages: vec![format!("Board note from {who}: {post_body}")],
+							messages: vec![
+								TeamNotice::BoardNote {
+									from: who.to_string(),
+									thread: None,
+								}
+								.into(),
+								NoticeText::agent(post_body.clone()),
+							],
 							pieces: Vec::new(),
 						});
 					}
@@ -4186,7 +4415,14 @@ async fn participate_inner(
 	for thread in posts.into_keys() {
 		let post_key = format!("team-post:{key}:{thread}");
 		if relay_threads.contains(&thread) {
-			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
+			let answer = render_texts(&[
+				TeamNotice::AnswerRelayed {
+					from: who.to_string(),
+					run: run.id,
+				}
+				.into(),
+				NoticeText::agent(text.to_owned()),
+			]);
 			Message::publish_message(
 				&mut **access.tx,
 				crate::apps::workspaces::models::NewMessage {
@@ -4226,10 +4462,12 @@ async fn participate_inner(
 	if let Some(cycle) = state.runtime.work.wait_cycle() {
 		notices.push(Notice {
 			recipient: None,
-			messages: vec![format!(
-				"The current work waits in a cycle: {}.",
-				cycle.join(" → ")
-			)],
+			messages: vec![
+				TeamNotice::WaitCycle {
+					cycle: cycle.into_iter().map(str::to_owned).collect(),
+				}
+				.into(),
+			],
 			pieces: Vec::new(),
 		});
 	}
@@ -4411,12 +4649,16 @@ pub(crate) async fn requester_note(
 		.threads
 		.iter()
 		.find(|l| &l.id == name)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if resource.attributes["owner"] != access.identity.subject {
 		access.require(&resource, "thread.read").await?;
 		let writer=state.document.participants.iter().any(|seat|matches!(seat, Participant::Person{id,person,..} if person==&access.identity.subject && link.writers.contains(id)));
 		if !writer {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	let root_task =
@@ -4450,10 +4692,13 @@ pub(crate) async fn requester_note(
 		.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '-' | '_'))
 		.filter_map(|word| word.strip_prefix('@').map(str::to_owned))
 		.collect();
+	// A Run posts with a child credential under its person's name.
+	let delegated = !crate::apps::identity::services::person::wrote_as_person(access).await?;
 	let (event, mut notices) = state
 		.append(
 			&mut **access.tx,
 			JournalChange::Routed(Route::PersonNote {
+				delegated,
 				from,
 				message: message.id,
 				thread: name.clone(),
@@ -4488,7 +4733,10 @@ pub(crate) async fn requester_note(
 	Message::record_routing(&mut **access.tx, message, &event).await?;
 	let delivered = !notices.is_empty() || event.send_hold.is_some();
 	for notice in notices {
-		let recipient = notice.recipient.as_ref().ok_or(Error::Forbidden)?;
+		let recipient = notice
+			.recipient
+			.as_ref()
+			.ok_or_else(|| Error::Internal("a delivered notice names no recipient".into()))?;
 		let key = format!("team-person:{}:{recipient}", message.id);
 		deliver_local(
 			access,
@@ -4656,7 +4904,9 @@ pub(crate) async fn generated(
 		return Ok(());
 	};
 	if &member.agent != agent {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let id: Uuid = native::query_scalar(
 		&Query::select()
@@ -4673,7 +4923,9 @@ pub(crate) async fn generated(
 		return if previous == id {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
 		};
 	}
 	if state.runtime.stopped.is_some() {
@@ -4692,7 +4944,7 @@ pub(crate) async fn generated(
 		.iter()
 		.find(|(_, m)| m.task == task)
 		.map(|(id, _)| id.clone())
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("a team member is missing from the runtime".into()))?;
 	member.run = Some(id);
 	for (message, key) in std::mem::take(&mut member.pending) {
 		let message: aidash_domain::Message = crate::database::query_as(
@@ -4829,7 +5081,7 @@ pub(crate) async fn returned(
 		}
 		JournalChange::Refused(reason) => {
 			return Err(Error::Conflict(format!(
-				"Subnode transition refused: {reason:?}"
+				"Subnode transition refused: {reason}"
 			)));
 		}
 		_ => json!({"returned":true}),
@@ -4844,7 +5096,7 @@ pub(crate) async fn returned(
 		{
 			notice
 				.messages
-				.push(format!("Node result version is Message {version}."));
+				.push(TeamNotice::NodeResultVersion { message: version }.into());
 		}
 		deliver_local(
 			access,
@@ -5180,7 +5432,7 @@ mod tests {
 		let err = find_external_item_request(&state, "expert", None)
 			.err()
 			.expect("ambiguous unkeyed return must refuse");
-		assert!(matches!(err, Error::Refused(_)));
+		assert!(matches!(err, Error::ToolRefused(_)));
 
 		let targeted = find_external_item_request(&state, "expert", Some("req-2"))
 			.unwrap()
@@ -5316,9 +5568,10 @@ mod tests {
 		let file = attachment(file_id);
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);
-		assert!(content.contains("Thread Attachments:"));
-		assert!(content.contains(&format!("attachment {expected_id}")));
-		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
+		assert!(content.contains("Aidash notice [thread_attachments]"));
+		assert!(content.contains(&format!("\"attachment\":\"{expected_id}\"")));
+		assert!(content.contains("\"sha256\":\"deadbeef\""));
+		assert!(content.contains("\"bytes\":256"));
 	}
 
 	#[rstest::rstest]
@@ -5414,7 +5667,7 @@ mod tests {
 		));
 		let message: aidash_domain::Message = serde_json::from_value(json!({
 			"id": Uuid::from_u128(2), "thread_id": Uuid::from_u128(3), "sender": "alice",
-			"content": text, "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
+			"content": render_texts(std::slice::from_ref(&text)), "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
 		}))
 		.unwrap();
 		assert!(matches!(
@@ -5455,7 +5708,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: "hi".into(),
+				content: vec![NoticeText::agent("hi")],
 			},
 		);
 		assert!(!is_settled(&state));
@@ -5469,7 +5722,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: "hi".into(),
+				content: vec![NoticeText::agent("hi")],
 			},
 		);
 		assert!(!is_settled(&state));
@@ -5515,11 +5768,19 @@ mod tests {
 	fn send_refusal_formats_send_held_and_other_refusals() {
 		assert_eq!(
 			send_refusal(&topology::journal::Refusal::SendHeld),
-			json!({"status":"refused","code":"send_held","reason":"send_held"})
+			json!({"status":"refused","code":"send_held","reason":"send_held",
+				"refusal":{"team":"send_held"}})
 		);
 		assert_eq!(
-			send_refusal(&topology::journal::Refusal::Stopped),
-			json!({"status":"refused","code":"refused","reason":"Stopped"})
+			send_refusal(&topology::journal::Refusal::StaleHolder),
+			json!({"status":"refused","code":"refused",
+				"reason":topology::journal::Refusal::StaleHolder.to_string(),
+				"refusal":{"team":"stale_holder"}})
+		);
+		assert!(
+			!topology::journal::Refusal::StaleHolder
+				.to_string()
+				.contains("StaleHolder")
 		);
 	}
 }

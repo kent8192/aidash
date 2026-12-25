@@ -9,6 +9,10 @@ use crate::{
 	store::Store,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::{
+	capabilities::faults::{FaultKind, PodCause},
+	tool::ReceiptRefusal,
+};
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -64,12 +68,16 @@ async fn with_run_access<T>(
 		// Authority is checked before existence is disclosed: a missing run and a run
 		// outside the caller's immutable grant both answer with the same 403.
 		let unavailable = |error| match error {
-			Error::NotFound(_) => Error::Forbidden,
+			Error::NotFound(_) => {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+			}
 			error => error,
 		};
 		let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		execution::inherit_run_authority(access, &run)
 			.await
 			.map_err(unavailable)?;
@@ -100,7 +108,7 @@ async fn with_viewer_run_access<T>(
 			.run_for_interaction(id)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 					Error::NotFound("run unavailable".into())
 				}
 				error => error,
@@ -154,7 +162,7 @@ pub(crate) async fn areas(
 		for area in rows.into_iter().take(50) {
 			match sessions::authorize(access, &area, "file.read").await {
 				Ok(()) => items.push(area),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -217,7 +225,7 @@ async fn dispatch_inner(
 	input: Value,
 ) -> Result<Envelope> {
 	use super::service::Invocation;
-	use crate::apps::execution::repositories::subnodes;
+	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let key = Uuid::new_v4().to_string();
 	let writes = !matches!(
@@ -231,12 +239,14 @@ async fn dispatch_inner(
 	let mut admitted = None;
 	let mut drawn = None;
 	let mut rounds = 0;
-	let (policy_revision, metadata, request) = loop {
-		let (revision, metadata, invocation) =
+	let (policy_revision, (tenant, principal), metadata, request) = loop {
+		let (revision, caller, metadata, invocation) =
 			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
 				let revision = access.snapshot.revision;
 				if admitted.is_some_and(|admitted| admitted != revision) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				if writes {
 					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
@@ -251,13 +261,18 @@ async fn dispatch_inner(
 					drawn.take(),
 				)
 				.await?;
-				Ok((revision, run.metadata(), invocation))
+				// The principal whose request rows hold this call's patch claim.
+				let caller = (
+					access.identity.tenant.clone(),
+					access.identity.subject.clone(),
+				);
+				Ok((revision, caller, run.metadata(), invocation))
 			})
 			.await?;
 		admitted = Some(revision);
 		match invocation {
 			Invocation::Complete(output) => return Ok(*output),
-			Invocation::Pod(request) => break (revision, metadata, request),
+			Invocation::Pod(request) => break (revision, caller, metadata, request),
 			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
 				rounds += 1;
 				drawn = Some(work.execute(&f.store, outside).await?);
@@ -265,7 +280,12 @@ async fn dispatch_inner(
 			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 		}
 	};
-	let ran = request.execute(outside, &metadata).await;
+	let claims = RequestPatchClaims {
+		store: &f.store,
+		tenant: &tenant,
+		principal: &principal,
+	};
+	let ran = request.execute(outside, &metadata, &claims).await;
 	with_run_access(outside, &f, actor, id, async |access, run| {
 		if access.snapshot.revision != policy_revision {
 			return Err(
@@ -278,9 +298,30 @@ async fn dispatch_inner(
 		}
 		let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
 		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+		answer_person(&output)?;
 		service::envelope(output)
 	})
 	.await
+}
+
+/// A person's client keeps its idempotency key only after an error. A call whose receipt
+/// says it did not succeed is therefore answered with the status and sentence of that
+/// receipt's `error`, so the same patch can be asked for again (#2188).
+fn answer_person(output: &aidash_domain::capabilities::files::Envelope) -> Result<()> {
+	let Ok(ReceiptRefusal::Pod(PodCause::Ended(end))) =
+		serde_json::from_value(output.result["refusal"].clone())
+	else {
+		return Ok(());
+	};
+	Err(match end.kind() {
+		FaultKind::Invalid => Error::Invalid(end.sentence()),
+		FaultKind::Conflict => Error::Conflict(end.sentence()),
+		FaultKind::NotFound => Error::NotFound(end.sentence()),
+		// Only a withdrawn authority ends a command as forbidden.
+		FaultKind::Forbidden => {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+		}
+	})
 }
 
 pub(crate) async fn shell(
@@ -1187,7 +1228,7 @@ pub(crate) async fn reference_list(
 		for id in ids.into_iter().take(50) {
 			match super::references::inspect(access, id).await {
 				Ok(v) => items.push(v),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(e) => return Err(e),
 			}
 		}
@@ -1301,9 +1342,7 @@ async fn may_stop(
 	{
 		Ok(_) => Ok(true),
 		Err(
-			aidash_application::Error::Forbidden
-			| aidash_application::Error::ForbiddenBecause(_)
-			| aidash_application::Error::NotFound(_),
+			aidash_application::Error::ForbiddenBecause(_) | aidash_application::Error::NotFound(_),
 		) => Ok(false),
 		Err(error) => Err(error.into()),
 	}
@@ -1587,16 +1626,15 @@ pub(crate) async fn set_preview_limits(
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new(CorePreviewLimits::table_name()))
 				.and_where(Expr::col("tenant").eq(Expr::value(input.tenant.clone())));
-			let stored = crate::database::lock_order::query_optional(
+			// The decision above has written its audit record, which ranks last.
+			let stored = crate::database::lock_order::late::query_optional(
 				tx.as_mut(),
 				crate::database::lock_order::LockResource::CorePreviewLimits,
 				vec![crate::database::lock_order::LockKey::Text(
 					input.tenant.clone(),
 				)],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				query,
-				None,
 			)
 			.await?
 			.map(|row| {

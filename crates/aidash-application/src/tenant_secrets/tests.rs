@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use std::collections::BTreeMap;
 use tokio::sync::Mutex;
 
@@ -104,7 +105,7 @@ impl Repository for Repo {
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
 		if std::mem::take(&mut data.refuse_save) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let existing = data
 			.rows
@@ -473,7 +474,13 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 			"actor",
 		)
 		.await;
-	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	assert!(
+		matches!(
+			refused,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{refused:?}"
+	);
 	let state = store.state.lock().await;
 	assert_eq!(state.len(), usize::from(exists));
 	assert!(
@@ -1682,6 +1689,21 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 		aidash_capability::tenant_secret::header_valid(name),
 		"{name}"
 	);
+}
+
+#[tokio::test]
+async fn a_missing_fingerprint_key_is_a_server_fault() {
+	let (mut service, _, _) = service();
+	service.fingerprint_key = None;
+	let result = service
+		.put(
+			"alpha",
+			"search",
+			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await;
+	assert!(matches!(result, Err(Error::Internal(_))));
 }
 
 /// Listing the Store outlasted the claim and a replacement committed meanwhile.

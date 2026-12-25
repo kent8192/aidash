@@ -1,5 +1,6 @@
 //! Execution Summary: the bounded, structured, merge-only Summary Stage output.
 use super::{ContextEvent, HistoryEntry};
+use crate::agent_result::{Recorded, payload};
 use crate::registry::EntityRef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -300,19 +301,20 @@ impl SummaryContent {
 					// A running command reports a null `exit_code`, and `holds`
 					// matches only a string or a number: any other field is no
 					// outcome.
+					let data = payload(result);
 					let outcome = ["exit_code", "status", "error"]
 						.iter()
 						.find_map(|key| {
-							result
-								.get(*key)
+							data.get(*key)
 								.filter(|value| value.is_string() || value.is_number())
 						})
-						.unwrap_or(result);
+						.unwrap_or(data);
 					let text = match outcome {
 						Value::String(value) => value.clone(),
 						_ => outcome.to_string(),
 					};
-					if !text.is_empty() && text.len() <= 128 {
+					let short = !text.is_empty() && text.len() <= 128;
+					if short {
 						if failed_result(result) {
 							content
 								.decisions
@@ -323,7 +325,9 @@ impl SummaryContent {
 								outcome: text,
 							});
 						}
-					} else {
+					}
+					// An error whose quoted words were cut is short by its status alone.
+					if !short || crate::agent_result::has_offloaded_quote(result) {
 						large_results = Some(match large_results {
 							Some((first, _)) => (first, entry.seq),
 							None => (entry.seq, entry.seq),
@@ -452,9 +456,10 @@ impl SummaryContent {
 					verification.reference.clone(),
 				));
 			};
+			let data = payload(result);
+			let written = data.to_string();
 			if failed_result(result)
-				|| (!holds(result, &verification.outcome)
-					&& result.to_string() != verification.outcome)
+				|| (!holds(data, &verification.outcome) && written != verification.outcome)
 			{
 				return Err(Rejection::UnprovenOutcome(verification.reference.clone()));
 			}
@@ -566,12 +571,9 @@ pub fn absorbable(event: &ContextEvent) -> bool {
 	)
 }
 
-/// A failed tool call: its result carries a non-null top-level `error`, or the
-/// MCP `is_error`/`isError` flag the decision view also honors.
+/// A call that did not succeed: its stored result holds no `data`.
 fn failed_result(result: &Value) -> bool {
-	result.get("error").is_some_and(|error| !error.is_null())
-		|| result.get("is_error") == Some(&Value::Bool(true))
-		|| result.get("isError") == Some(&Value::Bool(true))
+	Recorded::read(result).and_then(Recorded::data).is_none()
 }
 
 /// Whether one absorbed tool event states `artifact`: a complete scalar in its
@@ -586,7 +588,7 @@ fn states(event: &ContextEvent, artifact: &ArtifactRef) -> bool {
 	if failed_result(result) {
 		return false;
 	}
-	let stated = |value: &str| holds(&call.arguments, value) || holds(result, value);
+	let stated = |value: &str| holds(&call.arguments, value) || holds(payload(result), value);
 	stated(&artifact.reference) && (artifact.revision.is_empty() || stated(&artifact.revision))
 }
 

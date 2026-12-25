@@ -131,6 +131,29 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 	(thread, add_task(store, thread, "OPEN").await)
 }
 
+/// Name the Tasks this one waits for. Triggers keep `task_dependencies` in step.
+async fn set_dependencies(store: &Store, task: Uuid, dependencies: Vec<Uuid>) {
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::Tasks,
+		vec![LockKey::Uuid(task)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("dependencies"),
+					crate::database::uuid_array(dependencies),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
 /// Any status but `OPEN` needs an owner.
 async fn add_task(store: &Store, thread: Uuid, status: &str) -> Uuid {
 	let task = Uuid::new_v4();
@@ -1022,16 +1045,11 @@ async fn sound_superset_producer_contract_and_future_suppression(
 	}
 
 	// 7. task_dependencies satisfaction via dependency completion and via deletion.
+	// Triggers on `tasks` alone maintain that table from `tasks.dependencies`.
 	for delete_instead in [false, true] {
 		let dep = add_task(&store, thread, "RUNNING").await;
 		let wait_task = add_task(&store, thread, "OPEN").await;
-		sqlx::query("INSERT INTO task_dependencies (task_id, tenant, thread_id, dependency_id) VALUES ($1, 'acme', $2, $3)")
-			.bind(wait_task)
-			.bind(thread)
-			.bind(dep)
-			.execute(store.pool.fixture_driver())
-			.await
-			.unwrap();
+		set_dependencies(&store, wait_task, vec![dep]).await;
 		let dep_run = insert_run(
 			&store,
 			thread,
@@ -1054,12 +1072,7 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		settle_obligations(&store, dep_run).await;
 		assert_sound_superset(&store, dep_run, false).await;
 		if delete_instead {
-			sqlx::query("DELETE FROM task_dependencies WHERE task_id = $1 AND dependency_id = $2")
-				.bind(wait_task)
-				.bind(dep)
-				.execute(store.pool.fixture_driver())
-				.await
-				.unwrap();
+			set_dependencies(&store, wait_task, Vec::new()).await;
 		} else {
 			let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 			lock_order::execute_update_for_mode(

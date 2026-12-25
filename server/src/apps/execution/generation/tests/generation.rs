@@ -32,6 +32,19 @@ async fn definition(app: &common::TestApplication, token: &str) -> Value {
 	json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{"team":"research"}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}})
 }
 
+/// Two recovery passes at once, each in a task of its own like two workers. One
+/// task may not start provider work while it holds a transaction (ADR 0224).
+async fn reconcile_twice(
+	f: &aidash_server::federation::Federation,
+) -> (aidash_server::Result<usize>, aidash_server::Result<usize>) {
+	let pass = || {
+		let f = f.clone();
+		tokio::spawn(async move { aidash_server::generation::provision::reconcile(&f).await })
+	};
+	let (a, b) = tokio::join!(pass(), pass());
+	(a.unwrap(), b.unwrap())
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota(
@@ -546,7 +559,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "drive_search" =>
 			{
-				Some(result)
+				Some(common::tool_receipt(result))
 			}
 			_ => None,
 		})
@@ -621,10 +634,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		.0,
 		200
 	);
-	let (a, b) = tokio::join!(
-		aidash_server::generation::provision::reconcile(&f),
-		aidash_server::generation::provision::reconcile(&f)
-	);
+	let (a, b) = reconcile_twice(&f).await;
 	a.unwrap();
 	b.unwrap();
 	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -1435,8 +1445,8 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 		federation: f.clone(),
 	};
 	// A deadlock never ends, so the limit only needs to outlast slow runners:
-	// the six steps took 6 s on a local machine with the Schedule tools (#557).
-	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+	// one step sends about 2,000 statements, which took 5 to 10 s on a busy Mac.
+	tokio::time::timeout(std::time::Duration::from_secs(120), async {
 		for _ in 0..6 {
 			worker.worker_once().await.unwrap();
 		}
@@ -1785,7 +1795,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	};
 	worker.worker_once().await.unwrap();
 	let running = tokio::spawn(async move { worker.worker_once().await.unwrap() });
-	tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+	tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
 		.await
 		.unwrap();
 	let used: i64 = sqlx::query_scalar(
@@ -1904,7 +1914,7 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 		let worker = worker.clone();
 		async move { worker.worker_once().await }
 	});
-	tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+	tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
 		.await
 		.expect("provider must receive the first request");
 	let mut transaction = f.store.control_pool.fixture_driver().begin().await.unwrap();
@@ -1952,8 +1962,9 @@ async fn atomic_commit_discards_generated_output_but_settles_its_usage(
 	.unwrap();
 	assert_eq!(used, 12, "stale output still records reported usage");
 	// Await persisted retry eligibility instead of assuming a fixed sleep crosses
-	// the deadline measured by PostgreSQL's clock.
-	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// the deadline measured by PostgreSQL's clock. The step that claims it also
+	// calls the provider, which takes a debug build more than 10 seconds.
+	tokio::time::timeout(std::time::Duration::from_secs(60), async {
 		loop {
 			if worker.worker_once().await.unwrap() {
 				break;

@@ -197,7 +197,9 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let config = crate::config::Config::from_settings(&settings)?;
 			let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
 			let database = crate::database::runtime::connect_command(&url, 8).await?;
-			let pg_pool = database.into_postgres().ok_or(Error::Forbidden)?;
+			let pg_pool = database.into_postgres().ok_or_else(|| {
+				Error::Internal("the command's database connection is not PostgreSQL".into())
+			})?;
 			let store = Store::from_pool(pg_pool, config.deployment).await?;
 			let output = run_matches(&store, matches, Utc::now()).await?;
 			println!("{}", serde_json::to_string(&output)?);
@@ -234,7 +236,9 @@ async fn authenticate_operator(
 	};
 	match auth.authenticate(token).await? {
 		Actor::Subject(identity) => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
 

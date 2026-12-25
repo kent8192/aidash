@@ -949,7 +949,7 @@ async fn a_revoked_file_stops_being_readable_through_the_run_file_routes(
 		json!({"file_id":gone["file_id"],"representation":"text"}),
 	)
 	.await;
-	assert_eq!(status, 404, "{denied}");
+	assert_eq!(status, 400, "{denied}");
 	assert!(!denied.to_string().contains("revoked file"), "{denied}");
 	let (status, found) = request(
 		&c.app,

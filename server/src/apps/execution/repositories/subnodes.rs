@@ -1,15 +1,33 @@
 //! Transactional Subnode lifecycle effects.
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
-use crate::{Result as NativeResult, store::Store};
+use crate::{
+	Result as NativeResult, apps::execution::models::subnodes::SubnodeRecord, store::Store,
+};
 use aidash_application::{Result, ports::subnodes::EndScope};
 use aidash_domain::{
 	ControlSource, RunControl, RunControlAction,
 	subnodes::{EndReason, SubnodeId},
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model as _;
 use reinhardt::query::{Alias, Expr, ExprTrait, Order, Query};
 use serde_json::json;
 use uuid::Uuid;
+
+/// The Subnode whose Thread is `thread`. A Subnode is created with its Thread
+/// and keeps it, so this needs no lock. Every lock on the row is keyed by this
+/// ID: the lock order cannot see that two keys name one row (ADR 0256).
+pub(crate) async fn of_thread(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+) -> NativeResult<Option<Uuid>> {
+	let records = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_thread_id().eq(thread))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(records.into_iter().next().map(|record| record.id))
+}
 
 /// Fence a Thread effect against concurrent dissolution in the same
 /// transaction as the effect. Non-Subnode Threads are unaffected.
@@ -17,15 +35,19 @@ pub(crate) async fn require_writable(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	thread: Uuid,
 ) -> NativeResult<()> {
+	let Some(subnode) = of_thread(&mut *tx, thread).await? else {
+		return Ok(());
+	};
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut query = Query::select();
 	query
 		.column(Alias::new("state"))
 		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+		.and_where(Expr::col("id").eq(Expr::value(subnode)));
 	if let Some(row) = lock_order::query_optional(
 		tx,
 		LockResource::Subnodes,
-		vec![LockKey::Uuid(thread)],
+		vec![LockKey::Uuid(subnode)],
 		LockMode::Share,
 		None,
 		query,
@@ -33,9 +55,13 @@ pub(crate) async fn require_writable(
 	)
 	.await?
 	{
-		let state: String = row.try_get("state").map_err(|_| crate::Error::Forbidden)?;
+		let state: String = row
+			.try_get("state")
+			.map_err(|_| crate::Error::Internal("a Subnode has no state".into()))?;
 		if state != "active" {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 	}
 	Ok(())
@@ -52,6 +78,50 @@ pub(crate) async fn lock_for_end(
 	lock_control(tx, creator, LockMode::NoKeyUpdate).await?;
 	aidash_application::subnodes::lock_end(&mut NativeCascade { tx }, creator).await?;
 	Ok(())
+}
+
+/// Locks the active Subnodes that `creators` made and returns each with its
+/// Thread. The caller holds the creating Runs, so no Subnode joins the set
+/// meanwhile. A write in a Subnode keeps a shared lock until it commits: this
+/// waits for it unless a later lock is held already (ADR 0256). A caller with
+/// several creators passes them all at once, or a lower ID would come late.
+pub(crate) async fn lock_active(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	creators: &[Uuid],
+) -> NativeResult<Vec<(SubnodeId, Uuid)>> {
+	let mut ids: Vec<Uuid> = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_creator_run_id().is_in(creators.to_vec()))
+		.filter(SubnodeRecord::field_state().eq("active".to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.into_iter()
+		.map(|record| record.id)
+		.collect();
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	ids.sort_unstable();
+	// orm-query-exception: `lock_order` adds the row locks to this query
+	let mut query = Query::select();
+	query
+		.columns(["id", "thread_id"].map(Alias::new))
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
+		.and_where(Expr::col("state").eq("active"))
+		.order_by(Alias::new("id"), Order::Asc);
+	lock_order::late::query_all(
+		tx,
+		LockResource::Subnodes,
+		ids.into_iter().map(LockKey::Uuid).collect(),
+		LockMode::Update,
+		query,
+		None,
+	)
+	.await?
+	.into_iter()
+	.map(|row| Ok((SubnodeId(row.try_get("id")?), row.try_get("thread_id")?)))
+	.collect()
 }
 
 async fn lock_control(
@@ -204,33 +274,7 @@ pub(crate) struct NativeCascade<'a> {
 #[async_trait]
 impl EndScope for NativeCascade<'_> {
 	async fn active_subnodes(&mut self, creator: Uuid) -> Result<Vec<(SubnodeId, Uuid)>> {
-		let mut query = Query::select();
-		query
-			.columns(["id", "thread_id"].map(Alias::new))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("creator_run_id").eq(Expr::value(creator)))
-			.and_where(Expr::col("state").eq("active"))
-			.order_by(Alias::new("id"), Order::Asc);
-		let rows = lock_order::query_all(
-			self.tx,
-			LockResource::Subnodes,
-			vec![LockKey::Uuid(creator)],
-			LockMode::Update,
-			Some(NonBlocking::Nowait),
-			query,
-			None,
-			Some("id"),
-		)
-		.await?;
-		rows.into_iter()
-			.map(|row| {
-				let id = row.try_get("id").map_err(|_| crate::Error::Forbidden)?;
-				let thread = row
-					.try_get("thread_id")
-					.map_err(|_| crate::Error::Forbidden)?;
-				Ok((SubnodeId(id), thread))
-			})
-			.collect()
+		Ok(lock_active(self.tx, &[creator]).await?)
 	}
 	async fn mark_ended(&mut self, id: SubnodeId, thread: Uuid, reason: EndReason) -> Result<()> {
 		let value = serde_json::to_value(reason)?;
@@ -369,7 +413,7 @@ impl EndScope for NativeCascade<'_> {
 		})?;
 		let thread: Uuid = row
 			.try_get("thread_id")
-			.map_err(|_| crate::Error::Forbidden)?;
+			.map_err(|_| crate::Error::Internal("a Subnode member row has no Thread".into()))?;
 		crate::apps::execution::repositories::interventions::transition(
 			self.tx,
 			run,

@@ -30,7 +30,7 @@ use aidash_domain::external_agent::{
 	Harness as AcpHarness, JOBS_PATH, RECONCILIATION_PROMPT_KIND, SIGN_IN_REQUEST_KIND,
 };
 use aidash_server::authorization::services::execution::{
-	testing::{ExternalAccount, work_queue_evaluation_pass},
+	testing::{ExternalAccount, message_limit_in_transaction, work_queue_evaluation_pass},
 	use_recheck_blocks,
 };
 use aidash_server::database::native::{query, query_scalar};
@@ -208,7 +208,7 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 		aidash_domain::context::ContextEvent::Tool { call, result, .. }
 			if call.name == "topology_apply" =>
 		{
-			Some(result.clone())
+			Some(super::receipt(result))
 		}
 		_ => None,
 	});
@@ -760,7 +760,7 @@ async fn answer(s: &Scenario, request: Uuid, answer: Value) {
 		&s.app,
 		&s.token,
 		&format!("/api/human-requests/{request}/answer"),
-		json!({"answer": answer}),
+		answer,
 	)
 	.await;
 	assert_eq!(status, 200, "{answered}");
@@ -927,9 +927,9 @@ async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1112,9 +1112,9 @@ async fn a_feeder_submits_the_files_in_its_own_layer(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(runner.clone(), runner_storage.clone())]
+	#[with(runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1188,9 +1188,9 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1252,6 +1252,40 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	);
 }
 
+/// A seat's Run has no Binding snapshot (ADR 0252). Its messages have the fixed
+/// ceiling, and a person can still open its details.
+async fn expect_seat_without_a_snapshot(s: &Scenario, seat: &Run) {
+	const CEILING: usize = 16_384;
+	assert!(seat.context.is_external_agent_seat());
+	assert!(seat.context.binding_snapshot.is_none());
+	assert_eq!(s.runtime.run_message_limit(seat).await.unwrap(), CEILING);
+	assert_eq!(
+		message_limit_in_transaction(&s.runtime, seat)
+			.await
+			.unwrap(),
+		CEILING
+	);
+	let path = format!("/api/executions/{}", seat.id);
+	let (status, details) = common::get(&s.app, &s.token, &path).await;
+	assert_eq!(status, 200, "{details}");
+	assert_eq!(details["media_input_routes"], json!([]), "{details}");
+
+	// The limit counts bytes: this has fewer characters than the ceiling.
+	let too_long = format!("{}ab", "あ".repeat(CEILING / 3));
+	assert_eq!(too_long.len(), CEILING + 1);
+	let before = s.runtime.store.run_inputs(&TEST_FIXTURE, seat.id).await;
+	let (status, refused) = common::post(
+		&s.app,
+		&s.token,
+		&format!("{path}/message"),
+		json!({"content": too_long, "idempotency_key": Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{refused}");
+	let after = s.runtime.store.run_inputs(&TEST_FIXTURE, seat.id).await;
+	assert_eq!(after.unwrap().len(), before.unwrap().len());
+}
+
 /// How a person ends a standalone seat that still holds the hand-off.
 #[derive(Clone, Copy, Debug)]
 enum PersonEnds {
@@ -1272,9 +1306,9 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1328,12 +1362,6 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 		asked().await.is_some()
 	})
 	.await;
-	let decision = match ends {
-		PersonEnds::SignIn => json!({"done": false}),
-		PersonEnds::UncertainTurn => json!("fail"),
-	};
-	answer(&scenario, asked().await.unwrap(), decision).await;
-
 	let seat: Uuid = query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -1352,6 +1380,13 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 			.await
 			.unwrap()
 	};
+	expect_seat_without_a_snapshot(&scenario, &run().await).await;
+
+	let decision = match ends {
+		PersonEnds::SignIn => json!({"done": false}),
+		PersonEnds::UncertainTurn => json!("fail"),
+	};
+	answer(&scenario, asked().await.unwrap(), decision).await;
 	drive_until(&scenario, &acp_host, "the seat's Run ended", || async {
 		run().await.phase().is_terminal()
 	})
@@ -1398,9 +1433,9 @@ async fn queue_items_recover_from_a_disconnect_a_used_up_allowance_and_a_rate_li
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1503,9 +1538,9 @@ async fn a_declined_sign_in_ends_every_item_that_waits_for_it(
 	#[from(acp_runner)]
 	#[with(acp_host.clone())]
 	_runner: Arc<FakeRunner>,
-	runner_storage: Arc<tempfile::TempDir>,
+	_runner_storage: Arc<tempfile::TempDir>,
 	#[from(acp_runtime)]
-	#[with(_runner.clone(), runner_storage.clone())]
+	#[with(_runner.clone(), _runner_storage.clone())]
 	_runtime: common::RuntimeFuture,
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1772,7 +1807,7 @@ async fn an_expired_sign_in_waits_for_a_person_and_a_decline_reaches_every_run(
 		&s.app,
 		&s.token,
 		&format!("/api/human-requests/{request}/answer"),
-		json!({"answer": "decline"}),
+		json!("decline"),
 	)
 	.await;
 	assert_eq!(status, 200, "{answered}");

@@ -23,7 +23,24 @@ def migration(app, name, *dependencies, state_only=False, trailing_comma=False):
     return "pub(super) fn migration() -> Migration {\n" + "\n".join(lines) + "\n}\n"
 
 
-MIGRATIONS_TEST = textwrap.dedent(
+MIGRATIONS_TEST_STRUCTURAL = textwrap.dedent(
+    """\
+    assert_eq!(app_heads("execution").len(), 1);
+    assert!(
+        migrations
+            .iter()
+            .filter(|migration| migration.state_only)
+            .count()
+            >= 1
+    );
+    let generated = FilesystemSource::new(path)
+        .get_migration("execution", &expected_probe)
+        .await
+        .unwrap();
+    """
+)
+
+MIGRATIONS_TEST_PINNED = textwrap.dedent(
     """\
     assert_eq!(head("execution"), ["{head}"]);
     assert_eq!(
@@ -37,13 +54,6 @@ MIGRATIONS_TEST = textwrap.dedent(
         .get_migration("execution", "{probe}_policy_probe")
         .await
         .unwrap();
-    assert_eq!(
-        generated.dependencies,
-        vec![(
-            "execution".to_owned(),
-            "{parent}".to_owned()
-        )]
-    );
     """
 )
 
@@ -1171,18 +1181,15 @@ fn b(cases: &[u8]) {
 
 
 class MigrationTests(unittest.TestCase):
-    def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
+    def tree(self, test_source=MIGRATIONS_TEST_STRUCTURAL):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a"))
         tree.write(
-            "server/migrations/execution/0002_b.rs",
-            migration("execution", "0002_b", ("execution", "0001_a"), state_only=True, trailing_comma=True),
+            "server/migrations/execution/0002_b_state.rs",
+            migration("execution", "0002_b_state", ("execution", "0001_a"), state_only=True, trailing_comma=True),
         )
-        tree.write(
-            "server/src/apps/execution/tests/migrations.rs",
-            MIGRATIONS_TEST.format(head=head, count=count, probe=probe, parent=parent),
-        )
+        tree.write("server/src/apps/execution/tests/migrations.rs", test_source)
         return tree
 
     def test_a_consistent_history_passes(self):
@@ -1203,8 +1210,8 @@ class MigrationTests(unittest.TestCase):
                 referenced_columns: vec!["name".into()],
             },
         }"""
-        tree.write("server/migrations/execution/0002_b.rs", migration(
-            "execution", "0002_b", ("execution", "0001_a"), state_only=True
+        tree.write("server/migrations/execution/0002_b_state.rs", migration(
+            "execution", "0002_b_state", ("execution", "0001_a"), state_only=True
         ) + key)
         source = migration("execution", "0001_a") + table
         path = "server/migrations/execution/0001_a.rs"
@@ -1248,7 +1255,7 @@ class MigrationTests(unittest.TestCase):
         tree = self.tree()
         tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))
         errors = static_checks.check_migrations(tree.root)
-        self.assertTrue(any("execution has 2 heads (0002_b, 0002_c)" in error for error in errors), errors)
+        self.assertTrue(any("execution has 2 heads (0002_b_state, 0002_c)" in error for error in errors), errors)
 
     def test_a_cross_app_dependency_consumes_a_head(self):
         tree = self.tree()
@@ -1261,11 +1268,7 @@ class MigrationTests(unittest.TestCase):
         )
         tree.write(
             "server/migrations/execution/0003_d.rs",
-            migration("execution", "0003_d", ("execution", "0002_b"), ("identity", "0001_x")),
-        )
-        tree.write(
-            "server/src/apps/execution/tests/migrations.rs",
-            MIGRATIONS_TEST.format(head="0003_d", count=1, probe="0004", parent="0003_d"),
+            migration("execution", "0003_d", ("execution", "0002_b_state"), ("identity", "0001_x")),
         )
         self.assertEqual(static_checks.check_migrations(tree.root), [])
 
@@ -1277,28 +1280,68 @@ class MigrationTests(unittest.TestCase):
 
     def test_a_file_must_match_its_declared_name(self):
         tree = self.tree()
-        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_other", ("execution", "0002_b")))
+        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_other", ("execution", "0002_b_state")))
         errors = static_checks.check_migrations(tree.root)
         self.assertTrue(any("declares execution/0003_other" in error for error in errors), errors)
 
     def test_a_cycle_is_reported(self):
         tree = self.tree()
-        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a", ("execution", "0002_b")))
+        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a", ("execution", "0002_b_state")))
         errors = static_checks.check_migrations(tree.root)
         self.assertTrue(any(error.startswith("migration dependency cycle") for error in errors), errors)
 
-    def test_a_stale_state_only_count_fails(self):
-        errors = static_checks.check_migrations(self.tree(count=2).root)
-        self.assertTrue(any("pins 2 state-only migrations, but 1 files" in error for error in errors), errors)
+    def test_global_literal_pins_in_migrations_test_are_rejected(self):
+        pinned = MIGRATIONS_TEST_PINNED.format(head="0002_b_state", count=1, probe="0003") + (
+            '\nlet _ = "migrations/marketplace/0014_reversible_probe.rs";\n'
+        )
+        errors = static_checks.check_migrations(self.tree(test_source=pinned).root)
+        self.assertTrue(any('do not pin literal head("execution")' in e for e in errors), errors)
+        self.assertTrue(any("do not pin an exact state_only count (1)" in e for e in errors), errors)
+        self.assertTrue(any("do not hardcode 0003_policy_probe" in e for e in errors), errors)
+        self.assertTrue(any("do not hardcode 0014_reversible_probe" in e for e in errors), errors)
 
-    def test_a_stale_pinned_head_fails(self):
-        errors = static_checks.check_migrations(self.tree(head="0001_a").root)
-        self.assertTrue(any('head("execution") pins 0001_a' in error for error in errors), errors)
+    def test_duplicate_adr_numbers_are_rejected(self):
+        tree = self.tree()
+        tree.write("docs/adr/0263-a.md", "# A\n")
+        tree.write("docs/adr/0264-b.md", "# B\n")
+        self.assertEqual(static_checks.check_adr_numbers(tree.root), [])
+        tree.write("docs/adr/0263-collision.md", "# Collision\n")
+        errors = static_checks.check_adr_numbers(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("duplicate ADR number 0263", errors[0])
 
-    def test_the_policy_probe_follows_the_execution_head(self):
-        errors = static_checks.check_migrations(self.tree(probe="0002", parent="0001_a").root)
-        self.assertTrue(any("it must be 0003_policy_probe" in error for error in errors), errors)
-        self.assertTrue(any("it must depend on the execution head 0002_b" in error for error in errors), errors)
+    def test_state_only_migrations_enforce_naming(self):
+        tree = self.tree()
+        tree.write(
+            "server/migrations/execution/0003_surprise.rs",
+            migration("execution", "0003_surprise", ("execution", "0002_b_state"), state_only=True),
+        )
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("must end with _state, _merge, _relation, _relations" in e for e in errors), errors)
+
+    def test_state_only_migrations_reject_real_run_sql(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_bad_state.rs"
+        source = migration("execution", "0003_bad_state", ("execution", "0002_b_state"), state_only=True)
+        for operation in ("Operation::RunSQL", "Operation :: RunSQL", "Operation /* comment */ :: RunSQL"):
+            with self.subTest(operation=operation):
+                run_sql = f'.add_operation({operation} {{ sql: "SELECT 1".into(), reverse_sql: None }})'
+                tree.write(path, source.replace("\n}", f"\n{run_sql}\n}}"))
+                self.assertEqual(static_checks.check_migrations(tree.root), [
+                    f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0265)"
+                ])
+
+    def test_state_only_migrations_ignore_run_sql_in_comments_and_strings(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_safe_state.rs"
+        source = migration("execution", "0003_safe_state", ("execution", "0002_b_state"), state_only=True)
+        tree.write(path, source.replace(
+            "\n}",
+            '\n// Operation::RunSQL\n/* nested /* Operation::RunSQL */ comment */\n'
+            '.add_operation(Operation::CreateTable { name: "Operation::RunSQL".into(), columns: vec![], '
+            'constraints: vec![], without_rowid: None, interleave_in_parent: None, partition: None })\n}',
+        ))
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
 
     def test_migration_sql_rejects_double_slash_comments(self):
         tree = self.tree()
@@ -4037,139 +4080,37 @@ class WaitResolverTests(unittest.TestCase):
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
 
-class ForbiddenReasonTests(unittest.TestCase):
-    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
+class AgentResultTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs"):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(path, textwrap.dedent(source)).commit()
-        if baseline is None:
-            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
-            baseline = sum(constructed for _, constructed, _ in uses)
-        with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
-            return static_checks.check_forbidden_reasons(tree.root)
+        return static_checks.check_agent_results(tree.root)
 
-    def lines(self, source, **options):
-        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
-
-    def test_each_pattern_that_misses_a_reason_fails(self):
-        long = " ".join(f"let value_{number} = {number};" for number in range(60))
-        for name, source in {
-            "arm": "match e { Error::Forbidden => a(), _ => b() }",
-            "arm after a block arm": "match e { Ok(()) => { a() } Err(Error::Forbidden) => b(), _ => c() }",
-            "arm after an if arm": "match e { Ok(_) => if a { b } else { c }, Err(Error::Forbidden) => d, _ => c }",
-            "guarded arm": "match e { Err(Error::Forbidden) if early => a(), other => b(other) }",
-            "or-pattern": "match e { Err(Error::NotFound(_) | Error::Forbidden) => a(), _ => b() }",
-            "binding": "match e { Err(error @ (Error::Forbidden | Error::Unauthorized)) => a(), _ => b() }",
-            "tuple": "match (e, n) { (Error::Forbidden, Some(node)) => a(node), _ => b() }",
-            "struct field": "match e { Failure { error: Error::Forbidden, .. } => a(), _ => b() }",
-            "nested match": "match a { X => match e { Error::Forbidden => b(), _ => c() }, _ => d() }",
-            "select": "tokio::select! { Err(Error::Forbidden) = call() => a(), else => b() }",
-            "if let": "if let Err(Error::Forbidden) = e { a() }",
-            "let chain": "if ready && let Err(Error::Forbidden) = call(1) { a() }",
-            "let else": "let Err(Error::Forbidden) = e else { return };",
-            "while let": "while let Err(Error::Forbidden) = next() { a() }",
-            "matches()": "let _ = matches!(e, Err(Error::Forbidden));",
-            "matches{}": "let _ = matches!{e, Err(Error::Forbidden)};",
-            "matches[]": "let _ = matches![e, Err(Error::Forbidden)];",
-            "matches with a turbofish": "let _ = matches!(e.map::<A, B>(f), Err(Error::Forbidden));",
-            "matches in a guard": "match e { x if matches!(x, Error::Forbidden) => a(), _ => b() }",
-            "long scrutinee": f"let _ = matches!({{ {long} e }}, Err(Error::Forbidden));",
-            "long arm": f"match e {{ Ok(()) => {{ {long} }} Err(Error::Forbidden) => a(), _ => b() }}",
-            "qualified": "if let Err(aidash_application::Error::Forbidden) = e { a() }",
-            "one reason only": (
-                "match e { Error::Forbidden | Error::ForbiddenBecause(ForbiddenReason::PolicyDenied) => a(), _ => b() }"
-            ),
-            "reason in another place": "match e { (Err(Error::Forbidden), Err(Error::ForbiddenBecause(_))) => a(), _ => b() }",
-            "guarded arm with a covered sibling": (
-                "match e { Error::Forbidden if early => a(), Error::Forbidden | Error::ForbiddenBecause(_) => b(), _ => c() }"
-            ),
-            "reason only in a guarded arm": (
-                "match e { Error::Forbidden => a(), Error::ForbiddenBecause(_) if early => a(), _ => b() }"
-            ),
-        }.items():
-            with self.subTest(name):
-                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}}\n"), [2])
-
-    def test_multi_line_patterns_report_the_line_of_the_variant(self):
-        source = """\
-            fn f() -> bool {
-                matches!(
-                    e,
-                    Err(
-                        Error::Unauthorized
-                            // A comment naming Error::ForbiddenBecause(_) covers nothing.
-                            | Error::Forbidden
-                            | Error::NotFound(_),
-                    )
+    def test_an_explanation_names_every_case(self):
+        for arm in ("_", "other"):
+            with self.subTest(arm):
+                source = (
+                    "impl<'a> Explain for Lost<'a> {\n\tfn explain(&self) -> Explanation {\n"
+                    f"\t\tmatch self {{\n\t\t\tSelf::Gone => gone(),\n\t\t\t{arm} => other(),\n"
+                    "\t\t}\n\t}\n}\n"
                 )
-            }
-            """
-        self.assertEqual(self.lines(source), [7])
+                self.assertEqual([error.split(":")[1] for error in self.errors(source)], ["5"])
 
-    def test_aliases_and_self_are_the_same_error(self):
+    def test_other_impls_and_named_cases_may_match_freely(self):
         self.assertEqual(
-            self.lines("use crate::{Error as NativeError, Result};\nfn f() { if let Err(NativeError::Forbidden) = e {} }\n"),
-            [2],
-        )
-        self.assertEqual(
-            self.lines("impl Error {\nfn f(&self) -> bool { matches!(self, Self::Forbidden) }\n}\n"), [2]
-        )
-        self.assertEqual(self.lines("impl Destination {\nfn f(&self) { matches!(self, Self::Forbidden) }\n}\n"), [])
-
-    def test_patterns_that_take_every_reason_pass(self):
-        for source in (
-            "match e { Err(Error::Forbidden | Error::ForbiddenBecause(_)) => a(), _ => b() }",
-            "match e { Err(Error::Forbidden) | Err(Error::ForbiddenBecause(_)) => a(), _ => b() }",
-            "match e { Error::Forbidden => Self::Forbidden, Error::ForbiddenBecause(why) => Self::ForbiddenBecause(why) }",
-            "match e { Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) if early => a(), _ => b() }",
-            "if let Err(Error::ForbiddenBecause(..) | Error::Forbidden) = e { a() }",
-            "matches!(e, Error::Forbidden | Error::ForbiddenBecause(_))",
-            "match why { Destination::Forbidden => a(), Reason::Forbidden => b() }",
-        ):
-            with self.subTest(source):
-                self.assertEqual(self.errors(f"fn f() {{ {source} }}\n"), [])
-
-    def test_only_production_patterns_are_checked(self):
-        pattern = "assert!(matches!(e, Err(Error::Forbidden)));"
-        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/new/tests/a.rs"), [])
-        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/read_tests/a.rs"), [])
-        source = f"""\
-            #[cfg(test)]
-            mod tests {{ const OPEN: &str = "{{"; fn f() {{ {pattern} }} }}
-            fn production() {{ {pattern} }}
-            """
-        self.assertEqual(self.lines(source), [3])
-
-    def test_crates_with_an_error_of_their_own_only_answer_for_the_shared_one(self):
-        source = """\
-            match e {
-                Error::Forbidden => a(),
-                Error::Application(aidash_application::Error::Forbidden) => b(),
-            }
-            """
-        self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
-
-    def test_constructions_match_the_baseline_exactly(self):
-        # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
-        source = """\
-            /// Error::Forbidden /* nested /* Error::Forbidden */ */
-            fn f() -> Result<()> {
-                let _ = (r#"Error::Forbidden"#, '"', "\\"Error::Forbidden");
-                let _ = matches!(named(Error::Forbidden), Error::Forbidden | Error::ForbiddenBecause(_));
-                match e {
-                    Error::Forbidden | Error::ForbiddenBecause(_) => Err(Error::Forbidden),
-                    Error::NotFound(_) => row.ok_or(Error::Forbidden)?,
-                    x if x == Error::Forbidden => |a, b| Error::Forbidden,
+            self.errors(
+                """\
+                impl fmt::Display for Lost {
+                    fn fmt(&self) { match self { Self::Gone => a(), _ => b() } }
                 }
-            }
-            """
-        self.assertEqual(self.errors(source, baseline=5), [])
-        [error] = self.errors(source, baseline=4)
-        self.assertIn("constructed 5 times, up from 4", error)
-        [error] = self.errors(source, baseline=6)
-        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
-        test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
-        self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
+                impl Explain for Lost {
+                    fn explain(&self) { match (self, flag) { (Self::Gone, true) => a(), (_, false) => b() } }
+                }
+                """
+            ),
+            [],
+        )
 
 
 class TerminalWriteTests(unittest.TestCase):

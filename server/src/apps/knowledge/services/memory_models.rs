@@ -281,7 +281,9 @@ impl Models {
 				.get(&access.identity.subject)
 				.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let authority = access.pinned(&store.control_pool)?;
 		Ok(Self {
@@ -349,7 +351,9 @@ impl Models {
 						aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == charge.duty
 					)
 				}) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
 				}
 				if let Some(allowance) = &duty.allowance {
 					super::memory_learning::dreaming::reserve(tx, tenant, allowance).await?;
@@ -425,7 +429,9 @@ impl Models {
 			.iter()
 			.chain([&self.duty.model])
 			.find(|e| e.id == reference.id && e.version == reference.version && e.kind == "model")
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 	}
 
 	/// Persist the attempt and call count before dispatch so a retry can identify prior work.

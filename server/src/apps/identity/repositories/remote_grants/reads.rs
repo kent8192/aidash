@@ -225,7 +225,9 @@ impl SourceReadScope for Scope<'_> {
 		self.access
 			.dependency_frontier
 			.as_mut()
-			.ok_or(NativeError::Forbidden)?
+			.ok_or_else(|| {
+				NativeError::Internal("the producer access has no dependency frontier".into())
+			})?
 			.push(Reference::Admission {
 				node_id: node.into(),
 				home_node,
@@ -255,12 +257,20 @@ impl SourceReadScope for Scope<'_> {
 		let result: NativeResult<Option<super::Grant>> = async {
 			use reinhardt::query::ExprTrait;
 			let access = &mut *self.access;
+			// A walk over reads may hold later locks already (ADR 0256).
+			let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+			let behavior = crate::database::lock_order::late_in(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+				&keys,
+			)
+			.await?;
 			crate::database::lock_order::queries::query_optional_as(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				Query::select()
 					.column(Asterisk)
 					.from(Alias::new("authorization_remote_grants"))

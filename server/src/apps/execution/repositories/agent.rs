@@ -187,9 +187,7 @@ async fn read_wait_events(
 				)
 			}
 			Ok(task) => (Some(task.thread_id), None, None, None),
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
-				(None, None, None, None)
-			}
+			Err(crate::Error::ForbiddenBecause(_)) => (None, None, None, None),
 			Err(error) => return Err(error.into()),
 		};
 		events.push(ThreadEvent {
@@ -323,7 +321,9 @@ impl ExecutionStore for RunStore {
 								tx, run.id,
 							)
 							.await?
-							.ok_or(crate::Error::Forbidden)?
+							.ok_or(crate::Error::Internal(
+								"a Conductor Run has no receiving Thread".into(),
+							))?
 						};
 						crate::apps::identity::services::execution::conductor::plan::activity_cached(
 							tx,
@@ -666,7 +666,7 @@ impl ExecutionStore for RunStore {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome> {
-		let result = Store::invocation_start(
+		let (result, unexecuted) = Store::invocation_open(
 			&self.store,
 			&self.scope,
 			run,
@@ -683,8 +683,13 @@ impl ExecutionStore for RunStore {
 			agent_refusal: result.agent_refusal,
 			uncertain_reason: result.uncertain_reason,
 			retrying: result.delivery_pending,
-			unexecuted: false,
+			unexecuted,
 		})
+	}
+	async fn invocation_dispatched(&self, run: &Run, _token: Uuid, key: &str) -> Result<bool> {
+		Store::invocation_dispatched(&self.store, &self.scope, run, key)
+			.await
+			.map_err(Into::into)
 	}
 	async fn invocation_unplaced(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		super::placement::unsent(&self.store, &self.scope, run.id, token, key).await?;
@@ -977,6 +982,19 @@ impl ExecutionStore for RunStore {
 #[async_trait]
 impl ExecutionCatalog for Registry {
 	async fn get_for_run(&self, run: &Run, id: &str, version: &str) -> Result<Entry> {
+		// An External Agent seat has no Binding snapshot. Its Run pins which
+		// definition it is, and a registered version never changes (ADR 0252).
+		if let Some(seat) = run.context.external_agent_seat() {
+			if seat.entry.id != id || seat.entry.version != version {
+				return Err(aidash_application::Error::Invalid(
+					"definition is outside the admitted Run closure".into(),
+				));
+			}
+			return self
+				.seat_definition(run.id, &seat.entry)
+				.await
+				.map_err(Into::into);
+		}
 		let snapshot = run.context.binding_snapshot.as_ref().ok_or_else(|| {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})?;
@@ -1046,7 +1064,9 @@ impl ExecutionHome for NativeHome {
 		};
 		let description: Description = serde_json::from_value(record.description.clone())?;
 		if !record.matches_run(run, &description) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let Some(handoff) = description.node_handoff else {
 			return Ok(None);
@@ -1080,11 +1100,13 @@ impl ExecutionHome for NativeHome {
 	}
 
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
-		let authority = self
-			.0
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let authority =
+			self.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?;
 		Ok(authority
 			.pending_playbook_omissions(self.0.run.thread_id)
 			.await?)
@@ -1093,11 +1115,13 @@ impl ExecutionHome for NativeHome {
 	async fn task(&self) -> Result<Task> {
 		let mut task = Home::task(&self.0).await?;
 		if self.0.run.agent_id == aidash_domain::tool::conductor::ID && self.0.local() {
-			let authority = self
-				.0
-				.authority
-				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let authority =
+				self.0
+					.authority
+					.as_ref()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					))?;
 			let context = authority.conductor_context(task.thread_id).await?;
 			if !context.references.is_empty() {
 				task.requirements["referenced_threads"] = serde_json::to_value(context.references)?;
@@ -1176,12 +1200,17 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
-	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
+	async fn handoff_answer(
+		&self,
+		task: Uuid,
+	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		self.0
 			.authority
 			.as_ref()
 			.or(self.0.receiver.as_ref())
-			.ok_or(aidash_application::Error::Forbidden)?
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			))?
 			.handoff_answer(&self.0.run, task)
 			.await
 			.map_err(Into::into)
@@ -1392,10 +1421,12 @@ impl ExecutionAuthority for Authority<'_> {
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
 		// A Run executing for another Node asks that Node through a human request
 		// and never reaches this capability approval (ADR 0075).
-		let authority = self
-			.guard
-			.local_authority()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let authority =
+			self.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?;
 		authority
 			.tool_call_approval(&self.federation.store, run, request)
 			.await
@@ -1408,10 +1439,12 @@ impl ExecutionAuthority for Authority<'_> {
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
 		// A Run executing for another Node asks that Node through a human request
 		// and never reaches this capability approval (ADR 0075).
-		let authority = self
-			.guard
-			.local_authority()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let authority =
+			self.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?;
 		authority
 			.sampling_approval(&self.federation.store, run, request)
 			.await
@@ -1482,10 +1515,12 @@ impl ExecutionAuthority for Authority<'_> {
 		approval: Uuid,
 		settlement: aidash_application::capabilities::approvals::Settlement,
 	) -> Result<bool> {
-		let authority = self
-			.guard
-			.local_authority()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let authority =
+			self.guard
+				.local_authority()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?;
 		authority
 			.settle_judgement(&self.federation.store, run, approval, settlement)
 			.await
@@ -1685,7 +1720,9 @@ impl Environment<'_> {
 			.as_ref()
 			.filter(|_| run.id == self.step_run.id)
 			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			))
 	}
 }
 
@@ -1976,11 +2013,13 @@ impl ExecutionEnvironment for Environment<'_> {
 			.outside_versions(&self.run_store.scope, run.task_id)
 			.await?;
 		if run.is_local(self.federation.store.deployment.as_str()) {
-			let tenant = self
-				.run_store
-				.scope
-				.tenant_name()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let tenant =
+				self.run_store
+					.scope
+					.tenant_name()
+					.ok_or(aidash_application::Error::Internal(
+						"a local Run has no Tenant scope".into(),
+					))?;
 			completion.deliverable.drive_versions = super::deliverables::DriveVersions {
 				store: &self.federation.store,
 				tenant: tenant.as_str(),
@@ -1990,9 +2029,11 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		if !attachments.is_empty() {
 			let home = self.native_home();
-			let authority = home
-				.tool_authority()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let authority =
+				home.tool_authority()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
 			completion.attachments = authority
 				.completion_attachments(
 					outside,
@@ -2132,13 +2173,17 @@ impl ExecutionEnvironment for Environment<'_> {
 					| "python_poll" | "document_poll"
 					| aidash_domain::external_agent::POLL
 			) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Internal(
+				"the operation is not a poll operation".into(),
+			));
 		}
 		let home = self.native_home();
-		let authority = home
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let authority =
+			home.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				))?;
 		if operation == aidash_domain::external_agent::POLL {
 			return authority
 				.external_agent(outside, &self.federation.store, run, operation, input, "")
@@ -2146,21 +2191,15 @@ impl ExecutionEnvironment for Environment<'_> {
 				.map_err(Into::into);
 		}
 		authority
-			.core_tool(
-				outside,
-				&self.federation.store,
-				run,
-				operation,
-				input,
-				"",
-				false,
-			)
+			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
 	}
 	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
 		if task.id != run.task_id || run.id != self.step_run.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let Some(request) =
 			aidash_domain::deliverable::Correction::from_requirements(&task.requirements)?
@@ -2171,7 +2210,9 @@ impl ExecutionEnvironment for Environment<'_> {
 			.authority
 			.as_ref()
 			.and_then(|authority| authority.guard.local_authority())
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			))?;
 		Ok(Some(
 			authority
 				.deliverable_correction(self.federation, run, &request)
@@ -2189,13 +2230,16 @@ impl ExecutionEnvironment for Environment<'_> {
 			.as_ref()
 			.filter(|_| run.id == self.step_run.id)
 		else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		};
 		if target.run_id != run.id {
-			let local = authority
-				.guard
-				.local_authority()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let local = authority.guard.local_authority().ok_or(
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				),
+			)?;
 			return Ok(Some(
 				local.external_agent_findings(run, target, None).await?,
 			));
@@ -2237,13 +2281,16 @@ impl ExecutionEnvironment for Environment<'_> {
 			.as_ref()
 			.filter(|_| run.id == self.step_run.id)
 		else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		};
 		if target.run_id != run.id {
-			let local = authority
-				.guard
-				.local_authority()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let local = authority.guard.local_authority().ok_or(
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				),
+			)?;
 			return local
 				.external_agent_findings(run, target, Some(findings))
 				.await?
@@ -2421,11 +2468,14 @@ impl ExecutionEnvironment for Environment<'_> {
 				let request = aidash_domain::deliverable::Correction::from_requirements(
 					&content["task"]["requirements"],
 				)?
-				.ok_or(aidash_application::Error::Forbidden)?;
-				let local = authority
-					.guard
-					.local_authority()
-					.ok_or(aidash_application::Error::Forbidden)?;
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?;
+				let local = authority.guard.local_authority().ok_or(
+					aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					),
+				)?;
 				local
 					.recheck_deliverable_correction(run, &request, observed)
 					.await?;
@@ -2644,7 +2694,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		if let Some(authority) = &self.authority {
 			if run.id != self.step_run.id {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			return authority
 				.guard
@@ -2662,11 +2714,9 @@ impl ExecutionEnvironment for Environment<'_> {
 				.await
 			{
 				Ok(_) => {}
-				Err(
-					crate::Error::NotFound(_)
-					| crate::Error::Forbidden
-					| crate::Error::ForbiddenBecause(_),
-				) => return Ok(false),
+				Err(crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_)) => {
+					return Ok(false);
+				}
 				Err(error) => return Err(error.into()),
 			}
 		}
@@ -2678,7 +2728,9 @@ impl ExecutionEnvironment for Environment<'_> {
 		task: &Task,
 	) -> Result<ExternalAgentSeatAttemptContext> {
 		if task.id != run.task_id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		self.seat_authority(run)?
 			.external_agent_seat_attempt_context(run, task)
@@ -2772,7 +2824,9 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			scope: self.run_store.scope.clone(),
 		});
 		let Some(authority) = &self.authority else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		};
 		let authority = authority.guard.binding_authority();
 		let mut tools = aidash_application::registry::bindings::execution::PinnedResolver {

@@ -4,12 +4,17 @@ use super::{
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::{NoticeText, render_texts};
 use aidash_domain::{
 	NewTask, Thread,
 	nodes::DeploymentId,
 	run_input::TEAM_NOTICE_PREFIX,
 	run_state::{ReadyState, RunState, encode},
 };
+
+fn ready() -> [NoticeText; 1] {
+	[NoticeText::agent("ready")]
+}
 use reinhardt::db::orm::Model;
 use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde_json::json;
@@ -106,14 +111,14 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	for earlier in [false, true] {
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		if earlier {
-			notify_run_caused(&store, &mut tx, first, "ready", key(first), None)
+			notify_run_caused(&store, &mut tx, first, &ready(), key(first), None)
 				.await
 				.unwrap();
 		}
 		tx.savepoint("delivery").await.unwrap();
 		let error = timeout(
 			Duration::from_secs(5),
-			notify_run_caused(&store, &mut tx, busy, "ready", key(busy), None),
+			notify_run_caused(&store, &mut tx, busy, &ready(), key(busy), None),
 		)
 		.await
 		.expect("queue waited for a busy Run")
@@ -145,7 +150,7 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	for _ in 0..2 {
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		for id in [first, busy] {
-			notify_run_caused(&store, &mut tx, id, "ready", key(id), None)
+			notify_run_caused(&store, &mut tx, id, &ready(), key(id), None)
 				.await
 				.unwrap();
 		}
@@ -156,7 +161,7 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 		let inputs = RunInput::for_run(&mut *check, id).await.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].idempotency_key, key(id));
-		assert_eq!(inputs[0].content, "ready");
+		assert_eq!(inputs[0].content, render_texts(&ready()));
 		assert!(inputs[0].message_id.is_some() && inputs[0].wakes_team());
 	}
 	check.commit().await.unwrap();
@@ -217,9 +222,16 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 	let notice = format!("{TEAM_NOTICE_PREFIX}{creator}:wq:pages:1");
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	timeout(Duration::from_secs(5), async {
-		notify_run_caused(&store, &mut tx, creator, "ready", notice.clone(), None)
-			.await
-			.unwrap();
+		notify_run_caused(
+			&store,
+			&mut tx,
+			creator,
+			&[aidash_domain::agent_result::NoticeText::agent("ready")],
+			notice.clone(),
+			None,
+		)
+		.await
+		.unwrap();
 		store
 			.accept_member_message_in(&mut *tx, creator, &member, "Reviewed.", "result-1", 1 << 20)
 			.await
@@ -283,7 +295,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 			&store,
 			&mut tx,
 			to,
-			"Topology Request: a wider review.",
+			&[NoticeText::agent("Topology Request: a wider review.")],
 			format!("{TEAM_NOTICE_PREFIX}wq-topo-req:{to}"),
 			participant,
 			None,
@@ -294,7 +306,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 	let carried = |id: &str, producer, text: &str| CarriedText {
 		id: id.into(),
 		producer: Some(producer),
-		text: text.into(),
+		text: NoticeText::agent(text),
 	};
 	let texts = [
 		carried("asked:1", participant, "Which format?"),
@@ -384,8 +396,9 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 		node: format!("{}/{}", store.deployment, root.node),
 		creator_run_id: creator,
 		creator_task_id: run.task_id,
+		// Only a Conductor's Subnode may have no leader.
 		creator_agent: EntityRef {
-			id: "leader".into(),
+			id: aidash_domain::tool::conductor::ID.into(),
 			version: "1".into(),
 		},
 		leader: None,
@@ -402,6 +415,31 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 	SubnodeRecord::insert_active(&mut *seed, &subnode, "queue-lock", "queue-lock")
 		.await
 		.unwrap();
+	// A handoff creates the Subnode, claims a seat's Task under `Share`, then
+	// dispatches a queue, all in one transaction.
+	{
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, scalar_one};
+		scalar_one::<Uuid>(
+			&mut *seed,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(subnode.id.0)],
+			LockMode::Share,
+			None,
+			Query::select()
+				.column("id")
+				.from("subnodes")
+				.and_where(Expr::col("id").eq(Expr::value(subnode.id.0)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+	}
+	let created = lock_for_queue(&mut *seed, "acme", subnode.id)
+		.await
+		.unwrap();
+	assert_eq!(created.title, None);
+	assert_eq!(created.leader, None);
+	assert_eq!(created.state, State::Active);
 	seed.commit().await.unwrap();
 
 	let mut holder = store.pool.begin(&scope).await.unwrap();

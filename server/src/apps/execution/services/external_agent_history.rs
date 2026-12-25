@@ -27,7 +27,9 @@ async fn with_visible<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	Access::scoped(outside, &runtime.store, &identity, async |access| {
 		details::visible_within(runtime, access, run).await?;
@@ -47,7 +49,9 @@ pub(crate) async fn findings_source(
 	access.context = context;
 	let original = original?;
 	if original.thread_id != thread || !original.metadata().is_local(&access.node_id) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if !original.phase().is_terminal() {
 		return Err(Error::Conflict(
@@ -128,7 +132,9 @@ pub(crate) async fn write(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if requested.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		if repository::has_managed_exchange(&mut access.tx, &tenant, run, exchange).await? {
 			return Err(Error::Conflict(

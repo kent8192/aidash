@@ -49,7 +49,9 @@ pub(crate) async fn require_live_participant_in(
 		address.node.as_str(),
 	)
 	.await?
-	.ok_or(crate::Error::Forbidden)?;
+	.ok_or(crate::Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	crate::apps::identity::models::AuthorizationBundle::lock_snapshot(tx, &tenant, false).await?;
 	crate::apps::identity::repositories::nodes::require_live_locked(
 		tx,
@@ -179,18 +181,13 @@ impl ParticipantOps for Scope<'_> {
 		}
 		let node = local_node(share);
 		let tx = self.transaction.executor();
-		for mutation in &share.part.mutations {
-			let (kind, id) = match mutation {
-				aidash_domain::transactions::Mutation::ThreadTitle { thread_id, .. } => {
-					("thread", *thread_id)
-				}
-				aidash_domain::transactions::Mutation::CompleteTask { task_id, .. } => {
-					("task", *task_id)
-				}
-				aidash_domain::transactions::Mutation::FinishRun { run_id, .. } => ("run", *run_id),
-			};
-			super::mutation::require_target_node(tx, &node, kind, id).await?;
-		}
+		super::mutation::hold_targets(
+			tx,
+			&node,
+			&super::mutation::targets(&share.part.mutations),
+			super::mutation::TargetHold::Read,
+		)
+		.await?;
 		AtomicParticipant::insert(tx, share, phase(next))
 			.await
 			.map(status)

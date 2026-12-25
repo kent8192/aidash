@@ -139,6 +139,9 @@ pub struct HomeApproval {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCallState {
+	/// When the call at the cursor first waited, so its result can say how long it did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting_since: Option<DateTime<Utc>>,
 	/// A woken wait's result, awaiting delivery at this cursor.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_result: Option<Value>,
@@ -193,6 +196,7 @@ impl ToolCallState {
 	/// Move to the call at `cursor`, leaving the approvals of earlier calls behind.
 	pub fn advance(&mut self, cursor: usize) {
 		self.wait_result = None;
+		self.waiting_since = None;
 		self.cursor = cursor;
 		self.home_approval = None;
 		self.approval = None;

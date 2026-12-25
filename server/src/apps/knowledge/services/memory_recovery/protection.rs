@@ -160,12 +160,16 @@ pub async fn resume(
 	report: &HomeReport,
 ) -> Result<()> {
 	if report.format != 1 || report.home != store.deployment {
-		return Err(Error::Forbidden);
+		return Err(Error::Invalid(
+			"memory recovery report does not apply to this deployment".into(),
+		));
 	}
 	let recovery = active_external(store, directory).await?;
 	let ledger = recovery.load()?;
 	if ledger.epoch != report.epoch {
-		return Err(Error::Forbidden);
+		return Err(Error::Conflict(
+			"memory recovery report is from another epoch".into(),
+		));
 	}
 	if recovery.reconstructed()? && recovery.publication_head()?.recovering {
 		let current = reconcile_all(store, directory, remote).await?;

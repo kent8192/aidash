@@ -23,7 +23,9 @@ pub(crate) async fn provision_requested_role(
 		return Ok(());
 	};
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	access.use_node(node.clone()).await?;
 	// Register this fixed declaration even on a Deployment whose Secret
@@ -140,7 +142,9 @@ pub(crate) async fn enrollment(
 	update: Option<EnrollmentUpdate>,
 ) -> Result<EnrollmentView> {
 	let Actor::Subject(person) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	let store = &runtime.store;
 	// The enrollment and the Dreaming policy can each rest on a route of their own.
@@ -225,7 +229,9 @@ async fn enroll(
 	let update_is_requested = update.is_some();
 	let tenant = access.identity.tenant.clone();
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	access.require_thread(thread, "thread.read").await?;
 	let node = access.thread_node(thread).await?;
@@ -273,12 +279,7 @@ async fn enroll(
 		}
 		match super::super::repositories::external_memory::require_scope(access, scope).await {
 			Ok(()) => {}
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::AuthorityRefused(_)
-				| Error::NotFound(_),
-			) => {
+			Err(Error::ForbiddenBecause(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
 				awaiting.push(Awaiting::ExternalConnection {
 					root: scope.tool.clone(),
 				});
@@ -385,12 +386,9 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::AuthorityRefused(_)
-			| Error::NotFound(_),
-		) => Ok(None),
+		Err(Error::ForbiddenBecause(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+			Ok(None)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -442,9 +440,7 @@ async fn prepare_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(
-				Error::Invalid(_) | Error::Forbidden | Error::ForbiddenBecause(_) | Error::Plan(_),
-			) => {
+			Err(Error::Invalid(_) | Error::ForbiddenBecause(_) | Error::Plan(_)) => {
 				return Ok(PreparedPayer::Unavailable);
 			}
 			Err(error) => return Err(error),
@@ -564,7 +560,9 @@ async fn ensure_duty(
 	let agent = selection.extraction_agent.clone();
 	if let Some(duty) = existing {
 		if duty.requester != scope.subject() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if duty.definition.agent.as_ref() != Some(&agent) {
 			return Ok(duties::update(
@@ -626,7 +624,6 @@ pub(crate) struct DutyPin {
 pub(crate) struct AuthorizedDuty {
 	pub allowance: Option<dreaming::Allowance>,
 	pub external_scopes: Vec<aidash_domain::memory::enrollment::ExternalScope>,
-	pub pin: DutyPin,
 	pub payer: Payer,
 	pub model: aidash_domain::registry::Entry,
 	pub charge: identity::budgets::Charge,
@@ -650,7 +647,9 @@ pub(crate) async fn authorize_duty(
 				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
 			)
 		}) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	Ok(duty)
 }
@@ -666,27 +665,39 @@ pub(crate) async fn duty_authority(
 	pin: &DutyPin,
 ) -> Result<AuthorizedDuty> {
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	access.use_node(node.clone()).await?;
 	let current = memory_enrollment::read_for_dispatch(access, node).await?;
 	if current.revision != pin.revision || current.duty != Some(pin.duty) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
-	let selection = current.selection.ok_or(Error::Forbidden)?;
-	let payer = current.payer.ok_or(Error::Forbidden)?;
+	let selection = current.selection.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
+	let payer = current.payer.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let tenant = access.identity.tenant.clone();
 	let requester = access.identity.subject.clone();
 	let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if duty.halt.is_some()
 		|| duty.requester != requester
 		|| duty.credential_id != access.identity.credential_id
 		|| access.thread_node(duty.thread_id).await? != *node
 		|| duty.definition.agent.as_ref() != Some(&selection.extraction_agent)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let root = match pin.stage {
 		LearningStage::Extraction => &selection.extraction_agent,
@@ -694,10 +705,14 @@ pub(crate) async fn duty_authority(
 	};
 	let model = approved_model(access, node, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let current = current_payer(access, store, &selection, std::slice::from_ref(&model)).await?;
 	if current.as_ref() != Some(&payer) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let charge = identity::budgets::Charge {
 		tenant,
@@ -708,7 +723,6 @@ pub(crate) async fn duty_authority(
 	Ok(AuthorizedDuty {
 		allowance: None,
 		external_scopes: selection.external_scopes,
-		pin: pin.clone(),
 		payer,
 		model,
 		charge,

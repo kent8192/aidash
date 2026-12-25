@@ -49,13 +49,22 @@ where
 			.await
 			.map_err(Into::into)
 	}
-	async fn require_target_node(
+	async fn hold_targets(
 		&mut self,
 		node: &str,
-		target: &aidash_domain::transactions::authority::Target,
+		targets: &[aidash_domain::transactions::authority::Target],
+		write: bool,
 	) -> Result<()> {
-		super::mutation::require_target_node(&mut **self.access.tx, node, &target.kind, target.id)
-			.await
+		let targets: Vec<_> = targets
+			.iter()
+			.map(|target| (target.kind.as_str(), target.id))
+			.collect();
+		let hold = if write {
+			super::mutation::TargetHold::Authorize
+		} else {
+			super::mutation::TargetHold::Read
+		};
+		super::mutation::hold_targets(&mut **self.access.tx, node, &targets, hold).await
 	}
 	async fn inherit_task(&mut self, task: Uuid) -> Result<()> {
 		crate::authorization::execution::inherit_task_origin(&mut self.access, task)
@@ -79,12 +88,20 @@ where
 			let query_bind_1 = run.id;
 			let query_bind_2 = coordinator;
 			let query_bind_3 = run.task_id;
+			// Another target of the transaction may have been checked before.
+			let keys = vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)];
+			let behavior = crate::database::lock_order::late_in(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+				&keys,
+			)
+			.await?;
 			crate::database::lock_order::queries::query_optional_columns(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
-				vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+				keys,
 				crate::database::lock_order::LockMode::Share,
-				None,
+				behavior,
 				Query::select()
 					.columns([
 						Alias::new("tenant"),

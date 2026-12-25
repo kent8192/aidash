@@ -6,6 +6,7 @@ use crate::apps::execution::models::{
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 use crate::{Error, Result};
 use aidash_application::capabilities::approvals::answer_for_model;
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
 	ReadyState, ResumeState, RunState, WaitingState,
 	context::{Context, ContextEvent},
@@ -37,13 +38,17 @@ pub(super) async fn transfer_questions(
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 
 	if from.tenant != to.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	if is_remote_run(from)
 		|| is_remote_run(to)
 		|| has_remote_admission(tx, &[from_run, to_run]).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	if to.control == RunControl::Cancelled || is_terminal(&to.phase) {
 		return Err(Error::Conflict("run has ended".into()));
@@ -64,14 +69,12 @@ pub(super) async fn transfer_questions(
 			.and_where(Expr::col("run_id").eq(Expr::value(from_run)))
 			.order_by(Alias::new("created_at"), reinhardt::query::Order::Asc)
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
-		lock_order::query_all(
+		lock_order::late::query_all(
 			tx,
 			LockResource::HumanRequests,
 			vec![LockKey::Uuid(from_run)],
 			LockMode::Update,
-			None,
 			query,
-			None,
 			Some("id"),
 		)
 		.await?
@@ -114,8 +117,8 @@ pub(super) async fn transfer_questions(
 	// A Run has a single durable Human wait. Do not retarget rows if
 	// their answers would have no consumer on the new Run.
 	let [question] = transferable.as_slice() else {
-		return Err(Error::Refused(
-			"Resolve simultaneous human questions before handing work over.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::SimultaneousQuestions.refused(),
 		));
 	};
 	let (to_state, mut to_recovery) = decode(domain_phase(&to.phase), to.pending.0.clone())?;
@@ -123,8 +126,8 @@ pub(super) async fn transfer_questions(
 		|| to.lease_owner.is_some()
 		|| !can_adopt_human_wait(to.step, &to_state, &to_recovery)
 	{
-		return Err(Error::Refused(
-			"Wait for a successor that can receive the human answer.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::NoSuccessorForAnswer.refused(),
 		));
 	}
 	let request_id = question.id;
@@ -229,6 +232,9 @@ pub(super) async fn transfer_questions(
 	Ok(())
 }
 
+/// A team migration already holds both Runs, or finds the receiver only after
+/// later rows. The mode is the one it holds: a held lock never gets stronger
+/// (ADR 0256).
 async fn lock_runs(
 	tx: &mut dyn TransactionExecutor,
 	from_run: Uuid,
@@ -241,14 +247,12 @@ async fn lock_runs(
 		.from(Alias::new(Run::table_name()))
 		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
-	lock_order::query_all(
+	lock_order::late::query_all(
 		tx,
 		LockResource::TaskExecutions,
 		ids.iter().copied().map(LockKey::Uuid).collect(),
-		LockMode::Update,
-		None,
+		LockMode::NoKeyUpdate,
 		query,
-		None,
 		Some("id"),
 	)
 	.await?

@@ -899,7 +899,9 @@ impl Access {
 		let value = self.current_state_rows()?.revisions.get(&key)?;
 		Some(match value {
 			Some(value) => serde_json::from_value(value).map_err(Into::into),
-			None => Err(crate::Error::Forbidden),
+			None => Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			)),
 		})
 	}
 	pub(crate) async fn prepare_state_marketplace(&mut self, entries: &[Value]) -> Result<()> {
@@ -1302,6 +1304,20 @@ impl Access {
 		for snapshot in known_snapshots {
 			snapshot_definitions(snapshot, &self.node_id, &mut early_definitions);
 		}
+		// A page that locked its Thread owners first is past the Registry's rank
+		// (ADR 0256). The batch below waits for its locks, so these definitions
+		// join the later load, which asks without waiting.
+		let late_definitions = if crate::database::lock_order::late(
+			self.tx.native_mut(),
+			crate::database::lock_order::LockResource::Registry,
+			&[crate::database::lock_order::LockKey::All],
+		)
+		.is_some()
+		{
+			std::mem::take(&mut early_definitions)
+		} else {
+			BTreeSet::new()
+		};
 		// These are independent row reads under one authority. UNION ALL keeps the
 		// ordinary visibility checks in Rust while avoiding a round trip per table.
 		let selection = |table: &str, kind: &str, id_column: &str, ids: &[Uuid]| {
@@ -1616,6 +1632,7 @@ impl Access {
 			areas.insert(area.id, area);
 		}
 		let mut wanted = early_definitions.clone();
+		wanted.extend(late_definitions);
 		wanted.extend(
 			registry
 				.iter()

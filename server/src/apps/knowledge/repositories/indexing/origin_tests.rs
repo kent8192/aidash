@@ -22,7 +22,6 @@ const TENANT: &str = "acme";
 /// A completed Run of Agent "a" that works under alice's Execution Grant.
 struct Origin {
 	store: Store,
-	actor: Actor,
 	identity: SubjectIdentity,
 	bank: Bank,
 	run: Uuid,
@@ -42,9 +41,10 @@ async fn execute(store: &Store, sql: &str) {
 impl Origin {
 	async fn new(store: Store, thread: Uuid) -> Self {
 		let actor = administrator(&store).await;
-		let Actor::Subject(identity) = actor.clone() else {
+		let Actor::Subject(identity) = &actor else {
 			panic!("the fixture authenticates a Subject");
 		};
+		let identity = identity.clone();
 		let bank = Bank {
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), TENANT)
 				.to_string(),
@@ -63,7 +63,6 @@ impl Origin {
 		let run = completed_run(&store, &bank).await;
 		let origin = Self {
 			store,
-			actor,
 			identity,
 			bank,
 			run,
@@ -278,7 +277,10 @@ async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_t
 		execute(&origin.store, &sql).await;
 
 		let result = embedding::PendingEmbedding::embed(Box::new(call), outside).await;
-		assert!(matches!(result, Err(aidash_application::Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(aidash_application::Error::ForbiddenBecause(_))
+		));
 		assert_eq!(origin.attempts().await, 0);
 	}))
 	.await;
@@ -375,7 +377,10 @@ async fn a_reservation_decides_again_in_the_transaction_that_charges(
 		let stopped = repository.reserve_all(outside, &[request], &attempt).await;
 
 		// Assert
-		assert!(matches!(stopped, Err(aidash_application::Error::Forbidden)));
+		assert!(matches!(
+			stopped,
+			Err(aidash_application::Error::ForbiddenBecause(_))
+		));
 		assert_eq!(open(), 0);
 	}))
 	.await;

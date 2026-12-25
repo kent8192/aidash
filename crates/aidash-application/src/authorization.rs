@@ -4,6 +4,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::{AuthorizationScope, AuthorizationStore},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle, identifier};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -173,7 +174,7 @@ pub fn require_deployment_administrator(
 	) {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))
 	}
 }
 

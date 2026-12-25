@@ -1,5 +1,6 @@
 //! Resolve local Node arguments before route expansion, typed decoding or publication.
 //! A registration's source_node and Nodes inside Registry definitions keep their own contracts.
+use aidash_domain::coordination::configuration::ConfiguratorRefusal;
 use aidash_domain::{Error, Result, nodes::DeploymentId};
 use serde_json::Value;
 
@@ -38,8 +39,8 @@ fn approval(deployment: &DeploymentId, input: &mut Value) -> Result<()> {
 		for (key, revision) in std::mem::take(revisions) {
 			let node = deployment.parse_tool_node(&key)?.into_string();
 			if revisions.insert(node, revision).is_some() {
-				return Err(Error::Invalid(
-					"Pass each Node only once in expected_node_revisions.".into(),
+				return Err(Error::ToolRefused(
+					ConfiguratorRefusal::NodeListedTwice.refused(),
 				));
 			}
 		}
@@ -125,7 +126,7 @@ mod tests {
 		input["skill_approval"]["expected_node_revisions"][local] = json!(4);
 		assert!(
 			matches!(normalize_nodes(&deployment, "skill_add", &mut input),
-			Err(Error::Invalid(message)) if message.contains("only once"))
+			Err(Error::ToolRefused(refusal)) if refusal == ConfiguratorRefusal::NodeListedTwice.refused())
 		);
 	}
 }

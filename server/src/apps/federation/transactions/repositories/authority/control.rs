@@ -154,10 +154,12 @@ impl AuthorityRepository for Repository {
 		Ok(())
 	}
 	async fn remote_ticket(&self, node: &str, id: Uuid) -> Result<Preflight> {
-		let admitted = self
-			.admitted
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let admitted =
+			self.admitted
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		let input: dto::Preflight = transport::remote(
 			&self.runtime,
 			aidash_domain::federation::route::Sender {
@@ -234,6 +236,11 @@ impl ControlScope for Control<'_> {
 		persistence::attempt(self.authority.access, id, node)
 			.await
 			.map(|attempt| attempt.is_some())
+			.map_err(Into::into)
+	}
+	async fn hold(&mut self, id: Uuid) -> Result<()> {
+		coordinator_records::hold_in(self.authority.access.tx.native_mut(), id)
+			.await
 			.map_err(Into::into)
 	}
 	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {

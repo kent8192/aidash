@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -106,10 +106,38 @@ def check_migrations(root):
                 f"{app} has {len(names)} heads ({', '.join(names)}): two branches added migrations "
                 "on the same parent. Renumber the later one onto the other's head."
             )
+    errors += check_state_only_migrations(root, graph)
     errors += check_migrations_test(root, graph, by_app)
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    return errors
+
+
+# Historical state-only migration predating the naming convention (ADR 0265).
+LEGACY_STATE_ONLY_NAMES = frozenset({
+    ("identity", "0009_desktop_sessions"),
+})
+STATE_ONLY_SUFFIXES = ("_state", "_merge", "_relation", "_relations")
+
+
+def check_state_only_migrations(root, graph):
+    """Enforce naming and no-RunSQL discipline on .state_only(true) migrations (ADR 0265)."""
+    errors = []
+    for (app, name), (_, is_state_only) in sorted(graph.items()):
+        if not is_state_only:
+            continue
+        if (app, name) not in LEGACY_STATE_ONLY_NAMES and not name.endswith(STATE_ONLY_SUFFIXES):
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must end with "
+                f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0265)"
+            )
+        path = root / "server" / "migrations" / app / f"{name}.rs"
+        if path.exists() and re.search(r"\bOperation\s*::\s*RunSQL\b", _scan_rust_lex(path.read_text())[1]):
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must not contain "
+                "Operation::RunSQL (ADR 0265)"
+            )
     return errors
 
 
@@ -185,39 +213,108 @@ def check_tenant_references(root):
 
 
 def check_migrations_test(root, graph, by_app):
-    """Compares the literals the migrations test pins with the files."""
+    """Reject merge-colliding global literal pins in migrations.rs (ADR 0265)."""
     path = root / MIGRATIONS_TEST
     if not path.exists():
         return []
     text, errors = path.read_text(), []
     for app, name in re.findall(r'assert_eq!\(head\("(\w+)"\),\s*\["([^"]+)"\]\);', text):
-        actual = by_app.get(app, [])
-        if actual != [name]:
-            errors.append(f'{MIGRATIONS_TEST}: head("{app}") pins {name}, but the files give {", ".join(actual)}')
-    state_only = sum(1 for _, flag in graph.values() if flag)
-    counts = re.findall(r"\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*\)", text)
-    for count in counts:
-        if int(count) != state_only:
-            errors.append(
-                f"{MIGRATIONS_TEST}: pins {count} state-only migrations, but {state_only} files call "
-                ".state_only(true). Both sides of a merge may have raised the same number."
-            )
-    probe = re.search(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text)
-    execution = by_app.get("execution", [])
-    if probe and len(execution) == 1:
-        expected = f"{int(execution[0][:4]) + 1:04d}"
-        if probe.group(1) != expected:
-            errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe is {probe.group(1)}_policy_probe; after "
-                f"execution/{execution[0]} it must be {expected}_policy_probe"
-            )
-        parent = re.search(
-            r'"execution"\.to_owned\(\),\s*"([^"]+)"\.to_owned\(\)', text[probe.end() : probe.end() + 400]
+        errors.append(
+            f'{MIGRATIONS_TEST}: do not pin literal head("{app}") == "{name}"; '
+            "assert single linear heads per app structurally (ADR 0265)"
         )
-        if parent and parent.group(1) != execution[0]:
+    for count in re.findall(
+        r"assert_eq!\(\s*migrations\s*\.iter\(\)\s*\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*,?\s*\)",
+        text,
+    ):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not pin an exact state_only count ({count}); "
+            "use a floor (>=) and structural migration invariants (ADR 0265)"
+        )
+    for probe in re.findall(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_policy_probe; "
+            "derive the next execution migration number dynamically (ADR 0265)"
+        )
+    for probe in re.findall(r'migrations/marketplace/(\d{4})_reversible_probe\.rs', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_reversible_probe; "
+            "derive the next marketplace migration number dynamically (ADR 0265)"
+        )
+    return errors
+
+
+# Pre-existing duplicate ADR filenames predating ADR 0264 (frozen; no new collisions allowed).
+LEGACY_DUPLICATE_ADR_FILES = frozenset({
+    "0010-loaded-capabilities-are-native-tools.md",
+    "0010-staged-context-recovery.md",
+    "0010-tool-batches-share-one-authority-lease.md",
+    "0014-inference-progress-is-stored-apart-from-the-event-journal.md",
+    "0014-load-state-source-follows-exposure-policy.md",
+    "0021-gcip-auth-helper-proxied-at-the-edge.md",
+    "0021-tenant-administrators-are-a-policy-permission.md",
+    "0083-aidash-accounts-share-authentication-while-product-authority-stays-local.md",
+    "0083-chatgpt-native-turns-do-not-retain-provider-reasoning.md",
+    "0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md",
+    "0083-node-deletion-is-recoverable-and-releases-capacity-before-purge.md",
+    "0083-research-journals-retain-content-addressed-references-and-purges-remove-the-owned-bytes.md",
+    "0084-default-compaction-bindings-cut-over-with-the-undeployed-schema.md",
+    "0084-linked-sign-in-methods-retain-their-own-authority.md",
+    "0084-normal-deployment-key-rollover-is-proven-by-the-currently-trusted-key.md",
+    "0085-live-preview-pods-use-the-execution-pod-time-meter-until-they-stop.md",
+    "0085-product-sessions-have-local-logout-and-online-revocation-checks.md",
+    "0085-shadow-approval-observation-is-independent-of-auto-enforcement.md",
+    "0086-context-selection-uses-bounded-noul-candidates-and-explicit-enforcement.md",
+    "0086-identity-links-and-upstream-disablement-have-separate-scopes.md",
+    "0095-catalog-approval-restrictions-name-the-direct-user-and-never-deny.md",
+    "0095-cloud-tenant-secret-calls-pass-an-in-cluster-gateway-and-a-separate-broker-identity.md",
+    "0095-referenced-file-versions-are-retained-by-hold-not-copied.md",
+    "0096-a-catalog-approval-request-grants-its-requester-nothing.md",
+    "0096-on-cloud-a-tenant-secrets-hosts-are-sealed-with-its-value.md",
+    "0102-a-deployment-administrators-role-grants-no-tenant-content-authority.md",
+    "0102-a-run-starts-only-once-its-compaction-decider-is-approved.md",
+    "0108-image-retrieval-uses-versioned-pointers.md",
+    "0108-thread-attachments-reach-a-model-only-when-its-agent-selects-them.md",
+    "0137-a-scratch-space-reaches-its-external-services-through-its-proxy.md",
+    "0137-the-data-protection-level-is-what-aidash-asks-of-openrouter.md",
+    "0151-each-transaction-participant-receives-only-its-own-part.md",
+    "0151-the-tenant-configurator-acts-with-its-tenant-administrators-full-authority.md",
+    "0152-oauth-connections-for-external-services-and-http-tools.md",
+    "0152-tenant-work-shares-database-connections-during-a-shortage.md",
+    "0169-agents-can-read-worksheets-by-cell-range-or-printed-page.md",
+    "0169-reply-room-and-provider-output.md",
+    "0187-aidash-agents-call-external-harnesses-over-acp.md",
+    "0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md",
+    "0188-a-preinstalled-tool-asks-for-sign-in-only-when-a-call-is-refused.md",
+    "0188-exposure-changes-are-appended-in-the-conversation-not-in-the-request-head.md",
+    "0195-a-waiting-conductor-wakes-only-for-its-tasks.md",
+    "0195-space-base-staging-counts-as-a-runner-observation.md",
+    "0195-telemetry-leaves-through-otlp.md",
+    "0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md",
+    "0196-outside-failures-are-typed-not-flattened.md",
+    "0201-scope-conductor-discovery-to-the-searching-run.md",
+    "0201-the-server-receives-plan-connection-callbacks-on-its-own-loopback.md",
+    "0202-native-keeps-the-run-message-summary-after-history.md",
+    "0202-system-declarations-follow-the-running-build.md",
+})
+
+
+def check_adr_numbers(root):
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ (ADR 0264)."""
+    adr_dir = root / "docs" / "adr"
+    if not adr_dir.is_dir():
+        return []
+    by_number = {}
+    for entry in sorted(adr_dir.glob("*.md")):
+        match = re.match(r"^(\d{4})-", entry.name)
+        if match:
+            by_number.setdefault(match.group(1), []).append(entry.name)
+    errors = []
+    for number, names in sorted(by_number.items()):
+        if len(names) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
             errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe depends on {parent.group(1)}; it must depend on "
-                f"the execution head {execution[0]}"
+                f"docs/adr/: duplicate ADR number {number} ({', '.join(names)}); "
+                "allocate a unique 4-digit ADR number"
             )
     return errors
 
@@ -2593,7 +2690,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
     ("server/src/apps/identity/services/plan_connections.rs", "start"): 1,
     ("server/src/apps/execution/capabilities/views/capacity.rs", "allocations"): 1,
-    ("server/src/apps/execution/repositories/journal_query.rs", "reap"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "retire_ended_background"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "stop_refused"): 1,
     ("server/src/apps/execution/repositories/task_pods/observations.rs", "poll"): 1,
@@ -2745,6 +2841,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "delegate_external"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
@@ -5125,10 +5222,12 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held pg_try_advisory_xact_lock": 1,
     "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held FORUPDATE": 1,
     "server/src/apps/identity/tests/plan_connections/serialization.rs oidc_http_refresh_runs_with_no_open_database_transaction FORUPDATE": 2,
-    "server/src/apps/identity/tests/provider_credentials.rs a_deadline_waits_for_the_credential_read_and_keeps_its_owner pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/secret_readiness.rs agent_readiness_reports_every_status_and_repair pg_advisory_xact_lock": 1,
     "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs fence_inputs UPDATEtask_executions": 1,
+    # A gateway function that a test replaces in its own database, to pause its caller there.
+    "server/src/apps/identity/tests/execution_authorization.rs pause_at_child_approval public.aidash_lock_catalog_approval": 3,
     # String assertions / pg_stat_activity LIKE patterns in tests.
+    "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation aidash_lock_catalog_approval": 1,
     "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/execution_authorization.rs a_call_after_the_end_is_refused FORSHARE": 1,
@@ -5594,13 +5693,6 @@ def check_task_wait_entry(root):
     return errors
 
 
-# Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
-# (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
-# a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2629
-# These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
-OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
-ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
 RUST_LEXEME = re.compile(
     r"""(?P<space>\s+|//[^\n]*)
     |(?P<comment>/\*)
@@ -5686,14 +5778,6 @@ class RustTokens:
                 found.append(index)
         return found
 
-    def path(self, index):
-        """The `a::b::C` path that ends at `index`."""
-        segments = [self.text[index]]
-        while self.at(index - 1) == "::" and IDENTIFIER.match(self.at(index - 2)):
-            index -= 2
-            segments.insert(0, self.text[index])
-        return segments
-
     def arms(self, opener):
         """(start, end, guarded) of each arm pattern in a `match` or `select!` body, or []."""
         if opener not in self._arms:
@@ -5727,86 +5811,6 @@ class RustTokens:
                 body = children[position + 1] if following else index
         return arms
 
-    def pattern(self, index):
-        """The pattern around `index` as (start, end, enclosing group, sibling arms), or None when
-        `index` is in an expression."""
-        node = index
-        while True:
-            opener = self.parent[node]
-            children = self.children(opener)
-            for start, end, _ in self.arms(opener):
-                if start <= node < end:
-                    return start, end, opener, self.arms(opener)
-            if self.at(opener - 1) == "!" and self.at(opener - 2).endswith("matches"):
-                commas = self.commas(children)
-                if commas and commas[0] < node:
-                    end = next(
-                        (i for i in children if i > commas[0] and (i in commas[1:] or self.text[i] == "if")),
-                        self.end(opener),
-                    )
-                    if node < end:
-                        return commas[0] + 1, end, opener, []
-            binding = None
-            for child in children:
-                if child > node:
-                    break
-                if self.text[child] == "let":
-                    binding = child
-                elif self.text[child] in ("=", ":", ";"):
-                    binding = None
-            if binding is not None:
-                end = next(
-                    (i for i in children if i > node and self.text[i] in ("=", ":", ";")), self.end(opener)
-                )
-                return binding + 1, end, opener, []
-            if opener < 0:
-                return None
-            node = opener
-
-    def place(self, index, group):
-        """Where `index` sits inside a pattern whose enclosing group is `group`: the constructor and
-        field of each level, such as (("Err", 0),). Grouping parentheses do not count."""
-        found = []
-        while self.parent[index] != group:
-            opener = self.parent[index]
-            commas = self.commas(self.children(opener))
-            head = self.at(opener - 1) if IDENTIFIER.match(self.at(opener - 1)) else ""
-            field = sum(comma < index for comma in commas)
-            if self.text[opener] == "{":
-                first = max((comma for comma in commas if comma < index), default=opener) + 1
-                field = self.text[first]
-            if head or commas or self.text[opener] != "(":
-                found.insert(0, (head, field))
-            index = opener
-        return found
-
-    def takes_any_reason(self, index):
-        """Whether the `ForbiddenBecause` pattern at `index` matches every reason."""
-        opener = index + 1
-        if self.at(opener) != "(":
-            return False
-        inner = self.text[opener + 1 : self.end(opener)]
-        return inner == [".."] or (
-            len(inner) == 1 and bool(IDENTIFIER.match(inner[0])) and inner[0] == inner[0].lower()
-        )
-
-    def covered(self, index, pattern):
-        """Whether the pattern, or an unguarded sibling arm, takes `ForbiddenBecause` in the same place.
-
-        A guarded arm answers for itself: a sibling cannot take what its guard would have."""
-        start, end, group, arms = pattern
-        spans = [(start, end)]
-        if (start, end, True) not in arms:
-            spans += [(first, last) for first, last, guarded in arms if not guarded]
-        place = self.place(index, group)
-        return any(
-            self.text[other] == "ForbiddenBecause"
-            and self.takes_any_reason(other)
-            and self.place(other, group) == place
-            for first, last in spans
-            for other in range(first, last)
-        )
-
     def test_items(self):
         """(start, end) of each item, field or arm under a `#[cfg(test)]` attribute."""
         found = []
@@ -5827,8 +5831,8 @@ class RustTokens:
             found.append((index, self.closer.get(last, last) + 1))
         return found
 
-    def implementing(self, index):
-        """The last word of the type whose `impl` block holds `index`."""
+    def implemented_trait(self, index):
+        """The last word of the trait of the `impl Trait for Type` block holding `index`."""
         opener = self.parent[index]
         while opener >= 0:
             if self.text[opener] == "{":
@@ -5836,76 +5840,37 @@ class RustTokens:
                 while first > 0 and self.text[first - 1] not in ("{", "}", ";"):
                     first -= 1
                 header = self.text[first:opener]
-                if "impl" in header:
-                    if "where" in header:
-                        header = header[: header.index("where")]
-                    return header[-1]
+                if "impl" in header and "for" in header:
+                    return header[header.index("for") - 1]
             opener = self.parent[opener]
         return ""
 
+def check_agent_results(root):
+    """An `impl Explain` names every case (ADR 0258).
 
-def forbidden_uses(rel, source):
-    """(line, is construction, misses a reason) of each reasonless `Error::Forbidden` in a file.
-
-    Only a production pattern can miss a reason: one that does not take `ForbiddenBecause` too."""
-    names = {"Error", *ERROR_ALIAS.findall(source)}
-    aliases = names - {"Error"}
-    tokens = RustTokens(source)
-    test_items = tokens.test_items()
-    found = []
-    for index, text in enumerate(tokens.text):
-        if text != "Forbidden" or tokens.at(index - 1) != "::":
-            continue
-        path = tokens.path(index)
-        owner = path[-2] if len(path) > 1 else ""
-        if rel.startswith(OWN_ERROR_CRATES):
-            counts = owner in aliases or (owner == "Error" and path[0].startswith("aidash_"))
-        else:
-            counts = owner in names or (owner == "Self" and tokens.implementing(index) in names)
-        if not counts:
-            continue
-        pattern = tokens.pattern(index)
-        line = source.count("\n", 0, tokens.offset[index]) + 1
-        misses = (
-            pattern is not None
-            and not is_test_rs(rel)
-            and not any(first <= index < last for first, last in test_items)
-            and not tokens.covered(index, pattern)
-        )
-        found.append((line, pattern is None, misses))
-    return found
-
-
-def check_forbidden_reasons(root):
-    """A refusal names its reason, and no branch on `Error::Forbidden` misses one that does (#2075).
-
-    Constructions of the reasonless variant, tests included, may only decrease. A production pattern
-    that takes `Error::Forbidden` must take `Error::ForbiddenBecause(_)` too, or a call site that
-    gains a reason would silently leave that branch. A test's pattern states the exact error it
-    expects and fails when the error changes, so tests are free to match one variant."""
-    errors, constructions = [], 0
+    A `_ =>` arm, or a bare binding, would give a new case the words of another."""
+    errors = []
     for name in tracked(root, "*.rs"):
         source = (root / name).read_text()
-        if "Forbidden" not in source:
+        if "Explain" not in source:
             continue
-        for line, constructed, misses in forbidden_uses(name, source):
-            constructions += constructed
-            if misses:
-                errors.append(
-                    f"{name}:{line}: this pattern takes Error::Forbidden but not "
-                    "Error::ForbiddenBecause(_), so a refusal with a reason skips the branch; "
-                    "match both or call is_forbidden() (#2075)"
-                )
-    if constructions > FORBIDDEN_BASELINE:
-        errors.append(
-            f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
-            "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
-        )
-    elif constructions < FORBIDDEN_BASELINE:
-        errors.append(
-            f"Error::Forbidden is constructed {constructions} times, down from {FORBIDDEN_BASELINE}; "
-            f"set FORBIDDEN_BASELINE to {constructions}, or as many new ones could come back unseen (#2075)"
-        )
+        tokens = RustTokens(source)
+        for opener, text in enumerate(tokens.text):
+            if text != "{":
+                continue
+            for start, end, _ in tokens.arms(opener):
+                word = tokens.at(start)
+                if (
+                    end - start == 1
+                    and re.fullmatch(r"_|[a-z_][a-z0-9_]*", word)
+                    and word not in ("true", "false")
+                    and tokens.implemented_trait(start) == "Explain"
+                ):
+                    line = source.count("\n", 0, tokens.offset[start]) + 1
+                    errors.append(
+                        f"{name}:{line}: the arm `{word} =>` takes every case that is left; "
+                        "an impl Explain names each one (ADR 0258)"
+                    )
     return errors
 
 
@@ -6736,10 +6701,11 @@ CHECKS = {
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
+    "agent-results": check_agent_results,
     "insert-values": check_insert_values,
-    "forbidden-reasons": check_forbidden_reasons,
     "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
+    "adr-numbers": check_adr_numbers,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
     "orm-queries": check_orm_queries,

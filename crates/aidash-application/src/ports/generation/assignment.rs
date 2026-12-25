@@ -80,6 +80,12 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	async fn inherit_task_origin(&mut self, id: Uuid) -> Result<bool>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
+	/// The policy as it is now, not held. Only [`Self::policy`] may be spent
+	/// from.
+	async fn read_policy(&mut self, id: &str) -> Result<Policy>;
+	/// The policy, held exclusively until the transaction ends. A delegation
+	/// locks rows that rank before it, so take it only once no Agent was found
+	/// to delegate to (ADR 0256).
 	async fn policy(&mut self, id: &str) -> Result<Policy>;
 	async fn existing(&mut self, task_id: Uuid) -> Result<Option<Request>>;
 	async fn existing_run(
@@ -89,12 +95,14 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	async fn catalog(&mut self, search: &Search) -> Result<Vec<Entry>>;
 	async fn generated(&mut self, entry: &Entry) -> Result<bool>;
 	/// Whether a generated `entry` is reused here: a live, local agent that a
-	/// chain of this scope's root person generated (#1012 decision 49). The
-	/// adapter share-locks its generation request until the transaction ends,
-	/// so the agent is not retired while this assignment commits.
-	async fn reusable(&mut self, _entry: &Entry) -> Result<bool> {
-		Ok(false)
-	}
+	/// chain of this scope's root person generated (#1012 decision 49). Nothing
+	/// is held yet, see [`Self::hold_reusable`].
+	async fn reusable(&mut self, entry: &Entry) -> Result<bool>;
+	/// [`Self::reusable`], checked again after the Task was delegated to the
+	/// agent. The adapter share-locks its generation request until the
+	/// transaction ends, so the agent is not retired while this assignment
+	/// commits.
+	async fn hold_reusable(&mut self, entry: &Entry) -> Result<bool>;
 	async fn delegate(&mut self, task_id: Uuid, agent: &EntityRef) -> Result<Delegation>;
 }
 /// Work that borrows one [`GenerationAssignmentScope`] and leaves the transaction with its scope.

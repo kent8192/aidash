@@ -87,6 +87,14 @@ impl ExecutionTool for DelayedReadTool {
 		true
 	}
 
+	fn agent_result(
+		&self,
+		receipt: Value,
+		_replay_safe: bool,
+	) -> aidash_domain::agent_result::AgentResult {
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
+	}
+
 	fn concurrent_call(&self, _input: &Value) -> Option<ConcurrentCall> {
 		Some(ConcurrentCall {
 			claims: vec![ResourceClaim::shared(Resource::WorkingArea)],

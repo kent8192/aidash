@@ -4,6 +4,7 @@
 //! Most scenarios hand work to one parked member (a `research` Participant
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
+use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
@@ -20,7 +21,7 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result.clone()),
+			ContextEvent::Tool { call, result, .. } if call.name == name => Some(receipt(result)),
 			_ => None,
 		})
 		.collect()
@@ -352,7 +353,15 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, _child) = handed_over(&fixture, vec![]).await;
+	// The stop wakes the Conductor, which has nothing to do but ask.
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Shall I plan this as Tasks?"}),
+		)],
+	)
+	.await;
 	let root = conductor(&scenario).await;
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
 		.await
@@ -369,7 +378,7 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{refused:?}").contains("own team is still running"),
+		refused.to_string().contains("own team is still running"),
 		"{refused:?}"
 	);
 	let stopped = authority
@@ -383,6 +392,12 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.unwrap();
 	assert_eq!(stopped["stopped"], true, "{stopped}");
 	assert_eq!(stopped["discarded"]["running_members"], 1, "{stopped}");
+	// A team still counts as running until its members' Runs have ended.
+	let probe = &scenario;
+	ticks_until(probe, "the member's Run ends", move || async move {
+		run_of(probe, child).await.phase() == RunPhase::Cancelled
+	})
+	.await;
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -577,7 +592,7 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 			.await
 			.unwrap_err();
 		assert!(
-			format!("{refused:?}").contains("Task Plan has active Tasks"),
+			refused.to_string().contains("Task Plan has active Tasks"),
 			"{operation}: {refused:?}"
 		);
 	}
@@ -734,7 +749,7 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_watched));
 	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
 	assert_eq!(wake["reason"], "thread_event");
-	assert_eq!(wake["dropped_changes"], 0);
+	assert_eq!(wake["has_more"], false);
 	let changes = wake["changes"].as_array().unwrap();
 	assert_eq!(changes.len(), watched.len(), "{wake}");
 	for (change, (task, status)) in changes.iter().zip(watched) {
@@ -846,7 +861,7 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_handoff));
 	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
 	assert_eq!(wake["reason"], "thread_event");
-	assert_eq!(wake["dropped_changes"], 0);
+	assert_eq!(wake["has_more"], false);
 	let changes = wake["changes"].as_array().unwrap();
 	assert_eq!(changes.len(), 2, "{wake}");
 	assert_eq!(changes[0]["task_id"], json!(member));
@@ -1288,48 +1303,62 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+/// The reply to a turn that only catches up on Run messages. A return and the
+/// user's restart message can cross a page boundary; that turn has its own reads
+/// and summary and must not consume the next handoff or the Goal verdict.
+fn catch_up_reply(read: &mut std::collections::BTreeSet<String>, body: &Value) -> Option<Value> {
+	let context = common::captured_context(body);
+	let snapshot = &context["snapshot"];
+	if !snapshot["turn_instructions"]
+		.to_string()
+		.contains("Run-message catch-up")
+	{
+		return None;
+	}
+	let page = snapshot["run_messages"].as_array().into_iter().flatten();
+	let references = page
+		.filter(|m| m["requires_thread_read"] == true)
+		.map(|m| &m["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	for id in references {
+		if read.insert(id.as_str().expect("message id").to_owned()) {
+			return Some(call("thread_read", json!({"kind":"message","id":id})));
+		}
+	}
+	Some(say(
+		"Check the report again after restarting the stopped worker.",
+	))
+}
+
+/// Whether a member of the team, not its Conductor, asks for this reply.
+fn from_member(body: &Value) -> bool {
+	body["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "work_return")
+	})
+}
+
 pub(super) fn script_restarting_worker(s: &Scenario) {
 	let mut read = std::collections::BTreeSet::new();
 	let mut returned = false;
 	s.respond_with(move |body| {
-		// A return and the user's restart message can cross a page
-		// boundary. The catch-up turn has its own reads and summary and
-		// must not consume the next handoff or the Goal verdict.
-		let context = common::captured_context(body);
-		let snapshot = &context["snapshot"];
-		if snapshot["turn_instructions"]
-			.to_string()
-			.contains("Run-message catch-up")
-		{
-			let page = snapshot["run_messages"].as_array().into_iter().flatten();
-			let references = page
-				.filter(|m| m["requires_thread_read"] == true)
-				.map(|m| &m["record"]["id"])
-				.chain(
-					snapshot["deferred_run_message_reads"]
-						.as_array()
-						.into_iter()
-						.flatten(),
-				);
-			for id in references {
-				if read.insert(id.as_str().expect("message id").to_owned()) {
-					return Some(call("thread_read", json!({"kind":"message","id":id})));
-				}
-			}
-			return Some(say(
-				"Check the report again after restarting the stopped worker.",
-			));
+		if let Some(reply) = catch_up_reply(&mut read, body) {
+			return Some(reply);
 		}
-		let tools = body["tools"].as_array()?;
-		if tools.iter().any(|t| t["function"]["name"] == "work_return") {
+		from_member(body).then(|| {
 			let content = if std::mem::replace(&mut returned, true) {
 				"Report checked."
 			} else {
 				"First pass complete."
 			};
-			return Some(call("work_return", json!({"content":content})));
-		}
-		None
+			call("work_return", json!({"content":content}))
+		})
 	});
 }
 
@@ -1409,17 +1438,24 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			ask(first_question),
-			call("work_return", json!({"content":"Subtotal checked."})),
-			ask(second_question),
-			call("work_return", json!({"content":"Grand total checked."})),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 		Start::Playbook(book, true),
 	)
 	.await;
+	let mut read = std::collections::BTreeSet::new();
+	let mut members = VecDeque::from([
+		ask(first_question),
+		call("work_return", json!({"content":"Subtotal checked."})),
+		ask(second_question),
+		call("work_return", json!({"content":"Grand total checked."})),
+		call("work_return", json!({"content":"Report checked."})),
+	]);
+	scenario.respond_with(move |body| {
+		catch_up_reply(&mut read, body)
+			.or_else(|| from_member(body).then(|| members.pop_front()).flatten())
+	});
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	let worker = card["participants"]
@@ -1644,8 +1680,12 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.context
 		.events()
 		.filter(|event| {
-			matches!(event,
-		ContextEvent::GoalFeedback{instruction} if instruction.contains("You still hold work."))
+			matches!(
+				event,
+				ContextEvent::GoalFeedback {
+					notice: aidash_domain::agent_result::GoalNotice::HoldingWork { .. }
+				}
+			)
 		})
 		.count();
 	assert_eq!(notices, 2);
@@ -1664,7 +1704,16 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			.unwrap()
 			.into_iter()
 			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+			.map(|input| {
+				assert!(
+					input
+						.content
+						.contains("Ended without work_return; the host returned its last message."),
+					"{}",
+					input.content
+				);
+				quoted_fields(&input.content, "host_returned").unwrap()
+			})
 			.collect::<Vec<_>>()
 	};
 	if corrected {
@@ -1717,8 +1766,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		host_returns().await,
 		[json!({
 			"returned_by":"host",
-			"completion_message_id":completion,
-			"notice":"Ended without work_return; the host returned its last message."
+			"completion_message_id":completion
 		})]
 	);
 	scenario.responses.lock().unwrap().push_front(call(
@@ -1841,4 +1889,107 @@ async fn orphaned_work_with_an_empty_answer_overrides_a_done_declaration(
 		"ended without work_return and without a final message"
 	);
 	assert_eq!(read["results"], json!([]));
+}
+
+/// A worker stops after `goal_propose` committed its change and before the call's
+/// journal row was written. The next worker answers from Aidash's record: nobody is
+/// asked and the Goal is not proposed twice (ADR 0258).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: the write that finishes the journal row does not return.
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			say("The goal is agreed."),
+		],
+	)
+	.await;
+	let pool = scenario.runtime.store.pool.fixture_driver();
+	let owner = common::owner_pool(pool).await;
+	sqlx::raw_sql(
+		"CREATE FUNCTION hold_finished_call() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN PERFORM pg_sleep(120); RETURN NEW; END $$;
+		 CREATE TRIGGER hold_finished_call BEFORE UPDATE ON invocations FOR EACH ROW
+		 WHEN (NEW.status = 'COMPLETED' AND NEW.tool = 'goal_propose')
+		 EXECUTE FUNCTION hold_finished_call();",
+	)
+	.execute(&owner)
+	.await
+	.unwrap();
+	let held = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+		AND wait_event = 'PgSleep'";
+	let stopping = worker(&scenario);
+
+	// Act: drop the worker while its write waits, and end its connection so that
+	// the write never lands.
+	tokio::select! {
+		() = async { loop { tick(&stopping).await } } => unreachable!(),
+		() = async {
+			for _ in 0..1200 {
+				if sqlx::query_scalar::<_, i32>(held)
+					.fetch_optional(pool)
+					.await
+					.unwrap()
+					.is_some()
+				{
+					return;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+			panic!("the finished call was never written");
+		} => {}
+	}
+	sqlx::query(&format!(
+		"SELECT pg_terminate_backend(pid) FROM ({held}) AS held"
+	))
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::raw_sql(
+		"DROP TRIGGER hold_finished_call ON invocations; DROP FUNCTION hold_finished_call();",
+	)
+	.execute(&owner)
+	.await
+	.unwrap();
+	let mut tx = deployment(&scenario).await;
+	sqlx::query("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")
+		.bind(scenario.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let run = scenario
+		.advance_until(|run| !results(run, "goal_propose").is_empty())
+		.await;
+
+	// Assert
+	assert_eq!(
+		results(&run, "goal_propose"),
+		[json!({"goal":"Check the report."})]
+	);
+	let mut tx = deployment(&scenario).await;
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE run_id = $1")
+		.bind(scenario.run)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(
+		asked, 0,
+		"Aidash's record settled the call without a person"
+	);
+	let records: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM subnode_operation_receipts WHERE run_id = $1 AND call_key LIKE '%:call'",
+	)
+	.bind(scenario.run)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(records, 1, "the change was committed once");
 }

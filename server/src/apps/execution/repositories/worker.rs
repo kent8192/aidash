@@ -7,7 +7,9 @@ use crate::{
 	federation::{Federation, Home},
 	store::Store,
 };
-use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode as PodCode;
+use aidash_application::ports::capabilities::execution_pod::{
+	ExecutionPodErrorCode as PodCode, ExecutionPodErrorRecovery as _,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
@@ -170,12 +172,12 @@ impl Step {
 		if held && let Some(guard) = &self.guard {
 			guard.rejoin(store).await?;
 		}
-		if let Some((stint, instructions)) = started? {
-			for instruction in instructions {
+		if let Some((stint, notices)) = started? {
+			for notice in notices {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
-					.push(ContextEvent::TaskLayerNotice { stint, instruction });
+					.push(ContextEvent::TaskLayerNotice { stint, notice });
 			}
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
@@ -193,7 +195,7 @@ async fn start_stint(
 	run: &Run,
 	tenant: Option<&str>,
 	token: Uuid,
-) -> Result<Option<(Uuid, Vec<String>)>> {
+) -> Result<Option<(Uuid, Vec<aidash_domain::agent_result::PodNotice>)>> {
 	use super::task_pods::stint;
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{
@@ -685,6 +687,13 @@ impl FailureScope for Failure {
 			.await
 			.map_err(Into::into)
 	}
+	async fn cancel(&mut self) -> Result<()> {
+		self.federation
+			.store
+			.cancel_owned_execution(&claimed(), &self.record.metadata, self.token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
 		self.federation
 			.store
@@ -710,6 +719,13 @@ impl FailureScope for Failure {
 /// The service a Run waits for while native memory is closed (ADR 0129).
 const MEMORY: &str = "Native memory";
 
+/// The failure of a refusal that waiting cannot end (#2188).
+fn operator_needed(code: &PodCode, message: &str) -> ExecutionFailure {
+	ExecutionFailure::OperatorNeeded(format!(
+		"The Execution Pod refused the request ({code}: {message})."
+	))
+}
+
 /// Keep backend codes and native failure identity out of the application use case.
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
@@ -732,6 +748,12 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
 		NativeError::DependencyWait(wait) => ExecutionFailure::DependencyWait(wait.clone()),
+		NativeError::PodOutage(outage) if outage.code.wait_class().needs_person() => {
+			operator_needed(&outage.code, &outage.message)
+		}
+		NativeError::Runner(refusal) if refusal.code.wait_class().needs_person() => {
+			operator_needed(&refusal.code, &refusal.message)
+		}
 		NativeError::PodOutage(outage) => {
 			let now = chrono::Utc::now();
 			match outage.code {
@@ -812,8 +834,7 @@ probes: true,
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden
-		| NativeError::ForbiddenBecause(_)
+		NativeError::ForbiddenBecause(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
@@ -907,6 +928,7 @@ probes: true,
 		| NativeError::RunHidden(_)
 		| NativeError::RemoteExecutionRefused(_)
 		| NativeError::Refused(_)
+		| NativeError::ToolRefused(_)
 		// The harness turns a denied wait into Goal Feedback; one that escapes
 		// it is a refusal the same step cannot overturn by retrying.
 		| NativeError::ConductorWaitDenied(_)

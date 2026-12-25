@@ -5,6 +5,7 @@ use crate::ports::registry::workbench::sandbox::{
 	dispatch::{PreparedRealRequest, RealDispatchRepository, RealDispatchScope},
 	execution::ExecutionScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	provider::{ModelResponse, ToolCall},
 	registry::{
@@ -295,6 +296,17 @@ fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
 		),
 		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
 	);
+	// Arguments that name no destination are the caller's mistake.
+	for (binding, arguments) in [
+		(&outbound, json!({})),
+		(&outbound, json!({"url":"not a url"})),
+		(&page, json!({})),
+	] {
+		assert!(matches!(
+			approval_for(&plugins, Some(binding), "tenant", &call(arguments)),
+			Err(Error::Invalid(_))
+		));
+	}
 	assert!(result.resource.attributes.get("thread_id").is_none());
 	assert!(!result.requires_approval);
 }
@@ -312,7 +324,7 @@ impl SandboxScope for Scope<'_> {
 		assert!(shares);
 		self.0.state.lock().unwrap().order.push("current_authority");
 		if self.0.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -397,7 +409,7 @@ impl ExecutionScope for Scope<'_> {
 			.order
 			.push("pinned_dependencies");
 		if self.0.failing("dependencies") {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(self.0.entry.clone())
 		}
@@ -669,8 +681,8 @@ async fn deferred_load_results_reshape_the_next_request() {
 	assert_eq!(outcome.tool_calls[0]["result"]["status"], "loaded");
 	assert_eq!(outcome.tool_calls[1]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[1]["result"]["error"],
-		"capability thread_observe was loaded in this response; call it after the next model request"
+		outcome.tool_calls[1]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	let requests = model.requests.lock().unwrap();
 	let exposes = |request: &ModelRequest| {
@@ -782,7 +794,10 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let error = simulate(&execution(repository.clone()), session().id, &job)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::Forbidden));
+	assert!(matches!(
+		error,
+		Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+	));
 	settle(
 		repository.as_ref(),
 		session().id,
@@ -1250,15 +1265,17 @@ async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
 	assert_eq!(outcome.error, None);
 	assert_eq!(outcome.tool_calls[0]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[0]["result"]["error"],
-		format!("capability {PLUGIN_TOOL} is not loaded; use capability_load")
+		outcome.tool_calls[0]["result"]["error"]["code"],
+		"capability_not_loaded"
+	);
+	assert_eq!(
+		outcome.tool_calls[0]["result"]["error"]["available"],
+		serde_json::json!(["capability_load"])
 	);
 	assert_eq!(outcome.tool_calls[1]["result"]["status"], "loaded");
 	assert_eq!(
-		outcome.tool_calls[2]["result"]["error"],
-		format!(
-			"capability {PLUGIN_TOOL} was loaded in this response; call it after the next model request"
-		)
+		outcome.tool_calls[2]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	assert_eq!(outcome.tool_calls[3]["outcome"], "simulated");
 	let requests = model.requests.lock().unwrap();

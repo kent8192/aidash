@@ -100,14 +100,18 @@ async fn run_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
 	let attempts = AtomicU32::new(0);
 	let err = run_settlement("remote_journal_bound", fast_policy(), |_deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
-		async { Err::<(), _>(NativeError::Forbidden) }
+		async {
+			Err::<(), _>(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))
+		}
 	})
 	.await
 	.unwrap_err();
 	assert!(matches!(
 		err,
 		SettlementError::NonRetryable {
-			error: NativeError::Forbidden,
+			error: NativeError::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 			attempts: 1
 		}
 	));
