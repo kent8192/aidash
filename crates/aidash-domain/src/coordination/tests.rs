@@ -221,6 +221,11 @@ fn an_unrecorded_delegation_names_the_task_and_is_uncertain() {
 	None
 )]
 #[case::ended(crate::subnodes::Refusal::Ended, "subnode_ended", None)]
+#[case::member(
+	crate::subnodes::Refusal::MemberUnavailable("agent@2.0.0".into()),
+	"subnode_member_unavailable",
+	Some("agent@2.0.0")
+)]
 fn a_subnode_refusal_quotes_only_the_item(
 	#[case] refusal: crate::subnodes::Refusal,
 	#[case] code: &str,

@@ -7702,7 +7702,14 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
+		"{result}"
+	);
+	assert!(
+		result.to_string().contains("subnode-leader@2.0.0"),
+		"{result}"
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7717,10 +7724,20 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	let rig = SubnodeRig::new(
 		&f,
 		&fixture.application,
-		&["subnode-leader", "subnode-second"],
+		&["subnode-leader", "subnode-second", "subnode-hidden"],
 		true,
 	)
 	.await;
+	// `subnode-hidden` stays registered and loses its Catalog Approval.
+	let (status, body) = request(
+		&fixture.application,
+		&rig.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":rig.node.node.as_str(),"entry":{"id":"subnode-hidden","version":"1.0.0"},"expected_revision":1,"enabled":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "withdraw subnode-hidden: {body}");
 	let created = rig
 		.inject(
 			"subnode_create",
@@ -7754,7 +7771,35 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
+		"{result}"
+	);
+	assert!(
+		result.to_string().contains("subnode-second@2.0.0"),
+		"{result}"
+	);
+	// An Agent the Run may not see reads as one that is not registered.
+	let absent = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-absent@1.0.0"}),
+			"add-absent-member",
+		)
+		.await;
+	let hidden = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden@1.0.0"}),
+			"add-hidden-member",
+		)
+		.await;
+	assert_eq!(
+		hidden.to_string(),
+		absent
+			.to_string()
+			.replace("subnode-absent", "subnode-hidden")
+	);
 	let added = rig
 		.inject(
 			"subnode_add_member",
@@ -7806,7 +7851,14 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 			"add-unknown-member",
 		)
 		.await;
-	assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+	assert_eq!(
+		unknown["error"]["code"], "subnode_member_unavailable",
+		"{unknown}"
+	);
+	assert!(
+		unknown.to_string().contains("subnode-unknown@latest"),
+		"{unknown}"
+	);
 	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
 	assert_eq!(
 		run.control,

@@ -1022,6 +1022,27 @@ impl StepAuthority {
 	}
 }
 
+/// A Subnode tool names several Agents, so its refusal repeats the one that
+/// could not be used. An unregistered Agent and one this Run may not see read
+/// alike (ADR 0258).
+fn member_unavailable<T>(named: &EntityRef, looked_up: Result<T>) -> Result<T> {
+	match looked_up {
+		Err(
+			Error::NotFound(_)
+			| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		) => Err(Error::ToolRefused(
+			aidash_domain::coordination::Refusal::Subnode(
+				aidash_domain::subnodes::Refusal::MemberUnavailable(format!(
+					"{}@{}",
+					named.id, named.version
+				)),
+			)
+			.refused(),
+		)),
+		looked_up => looked_up,
+	}
+}
+
 /// The exact Agent version a Subnode tool names. An Agent without a usable
 /// stable version is reported like an unregistered one, so the Run can correct
 /// the call instead of pausing.
@@ -4726,21 +4747,26 @@ impl WorkerAuthority {
 		// Only exact versions are recorded (ADR 0199).
 		let mut resolved = input.clone();
 		if let Some(leader) = &mut resolved.leader {
-			*leader = subnode_agent(lease, leader).await?;
+			*leader = member_unavailable(leader, subnode_agent(lease, leader).await)?;
 		}
 		for agent in &mut resolved.members {
-			*agent = subnode_agent(lease, agent).await?;
+			let named = agent.clone();
+			*agent = member_unavailable(&named, subnode_agent(lease, &named).await)?;
 			let agent = &*agent;
-			let entry =
-				catalog::tool_entry(lease, agent, "agent.execute", "subnode_create").await?;
-			crate::marketplace::check_pinned(lease, &entry).await?;
-			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
-				None,
-				lease,
-				&entry,
-				f.store.provider_credentials.is_some(),
-			)
-			.await?;
+			let looked_up = async {
+				let entry =
+					catalog::tool_entry(lease, agent, "agent.execute", "subnode_create").await?;
+				crate::marketplace::check_pinned(lease, &entry).await?;
+				crate::apps::registry::repositories::bindings::authorized_child(
+					None,
+					lease,
+					&entry,
+					f.store.provider_credentials.is_some(),
+				)
+				.await
+			}
+			.await;
+			let snapshot = member_unavailable(&named, looked_up)?;
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::ToolRefused(
 					aidash_domain::coordination::Refusal::Subnode(
@@ -4852,7 +4878,10 @@ impl WorkerAuthority {
 			creator_bindings = Some(bindings);
 		}
 		let added = match command {
-			Command::Add { agent, .. } => Some(subnode_agent(lease, agent).await?),
+			Command::Add { agent, .. } => Some(member_unavailable(
+				agent,
+				subnode_agent(lease, agent).await,
+			)?),
 			_ => None,
 		};
 		let candidate = match command {
@@ -4869,21 +4898,31 @@ impl WorkerAuthority {
 		};
 		if let Some((candidate, tool)) = candidate {
 			lease.set_node(run.node.clone());
-			let entry = match tool {
-				Some(tool) => catalog::tool_entry(lease, candidate, "agent.execute", tool).await?,
-				None => catalog::entry(lease, candidate, "agent.execute").await?,
+			let looked_up = async {
+				let entry = match tool {
+					Some(tool) => {
+						catalog::tool_entry(lease, candidate, "agent.execute", tool).await?
+					}
+					None => catalog::entry(lease, candidate, "agent.execute").await?,
+				};
+				crate::marketplace::check_pinned(lease, &entry).await?;
+				crate::apps::registry::repositories::bindings::authorized_child(
+					match command {
+						Command::Task { task_model, .. } => task_model.as_ref(),
+						_ => None,
+					},
+					lease,
+					&entry,
+					f.store.provider_credentials.is_some(),
+				)
+				.await
+			}
+			.await;
+			// Only `subnode_add_member` names this Agent; a Task's leader is stored.
+			let snapshot = match command {
+				Command::Add { agent, .. } => member_unavailable(agent, looked_up)?,
+				_ => looked_up?,
 			};
-			crate::marketplace::check_pinned(lease, &entry).await?;
-			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
-				match command {
-					Command::Task { task_model, .. } => task_model.as_ref(),
-					_ => None,
-				},
-				lease,
-				&entry,
-				f.store.provider_credentials.is_some(),
-			)
-			.await?;
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::ToolRefused(
 					aidash_domain::coordination::Refusal::Subnode(
