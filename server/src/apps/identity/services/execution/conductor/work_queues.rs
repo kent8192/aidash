@@ -61,6 +61,19 @@ use crate::{
 	database::{native, sweep},
 	store::Store,
 };
+
+/// Borrows `run`'s own authority, rechecked now, on the transaction `owner` holds.
+/// `None` when the Run has no grant.
+pub(crate) async fn borrow_run<'a>(
+	owner: &'a mut Access,
+	retire: &'a mut std::collections::BTreeSet<Uuid>,
+	store: &'a Store,
+	run: &'a Run,
+) -> Result<Option<crate::authorization::access::BorrowedAccess<'a>>> {
+	recipient::Recipient::Recheck(owner, retire)
+		.bind(store, run)
+		.await
+}
 pub(super) use aidash_domain::topology::journal::PendingNode;
 use aidash_domain::topology::journal::{
 	Change as JournalChange, ItemExecutionProgress, Outcome as JournalOutcome,

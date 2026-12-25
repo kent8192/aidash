@@ -1,6 +1,6 @@
 //! Borrowed source readers keep exact Query trees, row locks and Deployment Administrator visibility adapters.
 use super::access::Lease;
-use crate::{Error, Result as NativeResult};
+use crate::Result as NativeResult;
 use aidash_application::{Result, ports::semantic::visibility::SemanticDisclosureScope};
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;

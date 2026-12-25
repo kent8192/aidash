@@ -68,6 +68,7 @@ fn test_settings(database_url: &str) -> ProjectSettings {
 				.with_value("contacts", json!({}))
 				.with_value("migrations", json!({}))
 				.with_value("cache", json!({}))
+				.with_value("journal_cache", json!({}))
 				.with_value("dashboard", json!({}))
 				.with_value("provider_credentials", json!({}))
 				.with_value("kubernetes", json!({}))
@@ -1777,5 +1778,608 @@ async fn records_scoped_reads_include_mutation_projections(
 			"SELECT count(*) FROM app_read_audit WHERE tenant = 'acme' AND node = '{node}' AND viewer = 'alice' AND kind = 'records:read' AND allowed = {allowed}"
 		);
 		assert_eq!(env.count(&audit).await, count);
+	}
+}
+
+async fn wait_for_ungranted_advisory_lock(driver: &sqlx::PgPool, mode: &str) -> bool {
+	for _ in 0..40 {
+		let waiting: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM pg_locks \
+			 WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+			   AND locktype = 'advisory' \
+			   AND mode = $1 \
+			   AND NOT granted",
+		)
+		.bind(mode)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+		if waiting > 0 {
+			return true;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+	}
+	false
+}
+
+#[rstest]
+#[tokio::test]
+async fn data_change_subscription_fence_linearizes_registrations_across_both_sides_of_second_select(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::workspaces::repositories::duty_events::test_hooks::{PauseGuard, Point};
+	use std::time::Duration;
+
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", duty_watcher_policy("acme", true))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let bob = env.browser_person(&auth, "acme", "bob").await;
+	let (thread_id, _) = env.seed_run("acme", &node, &bob).await;
+
+	// Case 1 & Case 2: writer paused BEFORE and AFTER the second subscriber SELECT
+	// (with initially no watching Duty) must hold the per-Collection subscription
+	// fence through commit so a concurrent DataChange registration blocks until
+	// the write commits rather than completing while the Record is uncommitted.
+	for (collection_name, pause_point) in [
+		("fence_before_select", Point::BeforeSecondSelect),
+		("fence_after_select", Point::AfterSecondSelect),
+	] {
+		let col = service::create_collection(
+			&env.federation,
+			&alice.identity,
+			&node,
+			collection_name,
+			None,
+		)
+		.await
+		.unwrap();
+		let duty_id = env
+			.seed_duty(
+				"acme",
+				thread_id,
+				&bob,
+				&format!("Watcher for {collection_name}"),
+				"Observe committed record changes",
+			)
+			.await;
+
+		let mut writer_pause = PauseGuard::arm(pause_point, "acme", &node, collection_name);
+		let writer_f = env.federation.clone();
+		let writer_id = alice.identity.clone();
+		let writer_node = node.clone();
+		let writer_task = tokio::spawn(async move {
+			service::insert_record(
+				&writer_f,
+				&writer_id,
+				&writer_node,
+				col.id,
+				None,
+				&json!({ "phase": "v1" }),
+				Vec::new(),
+				&service::CallContext::default(),
+			)
+			.await
+		});
+		tokio::time::timeout(Duration::from_secs(10), writer_pause.arrived())
+			.await
+			.expect("writer should reach pause point");
+
+		let reg_f = env.federation.clone();
+		let reg_actor = Actor::Subject(bob.identity.clone());
+		let reg_node = node.clone();
+		let reg_col = collection_name.to_owned();
+		let mut reg_task = tokio::spawn(async move {
+			duty_events::execute(
+				&reg_f,
+				reg_actor,
+				duty_events::Operation::Create(
+					duty_id,
+					CreateTrigger {
+						kind: TriggerKind::DataChange {
+							node: reg_node,
+							collection: reg_col,
+							filter: None,
+						},
+						while_busy: WhileBusy::All,
+						allow_own_events: false,
+					},
+				),
+			)
+			.await
+		});
+
+		assert!(
+			wait_for_ungranted_advisory_lock(env.driver(), "ExclusiveLock").await,
+			"{collection_name} ({pause_point:?}): trigger registration did not wait on subscription fence"
+		);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut reg_task)
+				.await
+				.is_err(),
+			"{collection_name} ({pause_point:?}): trigger registration committed before paused writer"
+		);
+
+		// Release writer: v1 commits first, then registration completes.
+		writer_pause.release();
+		let v1 = tokio::time::timeout(Duration::from_secs(10), writer_task)
+			.await
+			.expect("writer should finish")
+			.unwrap()
+			.unwrap();
+		assert_eq!(v1.version, 1);
+
+		tokio::time::timeout(Duration::from_secs(10), reg_task)
+			.await
+			.expect("registration should finish after writer commit")
+			.unwrap()
+			.unwrap();
+
+		// Because v1 committed before registration completed, v1 has 0 events, and
+		// every write committed after registration emits its durable event.
+		let events_after_v1 = env
+			.count(&format!(
+				"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND duty_id = '{duty_id}'"
+			))
+			.await;
+		assert_eq!(events_after_v1, 0, "{collection_name}");
+
+		let v2 = service::update_record(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			v1.id,
+			1,
+			&json!({ "phase": "v2" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(v2.version, 2);
+
+		let events: Vec<(Value,)> = sqlx::query_as(
+			"SELECT payload FROM duty_events WHERE tenant = 'acme' AND duty_id = $1 ORDER BY seq",
+		)
+		.bind(duty_id)
+		.fetch_all(env.driver())
+		.await
+		.unwrap();
+		assert_eq!(events.len(), 1, "{collection_name}: {events:?}");
+		assert_eq!(events[0].0["record_id"], v1.id.to_string());
+		assert_eq!(events[0].0["version"], 2);
+	}
+
+	// Case 3: trigger registration acquires the fence first and pauses after
+	// inserting the trigger row (before commit). A concurrent record write must
+	// wait on the fence, observe the newly committed trigger, and commit both
+	// version 1 and the subscriber's durable event.
+	{
+		let col_name = "fence_trigger_first";
+		let col =
+			service::create_collection(&env.federation, &alice.identity, &node, col_name, None)
+				.await
+				.unwrap();
+		let duty_id = env
+			.seed_duty(
+				"acme",
+				thread_id,
+				&bob,
+				"Trigger-first watcher",
+				"Must observe concurrent insert after trigger commit",
+			)
+			.await;
+
+		let mut reg_pause = PauseGuard::arm(Point::AfterTriggerInsert, "acme", &node, col_name);
+		let reg_f = env.federation.clone();
+		let reg_actor = Actor::Subject(bob.identity.clone());
+		let reg_node = node.clone();
+		let reg_task = tokio::spawn(async move {
+			duty_events::execute(
+				&reg_f,
+				reg_actor,
+				duty_events::Operation::Create(
+					duty_id,
+					CreateTrigger {
+						kind: TriggerKind::DataChange {
+							node: reg_node,
+							collection: col_name.into(),
+							filter: None,
+						},
+						while_busy: WhileBusy::All,
+						allow_own_events: false,
+					},
+				),
+			)
+			.await
+		});
+		tokio::time::timeout(Duration::from_secs(10), reg_pause.arrived())
+			.await
+			.expect("trigger registration should pause after insert");
+
+		let writer_f = env.federation.clone();
+		let writer_id = alice.identity.clone();
+		let writer_node = node.clone();
+		let mut writer_task = tokio::spawn(async move {
+			service::insert_record(
+				&writer_f,
+				&writer_id,
+				&writer_node,
+				col.id,
+				None,
+				&json!({ "phase": "after-trigger" }),
+				Vec::new(),
+				&service::CallContext::default(),
+			)
+			.await
+		});
+
+		assert!(
+			wait_for_ungranted_advisory_lock(env.driver(), "ShareLock").await,
+			"writer did not wait on subscription fence held by uncommitted trigger registration"
+		);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut writer_task)
+				.await
+				.is_err(),
+			"writer committed before paused trigger registration"
+		);
+
+		reg_pause.release();
+		tokio::time::timeout(Duration::from_secs(10), reg_task)
+			.await
+			.expect("registration should commit")
+			.unwrap()
+			.unwrap();
+		let v1 = tokio::time::timeout(Duration::from_secs(10), writer_task)
+			.await
+			.expect("writer should finish after registration commit")
+			.unwrap()
+			.unwrap();
+		assert_eq!(v1.version, 1);
+
+		let events: Vec<(Value,)> = sqlx::query_as(
+			"SELECT payload FROM duty_events WHERE tenant = 'acme' AND duty_id = $1 ORDER BY seq",
+		)
+		.bind(duty_id)
+		.fetch_all(env.driver())
+		.await
+		.unwrap();
+		assert_eq!(
+			events.len(),
+			1,
+			"subscriber missed concurrent write: {events:?}"
+		);
+		assert_eq!(events[0].0["record_id"], v1.id.to_string());
+		assert_eq!(events[0].0["version"], 1);
+	}
+
+	// Case 4: rollback emits nothing and unblocks waiting registration.
+	{
+		let col_name = "fence_rollback";
+		let col =
+			service::create_collection(&env.federation, &alice.identity, &node, col_name, None)
+				.await
+				.unwrap();
+		service::set_rule(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			"code",
+			&super::repository::CollectionRuleSpec::Required,
+		)
+		.await
+		.unwrap();
+		let existing_duty = env
+			.seed_duty(
+				"acme",
+				thread_id,
+				&bob,
+				"Existing rollback watcher",
+				"Must receive nothing on rollback",
+			)
+			.await;
+		duty_events::execute(
+			&env.federation,
+			Actor::Subject(bob.identity.clone()),
+			duty_events::Operation::Create(
+				existing_duty,
+				CreateTrigger {
+					kind: TriggerKind::DataChange {
+						node: node.clone(),
+						collection: col_name.into(),
+						filter: None,
+					},
+					while_busy: WhileBusy::All,
+					allow_own_events: false,
+				},
+			),
+		)
+		.await
+		.unwrap();
+
+		// 4a: batch_write fails on second op -> rolls back record and emits 0 events.
+		let err = service::batch_write(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			&[
+				super::repository::BatchOp::Insert {
+					id: None,
+					data: json!({ "code": "OK-1" }),
+					evidence: Vec::new(),
+				},
+				super::repository::BatchOp::Insert {
+					id: None,
+					data: json!({ "other": 1 }),
+					evidence: Vec::new(),
+				},
+			],
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap_err();
+		assert!(matches!(
+			err,
+			super::repository::CollectionsError::Domain {
+				code: super::repository::CollectionsErrorCode::RuleViolation,
+				..
+			}
+		));
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM collection_records WHERE tenant = 'acme' AND collection_id = '{}'",
+				col.id
+			))
+			.await,
+			0
+		);
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND duty_id = '{existing_duty}'"
+			))
+			.await,
+			0
+		);
+
+		// 4b: explicit rollback after enqueue_data_changes wrote a duty_event row
+		// releases the fence for a waiting registration and leaves 0 records & 0 events.
+		let second_duty = env
+			.seed_duty(
+				"acme",
+				thread_id,
+				&bob,
+				"Waiting rollback watcher",
+				"Unblocks when paused writer rolls back",
+			)
+			.await;
+		let mut pause = PauseGuard::arm(Point::AfterSecondSelect, "acme", &node, col_name);
+		let rollback_f = env.federation.clone();
+		let rollback_id = alice.identity.clone();
+		let rollback_node = node.clone();
+		let rollback_task = tokio::spawn(async move {
+			let mut access = service::open_app_access(&rollback_f.store, &rollback_id)
+				.await
+				.unwrap();
+			let meta = super::repository::WriteMeta {
+				provenance: aidash_domain::collections::WriteProvenance {
+					changed_by: rollback_id.subject.clone(),
+					changed_at: Utc::now(),
+					run_id: None,
+					app_version_id: None,
+					script_tool_version: None,
+					cause_event_id: None,
+				},
+				evidence: Vec::new(),
+			};
+			let outcome = super::repository::insert_record(
+				&mut **access.tx,
+				"acme",
+				&rollback_node,
+				col.id,
+				None,
+				&json!({ "code": "WILL-ROLLBACK" }),
+				&meta,
+				None,
+			)
+			.await
+			.unwrap();
+			assert_eq!(outcome.affected_duties, vec![existing_duty]);
+			let _ = access
+				.finish::<()>(Err(crate::Error::Invalid("intentional rollback".into())))
+				.await;
+		});
+		tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+			.await
+			.expect("rollback writer should pause after second select");
+
+		let reg_f = env.federation.clone();
+		let reg_actor = Actor::Subject(bob.identity.clone());
+		let reg_node = node.clone();
+		let mut reg_task = tokio::spawn(async move {
+			duty_events::execute(
+				&reg_f,
+				reg_actor,
+				duty_events::Operation::Create(
+					second_duty,
+					CreateTrigger {
+						kind: TriggerKind::DataChange {
+							node: reg_node,
+							collection: col_name.into(),
+							filter: None,
+						},
+						while_busy: WhileBusy::All,
+						allow_own_events: false,
+					},
+				),
+			)
+			.await
+		});
+
+		assert!(
+			wait_for_ungranted_advisory_lock(env.driver(), "ExclusiveLock").await,
+			"registration should wait while writer holds fence before rollback"
+		);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut reg_task)
+				.await
+				.is_err()
+		);
+
+		pause.release();
+		tokio::time::timeout(Duration::from_secs(10), rollback_task)
+			.await
+			.unwrap()
+			.unwrap();
+		tokio::time::timeout(Duration::from_secs(10), reg_task)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM collection_records WHERE tenant = 'acme' AND collection_id = '{}'",
+				col.id
+			))
+			.await,
+			0
+		);
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND duty_id IN ('{existing_duty}', '{second_duty}')"
+			))
+			.await,
+			0
+		);
+	}
+
+	// Case 5: deleting a DataChange trigger shares the same per-Collection fence
+	// (obeying ADR 0256: AdvisoryDataChangeSubscription -> Duties -> DutyTriggers).
+	{
+		let col_name = "fence_delete_trigger";
+		let col =
+			service::create_collection(&env.federation, &alice.identity, &node, col_name, None)
+				.await
+				.unwrap();
+		let duty_id = env
+			.seed_duty(
+				"acme",
+				thread_id,
+				&bob,
+				"Delete-fence watcher",
+				"Observe before deletion only",
+			)
+			.await;
+		let created = duty_events::execute(
+			&env.federation,
+			Actor::Subject(bob.identity.clone()),
+			duty_events::Operation::Create(
+				duty_id,
+				CreateTrigger {
+					kind: TriggerKind::DataChange {
+						node: node.clone(),
+						collection: col_name.into(),
+						filter: None,
+					},
+					while_busy: WhileBusy::All,
+					allow_own_events: false,
+				},
+			),
+		)
+		.await
+		.unwrap();
+		let trigger_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+
+		let mut writer_pause = PauseGuard::arm(Point::AfterSecondSelect, "acme", &node, col_name);
+		let writer_f = env.federation.clone();
+		let writer_id = alice.identity.clone();
+		let writer_node = node.clone();
+		let writer_task = tokio::spawn(async move {
+			service::insert_record(
+				&writer_f,
+				&writer_id,
+				&writer_node,
+				col.id,
+				None,
+				&json!({ "phase": "before-delete" }),
+				Vec::new(),
+				&service::CallContext::default(),
+			)
+			.await
+		});
+		tokio::time::timeout(Duration::from_secs(10), writer_pause.arrived())
+			.await
+			.expect("writer should pause after second select");
+
+		let del_f = env.federation.clone();
+		let del_actor = Actor::Subject(bob.identity.clone());
+		let mut del_task = tokio::spawn(async move {
+			duty_events::execute(
+				&del_f,
+				del_actor,
+				duty_events::Operation::Delete(duty_id, trigger_id),
+			)
+			.await
+		});
+
+		assert!(
+			wait_for_ungranted_advisory_lock(env.driver(), "ExclusiveLock").await,
+			"DataChange trigger deletion did not wait on subscription fence"
+		);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut del_task)
+				.await
+				.is_err(),
+			"DataChange trigger deletion committed before paused writer"
+		);
+
+		writer_pause.release();
+		let v1 = tokio::time::timeout(Duration::from_secs(10), writer_task)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(v1.version, 1);
+		tokio::time::timeout(Duration::from_secs(10), del_task)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND duty_id = '{duty_id}'"
+			))
+			.await,
+			1
+		);
+
+		// A write after deletion emits no additional event.
+		service::update_record(
+			&env.federation,
+			&alice.identity,
+			&node,
+			col.id,
+			v1.id,
+			1,
+			&json!({ "phase": "after-delete" }),
+			Vec::new(),
+			&service::CallContext::default(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			env.count(&format!(
+				"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND duty_id = '{duty_id}'"
+			))
+			.await,
+			1
+		);
 	}
 }
