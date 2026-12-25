@@ -165,7 +165,7 @@ pub enum Error {
 	#[error("{0}")]
 	ReadTimeout(String),
 	#[error(transparent)]
-	DependencyWait(aidash_application::recovery::DependencyWait),
+	DependencyWait(Box<aidash_application::recovery::DependencyWait>),
 	#[error(transparent)]
 	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
 	#[error(transparent)]
@@ -1033,12 +1033,12 @@ impl From<aidash_application::Error> for Error {
 				let wait = error
 					.downcast::<aidash_application::recovery::ProviderAdmissionWait>()
 					.expect("checked ProviderAdmissionWait type");
-				Self::DependencyWait(wait.0)
+				Self::DependencyWait(Box::new(wait.0))
 			}
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
 			{
-				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))
+				Self::DependencyWait(error.downcast().expect("checked DependencyWait type"))
 			}
 			ApplicationError::Port(error)
 				if error
@@ -1232,7 +1232,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunLockContended => Self::RunLockContended,
 			Error::Runner(refusal) => Self::Runner(refusal),
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
-			Error::DependencyWait(error) => Self::Port(Box::new(error)),
+			Error::DependencyWait(error) => Self::Port(error),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::OutsideTransaction(work) => Self::Port(Box::new(work)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
