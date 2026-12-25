@@ -157,6 +157,7 @@ fn request_digest(input: &ScriptAgentCallInput, event_key: Option<&str>) -> Stri
 		"title": input.title,
 		"prompt": input.prompt,
 		"output_schema": input.output_schema.as_ref().map(|Json(schema)| schema),
+		"thread": input.thread_id.as_ref().map(|id| id.as_str()),
 		"event_key": event_key,
 	}))
 }
