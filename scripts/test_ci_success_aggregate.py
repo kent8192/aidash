@@ -38,13 +38,22 @@ def run_aggregate(results, *, mode="full", required_jobs=None, develop_desktop_c
 
 
 class CancellableAggregateTests(unittest.TestCase):
-    def test_guard_is_cancellable_and_never_skips_lightweight_runs(self):
+    def test_guard_is_cancellable_and_never_skips_lightweight_or_retarget_runs(self):
         # always() stays true after cancellation; skipping CI Success counts as
-        # passing in GitHub Rulesets, so lightweight runs MUST run and fail.
+        # passing in GitHub Rulesets, so lightweight runs MUST run and fail,
+        # while metadata-only PR edits skip under a distinct non-required name.
         guard_line = re.search(r"^    if:\s*(.+)$", JOB, re.MULTILINE)
-        self.assertIsNotNone(guard_line, "Expected single-line !cancelled() guard on success job")
-        self.assertEqual(guard_line.group(1).strip(), "${{ !cancelled() }}")
+        self.assertIsNotNone(guard_line, "Expected single-line guard on success job")
+        self.assertEqual(
+            guard_line.group(1).strip(),
+            "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}",
+        )
         self.assertNotIn("always()", guard_line.group(1))
+
+        name_line = re.search(r"^    name:\s*(.+)$", JOB, re.MULTILINE)
+        self.assertIsNotNone(name_line)
+        self.assertIn("'CI No-op (metadata edit)'", name_line.group(1))
+        self.assertIn("'CI Success'", name_line.group(1))
 
     def test_lightweight_mode_fails_ci_success_explicitly(self):
         completed = run_aggregate(
@@ -101,47 +110,32 @@ class WorkflowInvariantsTests(unittest.TestCase):
         expected = ["scope", "desktop", *ci_scope.ALL_FULL_JOBS]
         self.assertEqual(set(success_needs), set(expected))
 
-    def test_pr_workflows_key_concurrency_by_pr_number_and_omit_edited_closed(self):
-        for name, expected_prefix in (("ci.yml", "ci-pr-{0}"), ("desktop.yml", "desktop-pr-{0}")):
+    def test_pr_workflows_schedule_base_edits_and_isolate_metadata_edits(self):
+        for name, active_prefix, noop_prefix in (
+            ("ci.yml", "ci-pr-{0}", "ci-pr-noop-{0}"),
+            ("desktop.yml", "desktop-pr-{0}", "desktop-pr-noop-{0}"),
+        ):
             text = (WORKFLOWS / name).read_text()
-            self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", text, name)
-            self.assertIn(f"format('{expected_prefix}', github.event.pull_request.number)", text, name)
+            self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]", text, name)
+            self.assertNotIn("closed", re.search(r"pull_request:\n\s*types:\s*\[([^\]]+)\]", text).group(1), name)
+            self.assertIn(f"format('{active_prefix}', github.event.pull_request.number)", text, name)
+            self.assertIn(f"format('{noop_prefix}', github.run_id)", text, name)
+            self.assertIn("github.event.action == 'edited' && github.event.changes.base == null", text, name)
             self.assertIn("cancel-in-progress: true", text, name)
 
-    def test_pr_lifecycle_workflow_cancels_closed_and_retargeted_prs_without_required_check(self):
-        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
-        self.assertIn("types: [closed, edited]", lifecycle)
-        self.assertIn("github.event.changes.base != null", lifecycle)
-        non_comments = "\n".join(line for line in lifecycle.splitlines() if not line.lstrip().startswith("#"))
-        self.assertNotIn("CI Success", non_comments)
-        self.assertNotIn("actions/checkout", non_comments)
-        self.assertIn('target_workflows = {"CI", "Desktop"}', lifecycle)
-
-        # Execute the actual cancellation script from pr-lifecycle.yml against a
-        # fake gh binary: merged PR #42 must cancel only PR #42's CI/Desktop runs
-        # and leave a running Release CI and another PR's CI untouched.
-        script = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", lifecycle, re.DOTALL).group(1))
+    def _run_lifecycle_script(self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict) -> list[int]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cancelled_log = tmp_path / "cancelled.json"
             cancelled_log.write_text("[]")
-            runs = [
-                {"id": 1001, "name": "CI", "event": "pull_request", "status": "queued",
-                 "head_repository": {"id": 99}, "pull_requests": [{"number": 42, "head": {"repo": {"id": 99}}}]},
-                {"id": 1002, "name": "Desktop", "event": "pull_request", "status": "in_progress",
-                 "head_repository": {"id": 99}, "pull_requests": [{"number": 42, "head": {"repo": {"id": 99}}}]},
-                {"id": 1003, "name": "Release CI", "event": "push", "status": "in_progress",
-                 "head_repository": {"id": 99}, "pull_requests": []},
-                {"id": 1004, "name": "CI", "event": "pull_request", "status": "queued",
-                 "head_repository": {"id": 99}, "pull_requests": [{"number": 43, "head": {"repo": {"id": 99}}}]},
-            ]
-            runs_file = tmp_path / "runs.json"
-            runs_file.write_text(json.dumps(runs))
+            state_file = tmp_path / "gh_state.json"
+            state_file.write_text(json.dumps({"live_pr": live_pr, "runs": runs}))
             gh = tmp_path / "gh"
             gh.write_text(r"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+state = json.loads(Path(os.environ["GH_STATE_FILE"]).read_text())
 if "--method" in args and "POST" in args:
     rid = int(args[-1].split("/runs/")[1].split("/cancel")[0])
     p = Path(os.environ["CANCELLED_LOG"])
@@ -149,10 +143,12 @@ if "--method" in args and "POST" in args:
     items.append(rid)
     p.write_text(json.dumps(items))
     print("{}")
+elif "/pulls/" in args[-1]:
+    print(json.dumps(state["live_pr"]))
 else:
     status = args[-1].split("status=")[1].split("&")[0]
-    runs = [r for r in json.loads(Path(os.environ["RUNS_FILE"]).read_text()) if r["status"] == status]
-    print(json.dumps({"workflow_runs": runs}))
+    matched = [r for r in state["runs"] if r["status"] == status]
+    print(json.dumps({"workflow_runs": matched}))
 """)
             gh.chmod(0o755)
             env = {
@@ -161,15 +157,128 @@ else:
                 "REPO": "kent8192/aidash",
                 "PR_NUMBER": "42",
                 "HEAD_REPO_ID": "99",
-                "PR_ACTION": "closed",
-                "RUNS_FILE": str(runs_file),
+                "GH_STATE_FILE": str(state_file),
                 "CANCELLED_LOG": str(cancelled_log),
+                **extra_env,
             }
             proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(sorted(json.loads(cancelled_log.read_text())), [1001, 1002])
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            return sorted(json.loads(cancelled_log.read_text()))
 
-    def test_server_build_jobs_enforce_swap_serial_codegen_and_durable_artifacts(self):
+    def test_pr_lifecycle_workflow_fences_retarget_synchronize_reopen_and_close(self):
+        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
+        self.assertIn("types: [closed, edited]", lifecycle)
+        self.assertIn("github.event.changes.base != null", lifecycle)
+        non_comments = "\n".join(line for line in lifecycle.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("CI Success", non_comments)
+        self.assertNotIn("actions/checkout", non_comments)
+        self.assertIn('target_workflows = {"CI", "Desktop"}', lifecycle)
+
+        script = textwrap.dedent(re.search(r"<<'PY'\n(.*?)\n\s*PY\n", lifecycle, re.DOTALL).group(1))
+        sha_1 = "1" * 40
+        sha_2 = "2" * 40
+
+        def pr_run(rid, wf, *, base_ref, head_sha, created_at, pr_num=42, status="queued"):
+            return {
+                "id": rid,
+                "name": wf,
+                "event": "pull_request",
+                "status": status,
+                "head_sha": head_sha,
+                "created_at": created_at,
+                "head_repository": {"id": 99},
+                "pull_requests": [
+                    {
+                        "number": pr_num,
+                        "head": {"sha": head_sha, "repo": {"id": 99}},
+                        "base": {"ref": base_ref},
+                    }
+                ],
+            }
+
+        # 1. Closed/merged PR: cancels PR #42 runs, preserves Release CI and PR #43.
+        closed_cancelled = self._run_lifecycle_script(
+            script,
+            live_pr={"state": "closed", "head": {"sha": sha_1}, "base": {"ref": "develop/0.1.0"}},
+            runs=[
+                pr_run(1001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(1002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:00:00Z", status="in_progress"),
+                {"id": 1003, "name": "Release CI", "event": "push", "status": "in_progress", "head_repository": {"id": 99}, "pull_requests": []},
+                pr_run(1004, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:00:00Z", pr_num=43),
+            ],
+            extra_env={
+                "PR_ACTION": "closed",
+                "LIFECYCLE_RUN_ID": "1010",
+                "EVENT_TIMESTAMP": "2026-12-25T01:05:00Z",
+            },
+        )
+        self.assertEqual(closed_cancelled, [1001, 1002])
+
+        # 2. Unchanged-head retarget (feat/parent -> develop/0.1.0 at SHA_1):
+        #    cancels ONLY old feat/parent runs (1001, 1002) and preserves new
+        #    develop/0.1.0 runs (2001, 2002) even when created in the same second!
+        retarget_cancelled = self._run_lifecycle_script(
+            script,
+            live_pr={"state": "open", "head": {"sha": sha_1}, "base": {"ref": "develop/0.1.0"}},
+            runs=[
+                pr_run(1001, "CI", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:00:00Z", status="in_progress"),
+                pr_run(1002, "Desktop", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(2001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:10:00Z"),
+                pr_run(2002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:10:00Z"),
+            ],
+            extra_env={
+                "PR_ACTION": "edited",
+                "LIFECYCLE_RUN_ID": "2003",
+                "OLD_BASE_REF": "feat/parent",
+                "EVENT_BASE_REF": "develop/0.1.0",
+                "EVENT_HEAD_SHA": sha_1,
+                "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+            },
+        )
+        self.assertEqual(retarget_cancelled, [1001, 1002])
+
+        # 3. Delayed retarget cleanup interleaved with a new synchronize (SHA_1 -> SHA_2):
+        #    cancels superseded SHA_1 runs (1001, 2001) and preserves SHA_2 runs (3001, 3002).
+        sync_interleaved_cancelled = self._run_lifecycle_script(
+            script,
+            live_pr={"state": "open", "head": {"sha": sha_2}, "base": {"ref": "develop/0.1.0"}},
+            runs=[
+                pr_run(1001, "CI", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(2001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:10:00Z"),
+                pr_run(3001, "CI", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:15:00Z"),
+                pr_run(3002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:15:00Z"),
+            ],
+            extra_env={
+                "PR_ACTION": "edited",
+                "LIFECYCLE_RUN_ID": "2003",
+                "OLD_BASE_REF": "feat/parent",
+                "EVENT_BASE_REF": "develop/0.1.0",
+                "EVENT_HEAD_SHA": sha_1,
+                "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+            },
+        )
+        self.assertEqual(sync_interleaved_cancelled, [1001, 2001])
+
+        # 4. Delayed closed cleanup interleaved with PR reopen (unchanged SHA_1 and develop/0.1.0):
+        #    cancels pre-close runs (1001, 1002) and preserves post-reopen runs (3001, 3002).
+        reopen_interleaved_cancelled = self._run_lifecycle_script(
+            script,
+            live_pr={"state": "open", "head": {"sha": sha_1}, "base": {"ref": "develop/0.1.0"}},
+            runs=[
+                pr_run(1001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(1002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(3001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:20:00Z"),
+                pr_run(3002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:20:00Z"),
+            ],
+            extra_env={
+                "PR_ACTION": "closed",
+                "LIFECYCLE_RUN_ID": "2050",
+                "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+            },
+        )
+        self.assertEqual(reopen_interleaved_cancelled, [1001, 1002])
+
+    def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
         for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):
             text = (WORKFLOWS / name).read_text()
             self.assertIn("setup-ci-swap.sh", text, name)
@@ -177,6 +286,36 @@ else:
         self.assertNotIn("retention-days: 1", CI_TEXT)
         self.assertIn("restore-server-release.sh", CI_TEXT)
         self.assertIn("restore-rust-partition.sh", (WORKFLOWS / "rust-partition.yml").read_text())
+
+        # Every job in ci.yml and desktop.yml that admits swap AND restores
+        # Swatinem/rust-cache must re-verify swap and disk reserve after cache
+        # restore and before Cargo compilation.
+        for wf_name in ("ci.yml", "desktop.yml"):
+            wf_text = (WORKFLOWS / wf_name).read_text()
+            job_blocks = re.findall(r"^  ([a-z0-9_-]+):\n((?:    .*\n|\n)+)", wf_text, re.MULTILINE)
+            checked = 0
+            for job_id, body in job_blocks:
+                if "setup-ci-swap.sh" in body and "Swatinem/rust-cache@" in body:
+                    checked += 1
+                    cache_pos = body.index("Swatinem/rust-cache@")
+                    verify_pos = body.find("setup-ci-swap.sh --verify", cache_pos)
+                    self.assertGreater(
+                        verify_pos,
+                        cache_pos,
+                        f"{wf_name}:{job_id} must run setup-ci-swap.sh --verify after Swatinem/rust-cache",
+                    )
+                    compile_markers = [
+                        body.find(marker, cache_pos)
+                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api")
+                        if body.find(marker, cache_pos) != -1
+                    ]
+                    self.assertTrue(compile_markers, f"{wf_name}:{job_id} expected compile step after cache")
+                    self.assertLess(
+                        verify_pos,
+                        min(compile_markers),
+                        f"{wf_name}:{job_id} must verify post-cache reserve before compiling",
+                    )
+            self.assertGreater(checked, 0, wf_name)
 
     def test_all_external_action_pins_use_full_40_hex_commit_shas(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):

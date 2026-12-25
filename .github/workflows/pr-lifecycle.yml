@@ -8,9 +8,10 @@ permissions:
   pull-requests: read
 
 # Dedicated lifecycle workflow with no required status check (`CI Success`) and
-# no PR code checkout (ADR 0264). Cancels stale CI and Desktop runs when a PR
-# closes, merges, or retargets its base branch without touching Release CI or
-# publishing a replacement required check on title/body edits.
+# no PR code checkout (ADR 0264). Cancels demonstrably superseded CI and Desktop
+# runs when a PR closes, merges, or retargets its base branch while comparing
+# against live PR state and run generation so delayed cleanup never cancels a
+# newer valid run started by retarget, synchronize, or reopen.
 jobs:
   cancel-stale-pr-runs:
     name: Cancel obsolete PR runs
@@ -21,23 +22,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Cancel active CI and Desktop runs for this PR
+      - name: Cancel superseded CI and Desktop runs for this PR
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           PR_ACTION: ${{ github.event.action }}
+          LIFECYCLE_RUN_ID: ${{ github.run_id }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          OLD_BASE_REF: ${{ github.event.changes.base.from || '' }}
+          EVENT_TIMESTAMP: ${{ github.event.action == 'closed' && (github.event.pull_request.closed_at || github.event.pull_request.updated_at) || github.event.pull_request.updated_at }}
         run: |
           python3 - <<'PY'
+          from datetime import datetime
           import json
           import os
           import subprocess
 
+          def parse_ts(raw: str):
+              if not raw:
+                  return None
+              return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
           repo = os.environ["REPO"]
           pr_number = int(os.environ["PR_NUMBER"])
           head_repo_id = int(os.environ["HEAD_REPO_ID"])
+          pr_action = os.environ["PR_ACTION"]
+          lifecycle_run_id = int(os.environ.get("LIFECYCLE_RUN_ID") or "0")
+          old_base_ref = os.environ.get("OLD_BASE_REF") or ""
+          event_ts = parse_ts(os.environ.get("EVENT_TIMESTAMP") or "")
           target_workflows = {"CI", "Desktop"}
+
+          live_pr = json.loads(
+              subprocess.check_output(["gh", "api", f"repos/{repo}/pulls/{pr_number}"], text=True)
+          )
+          live_state = live_pr.get("state") or ""
+          live_head_sha = (live_pr.get("head") or {}).get("sha") or ""
+          live_base_ref = (live_pr.get("base") or {}).get("ref") or ""
 
           seen = {}
           for status in ("queued", "pending", "in_progress", "waiting"):
@@ -54,7 +77,42 @@ jobs:
                       break
                   page += 1
 
+          def is_superseded(run: dict, pr_assoc: dict) -> tuple[bool, str]:
+              if live_state != "open":
+                  return True, f"pr_state={live_state}"
+
+              run_id = int(run["id"])
+              run_head_sha = (pr_assoc.get("head") or {}).get("sha") or run.get("head_sha") or ""
+              run_base_ref = (pr_assoc.get("base") or {}).get("ref") or ""
+              run_ts = parse_ts(run.get("created_at") or "")
+
+              if run_head_sha and live_head_sha and run_head_sha != live_head_sha:
+                  return True, f"head_sha={run_head_sha[:12]}!=live={live_head_sha[:12]}"
+              if run_base_ref and live_base_ref and run_base_ref != live_base_ref:
+                  return True, f"base_ref={run_base_ref}!=live={live_base_ref}"
+
+              if pr_action == "closed":
+                  if lifecycle_run_id and run_id < lifecycle_run_id:
+                      return True, f"pre_close_run_id={run_id}<{lifecycle_run_id}"
+                  if event_ts is not None and run_ts is not None and run_ts <= event_ts:
+                      return True, "pre_close_timestamp"
+
+              if pr_action == "edited" and old_base_ref:
+                  if run_base_ref == old_base_ref:
+                      if live_base_ref != old_base_ref:
+                          return True, f"old_base_ref={old_base_ref}"
+                      if lifecycle_run_id and run_id < lifecycle_run_id:
+                          return True, f"pre_retarget_run_id={run_id}<{lifecycle_run_id}"
+                      if event_ts is not None and run_ts is not None and run_ts < event_ts:
+                          return True, "pre_retarget_timestamp"
+                  elif not run_base_ref and lifecycle_run_id and run_id < lifecycle_run_id:
+                      if event_ts is None or (run_ts is not None and run_ts < event_ts):
+                          return True, f"unattributed_pre_retarget_run_id={run_id}<{lifecycle_run_id}"
+
+              return False, "matches_live_open_pr"
+
           cancelled = 0
+          preserved = 0
           for run in seen.values():
               if run.get("name") not in target_workflows or run.get("event") != "pull_request":
                   continue
@@ -62,12 +120,23 @@ jobs:
               if run_repo_id != head_repo_id:
                   continue
               associations = run.get("pull_requests") or []
-              if not any(
-                  pr.get("number") == pr_number
-                  and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
-                  for pr in associations
-              ):
+              matching_assoc = next(
+                  (
+                      pr for pr in associations
+                      if pr.get("number") == pr_number
+                      and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
+                  ),
+                  None,
+              )
+              if matching_assoc is None:
                   continue
+
+              superseded, reason = is_superseded(run, matching_assoc)
+              if not superseded:
+                  preserved += 1
+                  print(f"Preserved active {run['name']} run {run['id']} for PR #{pr_number} ({reason})")
+                  continue
+
               proc = subprocess.run(
                   ["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel"],
                   capture_output=True,
@@ -76,9 +145,9 @@ jobs:
               )
               if proc.returncode == 0:
                   cancelled += 1
-                  print(f"Cancelled {run['name']} run {run['id']} for PR #{pr_number} ({os.environ['PR_ACTION']})")
+                  print(f"Cancelled {run['name']} run {run['id']} for PR #{pr_number} ({pr_action}: {reason})")
               else:
                   print(f"Skipped {run['name']} run {run['id']}: {(proc.stderr or proc.stdout).strip()}")
 
-          print(f"PR #{pr_number} cleanup finished: cancelled={cancelled}")
+          print(f"PR #{pr_number} cleanup finished: cancelled={cancelled} preserved={preserved}")
           PY

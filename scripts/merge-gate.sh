@@ -65,6 +65,9 @@ step "build manage" cargo build --bin manage --locked --message-format short
 manage="$(target_dir)/debug/manage"
 step "migration graph" bash -c "cd server && '$manage' makemigrations --state-source files --dry-run --check"
 step "migration seeds" bash -c "cd server && '$manage' migrationseeds --check"
+if [[ -f web/package-lock.json && ! -x web/node_modules/.bin/orval ]]; then
+	step "web dependencies" npm ci --prefix web --no-audit --no-fund
+fi
 step "generated API" env AIDASH_MANAGE_BINARY="$manage" bash scripts/generate-api.sh
 step "web types" bash -c "cd web && npx tsc -b"
 step "Bruno contracts" python3 scripts/bruno_contracts.py

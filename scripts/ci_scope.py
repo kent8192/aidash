@@ -180,10 +180,18 @@ def _owned_partitions(app: str, target_partitions: dict[str, set[str]]) -> set[s
 
 
 def _add_server_app_jobs(
-    jobs: set[str], partitions: set[str], path: str, target_partitions: dict[str, set[str]]
+    jobs: set[str],
+    partitions: set[str],
+    path: str,
+    target_partitions: dict[str, set[str]],
+    *,
+    root: Path | None = None,
 ) -> None:
     jobs.update({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests"})
     partitions.add("server-unit")
+
+    for consumer in _PARTITION_CONTRACT["transitive_server_app_consumers"](path, root=root or _PARTITION_CONTRACT["ROOT"]):
+        _add_consumer_partitions(jobs, partitions, consumer, target_partitions)
 
     if path.startswith("server/migrations/"):
         rest = path.removeprefix("server/migrations/")
@@ -213,6 +221,29 @@ def _add_server_app_jobs(
         jobs.add("bruno")
         if app == "federation":
             jobs.add("acceptance")
+
+
+def _add_consumer_partitions(
+    jobs: set[str],
+    partitions: set[str],
+    consumer: str,
+    target_partitions: dict[str, set[str]],
+) -> None:
+    if not consumer.startswith("server/src/apps/"):
+        return
+    rest = consumer.removeprefix("server/src/apps/")
+    app = rest.split("/", 1)[0].removesuffix(".rs")
+    if app not in APP_TO_PARTITION:
+        return
+    jobs.update({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests"})
+    partitions.add("server-unit")
+    if consumer in target_partitions:
+        partitions.add(APP_TO_PARTITION[app])
+        partitions.update(target_partitions[consumer])
+    else:
+        partitions.update(_owned_partitions(app, target_partitions))
+    if consumer.startswith("server/src/apps/execution/capabilities/"):
+        jobs.add("isolated-runner")
 
 
 def compute_scope(
@@ -265,6 +296,15 @@ def compute_scope(
     partitions: set[str] = set()
     target_partitions = None
 
+    def ensure_target_partitions() -> dict[str, set[str]] | None:
+        nonlocal target_partitions
+        if target_partitions is None:
+            try:
+                target_partitions = _PARTITION_CONTRACT["manifest_test_partitions"]()
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+        return target_partitions
+
     for raw in changed_files:
         path = raw.strip()
         while path.startswith("./"):
@@ -275,6 +315,20 @@ def compute_scope(
             return full_result()
         if _is_pure_doc(path):
             continue
+
+        # Any non-doc file directly included via #[path] or include*! into
+        # server/src/apps/** must also validate its consuming server partitions.
+        try:
+            ext_consumers = _PARTITION_CONTRACT["transitive_server_app_consumers"](path)
+        except (OSError, ValueError, KeyError, TypeError):
+            return full_result()
+        if ext_consumers and not path.startswith(("server/src/apps/", "server/migrations/")):
+            resolved_targets = ensure_target_partitions()
+            if resolved_targets is None:
+                return full_result()
+            for consumer in ext_consumers:
+                _add_consumer_partitions(jobs, partitions, consumer, resolved_targets)
+
         if path.startswith("docs/evaluation/"):
             jobs.add("infrastructure-tests")
             continue
@@ -312,12 +366,13 @@ def compute_scope(
                 jobs.add("gcp-infrastructure")
             continue
         if path.startswith(("server/src/apps/", "server/migrations/")):
-            if target_partitions is None:
-                try:
-                    target_partitions = _PARTITION_CONTRACT["manifest_test_partitions"]()
-                except (OSError, ValueError, KeyError, TypeError):
-                    return full_result()
-            _add_server_app_jobs(jobs, partitions, path, target_partitions)
+            resolved_targets = ensure_target_partitions()
+            if resolved_targets is None:
+                return full_result()
+            try:
+                _add_server_app_jobs(jobs, partitions, path, resolved_targets)
+            except (OSError, ValueError, KeyError, TypeError):
+                return full_result()
             continue
         # Unknown path: fail closed to full CI so nothing slips past.
         return full_result()
@@ -371,26 +426,33 @@ def _pack(mode: str, required_jobs: list[str], partitions: list[str], *, with_co
     }
 
 
-def detect_changed_files(base_sha: str, head_sha: str) -> list[str] | None:
-    """Return paths changed between base_sha and head_sha, or None when unavailable."""
+def detect_changed_files(base_sha: str, head_sha: str, *, cwd: Path | None = None) -> list[str] | None:
+    """Return paths changed between base_sha and head_sha, or None when unavailable.
+
+    Disables Git rename detection (`--no-renames -z`) so moving a shared-core
+    source file into a docs path always emits both the deleted core path and the
+    added destination path (ADR 0264).
+    """
     if not base_sha or not head_sha:
         return None
     try:
         output = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"],
+            ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}", "--"],
+            cwd=cwd,
             text=True,
             stderr=subprocess.PIPE,
         )
     except subprocess.CalledProcessError:
         try:
             output = subprocess.check_output(
-                ["git", "diff", "--name-only", base_sha, head_sha],
+                ["git", "diff", "--no-renames", "--name-only", "-z", base_sha, head_sha, "--"],
+                cwd=cwd,
                 text=True,
                 stderr=subprocess.PIPE,
             )
         except subprocess.CalledProcessError:
             return None
-    files = [line.strip() for line in output.splitlines() if line.strip()]
+    files = [entry for entry in output.split("\0") if entry]
     return files if files else None
 
 

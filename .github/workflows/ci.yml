@@ -2,7 +2,7 @@ name: CI
 on:
   workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,12 +10,17 @@ permissions:
   contents: read
 concurrency:
   # Always key pull_request runs by PR number, never github.ref, so PR runs can
-  # never enter ci-develop or cancel Release CI. PR close and base-branch edits
-  # are handled by pr-lifecycle.yml without publishing a CI Success check (ADR 0264).
+  # never enter ci-develop or cancel Release CI. Metadata-only PR edits use an
+  # isolated no-op group and skip every job without publishing CI Success, while
+  # base-branch retargets enter ci-pr-<n> to run replacement validation (ADR 0264).
   group: >-
     ${{
       github.event_name == 'pull_request' &&
-      format('ci-pr-{0}', github.event.pull_request.number) ||
+      (
+        (github.event.action == 'edited' && github.event.changes.base == null) &&
+        format('ci-pr-noop-{0}', github.run_id) ||
+        format('ci-pr-{0}', github.event.pull_request.number)
+      ) ||
       (startsWith(github.ref, 'refs/heads/develop/') && 'ci-develop' || format('ci-{0}', github.ref))
     }}
   cancel-in-progress: true
@@ -28,6 +33,7 @@ env:
 jobs:
   scope:
     name: CI scope and release verification
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -200,6 +206,9 @@ jobs:
           shared-key: rust-clippy
           key: ${{ matrix.workspace }}
           workspaces: "${{ matrix.directory }} -> target"
+      - name: Verify swap and disk reserve after cache restore
+        if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
+        run: scripts/setup-ci-swap.sh --verify
       - name: Install existing desktop system dependencies
         if: matrix.workspace == 'desktop'
         run: |
@@ -240,6 +249,8 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: server-release
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
         run: |
           scripts/measure-server-rustc.py cargo build --locked --release -p aidash-server --bin aidash --bin manage
@@ -424,6 +435,8 @@ jobs:
           workspaces: |
             . -> target/llvm-cov
             . -> target/ci-archive
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - name: Install coverage tool when full coverage is enabled
         if: needs.scope.outputs.with_coverage == 'true'
         run: |
@@ -730,6 +743,8 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build
@@ -771,6 +786,8 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - name: Export the Enterprise API contract and generate its client
         run: npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
@@ -810,6 +827,8 @@ jobs:
         with:
           shared-key: standalone-pages-marketplace
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
       - name: Install Rust Pages build tools
@@ -861,6 +880,8 @@ jobs:
         with:
           shared-key: standalone-pages-auth
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
       - name: Install Rust Pages build tools
@@ -913,6 +934,8 @@ jobs:
         with:
           shared-key: standalone-services
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: authentication-pages-build
@@ -1207,7 +1230,7 @@ jobs:
         if: always()
         run: docker compose down -v
   success:
-    name: CI Success
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) && 'CI No-op (metadata edit)' || 'CI Success' }}
     needs:
       [
         scope,
@@ -1238,8 +1261,10 @@ jobs:
     # kept this job queued. `!cancelled()` still runs after failed or skipped
     # prerequisites. GitHub treats a skipped required job as passing, so
     # lightweight runs (Draft/stacked PRs) MUST execute this job and fail
-    # explicitly rather than skipping (ADR 0264).
-    if: ${{ !cancelled() }}
+    # explicitly rather than skipping. Title/body-only PR edits skip under a
+    # distinct non-required job name so they never publish or overwrite the
+    # `CI Success` check context (ADR 0264).
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

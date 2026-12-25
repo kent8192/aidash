@@ -11,6 +11,24 @@
 #   any undersized swapfile instead of silently accepting it.
 set -euo pipefail
 
+verify_only=false
+if (($# > 0)); then
+  case "$1" in
+    --verify)
+      verify_only=true
+      shift
+      ;;
+    *)
+      echo "Usage: scripts/setup-ci-swap.sh [--verify]" >&2
+      exit 2
+      ;;
+  esac
+fi
+if (($# > 0)); then
+  echo "Usage: scripts/setup-ci-swap.sh [--verify]" >&2
+  exit 2
+fi
+
 if [[ ${GITHUB_ACTIONS:-} != true || $(uname -s) != Linux ]]; then
   echo "Swap setup runs only on GitHub-hosted Linux runners; skipping." >&2
   exit 0
@@ -65,6 +83,18 @@ if [[ ! "$avail_bytes" =~ ^[0-9]+$ ]]; then
 fi
 
 existing_bytes=$(active_swap_bytes "$swap_path")
+if "$verify_only"; then
+  if (( existing_bytes < min_bytes )); then
+    echo "Active CI swap at ${swap_path} is below minimum (${existing_bytes} bytes < ${min_bytes} bytes)." >&2
+    free -h
+    exit 1
+  fi
+  check_reserve "$avail_bytes"
+  existing_gib=$((existing_bytes / gib_bytes))
+  echo "CI swap verified after cache restore: min=${min_gib}GiB achieved=${existing_gib}GiB achieved_bytes=${existing_bytes} root_free_bytes=${avail_bytes}"
+  exit 0
+fi
+
 if (( existing_bytes > 0 )); then
   existing_gib=$((existing_bytes / gib_bytes))
   if (( existing_bytes >= min_bytes )); then

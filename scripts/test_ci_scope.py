@@ -188,6 +188,35 @@ class CIScopeTests(unittest.TestCase):
 
     def test_scope_cli_selects_persistence_for_startup_suite(self):
         root = Path(__file__).resolve().parents[1]
+        partitioner = runpy.run_path(str(root / "scripts/rust-test-partitions.py"))
+        manifest = tomllib.loads((root / "server/Cargo.toml").read_text())
+        metadata = {
+            "workspace_members": ["aidash-server", "foundation"],
+            "packages": [
+                {
+                    "id": "aidash-server",
+                    "name": "aidash-server",
+                    "targets": [
+                        {"name": "aidash_server", "kind": ["lib"], "test": True},
+                        *(
+                            {
+                                "name": target["name"],
+                                "kind": ["test"],
+                                "test": True,
+                                "src_path": str(root / "server" / target["path"]),
+                            }
+                            for target in manifest["test"]
+                        ),
+                    ],
+                },
+                {
+                    "id": "foundation",
+                    "name": "aidash-foundation",
+                    "targets": [{"name": "aidash_foundation", "kind": ["lib"], "test": True}],
+                },
+            ],
+        }
+        inv = partitioner["inventory"](metadata, root)
         with tempfile.TemporaryDirectory() as temporary:
             files = Path(temporary) / "changed.txt"
             files.write_text("server/src/apps/execution/tests/startup_suite.rs\n")
@@ -199,8 +228,124 @@ class CIScopeTests(unittest.TestCase):
             )
             scope = dict(line.split("=", 1) for line in output.splitlines())
             self.assertEqual(scope["mode"], "scoped")
-            self.assertIn("persistence", json.loads(scope["rust_partitions"]))
+            selected_partitions = json.loads(scope["rust_partitions"])
+            self.assertIn("persistence", selected_partitions)
             self.assertEqual(scope["run_rust_tests"], "true")
+            # Feed selected partitions into the actual test partition argument builder
+            # and verify Cargo target `startup` is scheduled for execution.
+            executed_args = [
+                arg
+                for part in selected_partitions
+                for arg in partitioner["command_arguments"](metadata, inv, part)
+            ]
+            self.assertIn("startup", executed_args)
+
+    def test_cross_app_shared_test_modules_select_all_consuming_partitions(self):
+        # federation_clock.rs is imported via #[path = "..."] by identity/tests/receiving_keys.rs
+        # and federation/transactions/tests/{node_purge.rs,protocol_acceptance/receiving_keys.rs}.
+        clock_scope = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/120/merge",
+            base_ref="develop/0.1.0",
+            changed_files=["server/src/apps/execution/tests/support/federation_clock.rs"],
+        )
+        self.assertEqual(clock_scope["mode"], "scoped")
+        clock_partitions = set(json.loads(clock_scope["rust_partitions"]))
+        self.assertTrue(
+            {"server-unit", "execution", "persistence", "identity", "federation"}.issubset(clock_partitions),
+            clock_partitions,
+        )
+
+        # run_fixtures.rs is imported via #[path = "..."] by collections and drives tests (collaboration).
+        run_fix_scope = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/121/merge",
+            base_ref="develop/0.1.0",
+            changed_files=["server/src/apps/execution/tests/run_fixtures.rs"],
+        )
+        self.assertIn("collaboration", json.loads(run_fix_scope["rust_partitions"]))
+
+        # Media fixture included via include_bytes! into identity and workspaces tests.
+        media_scope = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/122/merge",
+            base_ref="develop/0.1.0",
+            changed_files=["server/src/apps/execution/tests/support/media/pixel.png"],
+        )
+        media_partitions = set(json.loads(media_scope["rust_partitions"]))
+        self.assertTrue({"identity", "collaboration", "execution", "persistence"}.issubset(media_partitions))
+
+    def test_detect_changed_files_disables_rename_detection_for_r100_moves(self):
+        git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.check_call([*git_cmd, "init", "-q", "-b", "develop/0.1.0"], cwd=repo)
+            (repo / "server" / "src").mkdir(parents=True)
+            (repo / "docs").mkdir(parents=True)
+            (repo / "server" / "src" / "lib.rs").write_text("pub fn core_gate() -> u32 { 42 }\n" * 20)
+            (repo / "docs" / "guide.md").write_text("# Guide\n\nExact unchanged doc content.\n" * 20)
+            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "base"], cwd=repo)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # 1. R100 shared-core -> docs rename: must report BOTH paths and select full CI.
+            subprocess.check_call([*git_cmd, "checkout", "-q", "-b", "core-to-docs", base_sha], cwd=repo)
+            subprocess.check_call([*git_cmd, "mv", "server/src/lib.rs", "docs/moved-lib.md"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "move core to docs"], cwd=repo)
+            c2d_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            c2d_files = ci_scope.detect_changed_files(base_sha, c2d_sha, cwd=repo)
+            self.assertEqual(set(c2d_files), {"server/src/lib.rs", "docs/moved-lib.md"})
+            c2d_scope = ci_scope.compute_scope(
+                event_name="pull_request",
+                ref="refs/pull/130/merge",
+                base_ref="develop/0.1.0",
+                changed_files=c2d_files,
+            )
+            self.assertEqual(c2d_scope["mode"], "full")
+
+            # 2. R100 docs -> shared-core rename: must select full CI.
+            subprocess.check_call([*git_cmd, "checkout", "-q", "-b", "docs-to-core", base_sha], cwd=repo)
+            subprocess.check_call([*git_cmd, "mv", "docs/guide.md", "server/src/moved_core.rs"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "move docs to core"], cwd=repo)
+            d2c_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            d2c_files = ci_scope.detect_changed_files(base_sha, d2c_sha, cwd=repo)
+            self.assertEqual(set(d2c_files), {"docs/guide.md", "server/src/moved_core.rs"})
+            d2c_scope = ci_scope.compute_scope(
+                event_name="pull_request",
+                ref="refs/pull/131/merge",
+                base_ref="develop/0.1.0",
+                changed_files=d2c_files,
+            )
+            self.assertEqual(d2c_scope["mode"], "full")
+
+            # 3. R100 docs -> docs rename: remains scoped docs-only.
+            subprocess.check_call([*git_cmd, "checkout", "-q", "-b", "docs-to-docs", base_sha], cwd=repo)
+            subprocess.check_call([*git_cmd, "mv", "docs/guide.md", "docs/renamed-guide.md"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "rename doc"], cwd=repo)
+            d2d_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            d2d_files = ci_scope.detect_changed_files(base_sha, d2d_sha, cwd=repo)
+            self.assertEqual(set(d2d_files), {"docs/guide.md", "docs/renamed-guide.md"})
+            d2d_scope = ci_scope.compute_scope(
+                event_name="pull_request",
+                ref="refs/pull/132/merge",
+                base_ref="develop/0.1.0",
+                changed_files=d2d_files,
+            )
+            self.assertEqual(d2d_scope["mode"], "scoped")
+            self.assertEqual(json.loads(d2d_scope["required_jobs"]), ["lint", "licensing"])
+
+            # 4. Two-dot fallback (orphan head without common merge-base) also disables rename detection.
+            subprocess.check_call([*git_cmd, "checkout", "-q", "--orphan", "orphan-core-to-docs"], cwd=repo)
+            subprocess.check_call([*git_cmd, "rm", "-rf", "-q", "."], cwd=repo)
+            (repo / "docs").mkdir(parents=True)
+            (repo / "docs" / "moved-lib.md").write_text("pub fn core_gate() -> u32 { 42 }\n" * 20)
+            (repo / "docs" / "guide.md").write_text("# Guide\n\nExact unchanged doc content.\n" * 20)
+            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "orphan move"], cwd=repo)
+            orphan_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            orphan_files = ci_scope.detect_changed_files(base_sha, orphan_sha, cwd=repo)
+            self.assertEqual(set(orphan_files), {"server/src/lib.rs", "docs/moved-lib.md"})
 
     def test_execution_production_and_shared_test_support_select_persistence(self):
         for path in (
@@ -215,13 +360,50 @@ class CIScopeTests(unittest.TestCase):
                 self.assertIn("persistence", json.loads(scope["rust_partitions"]))
 
     def test_attachment_race_repeat_trigger_files_require_isolated_runner(self):
-        for path in ("server/src/apps/execution/repositories/capability_objects.rs",
-                     "server/src/apps/execution/tests/support/fixtures.rs"):
-            with self.subTest(path=path):
-                scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
-                                               base_ref="develop/0.1.0", changed_files=[path])
+        root = Path(__file__).resolve().parents[1]
+        ci_text = (root / ".github/workflows/ci.yml").read_text()
+        import re
+        diff_match = re.search(
+            r"if git diff --quiet HEAD\^1 HEAD -- ([^\n;]+);",
+            ci_text,
+        )
+        self.assertIsNotNone(diff_match, "Expected Repeat concurrent file calls git diff guard in ci.yml")
+        workflow_paths = diff_match.group(1).split()
+        self.assertEqual(set(workflow_paths), set(ci_scope.ISOLATED_RUNNER_REPEAT_PATHS))
+
+        git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        for path in sorted(ci_scope.ISOLATED_RUNNER_REPEAT_PATHS):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                scope = ci_scope.compute_scope(
+                    event_name="pull_request",
+                    ref="refs/pull/1/merge",
+                    base_ref="develop/0.1.0",
+                    changed_files=[path],
+                )
                 self.assertEqual(scope["run_isolated_runner"], "true")
                 self.assertIn("isolated-runner", json.loads(scope["required_jobs"]))
+
+                # Execute ci.yml's actual git diff guard on a commit changing only this path.
+                repo = Path(tmp) / "repo"
+                repo.mkdir()
+                subprocess.check_call([*git_cmd, "init", "-q"], cwd=repo)
+                target = repo / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("// base\n")
+                subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+                subprocess.check_call([*git_cmd, "commit", "-q", "-m", "base"], cwd=repo)
+                target.write_text("// modified\n")
+                subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+                subprocess.check_call([*git_cmd, "commit", "-q", "-m", "edit"], cwd=repo)
+                guard_proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c",
+                     f"if git diff --quiet HEAD^1 HEAD -- {' '.join(workflow_paths)}; then echo SKIP; else echo EXECUTE_REPEAT; fi"],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(guard_proc.returncode, 0, guard_proc.stderr)
+                self.assertEqual(guard_proc.stdout.strip(), "EXECUTE_REPEAT")
 
     def test_leading_dot_files_and_workflows_preserve_dots_when_normalized(self):
         for path in (".gitignore", "./.gitignore"):

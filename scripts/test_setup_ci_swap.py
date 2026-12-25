@@ -131,7 +131,7 @@ sys.exit(subprocess.call(sys.argv[1:]))
 
 
 class SetupCISwapTests(unittest.TestCase):
-    def run_swap(self, state: dict, extra_env: dict | None = None):
+    def run_swap(self, state: dict, extra_env: dict | None = None, args: list[str] | None = None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bin"
@@ -154,7 +154,7 @@ class SetupCISwapTests(unittest.TestCase):
                 "SWAP_STATE": str(state_file),
                 **(extra_env or {}),
             }
-            proc = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+            proc = subprocess.run(["bash", str(SCRIPT), *(args or [])], env=env, capture_output=True, text=True)
             final_state = json.loads(state_file.read_text())
             return proc, final_state
 
@@ -214,14 +214,50 @@ class SetupCISwapTests(unittest.TestCase):
         self.assertEqual(state["active"], {})
 
     def test_existing_sufficient_swap_with_insufficient_reserve_fails(self):
-        proc, state = self.run_swap({
-            "avail_bytes": 12 * GIB - 1,
-            "files": {"/swapfile-ci": 16 * GIB + PAGE},
-            "active": {"/swapfile-ci": 16 * GIB},
-        })
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("Insufficient free disk", proc.stderr)
-        self.assertEqual(state["events"], [])
+        for avail_bytes in (12 * GIB - 1, 11 * GIB):
+            for extra_args in ([], ["--verify"]):
+                with self.subTest(avail_bytes=avail_bytes, args=extra_args):
+                    proc, state = self.run_swap(
+                        {
+                            "avail_bytes": avail_bytes,
+                            "files": {"/swapfile-ci": 16 * GIB + PAGE},
+                            "active": {"/swapfile-ci": 16 * GIB},
+                        },
+                        args=extra_args,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("Insufficient free disk", proc.stderr)
+                    self.assertEqual(state["events"], [])
+
+    def test_post_cache_verify_rejects_cache_consuming_reserve_and_accepts_healthy_reserve(self):
+        # 1. Admit swap on a runner with 30 GiB free -> leaves ~14 GiB free (>= 12 GiB reserve).
+        admit_proc, state_after_admit = self.run_swap({"avail_gib": 30})
+        self.assertEqual(admit_proc.returncode, 0, admit_proc.stderr)
+        self.assertEqual(state_after_admit["active"]["/swapfile-ci"], 16 * GIB)
+        self.assertGreaterEqual(state_after_admit["avail_bytes"], 12 * GIB)
+
+        # 2. Simulate Swatinem/rust-cache restoring 1 GiB (keeps > 12 GiB free) -> --verify succeeds.
+        healthy_cache = dict(state_after_admit, avail_bytes=state_after_admit["avail_bytes"] - 1 * GIB, events=[])
+        ok_verify, ok_state = self.run_swap(healthy_cache, args=["--verify"])
+        self.assertEqual(ok_verify.returncode, 0, ok_verify.stderr)
+        self.assertIn("CI swap verified after cache restore", ok_verify.stdout)
+        self.assertEqual(ok_state["events"], [])
+
+        # 3. Simulate Swatinem/rust-cache restoring 3 GiB (drops free bytes below 12 GiB reserve) -> --verify fails!
+        bloated_cache = dict(state_after_admit, avail_bytes=state_after_admit["avail_bytes"] - 3 * GIB, events=[])
+        fail_verify, fail_state = self.run_swap(bloated_cache, args=["--verify"])
+        self.assertNotEqual(fail_verify.returncode, 0)
+        self.assertIn("Insufficient free disk", fail_verify.stderr)
+        self.assertEqual(fail_state["events"], [])
+
+        # 4. --verify also rejects missing or undersized swap without re-allocating.
+        undersized_verify, undersized_state = self.run_swap(
+            {"avail_gib": 25, "active": {"/swapfile-ci": 4 * GIB}},
+            args=["--verify"],
+        )
+        self.assertNotEqual(undersized_verify.returncode, 0)
+        self.assertIn("below minimum", undersized_verify.stderr)
+        self.assertEqual(undersized_state["events"], [])
 
     def test_idempotent_path_verifies_active_size_and_recreates_undersized_swap(self):
         # Already-active 16 GiB swap: passes without touching swapfile.

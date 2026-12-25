@@ -2,7 +2,7 @@ name: Desktop
 on:
   workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     paths:
       - "desktop/**"
       - "web/**"
@@ -21,13 +21,18 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Key PR runs by PR number (never github.ref). PR closure and base retargets
-  # are cancelled by pr-lifecycle.yml so title/body edits never cancel active runs
+  # Key PR runs by PR number (never github.ref). Metadata-only PR edits isolate
+  # into a no-op group and skip without cancelling active validation, while
+  # base-branch retargets enter desktop-pr-<n> to start replacement validation
   # (ADR 0264).
   group: >-
     ${{
       github.event_name == 'pull_request' &&
-      format('desktop-pr-{0}', github.event.pull_request.number) ||
+      (
+        (github.event.action == 'edited' && github.event.changes.base == null) &&
+        format('desktop-pr-noop-{0}', github.run_id) ||
+        format('desktop-pr-{0}', github.event.pull_request.number)
+      ) ||
       format('desktop-{0}', github.ref)
     }}
   cancel-in-progress: true
@@ -52,6 +57,7 @@ jobs:
     if: >-
       github.event.repository.private == false &&
       (github.event_name != 'pull_request' || (
+        !(github.event.action == 'edited' && github.event.changes.base == null) &&
         github.event.pull_request.draft == false &&
         (startsWith(github.base_ref, 'develop/') || github.base_ref == 'main') &&
         !(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))
@@ -74,6 +80,8 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: production-http
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - run: rustup show active-toolchain
       - run: npm ci --prefix web
       - run: npm run build --prefix web

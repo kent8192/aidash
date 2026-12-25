@@ -155,6 +155,11 @@ else
 	fi
 	combined_tree=$(git -C "$tmp_worktree" rev-parse 'HEAD^{tree}')
 
+	if [[ -f "$tmp_worktree/web/package-lock.json" ]]; then
+		echo "Installing web dependencies in temporary verification worktree from combined lockfile..."
+		(cd "$tmp_worktree" && npm ci --prefix web --no-audit --no-fund)
+	fi
+
 	gate_args=()
 	"$skip_clippy" && gate_args+=(--skip-clippy)
 	(cd "$tmp_worktree" && scripts/merge-gate.sh "${gate_args[@]}")
