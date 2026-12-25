@@ -57,6 +57,24 @@ class CISuccessTests(unittest.TestCase):
         result = self.gate(needs, develop=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_scoped_pr_requires_declared_jobs_and_rejects_unplanned_skips_or_extras(self):
+        required = ["lint", "licensing"]
+        needs = {name: {"result": "success" if name in required else "skipped"} for name in self.jobs}
+        needs["scope"] = {"result": "success", "outputs": {"mode": "scoped", "required_jobs": json.dumps(required)}}
+        self.assertEqual(self.gate(needs, develop=False).returncode, 0)
+
+        skipped_required = deepcopy(needs)
+        skipped_required["lint"]["result"] = "skipped"
+        self.assertNotEqual(self.gate(skipped_required, develop=False).returncode, 0)
+
+        extra_job = deepcopy(needs)
+        extra_job["bruno"]["result"] = "success"
+        self.assertNotEqual(self.gate(extra_job, develop=False).returncode, 0)
+
+        no_declared = deepcopy(needs)
+        no_declared["scope"]["outputs"].pop("required_jobs")
+        self.assertNotEqual(self.gate(no_declared, develop=False).returncode, 0)
+
     def test_lightweight_gate_requires_successful_verification_and_skipped_full_jobs(self):
         needs = self.outcomes("release")
         for scope in ({"result": "failure", "outputs": {"mode": "release"}},

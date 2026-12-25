@@ -1236,7 +1236,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		}
 		ancestors.insert(key(migration), seen);
 	}
-	let head = |app: &str| {
+	let app_heads = |app: &str| {
 		migrations
 			.iter()
 			.filter(|m| m.app_label == app)
@@ -1248,28 +1248,42 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.map(|m| m.name.clone())
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0136_retire_memory_tools"]);
-	assert_eq!(head("identity"), ["0201_journal_retention"]);
-	assert_eq!(head("execution"), ["0335_journal_maintenance"]);
-	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
-	assert_eq!(head("workspaces"), ["0156_queue_limit_tombstones"]);
+	let apps = migrations
+		.iter()
+		.map(|m| m.app_label.as_str())
+		.collect::<BTreeSet<_>>();
 	assert_eq!(
-		head("marketplace"),
-		["0013_merge_topology_and_model_relations"]
+		apps,
+		BTreeSet::from([
+			"execution",
+			"federation",
+			"identity",
+			"knowledge",
+			"marketplace",
+			"registry",
+			"workspaces",
+		])
 	);
+	for app in &apps {
+		let heads = app_heads(app);
+		assert_eq!(
+			heads.len(),
+			1,
+			"app {app} must have a single linear migration head, got {heads:?}"
+		);
+	}
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
 			.iter()
 			.any(|m| m.name == "0022_memory_receiver_caches")
 	);
-	assert_eq!(
+	assert!(
 		migrations
 			.iter()
 			.filter(|migration| migration.state_only)
-			.count(),
-		201
+			.count() >= 201,
+		"retain baseline state-only migrations"
 	);
 	let tables = migrations
 		.iter()
@@ -2706,6 +2720,53 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		"--name",
 		"policy_probe",
 	]);
+	let before_migrations = FilesystemSource::new(fixture.directory.path().join("migrations"))
+		.all_migrations()
+		.await
+		.unwrap();
+	let by_key = before_migrations
+		.iter()
+		.map(|m| ((m.app_label.clone(), m.name.clone()), m))
+		.collect::<BTreeMap<_, _>>();
+	let mut ancestors: BTreeMap<(String, String), BTreeSet<(String, String)>> = Default::default();
+	for migration in &before_migrations {
+		let mut seen = BTreeSet::new();
+		let mut stack = migration.dependencies.clone();
+		while let Some(dependency) = stack.pop() {
+			if seen.insert(dependency.clone())
+				&& let Some(parent) = by_key.get(&dependency)
+			{
+				stack.extend(parent.dependencies.iter().cloned());
+			}
+		}
+		ancestors.insert((migration.app_label.clone(), migration.name.clone()), seen);
+	}
+	let execution_heads = before_migrations
+		.iter()
+		.filter(|m| m.app_label == "execution")
+		.filter(|m| {
+			let k = (m.app_label.clone(), m.name.clone());
+			!before_migrations.iter().any(|later| {
+				later.app_label == "execution"
+					&& ancestors[&(later.app_label.clone(), later.name.clone())].contains(&k)
+			})
+		})
+		.map(|m| m.name.clone())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		execution_heads.len(),
+		1,
+		"expected single execution head before policy_probe, got {execution_heads:?}"
+	);
+	let execution_head = execution_heads[0].clone();
+	let next_num = before_migrations
+		.iter()
+		.filter(|m| m.app_label == "execution")
+		.map(|m| m.name[..4].parse::<u32>().unwrap())
+		.max()
+		.unwrap()
+		+ 1;
+	let expected_probe = format!("{next_num:04}_policy_probe");
 	// Act
 	let output = command.output().await.unwrap();
 	// Assert
@@ -2717,15 +2778,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0336_policy_probe")
+		.get_migration("execution", &expected_probe)
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0335_journal_maintenance".to_owned()
-		)]
+		vec![("execution".to_owned(), execution_head)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -3611,12 +3669,12 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 		applied.len(),
 		if apply_schema { migrations.len() } else { 0 }
 	);
-	assert_eq!(
+	assert!(
 		migrations
 			.iter()
 			.filter(|migration| migration.state_only)
-			.count(),
-		201
+			.count() >= 201,
+		"retain baseline state-only migrations"
 	);
 }
 

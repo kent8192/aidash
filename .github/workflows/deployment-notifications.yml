@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+# Keep at most one pending check behind an active notification run so the
+# 15-minute retry cron cannot flood the shared runner queue (ADR 0263).
+concurrency:
+  group: deployment-notifications
+  cancel-in-progress: false
+
 # Credential exposure is restricted by the deployment-notifications Environment
 # branch rule to the configured automation branch. The WIF policies additionally
 # bind each identity to this workflow and Environment. Cloudflare mail credentials

@@ -106,10 +106,38 @@ def check_migrations(root):
                 f"{app} has {len(names)} heads ({', '.join(names)}): two branches added migrations "
                 "on the same parent. Renumber the later one onto the other's head."
             )
+    errors += check_state_only_migrations(root, graph)
     errors += check_migrations_test(root, graph, by_app)
     errors += check_tenant_references(root)
     errors += check_migration_sql_comments(root)
     errors += check_migration_sources_are_literal(root)
+    return errors
+
+
+# Historical state-only migration predating the naming convention (ADR 0264).
+LEGACY_STATE_ONLY_NAMES = frozenset({
+    ("identity", "0009_desktop_sessions"),
+})
+STATE_ONLY_SUFFIXES = ("_state", "_merge", "_relation", "_relations")
+
+
+def check_state_only_migrations(root, graph):
+    """Enforce naming and no-RunSQL discipline on .state_only(true) migrations (ADR 0264)."""
+    errors = []
+    for (app, name), (_, is_state_only) in sorted(graph.items()):
+        if not is_state_only:
+            continue
+        if (app, name) not in LEGACY_STATE_ONLY_NAMES and not name.endswith(STATE_ONLY_SUFFIXES):
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must end with "
+                f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0264)"
+            )
+        path = root / "server" / "migrations" / app / f"{name}.rs"
+        if path.exists() and "Operation::RunSQL" in path.read_text():
+            errors.append(
+                f"server/migrations/{app}/{name}.rs: .state_only(true) migration must not contain "
+                "Operation::RunSQL (ADR 0264)"
+            )
     return errors
 
 
@@ -185,40 +213,29 @@ def check_tenant_references(root):
 
 
 def check_migrations_test(root, graph, by_app):
-    """Compares the literals the migrations test pins with the files."""
+    """Reject merge-colliding global literal pins in migrations.rs (ADR 0264)."""
     path = root / MIGRATIONS_TEST
     if not path.exists():
         return []
     text, errors = path.read_text(), []
     for app, name in re.findall(r'assert_eq!\(head\("(\w+)"\),\s*\["([^"]+)"\]\);', text):
-        actual = by_app.get(app, [])
-        if actual != [name]:
-            errors.append(f'{MIGRATIONS_TEST}: head("{app}") pins {name}, but the files give {", ".join(actual)}')
-    state_only = sum(1 for _, flag in graph.values() if flag)
-    counts = re.findall(r"\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*\)", text)
-    for count in counts:
-        if int(count) != state_only:
-            errors.append(
-                f"{MIGRATIONS_TEST}: pins {count} state-only migrations, but {state_only} files call "
-                ".state_only(true). Both sides of a merge may have raised the same number."
-            )
-    probe = re.search(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text)
-    execution = by_app.get("execution", [])
-    if probe and len(execution) == 1:
-        expected = f"{int(execution[0][:4]) + 1:04d}"
-        if probe.group(1) != expected:
-            errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe is {probe.group(1)}_policy_probe; after "
-                f"execution/{execution[0]} it must be {expected}_policy_probe"
-            )
-        parent = re.search(
-            r'"execution"\.to_owned\(\),\s*"([^"]+)"\.to_owned\(\)', text[probe.end() : probe.end() + 400]
+        errors.append(
+            f'{MIGRATIONS_TEST}: do not pin literal head("{app}") == "{name}"; '
+            "assert single linear heads per app structurally (ADR 0264)"
         )
-        if parent and parent.group(1) != execution[0]:
-            errors.append(
-                f"{MIGRATIONS_TEST}: the policy probe depends on {parent.group(1)}; it must depend on "
-                f"the execution head {execution[0]}"
-            )
+    for count in re.findall(
+        r"assert_eq!\(\s*migrations\s*\.iter\(\)\s*\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*,?\s*\)",
+        text,
+    ):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not pin an exact state_only count ({count}); "
+            "use a floor (>=) and structural migration invariants (ADR 0264)"
+        )
+    for probe in re.findall(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_policy_probe; "
+            "derive the next execution migration number dynamically (ADR 0264)"
+        )
     return errors
 
 

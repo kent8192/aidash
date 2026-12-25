@@ -62,16 +62,20 @@ artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-In CI, each partition builds once with `--coverage --build-archive`. The build
-uses `cargo llvm-cov show-env` and Cargo's package selection with `test --no-run`.
-It archives the instrumented test executables, package working directories and
-application binaries used by `CARGO_BIN_EXE_*`. Both shards download that partition's
-archive from the same run. Each uses `--coverage --run-archive --shard N` at the
-same absolute workspace path with an empty coverage target, runs the usual
-shard selector and generates its own workspace report with `cargo llvm-cov report`.
+In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
+`CARGO_BUILD_JOBS=1` and runner swap per ADR 0263) and streams each selected
+partition with `--build-archive --clean-test-binaries`. Full 8-partition runs
+(shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
+bundle the instrumented test executables and `cargo-llvm-cov`, and enforce the
+E2E-only coverage floor plus Codecov upload. App-local PRs running a subset of
+partitions build plain uninstrumented test archives and skip the coverage upload
+because the E2E floor requires all six E2E partitions together. Both shards
+download that partition's archive from the same run, run `--run-archive --shard N`
+at the same absolute workspace path with an empty target, and—when coverage is
+enabled—generate their own workspace report with `cargo llvm-cov report`.
 Build archives expire after one day. If the archive has expired, rerun failed
 jobs on the unchanged head as usual. The retried shard installs its build
-prerequisites and runs the locked single-step coverage command for its original
+prerequisites and runs the locked single-step command for its original
 partition and shard. A missing archive on the first attempt, a partial download
 or an unreadable archive still fails the job.
 
