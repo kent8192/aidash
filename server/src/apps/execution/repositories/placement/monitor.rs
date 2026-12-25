@@ -285,6 +285,7 @@ pub(crate) async fn watch_releases(
 				"Task Pod placement observation failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let interval = if observer.busy.is_empty() {
 			Duration::from_secs(5)
 		} else {

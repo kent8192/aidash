@@ -516,29 +516,25 @@ impl RuntimeTasks {
 		let (active_recovery, aborted_recovery) =
 			transaction_recovery_coordinators(&recovery_runtime).await?;
 		let worker_runtime = federation.for_runtime_workers().await?;
-		tasks.spawn_service("transaction coordinator", async move {
-			crate::database::provider_io::try_isolated_root(move |child| {
+		tasks.spawn_service(
+			"transaction coordinator",
+			crate::database::provider_io::run_service("transaction coordinator", move |outside| {
+				let (active, aborted) = (active_recovery.clone(), aborted_recovery.clone());
 				Box::pin(async move {
-					aidash_runtime::transactions::run_coordinator(
-						child,
-						active_recovery,
-						aborted_recovery,
-					)
-					.await
+					aidash_runtime::transactions::run_coordinator(outside, active, aborted).await
 				})
-			})
-			.await
-			.map_err(|_| {
-				aidash_application::Error::Unavailable("transaction coordinator draining".into())
-			})?
-		});
+			}),
+		);
 		let participant = transaction_participant(&recovery_runtime);
-		tasks.spawn_service("transaction participant", async move {
-			crate::database::run_owner(crate::database::run_root(async move |outside| {
-				aidash_runtime::transactions::run_participant(outside, participant).await
-			}))
-			.await
-		});
+		tasks.spawn_service(
+			"transaction participant",
+			crate::database::provider_io::run_service("transaction participant", move |outside| {
+				let participant = participant.clone();
+				Box::pin(async move {
+					aidash_runtime::transactions::run_participant(outside, participant).await
+				})
+			}),
+		);
 		let generation_runtime = worker_runtime.clone();
 		tasks.spawn_service(
 			"generation reconciliation",
@@ -574,11 +570,15 @@ impl RuntimeTasks {
 			let (store, stopping) = (federation.store.clone(), receiver.clone());
 			tasks.spawn_service(
 				"marketplace audience delivery",
-				runtime_task(crate::database::run_owner(crate::database::run_root(
-					async move |outside| {
-						crate::marketplace::resume_deliveries(outside, store, stopping).await
+				runtime_task(crate::database::provider_io::run_service(
+					"marketplace audience delivery",
+					move |outside| {
+						let (store, stopping) = (store.clone(), stopping.clone());
+						Box::pin(async move {
+							crate::marketplace::resume_deliveries(outside, store, stopping).await
+						})
 					},
-				))),
+				)),
 			);
 		}
 		tasks.spawn_service(
@@ -747,31 +747,42 @@ impl RuntimeTasks {
 			use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 			let store = operations.store;
 			let (jobs, stopping) = (store.clone(), receiver.clone());
-			tasks.spawn_service("capabilities.execution", async move {
-				let repository = operation_processing_repository(&jobs);
-				let runner = runner_transport(&jobs);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
-						aidash_runtime::capabilities::execution_loop(
-							outside,
-							&repository,
-							&runner,
-							stopping,
-						)
-						.await
+			tasks.spawn_service(
+				"capabilities.execution",
+				crate::database::provider_io::run_service(
+					"capabilities.execution",
+					move |outside| {
+						let (jobs, stopping) = (jobs.clone(), stopping.clone());
+						Box::pin(async move {
+							aidash_runtime::capabilities::execution_loop(
+								outside,
+								&operation_processing_repository(&jobs),
+								&runner_transport(&jobs),
+								stopping,
+							)
+							.await
+						})
 					},
-				))
-				.await
-			});
+				),
+			);
 			let (jobs, stopping) = (store.clone(), receiver.clone());
-			tasks.spawn_service("capabilities.read_recheck", async move {
-				let repository = operation_processing_repository(&jobs);
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					aidash_runtime::capabilities::read_recheck_loop(outside, &repository, stopping)
-						.await
-				}))
-				.await
-			});
+			tasks.spawn_service(
+				"capabilities.read_recheck",
+				crate::database::provider_io::run_service(
+					"capabilities.read_recheck",
+					move |outside| {
+						let (jobs, stopping) = (jobs.clone(), stopping.clone());
+						Box::pin(async move {
+							aidash_runtime::capabilities::read_recheck_loop(
+								outside,
+								&operation_processing_repository(&jobs),
+								stopping,
+							)
+							.await
+						})
+					},
+				),
+			);
 			let (jobs, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck_maintenance", async move {
 				crate::apps::execution::capabilities::services::operations::read_recheck_maintenance(
@@ -806,12 +817,18 @@ impl RuntimeTasks {
 			let (runtime, stopping) = (recovery_runtime.clone(), receiver.clone());
 			tasks.spawn_service(
 				"dashboard display retention",
-				runtime_task(crate::database::run_owner(crate::database::run_root(
-					async move |outside| {
-						crate::dashboard_auth::enforce_display_retention(outside, runtime, stopping)
+				runtime_task(crate::database::provider_io::run_service(
+					"dashboard display retention",
+					move |outside| {
+						let (runtime, stopping) = (runtime.clone(), stopping.clone());
+						Box::pin(async move {
+							crate::dashboard_auth::enforce_display_retention(
+								outside, runtime, stopping,
+							)
 							.await
+						})
 					},
-				))),
+				)),
 			);
 		}
 		if federation.config.common_auth.is_some() {
@@ -1035,24 +1052,31 @@ impl RuntimeTasks {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			let (observer, shutdown) = (store.clone(), stopping.clone());
 			let commits = recovery_runtime.notify.clone();
-			tasks.spawn_service("Task Pod placement", async move {
-				crate::database::run_owner(crate::database::run_root(async |outside| {
-					crate::apps::execution::repositories::placement::watch_releases(
-						outside, &observer, commits, shutdown,
-					)
-					.await
-				}))
-				.await
-			});
-			tasks.spawn_service("Task Pod leases", async move {
-				crate::database::run_owner(crate::database::run_root(async move |outside| {
-					crate::apps::execution::capabilities::services::operations::task_pod_leases(
-						outside, &store, stopping,
-					)
-					.await
-				}))
-				.await
-			});
+			tasks.spawn_service(
+				"Task Pod placement",
+				crate::database::provider_io::run_service("Task Pod placement", move |outside| {
+					let (observer, commits, shutdown) =
+						(observer.clone(), commits.clone(), shutdown.clone());
+					Box::pin(async move {
+						crate::apps::execution::repositories::placement::watch_releases(
+							outside, &observer, commits, shutdown,
+						)
+						.await
+					})
+				}),
+			);
+			tasks.spawn_service(
+				"Task Pod leases",
+				crate::database::provider_io::run_service("Task Pod leases", move |outside| {
+					let (store, stopping) = (store.clone(), stopping.clone());
+					Box::pin(async move {
+						crate::apps::execution::capabilities::services::operations::task_pod_leases(
+							outside, &store, stopping,
+						)
+						.await
+					})
+				}),
+			);
 			let store = recovery_runtime.store.clone();
 			tasks.spawn_service(
 				"Task Layer storage",
@@ -1100,53 +1124,72 @@ impl RuntimeTasks {
 				)),
 			);
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
-			tasks.spawn_service("Task Layer checkpoints", async move {
-				crate::database::run_owner(crate::database::run_root(async move |outside| {
-					crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(
-					outside, &store, stopping,
-				)
-				.await
-				}))
-				.await
-			});
+			tasks.spawn_service("Task Layer checkpoints", crate::database::provider_io::run_service("Task Layer checkpoints", move |outside| {
+	let (store, stopping) = (store.clone(), stopping.clone());
+	Box::pin(async move {
+		crate::apps::execution::capabilities::services::operations::task_layer_checkpoints(outside, &store, stopping).await
+	})
+}));
 			// The Checkpoint Tree Materializer runs beside, never inside, the
 			// Layer outbox (ADR 0255 §3b).
 			{
 				use crate::apps::execution::repositories::task_pods::{fold, materialize};
 				for _ in 0..fold::WORKERS {
 					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
-					tasks.spawn_service("Task Layer Fold", async move {
-						crate::database::run_owner(crate::database::run_root(
-							async move |outside| fold::worker(outside, &store, stopping).await,
-						))
-						.await
-					});
+					tasks.spawn_service(
+						"Task Layer Fold",
+						crate::database::provider_io::run_service(
+							"Task Layer Fold",
+							move |outside| {
+								let (store, stopping) = (store.clone(), stopping.clone());
+								Box::pin(
+									async move { fold::worker(outside, &store, stopping).await },
+								)
+							},
+						),
+					);
 				}
 				for _ in 0..materialize::WORKERS {
 					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
-					tasks.spawn_service("Checkpoint Tree materializer", async move {
-						crate::database::run_owner(crate::database::run_root(
-							async move |outside| {
-								materialize::worker(outside, &store, stopping).await
+					tasks.spawn_service(
+						"Checkpoint Tree materializer",
+						crate::database::provider_io::run_service(
+							"Checkpoint Tree materializer",
+							move |outside| {
+								let (store, stopping) = (store.clone(), stopping.clone());
+								Box::pin(async move {
+									materialize::worker(outside, &store, stopping).await
+								})
 							},
-						))
-						.await
-					});
+						),
+					);
 				}
 				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
-				tasks.spawn_service("Checkpoint Tree claim heartbeat", async move {
-					crate::database::run_owner(crate::database::run_root(async move |outside| {
-						materialize::heartbeat(outside, &store, stopping).await
-					}))
-					.await
-				});
+				tasks.spawn_service(
+					"Checkpoint Tree claim heartbeat",
+					crate::database::provider_io::run_service(
+						"Checkpoint Tree claim heartbeat",
+						move |outside| {
+							let (store, stopping) = (store.clone(), stopping.clone());
+							Box::pin(async move {
+								materialize::heartbeat(outside, &store, stopping).await
+							})
+						},
+					),
+				);
 				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
-				tasks.spawn_service("Checkpoint Tree maintenance", async move {
-					crate::database::run_owner(crate::database::run_root(async move |outside| {
-						materialize::maintenance(outside, &store, stopping).await
-					}))
-					.await
-				});
+				tasks.spawn_service(
+					"Checkpoint Tree maintenance",
+					crate::database::provider_io::run_service(
+						"Checkpoint Tree maintenance",
+						move |outside| {
+							let (store, stopping) = (store.clone(), stopping.clone());
+							Box::pin(async move {
+								materialize::maintenance(outside, &store, stopping).await
+							})
+						},
+					),
+				);
 			}
 		}
 		let retention = recovery_runtime.store.clone();

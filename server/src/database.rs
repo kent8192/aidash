@@ -15,7 +15,7 @@ pub mod lock_order;
 pub mod native;
 pub mod policy;
 pub(crate) mod provider_io;
-pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root, test_root};
+pub use provider_io::{dispatch as dispatch_provider, run_owner, run_root, run_service, test_root};
 pub mod purge;
 mod records;
 pub(crate) mod retry;

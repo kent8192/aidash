@@ -102,6 +102,9 @@ pub async fn maintain(
 		if let Err(error) = billing.reconcile_tier_changes(outside).await {
 			tracing::warn!(%error, "reconciling the Tier changes failed");
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		let _ = tokio::time::timeout(TICK, stopping.changed()).await;
 	}
 }

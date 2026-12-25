@@ -1325,6 +1325,7 @@ pub(crate) async fn worker(
 				"Task Layer Fold failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(IDLE, woken).await;
 	}
 	Ok(())
