@@ -11493,16 +11493,20 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 		.await
 		.unwrap();
 	assert_eq!(sent["receivers"], 1, "{sent}");
+	common::duty_tools::note(&f.store, &run, "before", "A-1")
+		.await
+		.unwrap();
 	let written = || async {
-		sqlx::query_as::<_, (i64, i64, i64)>(
-			"SELECT (SELECT count(*) FROM duties), (SELECT count(*) FROM duty_events), (SELECT count(*) FROM duty_bookings)",
+		sqlx::query_as::<_, (i64, i64, i64, i64)>(
+			"SELECT (SELECT count(*) FROM duties), (SELECT count(*) FROM duty_events), (SELECT count(*) FROM duty_bookings), \
+			 (SELECT count(*) FROM task_executions, jsonb_object_keys(outside_versions))",
 		)
 		.fetch_one(f.store.pool.fixture_driver())
 		.await
 		.unwrap()
 	};
 	let before = written().await;
-	assert_eq!(before, (1, 1, 0));
+	assert_eq!(before, (1, 1, 0, 1));
 	let agent = qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
@@ -11539,6 +11543,9 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 		common::duty_tools::agent_tool(&f, &run, "after", "duty_create", schedule("After")).await,
 		common::duty_tools::book(&f.store, &run, trigger).await,
 		common::duty_tools::book(&f.store, &former, trigger).await,
+		common::duty_tools::note(&f.store, &run, "after", "A-2")
+			.await
+			.map(|()| Value::Null),
 	] {
 		// Assert: each is refused by the check of its own tool.
 		let error = result.expect_err("the Run may no longer call its tools");
@@ -11555,8 +11562,10 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 	publish(2, &policy).await;
 	let emitted =
 		common::duty_tools::emit(&f, &run, "after", json!({"topic":"builds","payload":{}})).await;
+	let noted = common::duty_tools::note(&f.store, &run, "after", "A-2").await;
 	// Assert
 	assert!(emitted.is_err(), "{emitted:?}");
+	assert!(noted.is_err(), "{noted:?}");
 	assert_eq!(written().await, before);
 	drop(t.server);
 	cleanup(f, &url, &schema).await;

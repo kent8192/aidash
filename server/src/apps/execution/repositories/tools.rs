@@ -458,14 +458,17 @@ impl ToolOperations for Operations {
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		let scope = self.0.home.tenancy().await?;
-		self.without_lease(Box::pin(self.0.store.record_outside_version(
-			outside,
-			&scope,
-			&self.0.run,
-			key,
-			input,
-		)))
+		let (store, run) = (&self.0.store, &self.0.run);
+		if self.0.home.tool_authority().is_none() {
+			let scope = self.0.home.tenancy().await?;
+			return store
+				.record_outside_version(outside, &scope, run, key, input)
+				.await
+				.map_err(Into::into);
+		}
+		self.without_lease(Box::pin(
+			crate::authorization::execution::note_outside_version(outside, store, run, key, input),
+		))
 		.await
 		.map_err(Into::into)
 	}
