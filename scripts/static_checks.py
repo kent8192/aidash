@@ -6163,7 +6163,7 @@ def check_tenant_apps(root):
             if entry.is_dir() and (entry / "app.json").is_file():
                 app_dirs.append((entry.name, entry))
 
-    for slug, app_dir in app_dirs:
+    for _, app_dir in app_dirs:
         rel_dir = app_dir.relative_to(root).as_posix()
         for path in sorted(app_dir.rglob("*")):
             if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
