@@ -342,17 +342,6 @@ fn format_reference(reference: &EntityRef) -> String {
 	format!("{}@{}", reference.id, reference.version)
 }
 
-#[cfg(test)]
-pub(crate) async fn require_handoff_reads(
-	access: &mut Access,
-	source: &aidash_domain::RunMetadata,
-	receiver: &EntityRef,
-	node: &str,
-	task: &aidash_domain::Task,
-) -> Result<()> {
-	require_handoff_reads_for(access, source, receiver, false, node, task).await
-}
-
 /// Verify handoff visibility for internal or direct External Agent seats.
 /// External Agent seats retain the delegating requester's subject chain
 /// verbatim without appending a synthetic internal `agent_subject` (ADR 0252 §1).

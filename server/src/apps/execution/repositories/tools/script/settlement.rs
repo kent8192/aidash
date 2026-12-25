@@ -87,19 +87,35 @@ pub(crate) async fn end(
 	Ok(ended)
 }
 
-/// What is true of a call whose Run ended while it was open. An `unsafe`
-/// script that started may have changed something, so nobody may repeat it.
+/// Refuses a call whose command nobody sent. `None` when it had ended or another
+/// worker sent it, whose command keeps its credential.
+pub(crate) async fn refuse_unsent(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	invocation: Uuid,
+	reason: &str,
+) -> Result<Option<InvocationRecord>> {
+	let refused = script_tools::refuse_unsent(tx, tenant, invocation, reason, Utc::now()).await?;
+	if refused.is_some() {
+		revoke_invocation_credentials_in(tx, tenant, invocation).await?;
+		stop_waited(tx, tenant, invocation).await?;
+	}
+	Ok(refused)
+}
+
+/// What is true of a call whose Run ended while it was open. Nobody saw the end
+/// of a script that was sent; one that only reads changed nothing either way.
 fn interrupted(record: &InvocationRecord) -> Ending<'static> {
 	match (record.dispatched_at, record.replay) {
 		(None, _) => Ending::without_output(
 			InvocationStatus::Cancelled,
 			Some("the Run ended before the script started"),
 		),
-		(Some(_), ScriptReplay::Unsafe) => Ending::without_output(
+		(Some(_), ScriptReplay::Unsafe | ScriptReplay::Idempotent) => Ending::without_output(
 			InvocationStatus::Uncertain,
 			Some("the Run ended while the script ran, so what it changed is not known"),
 		),
-		(Some(_), ScriptReplay::ReadOnly | ScriptReplay::Idempotent) => Ending::without_output(
+		(Some(_), ScriptReplay::ReadOnly) => Ending::without_output(
 			InvocationStatus::Cancelled,
 			Some("the Run ended while the script ran"),
 		),
@@ -154,7 +170,7 @@ mod tests {
 	#[rstest]
 	#[case::unsafe_not_sent(false, ScriptReplay::Unsafe, InvocationStatus::Cancelled)]
 	#[case::unsafe_sent(true, ScriptReplay::Unsafe, InvocationStatus::Uncertain)]
-	#[case::idempotent_sent(true, ScriptReplay::Idempotent, InvocationStatus::Cancelled)]
+	#[case::idempotent_sent(true, ScriptReplay::Idempotent, InvocationStatus::Uncertain)]
 	#[case::read_only_sent(true, ScriptReplay::ReadOnly, InvocationStatus::Cancelled)]
 	fn an_interrupted_call_is_uncertain_only_when_it_may_have_changed_something(
 		#[case] dispatched: bool,

@@ -196,11 +196,18 @@ resources! {
 	ScriptToolInvocations = 1542 => "script_tool_invocations",
 	AdvisoryScriptToolCall = 1543 => "@script_tool_call hash([script_tool_invocation,tenant,node,caller,tool,version,key],0)",
 	ScriptToolAgentCalls = 1544 => "script_tool_agent_calls",
+	// A keyed request takes its key before what it does. A Record write takes it
+	// later, but only after `AdvisoryRecordWrite`, so it waits for nobody here.
+	AppRequestKeys = 1546 => "app_request_keys",
 	CardHeads = 1550 => "card_heads",
 	Threads = 1560 => "threads",
 	AuthorizationThreads = 1570 => "authorization_threads",
 	// A Duty registered from a Thread checks that Thread first.
 	AdvisoryDutyRegistration = 1575 => "@duty_registration hash(tenant,557)",
+	// A Record write shares this per-Collection subscription fence before
+	// locking watching Duties; DataChange trigger creation and deletion take
+	// it exclusively before locking their Duty (ADR 0256, #1655).
+	AdvisoryDataChangeSubscription = 1576 => "@data_change_subscription hash(tenant/node/collection,1655)",
 	Duties = 1580 => "duties",
 	DutyTicks = 1590 => "duty_ticks",
 	DutyTriggers = 1600 => "duty_triggers",

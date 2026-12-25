@@ -303,7 +303,8 @@ const REFUSED: Error = Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
 /// The Nodes the app holding a Viewer Token reaches as `access` finds the
 /// approvals, and never none. `None` for a caller that no approval bounds.
 ///
-/// The Placement or trial the token was minted for must still be there. The id
+/// The Placement or trial the token was minted for must still be there and admit
+/// the viewer, also for a built-in app, which only needs no approval. The id
 /// of a trial that ended names neither, so its token reaches nothing, even when
 /// the version it showed is in service and approved.
 async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option<Vec<NodeName>>> {
@@ -315,9 +316,6 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 		.as_ref()
 		.zip(scope.placement.as_ref())
 		.ok_or(REFUSED)?;
-	if builtins::find_builtin(builtins::shipped()?, &app.id).is_some() {
-		return Ok(None);
-	}
 	let id = held.placement_id().ok_or(REFUSED)?;
 	let tenant = access.identity.tenant.clone();
 	let viewer = Viewer::of(access).await?;
@@ -327,11 +325,16 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 			if placement.spec.app_id != app.id || !viewer.admitted_by(&placement, None) {
 				return Err(REFUSED);
 			}
-			let tx = access.tx.native_mut();
-			let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
-				.await?
-				.ok_or(REFUSED)?;
-			(placement, AppApprovals::of(tx, &tenant, &stored).await?)
+			let approvals = if builtins::find_builtin(builtins::shipped()?, &app.id).is_some() {
+				AppApprovals::BUILT_IN
+			} else {
+				let tx = access.tx.native_mut();
+				let stored = repository::get_app_version(tx, &tenant, &app.id, &app.version)
+					.await?
+					.ok_or(REFUSED)?;
+				AppApprovals::of(tx, &tenant, &stored).await?
+			};
+			(placement, approvals)
 		}
 		None => {
 			let trial = trials::of_token(access, app, held).await?.ok_or(REFUSED)?;

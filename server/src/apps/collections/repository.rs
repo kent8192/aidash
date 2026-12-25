@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod keyed;
+pub(crate) mod request_keys;
 pub use keyed::{KeyedOperation, WriteKey};
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
@@ -1466,7 +1467,6 @@ async fn insert_version_row(
 		.script_tool_version(meta.provenance.script_tool_version.clone())
 		.cause_event_id(meta.provenance.cause_event_id)
 		.evidence(Json(evidence_json))
-		.write_digest(meta.keyed.as_ref().map(|keyed| keyed.digest().to_owned()))
 		.finish();
 	RecordVersionRow::objects()
 		.insert_with_executor(tx, &row)
@@ -1475,8 +1475,10 @@ async fn insert_version_row(
 	Ok(())
 }
 
-/// Locks the Duties that watch the Collection. Every record write calls this
-/// first, since Duties rank before a Collection (ADR 0256).
+/// Takes the shared per-Collection subscription fence and locks the Duties
+/// that watch the Collection. Every record write calls this first, since
+/// `AdvisoryDataChangeSubscription` and `Duties` rank before `Collections`
+/// (ADR 0256).
 async fn lock_watching_duties(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

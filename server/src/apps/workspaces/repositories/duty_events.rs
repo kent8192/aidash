@@ -104,8 +104,8 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 }
 
 /// Acquires the per-Tenant retained-bytes quota lock when a `retained_bytes`
-/// ceiling is configured. The caller holds every Duty row it needs: the quota
-/// comes after them in the lock order, and a later Duty would be refused.
+/// ceiling is configured. Every Duty the caller tells is locked before it
+/// (ADR 0256).
 pub(crate) async fn lock_retained_quota_if_capped(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -654,9 +654,120 @@ fn is_own_change(subscriber: &DataChangeSubscriber, cause: Option<&EventCause>) 
 		&& cause.and_then(|cause| cause.cause_duty_id) == Some(subscriber.duty_id)
 }
 
-/// Locks each Duty that [`enqueue_data_changes`] will tell of a change to
+/// Seed for the per-Collection `data_change` subscription fence (#1655).
+const DATA_CHANGE_SUBSCRIPTION_LOCK: i64 = 1655;
+
+fn data_change_subscription_lock_key(tenant: &str, node: &str, collection_name: &str) -> String {
+	format!(
+		"data-change:{}:{tenant}:{}:{node}:{collection_name}",
+		tenant.len(),
+		node.len()
+	)
+}
+
+fn data_change_subscription_hash(key: &str) -> SimpleExpr {
+	use reinhardt::query::IntoIden as _;
+	SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(key.to_owned()).into(),
+			Expr::value(DATA_CHANGE_SUBSCRIPTION_LOCK).into(),
+		],
+	)
+}
+
+/// Acquires the shared per-Collection subscription fence for a Record write,
+/// held through commit (ADR 0256: `AdvisoryDataChangeSubscription` precedes
+/// `Duties`). Concurrent writers to the same Collection do not block one
+/// another, while `DataChange` trigger mutations wait until this transaction
+/// commits or rolls back.
+pub(crate) async fn lock_data_change_subscription_shared(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_name: &str,
+) -> Result<()> {
+	let key = data_change_subscription_lock_key(tenant, node, collection_name);
+	crate::database::lock_order::advisory_xact_shared(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDataChangeSubscription,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![data_change_subscription_hash(&key)],
+	)
+	.await
+}
+
+/// Acquires the exclusive per-Collection subscription fence for a `DataChange`
+/// trigger creation or deletion, held through commit (ADR 0256: acquired before
+/// locking `Duties`). Linearizes subscription admission and removal against
+/// concurrent Record commits on `(tenant, node, collection_name)`.
+pub(crate) async fn lock_data_change_subscription_exclusive(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_name: &str,
+) -> Result<()> {
+	let key = data_change_subscription_lock_key(tenant, node, collection_name);
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDataChangeSubscription,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![data_change_subscription_hash(&key)],
+	)
+	.await
+}
+
+/// [`lock_data_change_subscription_exclusive`] for each `(node, collection_name)`
+/// once, in one order whatever order they come in.
+pub(crate) async fn lock_data_change_subscriptions_exclusive(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	watched: &[(String, &str)],
+) -> Result<()> {
+	let watched: std::collections::BTreeMap<String, &(String, &str)> = watched
+		.iter()
+		.map(|target| {
+			let (node, collection_name) = target;
+			let key = data_change_subscription_lock_key(tenant, node, collection_name);
+			(key, target)
+		})
+		.collect();
+	for (node, collection_name) in watched.into_values() {
+		lock_data_change_subscription_exclusive(&mut *tx, tenant, node, collection_name).await?;
+	}
+	Ok(())
+}
+
+/// Unlocked lookup of a `data_change` trigger's `(node, collection_name)` so
+/// trigger deletion can acquire `AdvisoryDataChangeSubscription` before locking
+/// `Duties` (ADR 0256).
+pub(crate) async fn data_change_trigger_target(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+	trigger: Uuid,
+) -> Result<Option<(String, String)>> {
+	let row = DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_duty_id().eq(duty))
+		.filter(DutyTriggerRecord::field_id().eq(trigger))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop();
+	Ok(row.and_then(|row| {
+		(row.kind == "data_change")
+			.then(|| row.node.zip(row.collection_name))
+			.flatten()
+	}))
+}
+
+/// Acquires the shared per-Collection subscription fence and then locks each
+/// Duty that [`enqueue_data_changes`] will tell of a change to
 /// `collection_name`, once and in ascending `duty_id` order. A writer calls
-/// this before it locks the Collection or any of its records.
+/// this before it locks the Collection or any of its records (ADR 0256).
+/// Holding the shared fence through commit linearizes concurrent `DataChange`
+/// trigger mutations strictly before or after the Record commit.
 pub(crate) async fn lock_watching_duties(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -664,6 +775,7 @@ pub(crate) async fn lock_watching_duties(
 	collection_name: &str,
 	cause: Option<&EventCause>,
 ) -> Result<WatchingDuties> {
+	lock_data_change_subscription_shared(&mut *tx, tenant, node, collection_name).await?;
 	let watching: std::collections::BTreeSet<Uuid> =
 		data_change_subscribers(&mut *tx, tenant, node, collection_name)
 			.await?
@@ -680,9 +792,10 @@ pub(crate) async fn lock_watching_duties(
 }
 
 /// Enqueues durable `data_change` events for all subscribed Duties in the
-/// writer's transaction (#1655), which holds them as `watching`. Returns the
-/// deduplicated affected Duty IDs to wake after commit. A Duty that began to
-/// watch after the writer locked is a conflict, so that no change goes unheard.
+/// writer's transaction (#1655), which holds the shared per-Collection
+/// subscription fence and locked Duties in `watching` through commit. Returns
+/// the deduplicated affected Duty IDs to wake after commit. Re-reads
+/// subscribers as a fail-closed guard if anything bypassed the service fence.
 pub(crate) async fn enqueue_data_changes(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -695,11 +808,27 @@ pub(crate) async fn enqueue_data_changes(
 	if changes.is_empty() {
 		return Ok(Vec::new());
 	}
+	#[cfg(test)]
+	test_hooks::pause(
+		test_hooks::Point::BeforeSecondSelect,
+		tenant,
+		node,
+		collection_name,
+	)
+	.await;
 	let subscribers: Vec<_> = data_change_subscribers(tx, tenant, node, collection_name)
 		.await?
 		.into_iter()
 		.filter(|subscriber| !is_own_change(subscriber, cause))
 		.collect();
+	#[cfg(test)]
+	test_hooks::pause(
+		test_hooks::Point::AfterSecondSelect,
+		tenant,
+		node,
+		collection_name,
+	)
+	.await;
 	if subscribers
 		.iter()
 		.any(|subscriber| !watching.0.contains_key(&subscriber.duty_id))
@@ -1410,12 +1539,21 @@ pub(crate) async fn requeue_unread(
 		.and_where(Expr::exists(read).not())
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	// A failed Task's own event may be locked already. A busy row then undoes this
+	// settlement, and the next pass tries again.
+	let all = [crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyEvents,
+		&all,
+	)
+	.await?;
 	let rows = crate::database::lock_order::queries::query_all_models::<DutyEventRecord>(
 		&mut *tx,
 		crate::database::lock_order::LockResource::DutyEvents,
-		vec![crate::database::lock_order::LockKey::All],
+		all.into(),
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		query,
 		Some("id"),
 	)
@@ -3009,6 +3147,108 @@ pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result
 	.execute(pool.in_scope(&scope))
 	.await?;
 	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+	use std::collections::HashMap;
+	use std::sync::{LazyLock, Mutex};
+	use tokio::sync::oneshot;
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	pub(crate) enum Point {
+		BeforeSecondSelect,
+		AfterSecondSelect,
+		AfterTriggerInsert,
+	}
+
+	type Key = (Point, String, String, String);
+
+	struct Gate {
+		entered: oneshot::Sender<()>,
+		proceed: oneshot::Receiver<()>,
+	}
+
+	static GATES: LazyLock<Mutex<HashMap<Key, Gate>>> = LazyLock::new(Default::default);
+
+	pub(crate) struct PauseGuard {
+		key: Key,
+		entered: Option<oneshot::Receiver<()>>,
+		proceed: Option<oneshot::Sender<()>>,
+	}
+
+	impl PauseGuard {
+		pub(crate) fn arm(point: Point, tenant: &str, node: &str, collection: &str) -> Self {
+			let key = (
+				point,
+				tenant.to_owned(),
+				node.to_owned(),
+				collection.to_owned(),
+			);
+			let (entered_tx, entered_rx) = oneshot::channel();
+			let (proceed_tx, proceed_rx) = oneshot::channel();
+			GATES
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.insert(
+					key.clone(),
+					Gate {
+						entered: entered_tx,
+						proceed: proceed_rx,
+					},
+				);
+			Self {
+				key,
+				entered: Some(entered_rx),
+				proceed: Some(proceed_tx),
+			}
+		}
+
+		pub(crate) async fn arrived(&mut self) {
+			if let Some(rx) = self.entered.take() {
+				let _ = rx.await;
+			}
+		}
+
+		pub(crate) fn release(mut self) {
+			GATES
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.remove(&self.key);
+			if let Some(tx) = self.proceed.take() {
+				let _ = tx.send(());
+			}
+		}
+	}
+
+	impl Drop for PauseGuard {
+		fn drop(&mut self) {
+			GATES
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.remove(&self.key);
+			if let Some(tx) = self.proceed.take() {
+				let _ = tx.send(());
+			}
+		}
+	}
+
+	pub(crate) async fn pause(point: Point, tenant: &str, node: &str, collection: &str) {
+		let key = (
+			point,
+			tenant.to_owned(),
+			node.to_owned(),
+			collection.to_owned(),
+		);
+		let gate = GATES
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.remove(&key);
+		if let Some(gate) = gate {
+			let _ = gate.entered.send(());
+			let _ = gate.proceed.await;
+		}
+	}
 }
 
 #[cfg(test)]

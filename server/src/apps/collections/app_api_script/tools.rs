@@ -1,5 +1,5 @@
 //! `scriptTool` and `callScriptTool` (#1657 d9, d12, d13).
-use super::node_of;
+use super::{node_of, record_child_read};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::registry::repositories::script_tools::{
 	InvocationRecord, list_dependencies, list_tests,
@@ -41,7 +41,8 @@ pub struct ScriptToolInfoObject {
 pub struct ScriptCallResultObject {
 	pub invocation_id: ID,
 	pub tool: String,
-	/// `succeeded`, `failed`, `cancelled` or `uncertain`; `running` when the
+	/// `succeeded`, `refused` (it never started), `failed`, `cancelled` or
+	/// `uncertain` (it was sent and its end is not known); `running` when the
 	/// call had not ended when the request stopped waiting.
 	pub status: String,
 	pub deduplicated: bool,
@@ -149,7 +150,10 @@ pub async fn call_script_tool(
 	// Rights may have changed while the request waited.
 	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let readable = match script_calls::visible(&mut access, &ended).await {
-		Ok(true) => Ok(()),
+		Ok(true) => match ended.run_id {
+			Some(run) => record_child_read(&mut access, scope, run).await,
+			None => Ok(()),
+		},
 		Ok(false) => Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ReadRecheckFailed,
 		)),

@@ -86,13 +86,15 @@ function makeMockFetch() {
       return Response.json({
         data: {
           insertRecord: {
-            id: "rec-2",
-            version: 1,
-            data,
-            createdBy: "alice",
-            createdAt: "2026-12-16T02:00:00Z",
-            updatedBy: "alice",
-            updatedAt: "2026-12-16T02:00:00Z",
+            record: {
+              id: "rec-2",
+              version: 1,
+              data,
+              createdBy: "alice",
+              createdAt: "2026-12-16T02:00:00Z",
+              updatedBy: "alice",
+              updatedAt: "2026-12-16T02:00:00Z",
+            },
           },
         },
       });
@@ -101,6 +103,25 @@ function makeMockFetch() {
   };
   return { fetchFn, calls };
 }
+
+Deno.test("GET / opens the document that loads the view", async () => {
+  const { fetchFn, calls } = makeMockFetch();
+  const handler = createHandler({
+    apiUrl: "http://api.aidash.internal/",
+    fetch: fetchFn,
+  });
+  const res = await handler(
+    new Request("http://app.local/", {
+      headers: { "x-aidash-viewer-token": "vt-1" },
+    }),
+  );
+  assertEquals(res.status, 200);
+  const page = await res.text();
+  assert(page.startsWith("<!doctype html>"));
+  assert(page.includes('hx-get="/view"'));
+  assert(page.includes('id="drawer-slot"'));
+  assertEquals(calls, []);
+});
 
 Deno.test(
   "GET /view renders escaped HTMX fragment and GET /forms/item skips full list load",

@@ -50,7 +50,7 @@ pub(crate) async fn current(
 	if !context.tenant.is_empty() {
 		tenants.insert(context.tenant.clone());
 	}
-	if let Some(run) = context.run {
+	if let Some(run) = context.run.or(context.asked_by) {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DataProtectionEvaluation);
 		let policies = store.control_pool.scoped_with(outside, &scope, async |tx| {
 			let tx: &mut dyn TransactionExecutor = tx.as_mut();

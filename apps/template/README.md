@@ -27,6 +27,7 @@ scripts/new-app.sh my-app --name "My App" --source marketplace --dir private/app
   lib/                  # Shared zero-dependency app utilities (copy with template)
     html.ts             # SafeHtml + auto-escaping html`...`, raw(), joinHtml(), attrs()
     htmx.ts             # htmlResponse(), htmxResponse(), oobSwap(), clearSlot()
+    page.ts             # Reads static/index.html for `GET /`
     router.ts           # URLPattern-based Router with Viewer Token & error handling
     app_api.ts          # AppApiClient (GraphQL, token redaction, error mapping, pagination)
     forms.ts            # FormParser (422 validation for FormData)
@@ -60,6 +61,7 @@ scripts/new-app.sh my-app --name "My App" --source marketplace --dir private/app
 - Register routes on `Router` (`lib/router.ts`, backed by `URLPattern`) instead of regex `if` chains.
 - Load only the data each route needs (for example, `GET /forms/*` should not reload full list views).
 - Prefer partial HTMX swaps + `clearSlot("drawer-slot")` OOB + `HX-Trigger` over re-rendering the entire page on every mutation.
+- Fix a helper in `lib/` here first, then copy it: `static_checks.py tenant-apps` keeps the built-in apps' copies the same bytes as these. An app's own helpers go beside them under other names.
 - Never add `.graphql` or `.gql` files inside an app package (`app-check` rejects them).
 
 ## Verification

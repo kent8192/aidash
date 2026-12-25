@@ -7,7 +7,7 @@
   "source": "marketplace",
   "entry": "server.ts",
   "static_dir": "static",
-  "declared_effects": ["records:read", "records:write"],
+  "declared_effects": ["records:read", "records:write", "aidash:settings"],
   "bundled_tools": [],
   "cdn_dependencies": [
     {

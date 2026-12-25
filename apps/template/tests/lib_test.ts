@@ -25,6 +25,25 @@ function assertEquals<T>(actual: T, expected: T, msg = ""): void {
   }
 }
 
+Deno.test("app.json declares the effects its queries need", async () => {
+  const read = (name: string) =>
+    Deno.readTextFile(new URL(`../${name}`, import.meta.url));
+  const { declared_effects } = JSON.parse(await read("app.json"));
+  const queries = await read("api/queries.ts");
+  const needs: Record<string, RegExp> = {
+    "records:read": /^ {4}records\(/m,
+    "records:write": /^ {4}(insert|update|delete|restore)Record\(/m,
+    "aidash:settings": /^ {4}settings \{/m,
+  };
+  for (const [effect, query] of Object.entries(needs)) {
+    assertEquals(
+      declared_effects.includes(effect),
+      query.test(queries),
+      effect,
+    );
+  }
+});
+
 Deno.test(
   "html tagged template auto-escapes untrusted values and preserves SafeHtml",
   () => {
@@ -185,5 +204,57 @@ Deno.test(
     assertEquals(formatNumber(12.345), "12.35");
     assertEquals(formatDelta(4), "+4");
     assertEquals(formatDuration(5400), "1h 30m");
+  },
+);
+
+Deno.test(
+  "a control opens a dashboard page through the gateway's bridge",
+  async () => {
+    const script = await Deno.readTextFile(
+      new URL("../static/app.js", import.meta.url),
+    );
+    const attributes: Record<string, string> = {
+      "data-open-target": "duty_template",
+      "data-open-id": "weekly",
+      "data-open-param-node": "sales",
+    };
+    const trigger = {
+      attributes: Object.entries(attributes).map(([name, value]) => ({
+        name,
+        value,
+      })),
+      getAttribute: (name: string) => attributes[name],
+    };
+    const click = async (embedded: boolean) => {
+      const opened: unknown[] = [];
+      let prevented = false;
+      // deno-lint-ignore no-explicit-any
+      const handlers: Record<string, (event: any) => void> = {};
+      // deno-lint-ignore no-explicit-any
+      const page: any = {
+        aidashBridge: { open: (...asked: unknown[]) => opened.push(asked) },
+      };
+      page.parent = embedded ? {} : page;
+      new Function("window", "document", script)(page, {
+        // The dashboard's frame sends no referrer.
+        referrer: "",
+        // deno-lint-ignore no-explicit-any
+        addEventListener: (name: string, run: (event: any) => void) =>
+          (handlers[name] = run),
+      });
+      await handlers.click({
+        target: {
+          closest: (selector: string) =>
+            selector === "[data-open-target]" ? trigger : null,
+        },
+        preventDefault: () => (prevented = true),
+      });
+      return { opened, prevented };
+    };
+    assertEquals(await click(true), {
+      opened: [["duty_template", "weekly", { node: "sales" }]],
+      prevented: true,
+    });
+    assertEquals(await click(false), { opened: [], prevented: false });
   },
 );

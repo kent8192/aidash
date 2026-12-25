@@ -10,7 +10,7 @@ export const VIEWER_TOKEN_HEADER = "x-aidash-viewer-token";
 
 interface GraphQLErrorItem {
   message?: string;
-  extensions?: { code?: string };
+  extensions?: { code?: string; details?: unknown };
 }
 
 interface GraphQLPayload<T> {
@@ -21,12 +21,20 @@ interface GraphQLPayload<T> {
 export class AppApiError extends Error {
   readonly code: string;
   readonly status: number;
+  /** What the App API adds to a refusal, such as the Rules a Record breaks. */
+  readonly details?: unknown;
 
-  constructor(message: string, code = "UPSTREAM", status = 502) {
+  constructor(
+    message: string,
+    code = "UPSTREAM",
+    status = 502,
+    details?: unknown,
+  ) {
     super(message);
     this.name = "AppApiError";
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -155,10 +163,17 @@ export class AppApiClient {
       const first = payload.errors[0];
       const code = first.extensions?.code ?? "UPSTREAM";
       const msg = sanitizeMessage(
-        first.message ?? "App API request failed.",
+        payload.errors
+          .map((error) => error.message ?? "App API request failed.")
+          .join("; "),
         viewerToken,
       );
-      throw new AppApiError(msg, code, statusForErrorCode(code));
+      throw new AppApiError(
+        msg,
+        code,
+        statusForErrorCode(code),
+        first.extensions?.details,
+      );
     }
 
     if (payload.data === undefined) {

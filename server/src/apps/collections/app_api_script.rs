@@ -10,13 +10,16 @@ pub mod model;
 pub mod tools;
 
 use super::aidash_data::audit_refusal;
-use super::repository::WriteKey;
-use crate::authorization::identity::SubjectIdentity;
+use super::repository::{WriteKey, request_keys::RequestKey};
+use crate::apps::identity::services::run_inputs::record_reads;
+use crate::apps::registry::services::script_calls::run_metadata;
+use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppApiErrorCode, AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
 use aidash_domain::nodes::NodeName;
+use aidash_domain::provenance::{Content, ContentKind};
 use async_graphql::ErrorExtensions;
 use serde_json::Value;
 use uuid::Uuid;
@@ -86,12 +89,49 @@ pub(super) fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
 }
 
 /// The same caller and key always give the same ID, whoever else uses the key.
-fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -> Uuid {
+/// A subject is a name within its Tenant only.
+fn keyed_id(
+	kind: &str,
+	scope: &AppCallerScope,
+	(tenant, subject): (&str, &str),
+	parts: &[&str],
+) -> Uuid {
 	let caller = match (scope.invocation_id, scope.run_id) {
 		(Some(invocation), _) => format!("invocation:{invocation}"),
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => format!("subject:{subject}"),
 	};
+	id_of(kind, tenant, &caller, scope, parts)
+}
+
+/// The ID of the notice a key names. The key belongs to its recipient and to the
+/// Duty that sends, not to one script call: the Duty's next firing finds the
+/// notice an earlier one sent (#1868 d15).
+pub(super) fn notice_id(
+	scope: &AppCallerScope,
+	tenant: &str,
+	recipient: &str,
+	key: &str,
+) -> Result<Uuid> {
+	check_key(key)?;
+	let sender = match (scope.duty_id, scope.run_id) {
+		(Some(duty), _) => format!("duty:{duty}"),
+		(None, Some(run)) => format!("run:{run}"),
+		(None, None) => "person".to_owned(),
+	};
+	Ok(id_of("notice", tenant, &sender, scope, &[recipient, key]))
+}
+
+fn check_key(key: &str) -> Result<()> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"an idempotency key must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	Ok(())
+}
+
+fn id_of(kind: &str, tenant: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uuid {
 	// A person uses many apps, and each may pick the same key. One Placement
 	// keeps its keys when its app is updated.
 	let app = scope.app.as_ref().map_or("", |app| app.id.as_str());
@@ -102,7 +142,7 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 		.map(|id| id.to_string())
 		.unwrap_or_default();
 	let mut name = vec![];
-	for part in ["aidash-app-api", kind, &caller, app, &placement]
+	for part in ["aidash-app-api", tenant, kind, caller, app, &placement]
 		.iter()
 		.chain(parts)
 	{
@@ -112,35 +152,71 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 	Uuid::new_v5(&Uuid::NAMESPACE_OID, &name)
 }
 
+/// The key of a request that happens once for its caller and Node. The same key
+/// with another `request` is refused.
+fn request_key(
+	kind: &str,
+	scope: &AppCallerScope,
+	identity: &SubjectIdentity,
+	target: &[&str],
+	key: &str,
+	request: &Value,
+) -> Result<RequestKey> {
+	check_key(key)?;
+	let mut digest = Sha256Writer::new();
+	write_canonical_value(&mut digest, request)?;
+	Ok(RequestKey {
+		id: keyed_id(
+			kind,
+			scope,
+			(&identity.tenant, &identity.subject),
+			&[target, &[key]].concat(),
+		),
+		digest: digest.finish_prefixed(),
+	})
+}
+
+/// Makes what the Run `child` returned a source of the calling Run. Whoever
+/// loses access to what the child read then loses the caller's copy too.
+async fn record_child_read(access: &mut Access, scope: &AppCallerScope, child: Uuid) -> Result<()> {
+	let Some(reader) = scope.run_id.filter(|reader| *reader != child) else {
+		return Ok(());
+	};
+	let thread = run_metadata(access, child)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("Run {child}")))?
+		.thread_id;
+	record_reads(
+		access.tx.as_mut(),
+		reader,
+		thread,
+		&[Content::new(ContentKind::Run, child)],
+	)
+	.await
+}
+
 /// The key of a Record write. It belongs to one caller, operation, Node and
 /// Collection, like the keys of events and Agent requests. `request` is all that
 /// the caller asked for: the same key with another request is refused.
 pub(super) fn record_write_key(
 	scope: &AppCallerScope,
-	subject: &str,
+	identity: &SubjectIdentity,
 	operation: &str,
 	node: &str,
 	collection: Uuid,
 	key: &str,
 	request: &Value,
 ) -> Result<WriteKey> {
-	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
-		return Err(Error::Invalid(
-			"idempotencyKey must be 1..=256 bytes without NUL".into(),
-		));
-	}
 	let node = node_of(scope, node)?;
-	let mut digest = Sha256Writer::new();
-	write_canonical_value(&mut digest, request)?;
-	Ok(WriteKey::new(
-		keyed_id(
-			"record",
-			scope,
-			subject,
-			&[operation, node.as_str(), &collection.to_string(), key],
-		),
-		digest.finish_prefixed(),
-	))
+	let RequestKey { id, digest } = request_key(
+		"record",
+		scope,
+		identity,
+		&[operation, node.as_str(), &collection.to_string()],
+		key,
+		request,
+	)?;
+	Ok(WriteKey::new(id, digest))
 }
 
 #[cfg(test)]

@@ -214,6 +214,50 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 }
 
 #[test]
+fn only_a_builtin_apps_script_reads_past_its_own_node() {
+	let own = NodeName::parse("calm-river-abcd1234").unwrap();
+	let other = NodeName::parse("bold-maple-efgh5678").unwrap();
+	let script = |app: Option<&str>, caller_kind| AppCallerScope {
+		caller_kind,
+		app: app.map(|id| crate::registry::EntityRef {
+			id: id.into(),
+			version: "1.0.0".into(),
+		}),
+		..AppCallerScope::inline_script(own.clone(), Uuid::now_v7(), None, None)
+	};
+
+	let reports = script(Some("aidash.reports"), AppCallerKind::ScriptRun);
+	assert!(reports.require_node_read(&own).is_ok());
+	assert!(reports.require_node_read(&other).is_ok());
+	assert_eq!(reports.only_node_read(), None);
+	// What it changes stays in its own Node.
+	assert!(reports.require_node(&other).is_err());
+	assert_eq!(reports.only_node(), Some(&own));
+
+	for walled in [
+		script(None, AppCallerKind::ScriptRun),
+		script(Some("board"), AppCallerKind::ScriptRun),
+		script(Some("aidashx"), AppCallerKind::ScriptRun),
+		script(Some("aidash.reports"), AppCallerKind::InlineScript),
+	] {
+		assert!(walled.require_node_read(&own).is_ok());
+		assert!(walled.require_node_read(&other).is_err());
+		assert_eq!(walled.only_node_read(), Some(&own));
+	}
+
+	// A Placement still bounds it.
+	let placed = AppCallerScope {
+		placement: Some(PlacementScope::Node {
+			placement_id: None,
+			node: own.clone(),
+		}),
+		..reports
+	};
+	assert!(!placed.reads_node(&other));
+	assert_eq!(placed.only_node_read(), Some(&own));
+}
+
+#[test]
 fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 	assert!(validate_notification_text("Ready", "Your report finished.").is_ok());
 	assert!(validate_notification_text("   ", "body").is_err());
@@ -257,7 +301,7 @@ fn the_shipped_apps_know_every_error_code() {
 		),
 		(
 			"collection-view",
-			include_str!("../../../../apps/builtin/collection-view/server.ts"),
+			include_str!("../../../../apps/builtin/collection-view/lib/app_api.ts"),
 		),
 	] {
 		let mapping = source

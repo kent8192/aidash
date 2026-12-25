@@ -41,6 +41,7 @@ export default defineConfig({
     "nodes.spec.ts",
     "approval-modes.spec.ts",
     "tenant-apps.spec.ts",
+    "collection-view.spec.ts",
   ],
   workers: 1,
   retries: 0,

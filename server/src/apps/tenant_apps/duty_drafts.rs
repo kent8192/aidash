@@ -9,7 +9,13 @@ use super::{
 };
 use crate::{
 	Error,
-	apps::workspaces::services::{duties::Adapter, duty_events::add_trigger},
+	apps::workspaces::{
+		repositories::duties,
+		services::{
+			duties::Adapter,
+			duty_events::{add_trigger, fence_data_changes},
+		},
+	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	federation::Federation,
 };
@@ -204,6 +210,10 @@ pub async fn create(
 			scratch_policy: &f.config.scratch_policy,
 			now: Utc::now(),
 		};
+		// Registering takes this lock too, and it ranks before the fences (ADR 0256).
+		let tenant = scope.access.identity.tenant.clone();
+		duties::lock_registrations(&mut *scope.access.tx, &tenant).await?;
+		fence_data_changes(&mut scope, &draft.triggers).await?;
 		let duty = aidash_application::duties::register_in(&mut scope, &node, definition)
 			.await
 			.map_err(Error::from)?;

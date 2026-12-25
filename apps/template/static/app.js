@@ -1,68 +1,16 @@
 // Progressive enhancement for Aidash HTMX Tenant Apps.
-// Zero inline event handlers; handles drawer dismissal, `aidash:open` bridge
-// navigation, `aidash:context` theme/locale sync, and `<details>` fold state.
+// Zero inline event handlers; handles drawer dismissal, opening dashboard pages
+// through the bridge, and `<details>` fold state.
 (() => {
-  const ALLOWED_OPEN_TARGETS = new Set([
-    "card",
-    "run",
-    "drive_version",
-    "duty_template",
-    "duty",
-    "catalog_request",
-  ]);
-  const FORBIDDEN_PARAM_KEYS = new Set([
-    "__proto__",
-    "constructor",
-    "prototype",
-    "settings",
-  ]);
   const foldState = new Map();
 
-  function resolveParentOrigin() {
-    if (!document.referrer) return null;
-    try {
-      const refUrl = new URL(document.referrer);
-      if (refUrl.protocol === "https:" || refUrl.protocol === "http:") {
-        return refUrl.origin;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
-  function emitOpenBridge(target, id, params) {
-    if (!ALLOWED_OPEN_TARGETS.has(target)) return false;
-    const cleanId = typeof id === "string" ? id.trim() : "";
-    if (!cleanId || cleanId.startsWith("//")) return false;
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanId)) return false;
-
-    const payload = { type: "aidash:open", target, id: cleanId };
-    if (params && typeof params === "object") {
-      const cleanParams = {};
-      for (const [key, value] of Object.entries(params)) {
-        if (FORBIDDEN_PARAM_KEYS.has(key)) continue;
-        if (
-          typeof value === "string" &&
-          value.length > 0 &&
-          value.length <= 1024
-        ) {
-          cleanParams[key] = value;
-        }
-      }
-      if (Object.keys(cleanParams).length > 0) {
-        payload.params = cleanParams;
-      }
-    }
-
-    if (window.parent && window.parent !== window) {
-      const targetOrigin = resolveParentOrigin();
-      if (targetOrigin) {
-        window.parent.postMessage(payload, targetOrigin);
-        return true;
-      }
-    }
-    return false;
+  // `/_aidash/bridge.js` knows the dashboard and sets the theme and the language
+  // it asks for. In a tab of its own a page has no dashboard to open things in.
+  function openInDashboard(target, id, params) {
+    if (!window.aidashBridge || window.parent === window) return false;
+    if (!target || !id) return false;
+    window.aidashBridge.open(target, id, params);
+    return true;
   }
 
   function applyStoredFoldState(root) {
@@ -106,7 +54,7 @@
       const key = attr.name.slice("data-open-param-".length);
       if (key && attr.value) params[key] = attr.value;
     }
-    if (emitOpenBridge(target, id, params)) {
+    if (openInDashboard(target, id, params)) {
       event.preventDefault();
     }
   });
@@ -116,21 +64,6 @@
     const slot = document.getElementById("drawer-slot");
     if (slot && slot.innerHTML.trim() !== "") {
       slot.innerHTML = "";
-    }
-  });
-
-  window.addEventListener("message", (event) => {
-    const expectedOrigin = resolveParentOrigin();
-    if (!expectedOrigin || event.origin !== expectedOrigin) return;
-    const data = event.data;
-    if (!data || typeof data !== "object" || data.type !== "aidash:context") {
-      return;
-    }
-    if (data.theme === "dark" || data.theme === "light") {
-      document.documentElement.setAttribute("data-theme", data.theme);
-    }
-    if (typeof data.locale === "string" && data.locale.trim().length > 0) {
-      document.documentElement.setAttribute("lang", data.locale.trim());
     }
   });
 })();

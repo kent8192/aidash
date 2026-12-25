@@ -98,6 +98,7 @@ async fn a_pod_takes_its_package_serves_it_and_ends() {
 						input: serde_json::json!({}),
 						token: serde_json::from_value("viewer".into()).unwrap(),
 						node: None,
+						dependencies: vec![],
 						seconds: 10,
 					},
 				)

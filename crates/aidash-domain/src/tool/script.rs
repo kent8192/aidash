@@ -111,13 +111,25 @@ impl ScriptDependency {
 	}
 }
 
+/// Keeps an explicit `null` apart from a missing field.
+fn present<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+	Value::deserialize(deserializer).map(Some)
+}
+
 /// One deterministic example test verified before a Script tool version registers (#1657 d1, d24).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptExampleTest {
 	pub name: String,
 	pub input: Value,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// JSON `null` is an expected value of its own, not a missing one.
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub expected_output: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub expected_error: Option<String>,

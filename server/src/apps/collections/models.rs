@@ -162,10 +162,26 @@ pub struct RecordVersionRow {
 	pub cause_event_id: Option<Uuid>,
 	#[field]
 	pub evidence: Json<Value>,
-	/// The digest of the whole request that wrote this version under an
-	/// idempotency key.
-	#[field(field_type = "text", null = true)]
-	pub write_digest: Option<String>,
+}
+
+/// A request an app or a script made under an idempotency key (#1657).
+#[model(app_label = "workspaces", table_name = "app_request_keys")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppRequestKeyRow {
+	/// Follows from the caller, the kind of request, its target and the key.
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field(field_type = "text")]
+	pub request_digest: String,
+	/// What a repeat needs to be answered like the first request.
+	#[field(null = true)]
+	pub result: Option<Json<Value>>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }
 
 /// Canonicalized values enforcing `unique` rules across live records.
