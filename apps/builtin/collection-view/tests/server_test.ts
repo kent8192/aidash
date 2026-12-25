@@ -1,9 +1,6 @@
-import {
-  buildMergePatch,
-  coerceFieldValue,
-  createHandler,
-  escapeHtml,
-} from "./server.ts";
+import { buildMergePatch, coerceFieldValue } from "../domain/model.ts";
+import { escapeHtml } from "../lib/html.ts";
+import { createHandler } from "../server.ts";
 
 const RECORD_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -577,7 +574,7 @@ Deno.test(
 /** Runs `static/board.js` over a stand-in document and returns its handlers. */
 async function boardHandlers(main: unknown, form: unknown = null) {
   const script = await Deno.readTextFile(
-    new URL("./static/board.js", import.meta.url),
+    new URL("../static/board.js", import.meta.url),
   );
   // deno-lint-ignore no-explicit-any
   const handlers: Record<string, (event: any) => void> = {};
@@ -750,3 +747,39 @@ Deno.test(
     assert(back.html.includes('data-offset="0"'));
   },
 );
+
+Deno.test("a text that begins with a line break is shown whole", async () => {
+  const notes = "\nfirst\nsecond";
+  const mock = makeMockFetch(
+    { node: "node-a", settings: { view: "table", collection: "tasks" } },
+    () =>
+      Response.json({
+        data: {
+          record: {
+            id: RECORD_ID,
+            collectionId: "c-1",
+            version: 1,
+            data: { notes },
+            createdBy: "u1",
+            createdAt: "2026-12-19T00:00:00Z",
+            updatedBy: "u1",
+            updatedAt: "2026-12-19T00:00:00Z",
+          },
+        },
+      }),
+  );
+  const handler = createHandler({
+    apiUrl: "http://api.aidash.internal/",
+    fetch: mock.fetch,
+  });
+  const drawer = await (
+    await handler(
+      new Request(`http://app.local/records/${RECORD_ID}`, { headers: VIEWER }),
+    )
+  ).text();
+  const area = /<textarea[^>]*name="f:notes"[^>]*>([^]*?)<\/textarea/.exec(
+    drawer,
+  );
+  // The browser drops the first line break of the two.
+  assertEquals(area?.[1], `\n${notes}`);
+});

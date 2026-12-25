@@ -301,7 +301,7 @@ fn the_shipped_apps_know_every_error_code() {
 		),
 		(
 			"collection-view",
-			include_str!("../../../../apps/builtin/collection-view/server.ts"),
+			include_str!("../../../../apps/builtin/collection-view/lib/app_api.ts"),
 		),
 	] {
 		let mapping = source
