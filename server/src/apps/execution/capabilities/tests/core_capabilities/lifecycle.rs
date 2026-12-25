@@ -53,44 +53,69 @@ pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 		.unwrap_or_else(|| key.join("g1"))
 }
 
+/// A row lock held by a task of its own, so the test can start roots and serve
+/// requests on its task meanwhile (ADR 0224). Dropping it lets the lock go.
+pub(super) struct HeldLock {
+	unlock: tokio::sync::oneshot::Sender<()>,
+	holder: tokio::task::JoinHandle<()>,
+}
+
+impl HeldLock {
+	pub(super) async fn commit(self) -> Result<(), tokio::task::JoinError> {
+		// A holder that failed says so when it is joined.
+		let _ = self.unlock.send(());
+		self.holder.await
+	}
+}
+
 /// Holds the Thread row lock that Thread deletion, a Thread run and Task
 /// admission all take, and returns the holding connection's pid.
 pub(super) async fn hold_thread_lock(
 	pool: &aidash_server::database::native::Pool,
 	thread: Uuid,
-) -> (aidash_server::database::native::Transaction, i32) {
+) -> (HeldLock, i32) {
 	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
-	let mut blocker = pool
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+	let pool = pool.clone();
+	let (held, holding) = tokio::sync::oneshot::channel();
+	let (unlock, unlocked) = tokio::sync::oneshot::channel::<()>();
+	let holder = tokio::spawn(async move {
+		let mut blocker = pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+			&mut *blocker,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
-	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
-		&mut *blocker,
-		aidash_server::database::lock_order::LockResource::Threads,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(locked, thread);
-	let pid: i32 = aidash_server::database::native::query_scalar(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				Alias::new("pg_backend_pid").into_iden(),
-				vec![],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *blocker)
-	.await
-	.unwrap();
-	(blocker, pid)
+		assert_eq!(locked, thread);
+		let pid: i32 = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					Alias::new("pg_backend_pid").into_iden(),
+					vec![],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *blocker)
+		.await
+		.unwrap();
+		held.send(pid).unwrap();
+		if unlocked.await.is_ok() {
+			blocker.commit().await.unwrap();
+		}
+	});
+	let pid = holding.await.expect("the lock is held");
+	(HeldLock { unlock, holder }, pid)
 }
 
 pub(super) async fn wait_for_blocked_connection(pool: &sqlx::PgPool, blocker: i32) -> i32 {
