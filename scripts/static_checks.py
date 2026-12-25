@@ -277,7 +277,8 @@ def check_cargo_locks(root):
             else:
                 candidates = (directory, *directory.parents)
             for parent in candidates:
-                if not parent.is_relative_to(root):
+                # Resolve both sides: the root may itself be reached through a symlink.
+                if not parent.resolve().is_relative_to(root.resolve()):
                     break
                 shared = parent / "Cargo.toml"
                 if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
