@@ -266,7 +266,6 @@ const en = {
   setupStep3: "Be told when something changes",
   setupStep3Hint: "Your bell rings only when what you follow has changed.",
   notSetUp: (n: string) => `Reports is not set up in ${n}.`,
-  notSetUpNotices: " Notices leave out its Duties until it is.",
   askAdmin: " Ask an administrator of the Node to set it up.",
   setUp: "Set up",
   foreign: (node: string, kind: string, id: string) =>
@@ -371,6 +370,8 @@ const en = {
   followYours: "Your notifications",
   followNew: "Add a notification",
   followScopeAll: "everything followed",
+  followUnreadable:
+    "Its choices can no longer be read. Edit it to choose again.",
   followCounts: (nodes: number, duties: number, kgis: number) =>
     [
       [nodes, "Nodes"],
@@ -802,7 +803,6 @@ const ja: Messages = {
   setupStep3: "変化があったら知らせてもらう",
   setupStep3Hint: "フォロー中のものが変わったときだけ、ベルに通知が届きます。",
   notSetUp: (n) => `${n} ではレポートの準備がまだです。`,
-  notSetUpNotices: " 準備できるまで、その Node の Duty は通知に含まれません。",
   askAdmin: " Node の管理者に準備を依頼してください。",
   setUp: "準備する",
   foreign: (node, kind, id) =>
@@ -900,6 +900,8 @@ const ja: Messages = {
   followYours: "設定済みの通知",
   followNew: "通知を追加",
   followScopeAll: "フォロー中のすべて",
+  followUnreadable:
+    "選んだ内容を読み取れなくなりました。編集して選び直してください。",
   followCounts: (nodes, duties, kgis) =>
     [
       [nodes, "Node"],

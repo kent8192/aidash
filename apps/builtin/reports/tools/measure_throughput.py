@@ -15,6 +15,7 @@ Standard library and the Aidash SDK only; no model, no shell.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import sys
 import uuid
@@ -30,6 +31,8 @@ TOOL_VERSION = "aidash.reports.measure-throughput@1.0.0"
 # Reports releases whose writes count as the app's own (`history.ts`).
 REPORTS_RELEASES = ("aidash.reports@1.0.0",)
 MARKER_RECORD_KIND = "aidash.reports.collection"
+# The Record that every measurement of one indicator changes (`collections.ts`).
+MEASURING_RECORD_KIND = "aidash.reports.measuring"
 MEASUREMENT_FIELDS = ("indicatorId", "value", "status", "measuredAt")
 MIN_INTERVAL = timedelta(minutes=15)
 CLOCK_SKEW = timedelta(minutes=1)
@@ -38,6 +41,8 @@ PAGE = 1000
 VERSION_PAGE = 100
 PAGING_ATTEMPTS = 3
 WRITE_ATTEMPTS = 5
+# Another run wrote first, or somebody deleted the turn meanwhile.
+COLLISIONS = frozenset({"DUPLICATE_KEY", "VERSION_CONFLICT", "NOT_FOUND"})
 DELETE_BATCH = 200
 
 records = aidash_data.records
@@ -126,6 +131,9 @@ class Collection:
             return page["records"], page["total"]
 
         return read_all(fetch)
+
+    def get(self, record_id: str) -> dict[str, Any] | None:
+        return records.get(None, record_id, collection_id=self.id, node=self.node, client=self.client)
 
     def history(self, record_id: str) -> Iterator[dict[str, Any]]:
         """The kept versions of one Record, newest first."""
@@ -321,9 +329,13 @@ def windows(indicator: dict[str, Any], last_good: datetime | None, now: datetime
     return result
 
 
-def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, node: str) -> tuple[list[datetime], int]:
-    """When each Task that counts was completed, and how many have no known time."""
-    tasks = read_kind(client, "tasks", "id node status startedByDuty")
+def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, node: str) -> list[datetime]:
+    """When each Task that counts was completed.
+
+    A Task without a time could belong to any period. Counting without it would
+    store a number that is too low and never look at that Task again.
+    """
+    tasks = read_kind(client, "tasks", "id node status startedByDuty completedAt")
     data = indicator["data"]
 
     def counts(task: dict[str, Any]) -> bool:
@@ -333,19 +345,17 @@ def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, no
             return task["startedByDuty"] == data["dutyId"]
         return data["scope"] == "tenant" or task["node"] == node
 
-    wanted = {task["id"] for task in tasks if counts(task)}
-    ended: dict[str, datetime] = {}
-    for run in read_kind(client, "runs", "id taskId endedAt"):
-        if run["taskId"] in wanted and run["endedAt"]:
-            at = parse_time(run["endedAt"])
-            ended[run["taskId"]] = max(at, ended.get(run["taskId"], at))
-    return list(ended.values()), len(wanted) - len(ended)
+    counted = [task["completedAt"] for task in tasks if counts(task)]
+    undated = sum(at is None for at in counted)
+    if undated:
+        raise Unmeasurable(f"{undated} completed Tasks have no completion time yet")
+    return [parse_time(at) for at in counted]
 
 
 def is_measurement(record: dict[str, Any]) -> bool:
     data = record["data"]
     return (
-        data.get("recordKind") != MARKER_RECORD_KIND
+        data.get("recordKind") not in (MARKER_RECORD_KIND, MEASURING_RECORD_KIND)
         and isinstance(data.get("indicatorId"), str)
         and is_time(data.get("measuredAt"))
         and data.get("status", "ok") in ("ok", "failed")
@@ -432,21 +442,45 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
 
     indicators = own_collection(client, node, kind)
     measurements = own_collection(client, node, "measurement")
-    indicator = records.get(None, indicator_id, collection_id=indicators.id, node=node, client=client)
+    indicator = indicators.get(indicator_id)
     if indicator is None or indicator["data"].get("recordKind") == MARKER_RECORD_KIND:
         raise Refused(f"No {kind.upper()} {indicator_id} in {node}.")
     require_requester(client, indicator, kind, indicators)
     if TOOL_VERSION not in tools_of(indicator["data"]):
         raise Refused(f"The {kind.upper()} is not measured by {TOOL_VERSION}.")
 
-    for attempt in range(WRITE_ATTEMPTS):
+    for _ in range(WRITE_ATTEMPTS):
+        turn = turn_of(measurements, indicator_id)
         try:
-            return measure_once(client, kind, indicator, indicators, measurements, now, attempt)
+            return measure_once(client, kind, indicator, indicators, measurements, turn, now)
         except AidashError as err:
-            # Another run wrote it, or it was written before and deleted since.
-            if err.code != "DUPLICATE_KEY":
+            if err.code not in COLLISIONS:
                 raise
     raise Refused("The measurement kept colliding with others.")
+
+
+def turn_of(measurements: Collection, indicator_id: str) -> dict[str, Any]:
+    """The Record that every measurement of this indicator changes, as it is now.
+
+    Read before anything is counted and changed together with the values, it
+    lets one of several runs write. A deleted Record keeps its ID, so each
+    deletion leads every run to the same next ID.
+    """
+    for generation in itertools.count():
+        name = f"{TOOL_VERSION}/{indicator_id}/turn/{generation}"
+        turn_id = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
+        found = measurements.get(turn_id)
+        if found is None:
+            data = {"recordKind": MEASURING_RECORD_KIND, "measures": indicator_id}
+            try:
+                measurements.batch([{"op": "insert", "id": turn_id, "data": data}])
+            except AidashError as err:
+                if err.code != "DUPLICATE_KEY":
+                    raise
+            found = measurements.get(turn_id)
+        if found is not None:
+            return found
+    raise AssertionError("unreachable")
 
 
 def measure_once(
@@ -455,8 +489,8 @@ def measure_once(
     indicator: dict[str, Any],
     indicators: Collection,
     measurements: Collection,
+    turn: dict[str, Any],
     now: datetime,
-    attempt: int,
 ) -> dict[str, Any]:
     indicator_id, node = indicator["id"], indicators.node
     everything = [record for record in measurements.query() if is_measurement(record)]
@@ -479,7 +513,6 @@ def measure_once(
         "sourceKind": "script_tool",
         "scriptToolVersion": TOOL_VERSION,
     }
-    undated = 0
     try:
         aggregation = indicator["data"].get("aggregation")
         if aggregation == "count":
@@ -489,7 +522,7 @@ def measure_once(
         spans = windows(indicator, last_good, now)
         if not spans:
             return {"status": "skipped", "reason": "measured up to its deadline"}
-        completed, undated = completion_times(client, indicator, kind, node)
+        completed = completion_times(client, indicator, kind, node)
         written = []
         for window in spans:
             # "latest" needs the whole period so far; "sum" and "average" what is new.
@@ -503,17 +536,15 @@ def measure_once(
         written = [
             {**common, "status": "failed", "value": None, "error": reason[:500], "measuredAt": format_time(now)}
         ]
-    # Runs that saw the same last measurement ask for the same Record ID, so
-    # only one of them writes. The others look again. Anyone who may write here
-    # could take these IDs first, so the last attempt asks for one of its own.
-    follows = f"{indicator_id}/{last['id'] if last else 'first'}/{attempt}"
-    shared = uuid.uuid5(uuid.NAMESPACE_URL, f"{TOOL_VERSION}/{follows}")
-    first_id = str(uuid.uuid4() if attempt == WRITE_ATTEMPTS - 1 else shared)
-    first, *others = written
     measurements.batch(
         [
-            {"op": "insert", "id": first_id, "data": first},
-            *({"op": "insert", "data": entry} for entry in others),
+            {
+                "op": "update",
+                "id": turn["id"],
+                "expected_version": turn["version"],
+                "patch": {"turn": str(uuid.uuid4())},
+            },
+            *({"op": "insert", "data": entry} for entry in written),
         ]
     )
 
@@ -525,7 +556,6 @@ def measure_once(
         "error": written[-1]["error"],
         "measured_at": written[-1]["measuredAt"],
         "written": len(written),
-        "tasks_without_completion_time": undated,
     }
     try:
         result["expired"] = expire(measurements, everything, now)

@@ -86,13 +86,25 @@ pub fn definitions() -> Result<Vec<Entry>> {
 	])
 }
 
-/// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
-/// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
+/// The SHA-256 digest of every version of `configuring-apps-and-scripts`, oldest
+/// first (`SKILL.md` plus sorted chapter files, each framed as
+/// `<name>\0<bytes>\0`). A Registry keeps a version it was given, so changed files
+/// need a new entry here and never another digest for an old one.
 #[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.1.0";
-#[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"b81d8c9731ff866ca900d019288969b5a7c113db5c5bac53dbbe7a64659bae98";
+const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
+	(
+		"1.0.0",
+		"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5",
+	),
+	(
+		"1.1.0",
+		"adf9c5042d3d366e97433c602e16a567fcfca44945a2f337549bfb44a1e52959",
+	),
+	(
+		"1.2.0",
+		"b7d50b1270e0551c1c9ed3b2d715a6463541507ba3aace706a2f6c8bdf5ae573",
+	),
+];
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -250,7 +262,6 @@ mod tests {
 	#[test]
 	fn configuring_apps_and_scripts_bytes_require_version_bump() {
 		let entry = configuring_apps_and_scripts().unwrap();
-		assert_eq!(entry.version, CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION);
 		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
 		files.sort_by(|a, b| a.path.cmp(&b.path));
 		let mut hasher = Sha256::new();
@@ -263,10 +274,14 @@ mod tests {
 			hasher.update(file.content.as_bytes());
 			hasher.update(b"\0");
 		}
+		let digests = CONFIGURING_APPS_AND_SCRIPTS_DIGESTS;
+		let digest = format!("{:x}", hasher.finalize());
 		assert_eq!(
-			format!("{:x}", hasher.finalize()),
-			CONFIGURING_APPS_AND_SCRIPTS_DIGEST,
-			"configuring-apps-and-scripts bytes changed without updating version and digest"
+			digests.last(),
+			Some(&(entry.version.as_str(), digest.as_str())),
+			"configuring-apps-and-scripts changed: raise its version and add the digest"
 		);
+		let versions: BTreeSet<_> = digests.iter().map(|(version, _)| version).collect();
+		assert_eq!(versions.len(), digests.len(), "a version keeps its digest");
 	}
 }

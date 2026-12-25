@@ -15,7 +15,8 @@ import {
   type RawDuty,
   readKind,
 } from "../api/kinds.ts";
-import { loadReport, readOwnRecords } from "../api/report.ts";
+import { readSettingsOf } from "../api/placement.ts";
+import { loadReport, readOwnRecords, requireSeal } from "../api/report.ts";
 import {
   compareItems,
   FOLLOW_TOPIC_PREFIX,
@@ -23,9 +24,11 @@ import {
   followedItems,
   followedKgis,
   initialRouterState,
-  ownFollow,
+  openFollow,
   type RouterState,
+  storedState,
 } from "../domain/follow.ts";
+import type { Seal } from "../domain/seal.ts";
 import { AppApiError } from "../lib/app_api.ts";
 import { type Messages, messages } from "../domain/i18n.ts";
 import { accumulates, DEFAULT_PLACEMENT_SETTINGS } from "../domain/logic.ts";
@@ -98,14 +101,14 @@ interface StoredFollow {
   collectionId: string;
   version: number;
   data: FollowData;
+  seal: Seal;
 }
 
 async function findFollow(
   client: AppApi,
   trigger: RouterInput["trigger"],
 ): Promise<{ follow: StoredFollow | null; topicTriggerId: string }> {
-  const [{ me }, { settings }, duties] = await Promise.all([
-    client.graphql<{ me: { subject: string } }>("query Me { me { subject } }"),
+  const [{ me, settings }, duties] = await Promise.all([
     client.graphql<RawContext>(CONTEXT_QUERY),
     readKind<RawDuty>(client, "duties"),
   ]);
@@ -114,7 +117,8 @@ async function findFollow(
     (d) => d.id === trigger.id || d.triggers.some((t) => t.id === trigger.id),
   );
   if (!duty) throw new Error("The Duty of this trigger is not in view.");
-  if (duty.requester !== me.subject) {
+  const { subject } = settings.viewer;
+  if (duty.requester !== subject) {
     throw new Error("A Report Duty acts only for its own requester.");
   }
   const topics = duty.triggers.filter((t) =>
@@ -132,10 +136,11 @@ async function findFollow(
     node,
     "follow",
   );
-  const record = (await readOwnRecords(client, collection, me.subject)).find(
+  const record = (await readOwnRecords(client, collection, subject)).find(
     (r) => r.id === followId,
   );
-  const data = record ? ownFollow(record, me.subject) : null;
+  const seal = await requireSeal(me.appKey);
+  const data = record ? await openFollow(record, subject, seal) : null;
   return {
     topicTriggerId: topics[0].id,
     follow:
@@ -146,6 +151,7 @@ async function findFollow(
             collectionId: collection.id,
             version: record.version,
             data,
+            seal,
           }
         : null,
   };
@@ -171,7 +177,7 @@ async function saveState(
         collection: follow.collectionId,
         id: follow.id,
         expected: follow.version,
-        patch: { router },
+        patch: await storedState(router, follow.seal),
       },
     );
     follow.version = updateRecord.version;
@@ -183,17 +189,12 @@ async function saveState(
   }
 }
 
-/** The Report as the follow's page shows it, pace threshold included. */
-function loadFollowed(client: AppApi, data: FollowData, now: Date) {
+/** The Report as the follow's page shows it, with that page's settings of now. */
+async function loadFollowed(client: AppApi, data: FollowData, now: Date) {
+  const settings = await readSettingsOf(client, data.placementId);
   return loadReport(client, {
     now,
-    settings: {
-      ...DEFAULT_PLACEMENT_SETTINGS,
-      default_follow_rules: {
-        ...DEFAULT_PLACEMENT_SETTINGS.default_follow_rules,
-        default_pace_threshold_ratio: data.rules.default_pace_threshold_ratio,
-      },
-    },
+    settings: settings ?? DEFAULT_PLACEMENT_SETTINGS,
   });
 }
 
@@ -245,17 +246,27 @@ async function routeOnce(
   if (!follow || follow.data.status === "ended") return DROP;
 
   const { data } = follow;
+  if (data.unreadable) {
+    throw new Error(
+      "What this follow tells can no longer be read. Open Reports and save it again.",
+    );
+  }
   const before = data.router;
+  const batch = before?.batch ?? null;
   // A completion after the interval's end does the late Delayed Event's work:
   // another interval would only put the notice off.
   const overdue =
-    typeof before?.batchDeliverAt === "string" &&
-    Date.parse(before.batchDeliverAt) <= now.getTime();
-  const delivery = input.trigger.id === topicTriggerId || overdue;
+    batch !== null && Date.parse(batch.deliverAt) <= now.getTime();
+  const delayed = input.trigger.id === topicTriggerId;
+  // An event of an interval already told says nothing about the one now open.
+  if (delayed && batch && !overdue && endOf(input.event) !== batch.deliverAt) {
+    return DROP;
+  }
+  const delivery = delayed || overdue;
   const daily = input.trigger.kind === "watcher";
 
   if (!delivery && !daily && data.batchMinutes !== null) {
-    return await openBatch(client, follow, data.batchMinutes, now);
+    return await gather(client, follow, data.batchMinutes, now);
   }
 
   const loaded = await loadFollowed(client, data, now);
@@ -279,9 +290,9 @@ async function routeOnce(
       : [];
 
   const fresh = compared.changed.length + compared.gone + behind.length;
-  const batchDeliverAt = delivery ? null : (before?.batchDeliverAt ?? null);
+  const nextBatch = delivery ? null : batch;
   const quiet = fresh === 0;
-  if (quiet && before && !pending && batchDeliverAt === before.batchDeliverAt) {
+  if (quiet && before && !pending && nextBatch === batch) {
     return DROP;
   }
 
@@ -292,7 +303,7 @@ async function routeOnce(
   const saved = await saveState(client, follow, {
     seen: compared.seen,
     comparedAt: now.toISOString(),
-    batchDeliverAt,
+    batch: nextBatch,
     lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
     pending: quiet ? null : notice,
   });
@@ -319,43 +330,60 @@ async function routeOnce(
   return ACT;
 }
 
+/** The end of the interval a Delayed Event was asked for. */
+function endOf(event: unknown): unknown {
+  return typeof event === "object" && event !== null && "deliver_at" in event
+    ? event.deliver_at
+    : null;
+}
+
 /**
- * Gathers Duty completions: the first one asks for a Delayed Event at the end
- * of the interval, and those that follow wait for it without moving it.
+ * Gathers Duty completions: the first one opens an interval and asks for a
+ * Delayed Event at its end, and those that follow wait for it.
+ *
+ * The interval is saved first, so only one firing sets its end. Whoever finds
+ * one not asked for yet asks again under the same keys: Aidash sends it once.
  */
-async function openBatch(
+async function gather(
   client: AppApi,
   follow: StoredFollow,
   minutes: number,
   now: Date,
 ): Promise<RouterAction | null> {
   const before = follow.data.router;
-  if (before?.batchDeliverAt) return DROP;
-  const deliverAt = new Date(now.getTime() + minutes * 60_000).toISOString();
+  if (before?.batch?.asked) return DROP;
+  let batch = before?.batch ?? null;
+  if (!batch) {
+    const end = new Date(now.getTime() + minutes * 60_000);
+    batch = { deliverAt: end.toISOString(), asked: false };
+    // Without an earlier firing there is nothing to compare with yet, so the
+    // Report as it stands becomes what the delivery compares with.
+    const state =
+      before ??
+      (await initialRouterState(
+        follow.data,
+        await loadFollowed(client, follow.data, now),
+        now,
+      ));
+    if (!(await saveState(client, follow, { ...state, batch }))) return null;
+  }
+  const key = `reports-batch-${follow.id}-${batch.deliverAt}`;
   await client.graphql(
     `mutation Reports_openBatch($node: String!, $topic: String!, $payload: JSON!, $key: String, $deliverAt: String) {
-      emitEvent(node: $node, topic: $topic, payload: $payload, key: $key, deliverAt: $deliverAt) { eventId }
+      emitEvent(node: $node, topic: $topic, payload: $payload, key: $key, idempotencyKey: $key, deliverAt: $deliverAt) { eventId }
     }`,
     {
       node: follow.node,
       topic: `${FOLLOW_TOPIC_PREFIX}${follow.id}`,
-      payload: { follow_id: follow.id },
-      key: `reports-batch-${follow.id}`,
-      deliverAt,
+      payload: { follow_id: follow.id, deliver_at: batch.deliverAt },
+      key,
+      deliverAt: batch.deliverAt,
     },
   );
-  // Without an earlier firing there is nothing to compare with yet, so the
-  // Report as it stands becomes what the delivery compares with.
-  const state =
-    before ??
-    (await initialRouterState(
-      follow.data,
-      await loadFollowed(client, follow.data, now),
-      now,
-    ));
-  const saved = await saveState(client, follow, {
-    ...state,
-    batchDeliverAt: deliverAt,
+  // Should this fail, the next completion asks again and changes nothing.
+  await saveState(client, follow, {
+    ...(follow.data.router as RouterState),
+    batch: { ...batch, asked: true },
   });
-  return saved ? ACT : null;
+  return ACT;
 }

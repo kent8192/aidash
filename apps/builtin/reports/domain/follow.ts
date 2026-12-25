@@ -10,6 +10,7 @@
 
 import { fieldAuthors } from "./history.ts";
 import { messages } from "./i18n.ts";
+import type { Seal } from "./seal.ts";
 import type {
   DefaultFollowRules,
   DutyItem,
@@ -29,37 +30,38 @@ export interface FollowData {
   subject: string;
   name: string;
   mode: "all_followed" | "selected";
+  /** What was chosen; stored sealed, for it names other Nodes and their items. */
   kgiIds: string[];
   nodeIds: string[];
   dutyIds: string[];
   /** Which defaults "everything followed" means, fixed when it was chosen. */
   rules: Pick<
     DefaultFollowRules,
-    | "tenant_kgis"
-    | "administered_node_kgis"
-    | "requested_duties"
-    // The Router cannot read the Placement, so the page keeps this one current.
-    | "default_pace_threshold_ratio"
+    "tenant_kgis" | "administered_node_kgis" | "requested_duties"
   >;
   /** Null notifies on every Duty completion. */
   batchMinutes: number | null;
   timeZone: string;
   /** The dashboard page a notice opens. */
   link: string;
+  /** The Placement of that page, whose settings the Router reads each time. */
+  placementId: string;
   status: "active" | "ended";
+  /** Set when what was chosen can no longer be opened: it must be chosen again. */
+  unreadable?: true;
   router?: RouterState;
 }
 
 /** What the Router remembers between firings. */
 export interface RouterState {
-  /**
-   * `<item>:<state>` hashes. The default Node's readers can read this Record,
-   * so it holds neither names nor values, and each hash is keyed with an ID that
-   * only the item's own Node shows: a value cannot be guessed from its hash.
-   */
+  /** `<item>:<state>` hashes, only to keep them short. */
   seen: string[];
   comparedAt: string;
-  batchDeliverAt: string | null;
+  /**
+   * The interval that gathers completions. It is saved before its Delayed Event
+   * is asked for, so of several firings at once one decides when it ends.
+   */
+  batch: { deliverAt: string; asked: boolean } | null;
   lastPaceOn: string | null;
   /**
    * Changes compared but perhaps not told yet. A firing that finds them sends
@@ -73,13 +75,12 @@ const FOLLOW_FIELDS = [
   "subject",
   "name",
   "mode",
-  "kgiIds",
-  "nodeIds",
-  "dutyIds",
+  "selection",
   "rules",
   "batchMinutes",
   "timeZone",
   "link",
+  "placementId",
   "status",
 ] as const;
 
@@ -95,15 +96,20 @@ function isPending(value: unknown): value is RouterState["pending"] {
   return Number.isInteger(count) && typeof key === "string";
 }
 
-/** Reads stored state. A merge patch drops nulls, so absent means null here. */
+function isBatch(value: unknown): value is RouterState["batch"] {
+  if (value === null) return true;
+  const { deliverAt, asked } = value as Record<string, unknown>;
+  return typeof deliverAt === "string" && typeof asked === "boolean";
+}
+
 function parseRouterState(value: unknown): RouterState | null {
   if (typeof value !== "object" || value === null) return null;
   const state = value as Record<string, unknown>;
-  const { batchDeliverAt = null, lastPaceOn = null, pending = null } = state;
+  const { batch = null, lastPaceOn = null, pending = null } = state;
   if (
     !isTextList(state.seen) ||
     typeof state.comparedAt !== "string" ||
-    !(batchDeliverAt === null || typeof batchDeliverAt === "string") ||
+    !isBatch(batch) ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
     !isPending(pending)
   ) {
@@ -112,10 +118,30 @@ function parseRouterState(value: unknown): RouterState | null {
   return {
     seen: state.seen,
     comparedAt: state.comparedAt,
-    batchDeliverAt,
+    batch,
     lastPaceOn,
     pending,
   };
+}
+
+/** `data` as its Record holds it; what others may not learn is sealed. */
+export async function storedFollow(
+  { kgiIds, nodeIds, dutyIds, router, unreadable: _, ...open }: FollowData,
+  seal: Seal,
+): Promise<Record<string, unknown>> {
+  return {
+    ...open,
+    selection: await seal.close("selection", { kgiIds, nodeIds, dutyIds }),
+    ...(router ? await storedState(router, seal) : {}),
+  };
+}
+
+/** The patch that saves what the Router remembers. */
+export async function storedState(
+  router: RouterState,
+  seal: Seal,
+): Promise<{ router: string }> {
+  return { router: await seal.close("router", router) };
 }
 
 /**
@@ -123,10 +149,11 @@ function parseRouterState(value: unknown): RouterState | null {
  * themselves. A `subject` field alone proves nothing: anyone who may write to
  * the default Node can put a name there.
  */
-export function ownFollow(
+export async function openFollow(
   record: RecordEntry<Record<string, unknown>>,
   subject: string,
-): FollowData | null {
+  seal: Seal,
+): Promise<FollowData | null> {
   const data = record.data;
   const batchMinutes = data.batchMinutes ?? null;
   if (
@@ -134,9 +161,6 @@ export function ownFollow(
     data.subject !== subject ||
     typeof data.name !== "string" ||
     (data.mode !== "all_followed" && data.mode !== "selected") ||
-    !isTextList(data.kgiIds) ||
-    !isTextList(data.nodeIds) ||
-    !isTextList(data.dutyIds) ||
     typeof data.rules !== "object" ||
     data.rules === null ||
     !(
@@ -147,6 +171,7 @@ export function ownFollow(
     ) ||
     typeof data.timeZone !== "string" ||
     typeof data.link !== "string" ||
+    typeof data.placementId !== "string" ||
     (data.status !== "active" && data.status !== "ended")
   ) {
     return null;
@@ -159,18 +184,30 @@ export function ownFollow(
   const trusted =
     stateAuthor.id === subject &&
     (stateAuthor.kind === "script_tool" || stateAuthor.kind === "person");
-  const { router: stored, ...rest } = data;
-  const router = trusted ? parseRouterState(stored) : null;
+  const { router: storedRouter, selection, ...rest } = data;
+  const router = trusted
+    ? parseRouterState(await seal.open("router", storedRouter))
+    : null;
+  const chosen = ((await seal.open("selection", selection)) ?? {}) as Record<
+    string,
+    unknown
+  >;
+  const readable =
+    isTextList(chosen.kgiIds) &&
+    isTextList(chosen.nodeIds) &&
+    isTextList(chosen.dutyIds);
   return {
     ...(rest as unknown as FollowData),
+    kgiIds: readable ? (chosen.kgiIds as string[]) : [],
+    nodeIds: readable ? (chosen.nodeIds as string[]) : [],
+    dutyIds: readable ? (chosen.dutyIds as string[]) : [],
+    ...(readable ? {} : { unreadable: true as const }),
     batchMinutes: batchMinutes as number | null,
     ...(router ? { router } : {}),
   };
 }
 
 export interface FollowedItem {
-  /** Known only to the readers of the item's Node; see `RouterState.seen`. */
-  salt: string;
   key: string;
   state: string;
   label: string;
@@ -183,12 +220,6 @@ export interface FollowSource {
   report: FullReport;
   duties: readonly DutyItem[];
   tasks: readonly TaskItem[];
-  collections: ReadonlyArray<{
-    node: string;
-    kind: string;
-    state: string;
-    id: string | null;
-  }>;
 }
 
 interface Scope {
@@ -274,7 +305,7 @@ export function followedItems(
   };
   const { report } = source;
   const scope = scopeOf(follow, source);
-  const items: Array<Omit<FollowedItem, "salt"> & { node: string | null }> = [];
+  const items: FollowedItem[] = [];
   const kgiById = new Map(report.kgis.map((k) => [k.id, k]));
   const followsKgi = (id: string | undefined) => {
     const kgi = id === undefined ? undefined : kgiById.get(id);
@@ -298,7 +329,6 @@ export function followedItems(
       scope.duty(decision.cardId ? dutyOfCard.get(decision.cardId) : null);
     if (!followed) continue;
     items.push({
-      node: decision.node,
       key: `decision:${decision.cardId ?? decision.id}`,
       state: "pending",
       label: m.noticeWaiting(
@@ -308,7 +338,6 @@ export function followedItems(
   }
   for (const kgi of report.kgis.filter(scope.kgi)) {
     items.push({
-      node: kgi.node,
       key: `kgi:${kgi.id}`,
       state: JSON.stringify([
         kgi.currentValue,
@@ -329,7 +358,6 @@ export function followedItems(
       continue;
     }
     items.push({
-      node: kpi.node,
       key: `kpi:${kpi.id}`,
       state: JSON.stringify([
         kpi.currentValue,
@@ -352,7 +380,6 @@ export function followedItems(
       continue;
     }
     items.push({
-      node: stop.node,
       key: `stopped:${stop.id}`,
       state: stop.dutyStop ?? "stopped",
       label: `${m.stoppedKinds[stop.kind]}: ${stop.title}`,
@@ -362,7 +389,6 @@ export function followedItems(
   for (const row of report.dutyFinishedTasks) {
     if (!heard.has(row.dutyId)) continue;
     items.push({
-      node: row.node,
       key: `duty:${row.dutyId}`,
       state: String(row.finishedCount),
       label: m.noticeFinished(row.dutyName, row.finishedCount),
@@ -371,7 +397,6 @@ export function followedItems(
   for (const goal of report.goalJudgments) {
     if (!scope.node(goal.node) && !scope.duty(goal.dutyId)) continue;
     items.push({
-      node: goal.node,
       key: `goal:${goal.taskId}`,
       state: goal.judgment,
       label: `${goal.title}: ${goalWord[goal.judgment]}`,
@@ -384,21 +409,12 @@ export function followedItems(
       (budget.scope === "duty" && scope.duty(budget.ref.split("/")[0]));
     if (!followed) continue;
     items.push({
-      node: budget.node,
       key: `budget:${budget.ref}`,
       state: budget.status,
       label: `Budget ${budget.label}: ${budgetWord[budget.status]}`,
     });
   }
-  return items.flatMap(({ node, ...item }): FollowedItem[] => {
-    // A Tenant-wide item's key already ends in an ID others cannot know.
-    if (node === null) return [{ ...item, salt: "" }];
-    const own = source.collections.find(
-      (c) => c.node === node && c.kind === "kgi" && c.state === "managed",
-    );
-    // Without that ID nothing is remembered, so nothing can be compared.
-    return own?.id ? [{ ...item, salt: own.id }] : [];
-  });
+  return items;
 }
 
 async function shortHash(text: string): Promise<string> {
@@ -433,8 +449,8 @@ export async function compareItems(
   const seen: string[] = [];
   const changed: string[] = [];
   for (const item of items) {
-    const key = await shortHash(`${item.salt}\n${item.key}`);
-    const state = await shortHash(`${item.salt}\n${item.key}\n${item.state}`);
+    const key = await shortHash(item.key);
+    const state = await shortHash(`${item.key}\n${item.state}`);
     seen.push(`${key}:${state}`);
     if (previous && before.get(key) !== state) changed.push(item.label);
     before.delete(key);
@@ -451,7 +467,7 @@ export async function initialRouterState(
   return {
     seen,
     comparedAt: now.toISOString(),
-    batchDeliverAt: null,
+    batch: null,
     lastPaceOn: null,
     pending: null,
   };

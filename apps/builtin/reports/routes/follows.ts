@@ -12,6 +12,7 @@ import {
   MAX_BATCH_MINUTES,
   MIN_BATCH_MINUTES,
   type OwnFollow,
+  storedFollow,
 } from "../domain/follow.ts";
 import {
   choice,
@@ -118,7 +119,7 @@ function followFrom(page: ReportsRequest, form: FormData): FollowData {
   if ([...name].length > MAX_NAME_CHARS) {
     throw invalid((m) => m.nameTooLong(MAX_NAME_CHARS));
   }
-  const { default_batch_minutes: _, ...rules } =
+  const { tenant_kgis, administered_node_kgis, requested_duties } =
     page.settings.default_follow_rules;
   return {
     recordKind: FOLLOW_RECORD_KIND,
@@ -128,10 +129,12 @@ function followFrom(page: ReportsRequest, form: FormData): FollowData {
     kgiIds,
     nodeIds,
     dutyIds,
-    rules,
+    rules: { tenant_kgis, administered_node_kgis, requested_duties },
     batchMinutes,
     timeZone: effectiveTimeZone(viewer),
     link: page.pageLink(),
+    // `followProblem` refused a page without a Placement.
+    placementId: page.placement.placementId as string,
     status: "active",
   };
 }
@@ -156,7 +159,11 @@ async function createFollow(
   const data = followFrom(page, form);
   // What is there now is not news, so the first firing compares with it.
   const router = await initialRouterState(data, page.state, page.now);
-  const id = await insertRecord(page.client, collection, { ...data, router });
+  const id = await insertRecord(
+    page.client,
+    collection,
+    await storedFollow({ ...data, router }, page.state.seal),
+  );
   await page.reload();
   const created = requireOwnFollow(page, id);
   return page.page(
@@ -177,7 +184,12 @@ async function editFollow(
   requireShownVersion(form, record);
   const data = followFrom(page, form);
   const router = await initialRouterState(data, page.state, page.now);
-  await updateRecord(page.client, collection, record, { ...data, router });
+  await updateRecord(
+    page.client,
+    collection,
+    record,
+    await storedFollow({ ...data, router }, page.state.seal),
+  );
   await page.reload();
   // The Duty holds its triggers and interval itself (F10).
   const duty = page.state.duties.find((d) => d.reportFollowId === id);

@@ -71,6 +71,7 @@ export function renderFollowDutyButton(
 }
 
 function describeFollow({ data }: OwnFollow, m: Messages): string {
+  if (data.unreadable) return m.followUnreadable;
   const scope =
     data.mode === "all_followed"
       ? m.followScopeAll

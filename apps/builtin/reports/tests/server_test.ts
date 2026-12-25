@@ -12,6 +12,7 @@ import {
 } from "../domain/logic.ts";
 import {
   createFakeTenant,
+  type FakeAppApi,
   type FakeCaller,
   MEASURE_TOOL,
   viaReports,
@@ -1403,6 +1404,63 @@ Deno.test("a correction since the previous Report is a change", async () => {
   const { html } = await visit(api, "dave").post("/open");
   assertIncludes(card(html, "kgi", kgi), "+10 since the last Report");
 });
+
+Deno.test(
+  "a change is shown only against a value that is known and meant the same",
+  async () => {
+    const cases: Array<
+      [string, string | null, (api: FakeAppApi, kgi: string) => void]
+    > = [
+      ["kept", "+10 since the last Report", () => {}],
+      [
+        "the measurement's version of then is gone",
+        null,
+        (api) => {
+          for (const record of api.records) {
+            if (record.versions.length > 1) record.versions.shift();
+          }
+        },
+      ],
+      [
+        "another aggregation",
+        null,
+        (api, kgi) =>
+          api.update(kgi, { aggregation: "latest" }, viaReports("bob")),
+      ],
+      [
+        "another unit",
+        null,
+        (api, kgi) => api.update(kgi, { unit: "days" }, viaReports("bob")),
+      ],
+      [
+        "another name",
+        "+10 since the last Report",
+        (api, kgi) => api.update(kgi, { name: "Renamed" }, viaReports("bob")),
+      ],
+    ];
+    for (const [title, change, alter] of cases) {
+      const api = createFakeTenant();
+      const kgi = addKgi(api, "eng", {}, viaReports("bob"));
+      const value = addMeasurement(api, "eng", kgi, 10, script("bob"));
+      addMeasurement(api, "eng", kgi, 3, script("bob"));
+      await visit(api, "dave").post("/open");
+      api.now = new Date("2026-12-16T13:00:00Z");
+      api.update(value, { value: 20 }, script("bob"));
+      alter(api, kgi);
+      const shown = card(
+        (await visit(api, "dave").post("/open")).html,
+        "kgi",
+        kgi,
+      );
+      assert(
+        change === null
+          ? !shown.includes("since the last Report")
+          : shown.includes(change),
+        `${title}: ${shown}`,
+      );
+    }
+  },
+);
 
 Deno.test("the app opens as a page that loads its Report", async () => {
   const { status, html } = await visit(createFakeTenant(), "bob").get("/");

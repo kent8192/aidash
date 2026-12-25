@@ -13,6 +13,39 @@ export interface Placement {
   settings: ReportsPlacementSettings;
 }
 
+/**
+ * The settings of Placement `id` of this app as they are now, or null when it
+ * is gone. A Script tool has no Placement of its own, so it names one.
+ */
+export async function readSettingsOf(
+  client: AppApi,
+  id: string,
+): Promise<ReportsPlacementSettings | null> {
+  const { placementSettings } = await client.graphql<{
+    placementSettings: { settings: unknown } | null;
+  }>(
+    `query Reports_settingsOf($id: ID) { placementSettings(id: $id) { settings } }`,
+    { id },
+  );
+  return placementSettings && settingsFrom(placementSettings.settings);
+}
+
+function settingsFrom(raw: unknown): ReportsPlacementSettings {
+  let settings = raw;
+  if (typeof settings === "string") {
+    try {
+      settings = JSON.parse(settings);
+    } catch {
+      settings = null;
+    }
+  }
+  return normalizeSettings(
+    typeof settings === "object" && settings !== null
+      ? (settings as Partial<ReportsPlacementSettings>)
+      : null,
+  );
+}
+
 export async function readPlacement(client: AppApi): Promise<Placement> {
   const { placementSettings: raw } = await client.graphql<{
     placementSettings: {
@@ -30,22 +63,10 @@ export async function readPlacement(client: AppApi): Promise<Placement> {
       502,
     );
   }
-  let settings = raw.settings;
-  if (typeof settings === "string") {
-    try {
-      settings = JSON.parse(settings);
-    } catch {
-      settings = null;
-    }
-  }
   return {
     placementId: raw.placementId,
     node: raw.node?.trim() || null,
-    settings: normalizeSettings(
-      typeof settings === "object" && settings !== null
-        ? (settings as Partial<ReportsPlacementSettings>)
-        : null,
-    ),
+    settings: settingsFrom(raw.settings),
   };
 }
 

@@ -1,6 +1,10 @@
 /** Reads everything one Report is about, and builds it. */
 
-import { FOLLOW_TOPIC_PREFIX } from "../domain/follow.ts";
+import {
+  FOLLOW_TOPIC_PREFIX,
+  openFollow,
+  type OwnFollow,
+} from "../domain/follow.ts";
 import { fieldAuthors } from "../domain/history.ts";
 import {
   administeredNodesOf,
@@ -21,6 +25,7 @@ import {
   type TaskItem,
   type ViewerContext,
 } from "../domain/logic.ts";
+import { type Seal, sealOf } from "../domain/seal.ts";
 import type { AppApi } from "./client.ts";
 import {
   type CollectionStatus,
@@ -144,6 +149,12 @@ function ownOpened(
   return null;
 }
 
+/** What this person's own Records are sealed with. */
+export function requireSeal(appKey: string | null): Promise<Seal> {
+  if (!appKey) throw new Error("Aidash gave this app no key for this person.");
+  return sealOf(appKey);
+}
+
 export interface LoadedReport {
   viewer: ViewerContext;
   people: PersonInfo[];
@@ -152,8 +163,9 @@ export interface LoadedReport {
   kpis: RecordEntry<KpiData>[];
   duties: DutyItem[];
   tasks: TaskItem[];
-  /** The viewer's follow Records, not yet checked for who wrote them. */
-  follows: RecordEntry<Record<string, unknown>>[];
+  /** The viewer's own follows, ended ones included. */
+  follows: OwnFollow[];
+  seal: Seal;
   opened: OpenedRecord | null;
   report: FullReport;
 }
@@ -169,7 +181,9 @@ export async function loadReport(
   client: AppApi,
   { now, settings, opening = false }: LoadOptions,
 ): Promise<LoadedReport> {
-  const { settings: context } = await client.graphql<RawContext>(CONTEXT_QUERY);
+  const { me, settings: context } =
+    await client.graphql<RawContext>(CONTEXT_QUERY);
+  const seal = await requireSeal(me.appKey);
   const locale = context.viewer.locale || "en";
   const subject = context.viewer.subject;
   const readableNodes = context.nodes.map((n) => n.name);
@@ -247,13 +261,6 @@ export async function loadReport(
   ]);
 
   const rawTasks = new Map(tasks.map((t) => [t.id, t]));
-  const lastRunEnd = new Map<string, string>();
-  for (const run of runs) {
-    const seen = lastRunEnd.get(run.taskId);
-    if (run.endedAt && (!seen || Date.parse(run.endedAt) > Date.parse(seen))) {
-      lastRunEnd.set(run.taskId, run.endedAt);
-    }
-  }
   const taskItems = tasks.map(
     (t): TaskItem => ({
       id: t.id,
@@ -267,7 +274,7 @@ export async function loadReport(
       dutyId: t.startedByDuty,
       status: t.status,
       column: t.kanbanColumn ?? "",
-      completedAt: lastRunEnd.get(t.id) ?? null,
+      completedAt: t.completedAt,
       goalJudgment: GOAL_JUDGMENTS[t.goalJudgment ?? ""] ?? null,
     }),
   );
@@ -325,7 +332,15 @@ export async function loadReport(
     kpis: records.kpis,
     duties: dutyItems,
     tasks: taskItems,
-    follows: mine.filter((r) => r.data.recordKind !== OPENED_RECORD_KIND),
+    follows: (
+      await Promise.all(
+        mine.map(async (record) => {
+          const data = await openFollow(record, subject, seal);
+          return data ? [{ record, data }] : [];
+        }),
+      )
+    ).flat(),
+    seal,
     opened,
     report,
   };

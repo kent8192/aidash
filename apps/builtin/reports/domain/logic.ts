@@ -1763,13 +1763,18 @@ function pendingCards(
   );
 }
 
-/** `record` as it stood at `moment`, or null when it was not written yet. */
-function asOf<T>(record: RecordEntry<T>, moment: Date): RecordEntry<T> | null {
+/**
+ * `record` as it stood at `moment`: null when it was not written yet, and
+ * "unknown" when Aidash no longer keeps its version of then.
+ */
+function asOf<T>(
+  record: RecordEntry<T>,
+  moment: Date,
+): RecordEntry<T> | "unknown" | null {
   const by = (at: string) => Date.parse(at) <= moment.getTime();
   if (!by(record.createdAt)) return null;
   const versions = record.versions.filter((v) => by(v.changedAt));
-  // Without the versions of then, today's is the nearest there is.
-  if (versions.length === 0) return record;
+  if (versions.length === 0) return "unknown";
   const [latest] = versions;
   return {
     ...record,
@@ -1778,6 +1783,65 @@ function asOf<T>(record: RecordEntry<T>, moment: Date): RecordEntry<T> | null {
     updatedAt: latest.changedAt,
     versions,
   };
+}
+
+/** What makes two values of one indicator comparable. */
+const COMPARABLE_FIELDS = [
+  "unit",
+  "direction",
+  "period",
+  "aggregation",
+  "timeZone",
+  "deadline",
+] as const;
+
+/**
+ * What the Report of `previousAt` showed for `indicator`, or null when that is
+ * not known or meant something else: a number made up from today's definition or
+ * today's values would show a change that never was.
+ */
+function previousValueOf(
+  indicator: RecordEntry<KgiData> | RecordEntry<KpiData>,
+  previousAt: Date,
+  measurements: readonly RecordEntry<MeasurementData>[],
+  aggregate: (
+    indicator: RecordEntry<KgiData | KpiData>,
+    measurements: readonly RecordEntry<MeasurementData>[],
+  ) => number | null,
+): number | null {
+  const then = asOf<KgiData | KpiData>(indicator, previousAt);
+  if (
+    then === null ||
+    then === "unknown" ||
+    COMPARABLE_FIELDS.some(
+      (field) => (then.data[field] ?? null) !== (indicator.data[field] ?? null),
+    )
+  ) {
+    return null;
+  }
+  const known: RecordEntry<MeasurementData>[] = [];
+  for (const measurement of measurements) {
+    const concerns = [
+      measurement.data,
+      ...measurement.versions.map((v) => v.data),
+    ].some((data) => data.indicatorId === indicator.id);
+    if (!concerns) continue;
+    const at = asOf(measurement, previousAt);
+    if (at === null) continue;
+    if (at === "unknown") return null;
+    // Its first versions are gone, and with them who wrote the number.
+    const oldest = at.versions[at.versions.length - 1];
+    if (
+      oldest.changeKind !== "inserted" &&
+      fieldAuthors(at.versions, MEASUREMENT_FIELDS).some(
+        (author) => author.kind === "unknown",
+      )
+    ) {
+      return null;
+    }
+    known.push(at);
+  }
+  return aggregate(then, known);
 }
 
 export function buildReport(input: ReportInputs): FullReport {
@@ -1810,24 +1874,28 @@ export function buildReport(input: ReportInputs): FullReport {
       record.data,
       viewer.tenantDefaultTimeZone,
     );
-    const at = (moment: Date, known: RecordEntry<MeasurementData>[]) =>
+    const at = (
+      moment: Date,
+      indicator: RecordEntry<KgiData | KpiData>,
+      known: readonly RecordEntry<MeasurementData>[],
+    ) =>
       aggregateMeasurements({
-        indicator: record,
+        indicator,
         kind,
         timeZone,
         now: moment,
         measurements: known,
         peopleById,
       });
-    const current = at(now, measurements);
+    const current = at(now, record, measurements);
     const previousValue =
-      previousAt && Date.parse(record.createdAt) <= previousAt.getTime()
-        ? at(
-            previousAt,
-            // The earlier Report saw only what had been written by then.
-            measurements.flatMap((m) => asOf(m, previousAt) ?? []),
-          ).currentValue
-        : null;
+      previousAt &&
+      previousValueOf(
+        record,
+        previousAt,
+        measurements,
+        (then, known) => at(previousAt, then, known).currentValue,
+      );
     return {
       timeZone,
       current,

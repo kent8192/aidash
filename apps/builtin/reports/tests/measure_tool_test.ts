@@ -98,9 +98,7 @@ async function run(
 }
 
 const values = (api: FakeAppApi, node = "eng") =>
-  api
-    .live(node, "measurement")
-    .filter((r) => r.recordKind !== "aidash.reports.collection");
+  api.live(node, "measurement").filter((r) => r.recordKind === undefined);
 
 Deno.test(
   "a KGI's setter measures it, and the page counts the value",
@@ -303,48 +301,103 @@ Deno.test(
 const measured = (kgi: string) =>
   ({ node: "eng", indicator_id: kgi, indicator_kind: "kgi" }) as const;
 
-Deno.test("two measurements at once count the same Tasks once", async () => {
-  const api = tenant();
-  const kgi = kgiOf(api, "bob");
-  addTask(api, "1", "eng", { endedAt: ago(api, 60) });
-  // Neither writes before both have read.
-  let waiting = 0;
-  let release = () => {};
-  const both = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  api.beforeRequest = (name) => {
-    if (name !== BATCH || waiting === 2) return;
-    waiting += 1;
-    if (waiting === 2) release();
-    return both;
+/** Two measurements of which neither writes a value before both have read. */
+async function atOnce(api: FakeAppApi, kgi: string) {
+  const batches: Array<() => void> = [];
+  api.beforeRequest = async (name) => {
+    // The first batch may only make the Record that both go by.
+    if (name !== BATCH || !isTurnMade(api)) return;
+    if (batches.length >= 2) return;
+    await new Promise<void>((resolve) => {
+      batches.push(resolve);
+      if (batches.length === 2) for (const go of batches) go();
+    });
   };
   const runs = await Promise.all([
     run(api, "bob", measured(kgi)),
     run(api, "bob", measured(kgi)),
   ]);
-  assertEquals(runs.map(({ result }) => result.status).sort(), [
-    "ok",
-    "skipped",
-  ]);
-  assertEquals(
-    values(api).map((r) => r.value),
-    [1],
-  );
-});
+  api.beforeRequest = null;
+  return runs;
+}
+
+const isTurnMade = (api: FakeAppApi) =>
+  api
+    .live("eng", "measurement")
+    .some((r) => r.recordKind === "aidash.reports.measuring");
 
 Deno.test("a measurement whose answer was lost is not made twice", async () => {
   const api = tenant();
   const kgi = kgiOf(api, "bob");
   addTask(api, "1", "eng", { endedAt: ago(api, 60) });
   api.afterRequest = (name) => {
-    if (name === BATCH) throw new Error("the answer was lost");
+    if (name === BATCH && values(api).length > 0) {
+      throw new Error("the answer was lost");
+    }
   };
   assertEquals((await run(api, "bob", measured(kgi))).code, 1);
   api.afterRequest = null;
   assertEquals((await run(api, "bob", measured(kgi))).result.status, "skipped");
   assertEquals(values(api).length, 1);
 });
+
+Deno.test(
+  "two measurements at once write one value, however often it was deleted",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+    for (let time = 0; time < 5; time += 1) {
+      const runs = await atOnce(api, kgi);
+      assertEquals(
+        runs.map(({ result }) => result.status).sort(),
+        ["ok", "skipped"],
+        `time ${time}`,
+      );
+      assertEquals(
+        values(api).map((r) => r.value),
+        [1],
+      );
+      api.remove(values(api)[0].id, viaReports("bob"));
+      // Nor does it matter that somebody deletes the Record both go by.
+      if (time === 2) {
+        const [turn] = api
+          .live("eng", "measurement")
+          .filter((r) => r.recordKind === "aidash.reports.measuring");
+        api.remove(turn.id, viaReports("bob"));
+      }
+    }
+    // The page does not take that Record for a broken measurement.
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assert(!html.includes("aidash.reports.measuring"));
+  },
+);
+
+Deno.test(
+  "a completed Task without a time fails the measurement instead of lowering it",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    addMeasurement(api, "eng", kgi, 4, script("bob"), ago(api, 120));
+    addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+    addTask(api, "2", "eng", { status: "COMPLETED" });
+    const input = measured(kgi);
+    const { result } = await run(api, "bob", input);
+    assertEquals([result.status, result.value], ["failed", null]);
+    assertIncludes(String(result.error), "1 completed Tasks");
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(card(html, "kgi", kgi), "4 <small>tasks</small>");
+
+    // Once the time is known, both count, and only once.
+    const failed = values(api).find((r) => r.status === "failed");
+    assert(failed);
+    api.record(failed.id).createdAt = ago(api, 20);
+    api.tasks.find((t) => t.id === "2")!.completedAt = ago(api, 30);
+    assertEquals((await run(api, "bob", input)).result.value, 2);
+  },
+);
 
 Deno.test("a deleted measurement can be made again", async () => {
   const api = tenant();

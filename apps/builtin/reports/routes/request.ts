@@ -15,7 +15,7 @@ import {
 import { type Placement, readPlacement } from "../api/placement.ts";
 import { batchWrite } from "../api/records.ts";
 import { type LoadedReport, loadReport } from "../api/report.ts";
-import { ownFollow, type OwnFollow } from "../domain/follow.ts";
+import type { OwnFollow } from "../domain/follow.ts";
 import { readForm } from "../domain/forms.ts";
 import { type Messages, messages } from "../domain/i18n.ts";
 import {
@@ -212,11 +212,7 @@ export class ReportsRequest {
   }
 
   ownFollows(): OwnFollow[] {
-    const { follows, viewer } = this.state;
-    return follows.flatMap((record) => {
-      const data = ownFollow(record, viewer.subject);
-      return data?.status === "active" ? [{ record, data }] : [];
-    });
+    return this.state.follows.filter(({ data }) => data.status === "active");
   }
 }
 

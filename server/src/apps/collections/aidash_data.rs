@@ -17,8 +17,9 @@ use crate::{
 	Error, Result,
 	apps::{
 		drives::repository as drive_repo,
-		execution::capabilities::services::{
-			approvals as cap_approvals, records::Record as CapRecord,
+		execution::{
+			capabilities::services::{approvals as cap_approvals, records::Record as CapRecord},
+			repositories::settlement,
 		},
 		identity::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
@@ -36,7 +37,7 @@ use crate::{
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	RunMetadata, Task,
+	RunMetadata, Task, TaskStatus,
 	app_api::{
 		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
 		validate_notification_text,
@@ -225,6 +226,9 @@ pub struct AidashTaskItem {
 	pub started_by_duty: Option<Uuid>,
 	/// The latest judgment of the Goal it has now; None while nothing judged it.
 	pub goal_judgment: Option<Verdict>,
+	/// When it was settled as completed; None for any other Task, and for one
+	/// whose result still waits for its wave.
+	pub completed_at: Option<String>,
 	pub deadline: Option<String>,
 	pub created_at: String,
 	pub updated_at: String,
@@ -929,6 +933,16 @@ pub async fn list_tasks(
 					}
 				}
 
+				// The settlement knows the end of every Task, also of one whose Run
+				// worked at another Deployment or is hidden from this person.
+				let completed: Vec<Uuid> = tasks
+					.iter()
+					.filter(|task| task.status == TaskStatus::Completed)
+					.map(|task| task.id)
+					.collect();
+				let settled =
+					settlement::latest_of_tasks_in(&mut **access.tx, &tenant, &completed).await?;
+
 				let mut items = Vec::new();
 				for task in tasks {
 					let Some(thread) = threads.get(&task.thread_id) else {
@@ -969,6 +983,10 @@ pub async fn list_tasks(
 						created_by: task.created_by,
 						started_by_duty: task.started_by_duty,
 						goal_judgment,
+						completed_at: settled
+							.get(&task.id)
+							.filter(|end| end.record.outcome().is_completed())
+							.map(|end| end.record.settled_at().to_rfc3339()),
 						deadline: None,
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),

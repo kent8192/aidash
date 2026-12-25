@@ -24,6 +24,7 @@ use super::repository::{
 	CollectionRuleView, CollectionView, CollectionsError, CollectionsErrorCode, RecordQueryParams,
 	RecordRuleViolationView, RecordVersionView, RecordView,
 };
+use super::scope_token;
 use super::service::{self, CallContext, RecordsCaller, open_app_access};
 use crate::{
 	Error,
@@ -236,6 +237,8 @@ pub struct AidashTaskObject {
 	pub started_by_duty: Option<ID>,
 	/// `met`, `not_yet` or `impossible`; null while nothing judged its Goal.
 	pub goal_judgment: Option<String>,
+	/// When it was completed; null while it is not.
+	pub completed_at: Option<String>,
 	pub deadline: Option<String>,
 	pub created_at: String,
 	pub updated_at: String,
@@ -259,6 +262,7 @@ impl From<AidashTaskItem> for AidashTaskObject {
 			goal_judgment: item
 				.goal_judgment
 				.map(|verdict| verdict.as_str().to_owned()),
+			completed_at: item.completed_at,
 			deadline: item.deadline,
 			created_at: item.created_at,
 			updated_at: item.updated_at,
@@ -1113,6 +1117,10 @@ pub struct AggregateSpecInput {
 pub struct MeObject {
 	pub tenant: String,
 	pub subject: String,
+	/// A key only this app gets, and only while it acts for this person: what it
+	/// seals with it, other readers of its Records cannot open. Null unless a
+	/// built-in app asks.
+	pub app_key: Option<String>,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
@@ -1420,18 +1428,31 @@ impl QueryRoot {
 		Ok(MeObject {
 			tenant: gql.identity.tenant.clone(),
 			subject: gql.identity.subject.clone(),
+			app_key: gql
+				.scope
+				.builtin_app()
+				.map(|app| scope_token::person_key(&gql.federation, &gql.identity, app))
+				.transpose()
+				.map_err(app_api_script::gql_error)?,
 		})
 	}
 
+	/// The settings of the page's own Placement. A Script tool has none, so one
+	/// of a built-in app names a Placement of that app by its `id`.
 	async fn placement_settings(
 		&self,
 		ctx: &Context<'_>,
+		id: Option<ID>,
 	) -> async_graphql::Result<Option<PlacementSettingsObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let Some(placement) = gql.scope.placement.as_ref() else {
+		let named = id.map(|id| parse_uuid(&id, "placement id")).transpose()?;
+		let own = gql.scope.placement.as_ref();
+		let own_id = own.and_then(|placement| placement.placement_id());
+		if own.is_some() && named.is_some() && named != own_id {
 			return Ok(None);
-		};
-		if let Some(placement_id) = placement.placement_id() {
+		}
+		let app = gql.scope.builtin_app();
+		if let Some(placement_id) = own_id.or(named.filter(|_| own.is_none() && app.is_some())) {
 			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
 				.await
 				.map_err(app_api_script::gql_error)?;
@@ -1445,7 +1466,8 @@ impl QueryRoot {
 			let spec = access
 				.finish(spec)
 				.await
-				.map_err(app_api_script::gql_error)?;
+				.map_err(app_api_script::gql_error)?
+				.filter(|spec| own.is_some() || app.is_some_and(|app| app.id == spec.app_id));
 			return Ok(spec.map(|spec| PlacementSettingsObject {
 				placement_id: Some(ID(spec.id.to_string())),
 				node: spec.node.map(|node| node.to_string()),
@@ -1453,6 +1475,9 @@ impl QueryRoot {
 				settings: Json(spec.settings),
 			}));
 		}
+		let Some(placement) = own else {
+			return Ok(None);
+		};
 		let node = match placement {
 			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),
 			aidash_domain::app_api::PlacementScope::Tenant { .. } => None,

@@ -16,7 +16,7 @@ const KIND_FIELDS = {
   decisions:
     "id kind node cardThreadId cardNumber waitingSince waitingSeconds link",
   tasks:
-    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment",
+    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment completedAt",
   duties:
     "id node name enabled halt requester triggers { id kind topic everySeconds }",
   runs: "id taskId endedAt costNanocredits unpricedCalls",
@@ -135,6 +135,7 @@ function localizedText(
 }
 
 export const CONTEXT_QUERY = `query Reports_context {
+  me { appKey }
   settings {
     viewer { subject displayName timeZone locale }
     tenant { name label defaultTimeZone }
@@ -143,6 +144,8 @@ export const CONTEXT_QUERY = `query Reports_context {
 }`;
 
 export interface RawContext {
+  /** This person's key for what the app seals; see `domain/seal.ts`. */
+  me: { appKey: string | null };
   settings: {
     viewer: {
       subject: string;
@@ -181,6 +184,7 @@ export interface RawTask {
   kanbanColumn: string | null;
   startedByDuty: string | null;
   goalJudgment: string | null;
+  completedAt: string | null;
 }
 
 export interface RawDuty {

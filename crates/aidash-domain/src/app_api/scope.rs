@@ -231,11 +231,14 @@ impl AppCallerScope {
 	/// Whether this is the Run of a Script tool that a built-in app brought.
 	/// Only the server that issues the token sets `app`, and only for those.
 	fn of_builtin_app(&self) -> bool {
-		self.caller_kind == AppCallerKind::ScriptRun
-			&& self
-				.app
-				.as_ref()
-				.is_some_and(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
+		self.caller_kind == AppCallerKind::ScriptRun && self.builtin_app().is_some()
+	}
+
+	/// The built-in app that asks, by its page or by a Script tool it brought.
+	pub fn builtin_app(&self) -> Option<&EntityRef> {
+		self.app
+			.as_ref()
+			.filter(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
 	}
 
 	/// Whether this caller may ask to read `node`. The Script tools of built-in

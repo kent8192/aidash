@@ -22,14 +22,12 @@ export function renderCollectionsBanner(
   const banners: SafeHtml[] = [];
   const own: string[] = [];
   const others: string[] = [];
-  let leavesOutNotices = false;
   for (const node of new Set(needed.map((c) => c.node))) {
     const missing = needed.filter(
       (c) => c.node === node && c.state === "missing",
     );
     if (missing.length === 0) continue;
     (administers(node) ? own : others).push(node);
-    leavesOutNotices ||= missing.some((c) => c.kind === "kgi");
   }
   if (own.length > 0) {
     banners.push(
@@ -39,11 +37,7 @@ export function renderCollectionsBanner(
           <li class="is-current">
             <div>
               <strong>${m.setupStep1}</strong
-              ><span class="rp-note"
-                >${m.setupStep1Hint}${leavesOutNotices
-                  ? m.notSetUpNotices
-                  : ""}</span
-              >
+              ><span class="rp-note">${m.setupStep1Hint}</span>
             </div>
             <div class="rp-header-actions">
               ${own.map(

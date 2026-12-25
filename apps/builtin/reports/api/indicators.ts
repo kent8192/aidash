@@ -19,6 +19,7 @@ import {
   type CollectionStatus,
   managedCollection,
   MARKER_RECORD_KIND,
+  MEASURING_RECORD_KIND,
 } from "./collections.ts";
 import { type RawRecord, readRecords, withHistories } from "./records.ts";
 
@@ -56,7 +57,12 @@ export async function readIndicatorRecords(
     records: readonly T[],
   ): T[] {
     return records.filter((record) => {
-      if (record.data.recordKind === MARKER_RECORD_KIND) return false;
+      if (
+        record.data.recordKind === MARKER_RECORD_KIND ||
+        record.data.recordKind === MEASURING_RECORD_KIND
+      ) {
+        return false;
+      }
       const reason = recordProblem(kind, record.data);
       if (reason) {
         result.ignoredRecords.push({ kind, id: record.id, node, reason });

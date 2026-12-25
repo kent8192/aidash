@@ -9,41 +9,7 @@ import type { Router } from "../lib/router.ts";
 import type { AppDeps } from "./deps.ts";
 import { reading, type ReportsRequest, writing } from "./request.ts";
 
-/** Gives this Placement's threshold to the viewer's follows opened on it. */
-async function refreshPaceThreshold(
-  page: ReportsRequest,
-  collection: {
-    node: string;
-    id: string;
-  },
-): Promise<void> {
-  if (!page.placement.placementId) return;
-  const { default_pace_threshold_ratio } = page.settings.default_follow_rules;
-  const link = page.pageLink();
-  for (const { record, data } of page.ownFollows()) {
-    if (
-      data.link !== link ||
-      data.rules.default_pace_threshold_ratio === default_pace_threshold_ratio
-    ) {
-      continue;
-    }
-    try {
-      await updateRecord(page.client, collection, record, {
-        rules: { default_pace_threshold_ratio },
-      });
-    } catch (err) {
-      // The next opening tries again.
-      if (
-        !(err instanceof AppApiError) ||
-        (err.status !== 409 && err.status !== 403)
-      ) {
-        throw err;
-      }
-    }
-  }
-}
-
-/** Remembers page opening, so the next Report can say what changed since. */
+/** Remembers this opening, so the next Report can say what changed since. */
 async function recordOpening(page: ReportsRequest): Promise<void> {
   const { state, client } = page;
   const collection = managedCollection(
@@ -77,7 +43,6 @@ async function recordOpening(page: ReportsRequest): Promise<void> {
       throw err;
     }
   }
-  await refreshPaceThreshold(page, collection);
 }
 
 export function registerViewRoutes(router: Router<AppDeps>): void {

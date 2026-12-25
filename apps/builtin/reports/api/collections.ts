@@ -13,6 +13,12 @@ import {
 /** Marks the Collections Reports may read and write. */
 export const MARKER_RECORD_KIND = "aidash.reports.collection";
 
+/**
+ * Guards one indicator's measurements: each measurement changes it at the
+ * version read before counting, so of two at once only one is written.
+ */
+export const MEASURING_RECORD_KIND = "aidash.reports.measuring";
+
 export interface CollectionStatus {
   node: string;
   kind: CollectionKind;

@@ -255,6 +255,7 @@ export function addTask(
     kanbanColumn: endedAt ? "ended" : "doing",
     startedByDuty: null,
     goalJudgment: null,
+    completedAt: endedAt ?? null,
     ...task,
   });
   if (endedAt || cost) {

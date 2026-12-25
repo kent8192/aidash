@@ -87,7 +87,7 @@ purgeAfter
 `;
 
 const DEFAULT_TASKS_SELECTION =
-  "items { id threadId node threadTitle cardNumber parentId title status kanbanColumn assignedAgent createdBy startedByDuty goalJudgment deadline createdAt updatedAt } total limit offset";
+  "items { id threadId node threadTitle cardNumber parentId title status kanbanColumn assignedAgent createdBy startedByDuty goalJudgment completedAt deadline createdAt updatedAt } total limit offset";
 const DEFAULT_RUNS_SELECTION =
   "items { id taskId threadId node agentId agentVersion status control startedAt endedAt costNanocredits unpricedCalls outputs { kind id } outputsHidden } total limit offset";
 const DEFAULT_DRIVE_SELECTION =

@@ -173,6 +173,7 @@ export interface FakeTask {
   kanbanColumn: string | null;
   startedByDuty: string | null;
   goalJudgment: string | null;
+  completedAt: string | null;
 }
 
 export interface FakeRun {
@@ -340,6 +341,8 @@ export class FakeAppApi {
   }> = [];
   /** The notice of each subject and idempotency key, by its ID. */
   private keyedNotices = new Map<string, string>();
+  /** The delivery time each idempotency key was first sent with. */
+  private keyedEvents = new Map<string, string | null>();
   events: Array<{
     node: string;
     topic: string;
@@ -664,6 +667,31 @@ export class FakeAppApi {
     };
   }
 
+  /** One key per person, and only for a built-in app acting for them. */
+  private appKey({ appVersionId, scriptToolVersion, subject }: FakeCaller) {
+    if (!appVersionId && !scriptToolVersion?.startsWith("aidash.")) return null;
+    const key = new Uint8Array(32);
+    key.set(new TextEncoder().encode(subject));
+    return btoa(String.fromCharCode(...key))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replaceAll("=", "");
+  }
+
+  /** A page's own Placement; a Script Run names one of the same app. */
+  private placementSettings(caller: FakeCaller, id?: string | null): Json {
+    if (caller.placement) {
+      return !id || id === caller.placement.placementId
+        ? caller.placement
+        : null;
+    }
+    if (!id || !caller.scriptToolVersion?.startsWith("aidash.")) return null;
+    const placed = [...this.callers.values()].find(
+      (c) => c.placement?.placementId === id,
+    );
+    return placed?.placement ?? null;
+  }
+
   private visible<T extends { node: string }>(
     items: T[],
     caller: FakeCaller,
@@ -684,9 +712,13 @@ export class FakeAppApi {
     const node = args.node as string;
     switch (name) {
       case "me":
-        return { tenant: "acme", subject: caller.subject };
+        return {
+          tenant: "acme",
+          subject: caller.subject,
+          appKey: this.appKey(caller),
+        };
       case "placementSettings":
-        return caller.placement ?? null;
+        return this.placementSettings(caller, args.id as string | null);
       case "settings": {
         const member = this.member(caller.subject);
         return {
@@ -896,6 +928,17 @@ export class FakeAppApi {
           key: (args.key as string) ?? null,
           deliverAt: (args.deliverAt as string) ?? null,
         };
+        const once = args.idempotencyKey as string | null | undefined;
+        if (once && this.keyedEvents.has(once)) {
+          const deliverAt = this.keyedEvents.get(once) ?? null;
+          return {
+            eventId: once,
+            delayed: deliverAt !== null,
+            deliverAt,
+            receivers: 0,
+          };
+        }
+        if (once) this.keyedEvents.set(once, event.deliverAt);
         if (event.key) {
           this.events = this.events.filter((e) => e.key !== event.key);
         }

@@ -27,6 +27,7 @@ import {
   assertIncludes,
   visit,
 } from "./support/harness.ts";
+import { sealOf } from "../domain/seal.ts";
 import { buildReportRouter } from "../tools/build_report_router.ts";
 import { dueChecks } from "../tools/report_clock.ts";
 
@@ -77,15 +78,25 @@ function fire(
   api: FakeAppApi,
   trigger: RouterInput["trigger"] = COMPLETED,
   subject = "bob",
+  event: unknown = { task_id: "x" },
 ): Promise<RouterAction> {
   return routeReport(
-    parseRouterInput(
-      JSON.stringify({ event: { task_id: "x" }, trigger, open_tasks: [] }),
-    ),
+    parseRouterInput(JSON.stringify({ event, trigger, open_tasks: [] })),
     appApi(api, `router-${subject}`),
     new Date(api.now),
   );
 }
+
+async function appKey(api: FakeAppApi, token: string): Promise<string> {
+  const { me } = await appApi(api, token).graphql<{ me: { appKey: string } }>(
+    "query Key { me { appKey } }",
+  );
+  return me.appKey;
+}
+
+/** The Delayed Event `sent` reaches the Duty. */
+const deliver = (api: FakeAppApi, sent: FakeAppApi["events"][number]) =>
+  fire(api, DELIVERED, "bob", sent.payload);
 
 async function refusal(work: Promise<unknown>): Promise<string> {
   try {
@@ -148,7 +159,7 @@ Deno.test(
   async () => {
     const { api, follow, kgi } = await reportDuty();
     // Someone else's idea of what was seen is not a baseline.
-    api.update(follow, { router: { seen: ["0:0"] } }, { subject: "dave" });
+    api.update(follow, { router: "AAAA" }, { subject: "dave" });
     assertEquals(await fire(api), { action: "drop" });
     assertEquals(api.notices, []);
     addMeasurement(api, "eng", kgi, 1, script("bob"));
@@ -158,44 +169,126 @@ Deno.test(
 );
 
 Deno.test(
-  "what a follow remembers cannot be guessed by those who may not read it",
+  "who lost a Node learns nothing about it from a follow, in any version",
   async () => {
-    const { api, kgi, follow } = await reportDuty();
-    const { router } = api.latest(api.record(follow)).data as unknown as {
-      router: { seen: string[] };
-    };
-    const hash = async (text: string) =>
-      [
-        ...new Uint8Array(
-          await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
-        ).slice(0, 8),
-      ]
-        .map((byte) => byte.toString(16).padStart(2, "0"))
-        .join("");
-    const keys = router.seen.map((entry) => entry.split(":")[0]);
-    // Knowing the KGI's ID is not enough: the hash needs an ID only `eng` shows.
-    const secret = api.collection("eng", "kgi").id;
-    assert(keys.includes(await hash(`${secret}\nkgi:${kgi}`)));
-    assert(!keys.includes(await hash(`\nkgi:${kgi}`)));
-    assert(!JSON.stringify(api.record(follow)).includes(secret));
+    const { api, kgi, follow } = await reportDuty({
+      every_time: "true",
+      mode: "selected",
+      node_ids: "eng",
+      kgi_ids: "",
+      duty_ids: "d-work",
+    });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+
+    // dave read `eng` before, so dave knows its IDs and can guess its values.
+    delete api.members.find((m) => m.subject === "dave")!.nodeRoles.eng;
+    const { recordVersions } = await appApi(api, "viewer-dave").graphql<{
+      recordVersions: Array<{ data: Record<string, unknown> }>;
+    }>(
+      `query Seen($node: String!, $id: ID!) {
+        recordVersions(node: $node, collectionName: "follow", recordId: $id) { data }
+      }`,
+      { node: "default", id: follow },
+    );
+    assertEquals(recordVersions.length, 3);
+    const shown = JSON.stringify(recordVersions);
+    for (const secret of [kgi, "d-work", '"eng"', "Throughput", "seen"]) {
+      assert(!shown.includes(secret), `the follow shows ${secret}`);
+    }
+    const seal = await sealOf(await appKey(api, "router-dave"));
+    const own = await sealOf(await appKey(api, "router-bob"));
+    for (const { data } of recordVersions) {
+      for (const field of ["selection", "router"]) {
+        assertEquals(await seal.open(field, data[field]), null);
+        assert(await own.open(field, data[field]), `bob reads ${field}`);
+        // One sealed field does not stand in for the other.
+        assertEquals(await own.open("another", data[field]), null);
+      }
+    }
   },
 );
 
+Deno.test("a seal's length does not tell how much it holds", async () => {
+  const { api } = await reportDuty();
+  const seal = await sealOf(await appKey(api, "router-bob"));
+  const lengths = await Promise.all(
+    [[], ["a"], Array(20).fill("a-node")].map(
+      async (value) => (await seal.close("selection", value)).length,
+    ),
+  );
+  assertEquals(new Set(lengths).size, 1);
+});
+
 Deno.test(
-  "a Node that Reports is not set up in is left out of notices, and the page says so",
+  "a follow that can no longer be opened says so until it is chosen again",
   async () => {
-    const { api } = await reportDuty({ every_time: "true" }, (api) => {
-      api.collections = api.collections.filter(
-        (c) => c.node !== "eng" || c.name !== "kgi",
-      );
+    const { api, follow } = await reportDuty();
+    api.update(follow, { selection: "AAAA" }, viaReports("bob"));
+    assertIncludes(await refusal(fire(api)), "save it again");
+    const bob = visit(api, "bob");
+    assertIncludes(
+      (await bob.get("/forms/follow")).html,
+      "can no longer be read",
+    );
+    const saved = await bob.post(`/follows/${follow}/edit`, {
+      expected_version: 2,
+      name: "My Report",
+      mode: "all_followed",
+      every_time: "true",
     });
-    addTask(api, "1", "eng", {
-      startedByDuty: "d-work",
-      endedAt: "2026-12-16T11:00:00Z",
-    });
+    assertEquals(saved.status, 200);
     assertEquals(await fire(api), { action: "drop" });
-    const { html } = await visit(api, "bob").get("/view");
-    assertIncludes(html, "Notices leave out its Duties until it is.");
+  },
+);
+
+Deno.test("completions at once open one interval", async () => {
+  const { api, kgi } = await reportDuty({ batch_minutes: 30 });
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  // Both have read the follow before either saves it, at different times.
+  let waiting = 0;
+  let release = () => {};
+  const both = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  api.beforeRequest = (name) => {
+    if (name !== "Reports_saveState" || waiting === 2) return;
+    waiting += 1;
+    if (waiting === 2) release();
+    return both;
+  };
+  const first = fire(api);
+  api.now = new Date("2026-12-16T12:00:05Z");
+  await Promise.all([first, fire(api)]);
+  assertEquals(api.events.length, 1);
+  const [opened] = api.events;
+  api.now = new Date(opened.deliverAt!);
+  assertEquals(await deliver(api, opened), { action: "act" });
+  assertEquals(api.notices.length, 1);
+});
+
+Deno.test(
+  "an interval whose Delayed Event was not sent is asked for again",
+  async () => {
+    for (const lost of ["before", "after"] as const) {
+      const { api, kgi } = await reportDuty({ batch_minutes: 30 });
+      addMeasurement(api, "eng", kgi, 5, script("bob"));
+      const fail = (name: string) => {
+        if (name === "Reports_openBatch") throw new Error("no answer");
+      };
+      if (lost === "before") api.beforeRequest = fail;
+      else api.afterRequest = fail;
+      await refusal(fire(api));
+      api.beforeRequest = api.afterRequest = null;
+      api.now = new Date("2026-12-16T12:10:00Z");
+      assertEquals(await fire(api), { action: "act" });
+      assertEquals(
+        api.events.map((e) => e.deliverAt),
+        ["2026-12-16T12:30:00.000Z"],
+        lost,
+      );
+      assertEquals(await fire(api), { action: "drop" });
+    }
   },
 );
 
@@ -298,8 +391,8 @@ Deno.test(
     const opened = {
       node: "default",
       topic: `reports.follow.${follow}`,
-      payload: { follow_id: follow },
-      key: `reports-batch-${follow}`,
+      payload: { follow_id: follow, deliver_at: "2026-12-16T12:30:00.000Z" },
+      key: `reports-batch-${follow}-2026-12-16T12:30:00.000Z`,
       deliverAt: "2026-12-16T12:30:00.000Z",
     };
     assertEquals(api.events, [opened]);
@@ -311,18 +404,25 @@ Deno.test(
     assertEquals(api.notices, []);
 
     api.now = new Date("2026-12-16T12:30:00Z");
-    assertEquals(await fire(api, DELIVERED), { action: "act" });
+    assertEquals(await deliver(api, opened), { action: "act" });
     assertEquals(
       api.notices.map((n) => n.body),
       ["KGI Throughput: 70 tasks"],
     );
     // The same delivery again has nothing left to tell.
-    assertEquals(await fire(api, DELIVERED), { action: "drop" });
+    assertEquals(await deliver(api, opened), { action: "drop" });
 
     // The next completion opens the next interval.
     api.now = new Date("2026-12-16T12:31:00Z");
     assertEquals(await fire(api), { action: "act" });
-    assertEquals(api.events[0].deliverAt, "2026-12-16T13:01:00.000Z");
+    assertEquals(api.events[1].deliverAt, "2026-12-16T13:01:00.000Z");
+    // The first interval's event says nothing about this one.
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await deliver(api, opened), { action: "drop" });
+    assertEquals(api.notices.length, 1);
+    api.now = new Date("2026-12-16T13:01:00Z");
+    assertEquals(await deliver(api, api.events[1]), { action: "act" });
+    assertEquals(api.notices.length, 2);
   },
 );
 
@@ -342,7 +442,7 @@ Deno.test(
       api.notices.map((n) => n.body),
       ["KGI Throughput: 65 tasks"],
     );
-    assertEquals(await fire(api, DELIVERED), { action: "drop" });
+    assertEquals(await deliver(api, opened), { action: "drop" });
     assertEquals(api.notices.length, 1);
   },
 );
@@ -381,13 +481,13 @@ Deno.test(
     assertEquals(await fire(api, DAILY), { action: "act" });
     assertIncludes(api.notices[0].body, "Throughput is below target by 10%");
 
-    // Another threshold since then counts from the next time bob looks.
-    const viewer = api.callers.get("viewer-bob");
-    assert(viewer?.placement);
-    viewer.placement.settings = {
-      default_follow_rules: { default_pace_threshold_ratio: 0.5 },
-    };
-    await visit(api, "bob").post("/open");
+    // Another threshold counts at once, without bob opening the page.
+    for (const { placement } of api.callers.values()) {
+      if (!placement) continue;
+      placement.settings = {
+        default_follow_rules: { default_pace_threshold_ratio: 0.5 },
+      };
+    }
     api.now = new Date("2026-12-17T12:00:00Z");
     assertEquals(await fire(api, DAILY), { action: "drop" });
   },
