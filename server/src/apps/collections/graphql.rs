@@ -1438,7 +1438,8 @@ impl QueryRoot {
 	}
 
 	/// The settings of the page's own Placement. A Script tool has none, so one
-	/// of a built-in app names a Placement of that app by its `id`.
+	/// of a built-in app names a Placement of that app by its `id`, and reads it
+	/// only when this person may open it.
 	async fn placement_settings(
 		&self,
 		ctx: &Context<'_>,
@@ -1456,18 +1457,25 @@ impl QueryRoot {
 			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
 				.await
 				.map_err(app_api_script::gql_error)?;
-			let spec = crate::apps::tenant_apps::trials::spec_of_place(
-				&mut **access.tx,
-				&gql.identity.tenant,
-				&gql.identity.subject,
-				placement_id,
-			)
-			.await;
+			let spec = match (own, app) {
+				(None, Some(app)) => {
+					crate::apps::tenant_apps::reach::spec_shown(&mut access, &app.id, placement_id)
+						.await
+				}
+				_ => {
+					crate::apps::tenant_apps::trials::spec_of_place(
+						&mut **access.tx,
+						&gql.identity.tenant,
+						&gql.identity.subject,
+						placement_id,
+					)
+					.await
+				}
+			};
 			let spec = access
 				.finish(spec)
 				.await
-				.map_err(app_api_script::gql_error)?
-				.filter(|spec| own.is_some() || app.is_some_and(|app| app.id == spec.app_id));
+				.map_err(app_api_script::gql_error)?;
 			return Ok(spec.map(|spec| PlacementSettingsObject {
 				placement_id: Some(ID(spec.id.to_string())),
 				node: spec.node.map(|node| node.to_string()),

@@ -281,7 +281,8 @@ mod tests {
 			Some(&(entry.version.as_str(), digest.as_str())),
 			"configuring-apps-and-scripts changed: raise its version and add the digest"
 		);
-		let versions: BTreeSet<_> = digests.iter().map(|(version, _)| version).collect();
+		let versions: std::collections::BTreeSet<_> =
+			digests.iter().map(|(version, _)| version).collect();
 		assert_eq!(versions.len(), digests.len(), "a version keeps its digest");
 	}
 }

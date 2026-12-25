@@ -298,6 +298,27 @@ impl Viewer {
 	}
 }
 
+/// The configuration of `app`'s Placement `id`, when this person may open it.
+/// Nobody else learns that it exists.
+pub(crate) async fn spec_shown(
+	access: &mut Access,
+	app: &str,
+	id: Uuid,
+) -> Result<Option<PlacementSpec>> {
+	let tenant = access.identity.tenant.clone();
+	let Some(placed) = repository::get_placement(&mut **access.tx, &tenant, id)
+		.await?
+		.filter(|placed| placed.spec.app_id == app)
+	else {
+		return Ok(None);
+	};
+	let opens = Viewer::of(access)
+		.await?
+		.opens(access, builtins::shipped()?, &placed, None)
+		.await?;
+	Ok(opens.then_some(placed.spec))
+}
+
 const REFUSED: Error = Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
 
 /// The Nodes the app holding a Viewer Token reaches as `access` finds the
