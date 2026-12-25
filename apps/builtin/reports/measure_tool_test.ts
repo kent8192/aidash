@@ -319,10 +319,12 @@ Deno.test("a deleted measurement can be made again", async () => {
   const api = tenant();
   const kgi = kgiOf(api, "bob");
   addTask(api, "1", "eng", { endedAt: ago(api, 60) });
-  await run(api, "bob", measured(kgi));
-  api.remove(values(api)[0].id, viaReports("bob"));
-  const { result } = await run(api, "bob", measured(kgi));
-  assertEquals([result.status, result.value], ["ok", 1]);
+  // Nobody can use up the IDs a measurement may take.
+  for (let time = 0; time < 6; time += 1) {
+    const { result } = await run(api, "bob", measured(kgi));
+    assertEquals([result.status, result.value], ["ok", 1]);
+    api.remove(values(api)[0].id, viaReports("bob"));
+  }
 });
 
 Deno.test(

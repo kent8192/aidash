@@ -37,7 +37,7 @@ TICK = timedelta(microseconds=1)
 PAGE = 1000
 VERSION_PAGE = 100
 PAGING_ATTEMPTS = 3
-WRITE_ATTEMPTS = 10
+WRITE_ATTEMPTS = 5
 DELETE_BATCH = 200
 
 records = aidash_data.records
@@ -504,9 +504,11 @@ def measure_once(
             {**common, "status": "failed", "value": None, "error": reason[:500], "measuredAt": format_time(now)}
         ]
     # Runs that saw the same last measurement ask for the same Record ID, so
-    # only one of them writes. The others look again.
+    # only one of them writes. The others look again. Anyone who may write here
+    # could take these IDs first, so the last attempt asks for one of its own.
     follows = f"{indicator_id}/{last['id'] if last else 'first'}/{attempt}"
-    first_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{TOOL_VERSION}/{follows}"))
+    shared = uuid.uuid5(uuid.NAMESPACE_URL, f"{TOOL_VERSION}/{follows}")
+    first_id = str(uuid.uuid4() if attempt == WRITE_ATTEMPTS - 1 else shared)
     first, *others = written
     measurements.batch(
         [
