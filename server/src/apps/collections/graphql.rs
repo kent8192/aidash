@@ -168,7 +168,7 @@ fn write_context(
 		.map(|key| {
 			app_api_script::record_write_key(
 				&gql.scope,
-				&gql.identity.subject,
+				&gql.identity,
 				operation,
 				node,
 				collection_id,

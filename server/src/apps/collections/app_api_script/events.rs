@@ -122,7 +122,7 @@ pub async fn emit_event(
 			request_key(
 				"event",
 				scope,
-				&identity.subject,
+				identity,
 				&[node.as_str(), topic],
 				once,
 				&json!({ "payload": event.payload, "key": key, "delayed": delay.is_some() }),

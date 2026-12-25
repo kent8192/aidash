@@ -1962,11 +1962,39 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 		.execute(env.driver())
 		.await
 		.unwrap();
-	let late = env.graphql(&alice, &insert, first).await;
-	assert_eq!(
-		late["errors"][0]["extensions"]["code"], "DUPLICATE_KEY",
-		"{late}"
-	);
+	conflicts(&env.graphql(&alice, &insert, first).await);
+	// Nor does an update under its old key and another expected version.
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 2")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let rewritten = env.count(versions).await;
+	let newer = json!({ "n": node, "id": id, "v": 7, "patch": { "amount": 2 }, "key": "k" });
+	conflicts(&env.graphql(&alice, &update, newer).await);
+	assert_eq!(env.count(versions).await, rewritten);
+
+	// A purged Record does not come back under the key that made it, and a new
+	// key makes another one.
+	let short = json!({ "n": node, "data": { "code": "C-1" }, "key": "short" });
+	let made = env.graphql(&alice, &insert, short.clone()).await;
+	let short_lived = &made["data"]["insertRecord"]["record"]["id"];
+	let gone = json!({ "n": node, "id": short_lived, "v": 1 });
+	let gone = env.graphql(&alice, &delete, gone).await;
+	assert_eq!(gone["data"]["deleteRecord"]["version"], 2, "{gone}");
+	maintenance::sweep_at(&env.federation.store, Utc::now() + Duration::days(31))
+		.await
+		.unwrap();
+	let made_before = "SELECT count(*) FROM collection_records WHERE data->>'code' = 'C-1'";
+	assert_eq!(env.count(made_before).await, 0);
+	conflicts(&env.graphql(&alice, &insert, short.clone()).await);
+	let other = json!({ "n": node, "data": { "code": "C-2" }, "key": "short" });
+	conflicts(&env.graphql(&alice, &insert, other).await);
+	assert_eq!(env.count(made_before).await, 0);
+	let fresh = json!({ "n": node, "data": { "code": "C-1" }, "key": "fresh" });
+	let fresh = env.graphql(&alice, &insert, fresh).await;
+	assert!(fresh.get("errors").is_none(), "{fresh}");
+	assert_eq!(env.count(made_before).await, 1);
 
 	for key in ["", " ", "a\0b", &"x".repeat(257)] {
 		let refused = env

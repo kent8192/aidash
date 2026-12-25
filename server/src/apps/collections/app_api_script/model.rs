@@ -148,7 +148,7 @@ pub async fn generate_with_model(
 			request_key(
 				"model",
 				scope,
-				&identity.subject,
+				identity,
 				&[node.as_str()],
 				key,
 				&json!({

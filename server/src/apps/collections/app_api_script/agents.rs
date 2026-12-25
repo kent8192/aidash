@@ -254,7 +254,16 @@ async fn create(
 	let once = input
 		.idempotency_key
 		.as_deref()
-		.map(|key| request_key("agent", scope, &subject, &[node.as_str()], key, &asked))
+		.map(|key| {
+			request_key(
+				"agent",
+				scope,
+				&access.identity,
+				&[node.as_str()],
+				key,
+				&asked,
+			)
+		})
 		.transpose()?;
 	// The key is the caller's, whichever Thread it names, so it is taken before
 	// a Task is made in one. A repeat finds that Task and its call below.
