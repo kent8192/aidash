@@ -1532,3 +1532,35 @@ async fn app_proxy_injects_viewer_token_forwards_htmx_and_strips_token_from_resp
 	);
 	assert_eq!(decode_http_body(&head_lower, raw_body), "<div>saved</div>");
 }
+
+/// An endless upload is refused at the limit, not after it was read (#1658).
+#[rstest::rstest]
+#[case::fits(Some(2), Ok(8))]
+#[case::endless(None, Err(hyper::http::StatusCode::PAYLOAD_TOO_LARGE))]
+#[tokio::test]
+async fn a_forwarded_body_is_read_only_up_to_its_limit(
+	#[case] frames: Option<usize>,
+	#[case] expected: Result<usize, hyper::http::StatusCode>,
+) {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	let read = AtomicUsize::new(0);
+	let body = StreamBody::new(Box::pin(futures_util::stream::unfold((), |()| {
+		let next = read.fetch_add(1, Ordering::SeqCst);
+		async move {
+			frames.is_none_or(|frames| next < frames).then(|| {
+				(
+					Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"1234"))),
+					(),
+				)
+			})
+		}
+	})));
+	let collected = bounded(body, 8).await;
+	assert_eq!(
+		collected
+			.map(|bytes| bytes.len())
+			.map_err(|(status, _)| status),
+		expected
+	);
+	assert_eq!(read.load(Ordering::SeqCst), 3);
+}

@@ -67,7 +67,8 @@ def _matches_type(value: Any, expected: str) -> bool:
     if expected == "string":
         return isinstance(value, str)
     if expected == "integer":
-        return _is_int(value)
+        # JSON Schema has one number type: 1.0 is an integer, as the server says.
+        return _is_number(value) and value == int(value)
     if expected == "number":
         return _is_number(value)
     if expected == "boolean":

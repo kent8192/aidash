@@ -1,7 +1,7 @@
 //! Calls an app's screen makes to the Script tools of its own package. They run
 //! in the App Pod as the viewer (#1658 d22, #1657 d8), so they get no Run.
 use super::super::repositories::script_tools::{
-	self, Ending, InvocationStatus, NewInvocation, StartInvocationOutcome,
+	self, Dispatch, Ending, InvocationStatus, NewInvocation, StartInvocationOutcome,
 };
 use super::script_calls::{Call, check_input, runnable, script_config, visible};
 use super::script_deps::ValidatedDependencyLock;
@@ -20,7 +20,7 @@ use aidash_domain::app_api::{AppCallerKind, AppCallerScope, AppTokenClaims, Decl
 use aidash_domain::identity::tenant_administration::NODE_USE;
 use aidash_domain::nodes::NodeName;
 use aidash_domain::registry::EntityRef;
-use aidash_domain::tool::script::{ScriptReplay, ScriptToolConfig};
+use aidash_domain::tool::script::ScriptToolConfig;
 use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
@@ -143,11 +143,7 @@ pub(crate) async fn run(
 			),
 		},
 		Ok(Err(reason)) => (InvocationStatus::Failed, None, Some(reason)),
-		Err(lost) => (
-			lost.status(record.replay),
-			None,
-			Some(lost.error.to_string()),
-		),
+		Err(lost) => (lost.status(), None, Some(lost.error.to_string())),
 	};
 	f.store
 		.pool
@@ -182,11 +178,13 @@ struct Lost {
 }
 
 impl Lost {
-	fn status(&self, replay: ScriptReplay) -> InvocationStatus {
-		if self.sent && replay == ScriptReplay::Unsafe {
+	/// As for a call in a Run: whether a sent one may be repeated is its replay
+	/// class's to say, not the status's.
+	fn status(&self) -> InvocationStatus {
+		if self.sent {
 			InvocationStatus::Uncertain
 		} else {
-			InvocationStatus::Failed
+			InvocationStatus::Refused
 		}
 	}
 }
@@ -240,13 +238,24 @@ async fn run_in_pod(
 	)
 	.map_err(unsent)?;
 	let tenant = TenancyScope::tenant(&record.tenant).map_err(|error| unsent(error.into()))?;
-	f.store
+	let dispatch = f
+		.store
 		.pool
 		.scoped_with(outside, &tenant, async |tx| {
 			script_tools::mark_dispatched(&mut *tx, &record.tenant, record.id, Utc::now()).await
 		})
 		.await
 		.map_err(unsent)?;
+	match dispatch {
+		Dispatch::First => {}
+		// Only the request that made the call runs it, once.
+		Dispatch::Repeated => {
+			return Err(sent(Error::Conflict("the call was already sent".into())));
+		}
+		Dispatch::Ended(_) => {
+			return Err(unsent(Error::Conflict("the call already ended".into())));
+		}
+	}
 	// The package names its tools without the app's prefix.
 	let name = record
 		.tool_id
@@ -312,15 +321,13 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case::never_sent(false, ScriptReplay::Unsafe, InvocationStatus::Failed)]
-	#[case::unsafe_and_sent(true, ScriptReplay::Unsafe, InvocationStatus::Uncertain)]
-	#[case::repeatable(true, ScriptReplay::Idempotent, InvocationStatus::Failed)]
-	fn a_lost_call_is_uncertain_only_when_it_may_have_changed_something(
+	#[case::never_sent(false, InvocationStatus::Refused)]
+	#[case::no_answer(true, InvocationStatus::Uncertain)]
+	fn a_lost_call_was_refused_or_its_end_is_not_known(
 		#[case] sent: bool,
-		#[case] replay: ScriptReplay,
 		#[case] status: InvocationStatus,
 	) {
 		let error = Error::Unavailable("gone".into());
-		assert_eq!(Lost { sent, error }.status(replay), status);
+		assert_eq!(Lost { sent, error }.status(), status);
 	}
 }

@@ -140,6 +140,8 @@ export interface MeInfo {
 export interface NotifyResult {
   id: string;
   createdAt: string;
+  /** The key had sent this notice before, so nothing was sent now. */
+  deduplicated: boolean;
 }
 
 /** Result returned by `events.send(...)` and `events.sendLater(...)` (`emitEvent`). */

@@ -2917,14 +2917,23 @@ pub(crate) async fn insert_notification(
 	Ok(())
 }
 
+/// Which notice is in the bell. It does not repeat what the notice says: when
+/// the key was used before, another Run may have written that one from data this
+/// caller has no record of reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeReceipt {
+	pub id: Uuid,
+	pub created_at: DateTime<Utc>,
+	/// The key had sent this notice before, so nothing was sent now.
+	pub deduplicated: bool,
+}
+
 /// Puts `row` in its recipient's bell unless its key did so before. Of two at
-/// once the second waits for the first. Returns `row` under the ID and time of
-/// the notice in the bell. What that one says stays unsaid: another Run may have
-/// written it from data this caller has no record of reading.
+/// once the second waits for the first.
 async fn insert_notification_once(
 	tx: &mut dyn TransactionExecutor,
-	mut row: AppNotificationRow,
-) -> Result<AppNotificationRow> {
+	row: AppNotificationRow,
+) -> Result<NoticeReceipt> {
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("app_notifications"))
 		.columns(
@@ -2972,7 +2981,11 @@ async fn insert_notification_once(
 		.map_err(framework)?
 		.rows_affected;
 	if sent == 1 {
-		return Ok(row);
+		return Ok(NoticeReceipt {
+			id: row.id,
+			created_at: row.created_at,
+			deduplicated: false,
+		});
 	}
 	let first = AppNotificationRow::objects()
 		.filter(AppNotificationRow::field_tenant().eq(row.tenant.clone()))
@@ -2983,8 +2996,11 @@ async fn insert_notification_once(
 		.map_err(framework)?
 		.pop()
 		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))?;
-	row.created_at = first.created_at;
-	Ok(row)
+	Ok(NoticeReceipt {
+		id: first.id,
+		created_at: first.created_at,
+		deduplicated: true,
+	})
 }
 
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
@@ -2997,7 +3013,7 @@ pub async fn send_notification(
 	body: &str,
 	link: Option<&str>,
 	idempotency_key: Option<&str>,
-) -> Result<AppNotificationView> {
+) -> Result<NoticeReceipt> {
 	let trimmed_title = title.trim();
 	validate_notification_text(trimmed_title, body)?;
 	let validated_link = match link {
@@ -3064,18 +3080,12 @@ pub async fn send_notification(
 		Some(_) => insert_notification_once(&mut **access.tx, row).await,
 		None => insert_notification(&mut **access.tx, &row)
 			.await
-			.map(|()| row),
-	}
-	.map(|row| AppNotificationView {
-		id: row.id,
-		node: row.node,
-		title: row.title,
-		body: row.body,
-		link: row.link,
-		source_kind: row.source_kind,
-		created_at: row.created_at,
-		read_at: row.read_at,
-	});
+			.map(|()| NoticeReceipt {
+				id,
+				created_at: now,
+				deduplicated: false,
+			}),
+	};
 	access.finish(result).await
 }
 

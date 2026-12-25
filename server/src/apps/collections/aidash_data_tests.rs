@@ -1195,12 +1195,12 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	let (_st, sent) = graphql_token(
 		&env,
 		&notify_token,
-		r#"mutation { notify(title: "Report ready", body: "KPI updated.", link: "/collaboration?channel=abc") { id title body link sourceKind } }"#,
+		r#"mutation { notify(title: "Report ready", body: "KPI updated.", link: "/collaboration?channel=abc") { id createdAt deduplicated } }"#,
 		json!({}),
 	)
 	.await;
 	assert!(sent["errors"].is_null(), "{sent}");
-	assert_eq!(sent["data"]["notify"]["sourceKind"], "viewer_token");
+	assert_eq!(sent["data"]["notify"]["deduplicated"], false, "{sent}");
 
 	// #1658 d45: an app sends events only when its version declares `events:emit`,
 	// and nothing that starts work passes a token that was narrowed to reads.
@@ -1288,16 +1288,15 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	let (_st, script_sent) = graphql_token(
 		&env,
 		&script_notify_token,
-		r#"mutation { notify(title: "Duty digest", body: "Threshold crossed.", link: "/settings?view=schedules") { id sourceKind } }"#,
+		r#"mutation { notify(title: "Duty digest", body: "Threshold crossed.", link: "/settings?view=schedules") { id } }"#,
 		json!({}),
 	)
 	.await;
 	assert!(script_sent["errors"].is_null(), "{script_sent}");
-	assert_eq!(script_sent["data"]["notify"]["sourceKind"], "script_run");
 	// Two at once under one key, and a later one that says something else, ring once.
 	let keyed = |title: &str| {
 		format!(
-			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id title createdAt }} }}"#
+			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id createdAt deduplicated }} }}"#
 		)
 	};
 	let first = keyed("First");
@@ -1305,16 +1304,25 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		graphql_token(&env, &script_notify_token, &first, json!({})),
 		graphql_token(&env, &script_notify_token, &first, json!({}))
 	);
+	let notice = one["data"]["notify"]["id"].clone();
+	let read = env
+		.graphql(
+			&alice,
+			"mutation($id: ID!) { markNotificationRead(id: $id) }",
+			json!({ "id": notice }),
+		)
+		.await;
+	assert_eq!(read["data"]["markNotificationRead"], true, "{read}");
 	let (_, late) = graphql_token(&env, &script_notify_token, &keyed("Second"), json!({})).await;
-	assert_eq!(one["data"]["notify"]["title"], "First", "{one}");
-	assert_eq!(one, two);
-	assert_eq!(late["data"]["notify"]["id"], one["data"]["notify"]["id"]);
-	assert_eq!(
-		late["data"]["notify"]["createdAt"],
-		one["data"]["notify"]["createdAt"]
-	);
-	// Another Run may have written the first one, so its words are not told.
-	assert_eq!(late["data"]["notify"]["title"], "Second", "{late}");
+	// Every answer names the one notice in the bell, and only one sent it.
+	let receipts = [&one, &two, &late].map(|answer| &answer["data"]["notify"]);
+	for receipt in receipts {
+		assert_eq!(receipt["id"], notice, "{receipt}");
+		assert_eq!(receipt["createdAt"], receipts[0]["createdAt"], "{receipt}");
+	}
+	let sent = |receipt: &Value| receipt["deduplicated"] == false;
+	assert_eq!(receipts.iter().filter(|receipt| sent(receipt)).count(), 1);
+	assert!(!sent(receipts[2]), "{late}");
 
 	let alice_notes = env
 		.graphql(
@@ -1323,6 +1331,21 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			json!({}),
 		)
 		.await;
+	let kept = alice_notes["data"]["myNotifications"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|kept| kept["id"] == notice)
+		.unwrap();
+	assert_eq!(kept["title"], "First");
+	assert!(kept["readAt"].is_string(), "{kept}");
+	let kinds: BTreeSet<_> = alice_notes["data"]["myNotifications"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|kept| kept["sourceKind"].as_str().unwrap())
+		.collect();
+	assert_eq!(kinds, BTreeSet::from(["script_run", "viewer_token"]));
 	let bob_notes = env
 		.graphql(&bob, r#"query { myNotifications { id title } }"#, json!({}))
 		.await;

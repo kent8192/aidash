@@ -87,6 +87,22 @@ pub(crate) async fn end(
 	Ok(ended)
 }
 
+/// Refuses a call whose command nobody sent. `None` when it had ended or another
+/// worker sent it, whose command keeps its credential.
+pub(crate) async fn refuse_unsent(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	invocation: Uuid,
+	reason: &str,
+) -> Result<Option<InvocationRecord>> {
+	let refused = script_tools::refuse_unsent(tx, tenant, invocation, reason, Utc::now()).await?;
+	if refused.is_some() {
+		revoke_invocation_credentials_in(tx, tenant, invocation).await?;
+		stop_waited(tx, tenant, invocation).await?;
+	}
+	Ok(refused)
+}
+
 /// What is true of a call whose Run ended while it was open. Nobody saw the end
 /// of a script that was sent; one that only reads changed nothing either way.
 fn interrupted(record: &InvocationRecord) -> Ending<'static> {
