@@ -278,12 +278,12 @@ impl Controller {
 			// The Pod did not answer this time. The script may go on.
 			None => Ok(script::running(operation)),
 		};
-		let record = match self.settle(&id, reason).await {
+		let record = match self.settle(&id, reason.map(Stop::with_left)).await {
 			Ok(record) => record,
 			Err(error) => return unknown(error),
 		};
 		if let Some(left) = record["left_running"].as_str() {
-			match self.settle(left, Some("stopped")).await {
+			match self.settle(left, Some(Stop::operation("stopped"))).await {
 				Ok(left) if active(&left) => return Ok(script::running(operation)),
 				Ok(_) => {}
 				Err(error) => return unknown(error),
