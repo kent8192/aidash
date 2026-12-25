@@ -3576,6 +3576,32 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_a_steps_store_opens_nothing_on_the_steps_token(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        path = "server/src/store.rs"
+        sites = ((path, "impl Port for RunStore", frozenset({"beside"})),)
+        source = (
+            "impl Port for RunStore {\n"
+            "  async fn read(&self, outside: &mut OutsideTx) {\n"
+            "    self.beside(outside, move |store, outside| {\n"
+            "      Box::pin(async move { store.pool.scoped_with(outside, work).await })\n"
+            "    }).await\n"
+            "  }\n"
+            "}\n"
+        )
+        tree.write(path, source)
+        self.assertEqual(static_checks.check_step_lease(tree.root, sites=sites), [])
+        tree.write(
+            path,
+            source.replace("  }\n}\n", "    self.pool.scoped_with(outside, work).await\n  }\n}\n"),
+        )
+        errors = static_checks.check_step_lease(tree.root, sites=sites)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith(f"{path}:6:"))
+        tree.write(path, "struct Other;\n")
+        self.assertIn("stale", static_checks.check_step_lease(tree.root, sites=sites)[0])
+
     def test_only_the_worker_authority_lends_its_lease(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

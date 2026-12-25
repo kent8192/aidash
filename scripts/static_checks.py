@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|step-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -4758,6 +4758,78 @@ def check_lent_lease(root):
     return errors
 
 
+# The code that works for a step on the token of its task, and the calls that may
+# take that token there. A step that calls tools holds its authority lease (ADR
+# 0010), so a call that opens a transaction on the token is refused at run time.
+# `beside` and `ask` open beside the lease, and the others go through the
+# authority that holds it.
+STEP_LEASE_SITES = (
+    (
+        "server/src/apps/execution/repositories/agent.rs",
+        "impl ExecutionStore for RunStore",
+        frozenset({"beside"}),
+    ),
+    (
+        "server/src/apps/execution/repositories/agent.rs",
+        "impl ExecutionHome for NativeHome",
+        frozenset(
+            {
+                "ask",
+                "conductor_context",
+                "handoff_answer",
+                "observation",
+                "observation_fitted",
+                "pending_playbook_omissions",
+                "plan_wake",
+            }
+        ),
+    ),
+    (
+        "server/src/apps/execution/repositories/worker.rs",
+        "async fn invoke",
+        frozenset({"advance", "open_stint"}),
+    ),
+)
+STEP_TOKEN_CLOSURE = re.compile(r"\|[^|;{}]*\boutside\|\s*\{")
+STEP_TOKEN_USE = re.compile(r"\boutside\b(?!\s*:)")
+STEP_TOKEN_CALLEE = re.compile(r"(\w+)\(\s*(?:&mut\s*\*\s*)?\Z")
+
+
+def check_step_lease(root, *, sites=STEP_LEASE_SITES):
+    """A step's own database work opens beside its authority lease (ADR 0010, ADR 0234)."""
+    errors = []
+    for rel, header, takers in sites:
+        path = root / rel
+        if not path.is_file():
+            continue
+        clean = _strip_test_items(*_scan_rust_lex(path.read_text()))[1]
+        start = clean.find(header)
+        if start < 0:
+            errors.append(f"scripts/static_checks.py: stale STEP_LEASE_SITES entry {rel}: `{header}`")
+            continue
+        brace = clean.index("{", start)
+        end = _balanced_end(clean, brace, "{", "}")
+        at = brace
+        while use := STEP_TOKEN_USE.search(clean, at, end):
+            closure = STEP_TOKEN_CLOSURE.search(clean, at, end)
+            if closure and closure.start() < use.start():
+                # The closure's `outside` is the token of the child it runs in.
+                at = _balanced_end(clean, closure.end() - 1, "{", "}")
+                continue
+            at = use.end()
+            callee = STEP_TOKEN_CALLEE.search(clean[brace : use.start()])
+            if callee and callee.group(1) in takers:
+                continue
+            if clean[: use.start()].endswith("let _ = "):
+                continue
+            line = clean.count("\n", 0, use.start()) + 1
+            errors.append(
+                f"{rel}:{line}: the step can hold its authority lease here, so its token opens "
+                "no transaction; run the work with `beside_step` (ADR 0010, ADR 0234)"
+            )
+    return errors
+
+
 def check_da_revocation(root, route_checks=None, public_checks=None):
     """Ensure every mutating DA/administered route checks DA revocation inside its tx (ADR 0234)."""
     errors = []
@@ -6928,6 +7000,7 @@ def check_orm_queries(root):
 CHECKS = {
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
+    "step-lease": check_step_lease,
     "lock-order": check_lock_order,
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
