@@ -54,8 +54,10 @@ if [[ -n "$archive_mode" ]]; then
     exit 2
   fi
   archive="$PWD/rust-tests-$partition.tar.gz"
-  # A failed-job rerun can outlive the successful producer's artifact.
-  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ${GITHUB_RUN_ATTEMPT:-1} -gt 1 ]]; then
+  # A missing archive may rebuild only on a rerun or after guarded empty-download
+  # verification sets AIDASH_ALLOW_ARCHIVE_REBUILD=1 (ADR 0263, ADR 0264).
+  if [[ "$archive_mode" == run-archive && ! -e "$archive" &&
+        ( ${GITHUB_RUN_ATTEMPT:-1} -gt 1 || "${AIDASH_ALLOW_ARCHIVE_REBUILD:-0}" == 1 ) ]]; then
     echo "Archive expired. Rebuilding $partition for shard $shard with locked dependencies."
     archive_mode=
   fi

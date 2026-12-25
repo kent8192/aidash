@@ -937,6 +937,7 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 #[tokio::test]
 async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 	const CHILD_DB: &str = "AIDASH_TEST_PLAN_DISCONNECT_DB";
+	const CHILD_DONE_MARKER: &str = "AIDASH_PLAN_DISCONNECT_CHILD_COMPLETED";
 	if let Ok(url) = std::env::var(CHILD_DB) {
 		let pool = sqlx::PgPool::connect(&url).await.unwrap();
 		let store = Arc::new(MemoryStore::default());
@@ -958,6 +959,7 @@ async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 			Err(Error::NotFound(_))
 		));
 		pool.close().await;
+		println!("{CHILD_DONE_MARKER}");
 		return;
 	}
 
@@ -980,22 +982,30 @@ async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 				.unwrap(),
 		);
 	}
+	let test_name = std::thread::current()
+		.name()
+		.expect("libtest names its test thread")
+		.to_owned();
+	assert!(
+		test_name.ends_with("loopback_disconnect_in_another_process_retires_the_listeners"),
+		"unexpected libtest thread name: {test_name}"
+	);
 	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
 	child
-		.args([
-			"--exact",
-			"loopback_disconnect_in_another_process_retires_the_listeners",
-		])
+		.args(["--exact", &test_name, "--nocapture"])
 		.env(CHILD_DB, &fixture.url)
 		.kill_on_drop(true);
 	let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
 		.await
 		.unwrap()
 		.unwrap();
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(
-		output.status.success(),
-		"{}",
-		String::from_utf8_lossy(&output.stdout)
+		output.status.success()
+			&& stdout.contains("1 passed; 0 failed; 0 ignored")
+			&& stdout.contains(CHILD_DONE_MARKER),
+		"child disconnect process did not execute its test case:\n{stdout}\n{stderr}"
 	);
 	assert_eq!(table_text(&fixture.f, "plan_authorizations").await, "");
 

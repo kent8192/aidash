@@ -1,7 +1,7 @@
 //! The server's database login (#262): a login that row-level security would
 //! not bind is refused, and session state never passes between pool borrowers.
 use super::native_database::{
-	ADMIN, DatabaseFixture, OWNER, database, postgres_container, with_login,
+	ADMIN, DatabaseFixture, OWNER, durable_database as database, postgres_container, with_login,
 };
 use aidash_server::database::runtime;
 use rstest::rstest;

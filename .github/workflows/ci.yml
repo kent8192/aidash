@@ -361,12 +361,22 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
-      - uses: docker/setup-buildx-action@f87e5991a6d172054b4087a40e8e0b5a5461e7c # v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build
         env:
-          AIDASH_DOCKER_GHA_CACHE: "1"
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
         run: |
           scripts/build-test-postgres.sh
           profile=$(mktemp -d)

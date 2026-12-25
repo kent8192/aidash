@@ -56,14 +56,17 @@ This splits large unit-test and consolidated integration binaries without
 running each test in a separate process. Parameterized cases retain their full
 identities, and default concurrency is `RUST_TEST_THREADS=4`.
 `scripts/test-rust.sh --coverage --partition NAME --shard 1` prepares the
-extension-enabled PostgreSQL image (cached through Docker Buildx `type=gha` in
-CI), starts one shared PostgreSQL and NATS container pair via `aidash-test-env`
-for non-`foundation` partitions, injects their URLs so every test binary clones
-an on-demand migrated template database (`STRATEGY FILE_COPY`), and writes
-`coverage/rust-NAME-1.lcov`; shard 2 writes `-2.lcov`. Omitting `--shard` runs
-the complete partition.
+extension-enabled PostgreSQL image (prebuilt in CI through
+`docker/build-push-action` with `type=gha` layer caching and reused via
+`AIDASH_TEST_POSTGRES_PREBUILT=1`), starts one shared PostgreSQL and NATS
+container pair via `aidash-test-env` for non-`foundation` partitions, injects
+their URLs so every test binary clones an on-demand migrated template database
+(`STRATEGY FILE_COPY`), and writes `coverage/rust-NAME-1.lcov`; shard 2 writes
+`-2.lcov`. Omitting `--shard` runs the complete partition.
 Each build and test job first runs `scripts/free-ci-runner-disk.sh`, which
-removes preinstalled toolchains no Rust test uses.
+removes preinstalled toolchains no Rust test uses, and activates runner swap
+with `scripts/setup-ci-swap.sh` (re-verifying active swap and the root disk
+reserve after cache restore in build jobs).
 
 The uploader waits for all sixteen jobs and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
@@ -75,16 +78,20 @@ linking: `build-foundation` builds `crates/*` and uploads
 `rust-tests-foundation`, and `build-server` compiles `aidash_server` once with
 its library tests, the ten integration test binaries, required `CARGO_BIN_EXE_*`
 binaries (`aidash`, `manage`, `local-dev-db`), and `aidash-test-env`, uploading each server
-partition archive and deleting each `.tar.gz` immediately after upload to stay
+partition archive alongside `BUILD_SHA` and `rust-tests-<partition>.sha256` and
+deleting each `.tar.gz` and checksum manifest immediately after upload to stay
 within runner disk limits. Both shards of a partition download that partition's
-archive from the same run. Each uses `--coverage --run-archive --shard N` at the
-same absolute workspace path with an empty coverage target, runs the usual
+archive from the same run. `scripts/restore-rust-partition.sh` verifies
+`BUILD_SHA` and exact SHA-256 digests before installing `cargo-llvm-cov` and
+restoring the archive. Each shard uses `--coverage --run-archive --shard N` at
+the same absolute workspace path with an empty coverage target, runs the usual
 shard selector and generates its own workspace report with `cargo llvm-cov report`.
-Build archives expire after one day. If the archive has expired, rerun failed
-jobs on the unchanged head as usual. The retried shard installs its build
-prerequisites and runs the locked single-step coverage command for its original
-partition and shard. A missing archive on the first attempt, a partial download
-or an unreadable archive still fails the job.
+Build archives expire after five days. If the archive has expired (leaving an
+empty download directory) and `git rev-parse HEAD` matches the expected workflow
+SHA, `scripts/restore-rust-partition.sh` installs prerequisites and sets
+`AIDASH_ALLOW_ARCHIVE_REBUILD=1` so the shard runs the locked single-step
+coverage command for its original partition and shard. Partial downloads,
+checksum mismatches, or `BUILD_SHA` mismatches always fail closed.
 
 Local single-step coverage commands select `--workspace` and restrict execution with
 `--exclude-from-test`, while ordinary test commands retain their package selection.

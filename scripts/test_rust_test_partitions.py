@@ -1,5 +1,6 @@
 """Verify partitioned execution, shared server builds, and cross-crate coverage (ADR 0263)."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -46,6 +47,207 @@ class RustPartitionCoverageTests(unittest.TestCase):
         self.assertIn("--exclude", foundation_args)
         self.assertIn("aidash-server", foundation_args)
         self.assertIn("aidash-server-test-support", foundation_args)
+
+    def test_manifest_test_partitions_maps_consolidated_modules_and_cross_app_consumers(self):
+        PARTITIONS._reverse_server_app_consumers.cache_clear()
+        mapped = PARTITIONS.manifest_test_partitions(ROOT)
+        consolidated_entrypoints = [p for p in mapped if p.startswith("server/tests/")]
+        app_targets = [p for p in mapped if p.startswith("server/src/apps/")]
+        self.assertEqual(len(consolidated_entrypoints), 6)
+        self.assertEqual(len(app_targets), 92)
+        self.assertEqual(len(mapped), 98)
+        self.assertEqual(mapped["server/tests/identity.rs"], {"identity"})
+        self.assertEqual(mapped["server/tests/persistence.rs"], {"persistence"})
+        self.assertEqual(
+            mapped["server/src/apps/identity/tests/plan_connections.rs"],
+            {"identity"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/execution/tests/startup_suite.rs"],
+            {"persistence"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/execution/tests/endpoint_suite.rs"],
+            {"execution"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/operations/tests/orchestration.rs"],
+            {"execution"},
+        )
+        self.assertEqual(
+            mapped["server/src/apps/identity/tests/provider_credentials.rs"],
+            {"identity"},
+        )
+
+        # Cross-app #[path] consumers resolve from identity -> execution startup_suite -> persistence.
+        cross_consumers = PARTITIONS.transitive_server_app_consumers(
+            "server/src/apps/identity/tests/deployment.rs", ROOT
+        )
+        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", cross_consumers)
+        consumer_partitions = set().union(*(mapped[c] for c in cross_consumers if c in mapped))
+        self.assertIn("persistence", consumer_partitions)
+
+        # Intra-app #[path] consumers resolve database_roles.rs -> startup_suite.rs -> persistence.
+        role_consumers = PARTITIONS.transitive_server_app_consumers(
+            "server/src/apps/execution/tests/database_roles.rs", ROOT
+        )
+        self.assertIn("server/src/apps/execution/tests/startup_suite.rs", role_consumers)
+
+        # Mis-partitioned consolidated module must fail closed.
+        with tempfile.TemporaryDirectory() as temporary:
+            bad_root = Path(temporary)
+            (bad_root / "server/tests").mkdir(parents=True)
+            (bad_root / "server/src/apps/execution/tests").mkdir(parents=True)
+            (bad_root / "server/Cargo.toml").write_text(
+                '[package]\nname = "aidash-server"\nautotests = false\n'
+                '[[test]]\nname = "execution"\npath = "tests/execution.rs"\n'
+            )
+            (bad_root / "server/src/apps/execution/tests/migrations.rs").write_text("// persistence\n")
+            (bad_root / "server/tests/execution.rs").write_text(
+                '#[path = "../src/apps/execution/tests/migrations.rs"]\nmod migrations;\n'
+            )
+            with self.assertRaisesRegex(ValueError, "belongs in persistence, not execution"):
+                PARTITIONS.manifest_test_partitions(bad_root)
+
+    def test_restore_rust_partition_verifies_sha_and_checksums_and_guards_fallback(self):
+        script = ROOT / "scripts/restore-rust-partition.sh"
+        head_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            work = temp / "work"
+            work.mkdir()
+            cargo_home = temp / "cargo-home"
+            gh_env = temp / "github.env"
+
+            def prepare_download(name: str, *, sha: str = head_sha, corrupt: bool = False, omit: str | None = None):
+                dl = temp / name
+                dl.mkdir()
+                archive = dl / "rust-tests-identity.tar.gz"
+                tool = dl / "cargo-llvm-cov"
+                archive.write_bytes(b"valid-archive-payload")
+                tool.write_bytes(b"#!/bin/sh\nexit 0\n")
+                manifest_lines = []
+                for item in (archive, tool):
+                    digest = hashlib.sha256(item.read_bytes()).hexdigest()
+                    manifest_lines.append(f"{digest}  {item.name}")
+                (dl / "rust-tests-identity.sha256").write_text("\n".join(manifest_lines) + "\n")
+                (dl / "BUILD_SHA").write_text(sha + "\n")
+                if corrupt:
+                    archive.write_bytes(b"corrupted-payload")
+                if omit:
+                    (dl / omit).unlink()
+                return dl
+
+            # 1. Valid download verifies digest, installs tool, moves archive, forbids rebuild.
+            valid_dl = prepare_download("valid")
+            gh_env.write_text("")
+            completed = subprocess.run(
+                [str(script), str(valid_dl), "identity", head_sha, "true"],
+                cwd=work,
+                env={**os.environ, "CARGO_HOME": str(cargo_home), "GITHUB_ENV": str(gh_env)},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue((work / "rust-tests-identity.tar.gz").is_file())
+            self.assertTrue((cargo_home / "bin/cargo-llvm-cov").is_file())
+            self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
+
+            # 2. Corrupted archive fails closed.
+            corrupt_dl = prepare_download("corrupt", corrupt=True)
+            bad = subprocess.run(
+                [str(script), str(corrupt_dl), "identity", head_sha, "true"],
+                cwd=work, text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("SHA-256 mismatch", bad.stderr)
+
+            # 3. Wrong BUILD_SHA fails closed.
+            wrong_sha_dl = prepare_download("wrong-sha", sha="0" * 40)
+            wrong = subprocess.run(
+                [str(script), str(wrong_sha_dl), "identity", head_sha, "true"],
+                cwd=work, text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertIn("SHA mismatch", wrong.stderr)
+
+            # 4. Partial download fails closed.
+            partial_dl = prepare_download("partial", omit="cargo-llvm-cov")
+            partial = subprocess.run(
+                [str(script), str(partial_dl), "identity", head_sha, "true"],
+                cwd=work, text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(partial.returncode, 0)
+            self.assertIn("Incomplete", partial.stderr)
+
+            # 5. Empty directory (expired artifact) permits fallback only when HEAD == expected_sha.
+            empty_dl = temp / "empty"
+            empty_dl.mkdir()
+            gh_env.write_text("")
+            fallback = subprocess.run(
+                [str(script), str(empty_dl), "identity", head_sha, "false"],
+                cwd=ROOT,
+                env={**os.environ, "GITHUB_ACTIONS": "false", "GITHUB_ENV": str(gh_env)},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(fallback.returncode, 0, fallback.stderr)
+            self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=1", gh_env.read_text())
+
+            refused = subprocess.run(
+                [str(script), str(empty_dl), "identity", "f" * 40, "false"],
+                cwd=ROOT,
+                env={**os.environ, "GITHUB_ACTIONS": "false"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("Refused", refused.stderr)
+
+    def test_build_test_postgres_guards_gha_cache_tokens_and_prebuilt_fast_path(self):
+        script = ROOT / "scripts/build-test-postgres.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            docker_log = temp / "docker.log"
+            stub = temp / "docker"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['DOCKER_LOG'], 'a') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:3] == ['image', 'inspect']:\n"
+                "    sys.exit(0 if os.environ.get('STUB_IMAGE_PRESENT') == '1' else 1)\n"
+                "sys.exit(0)\n"
+            )
+            stub.chmod(0o755)
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("ACTIONS_") and not k.startswith("AIDASH_")
+            }
+            base_env["PATH"] = f"{temp}{os.pathsep}{base_env.get('PATH', '')}"
+            base_env["DOCKER_LOG"] = str(docker_log)
+
+            # Missing GHA runtime token with AIDASH_DOCKER_GHA_CACHE=1 must fail fast.
+            missing_token = subprocess.run(
+                [str(script)],
+                env={**base_env, "AIDASH_DOCKER_GHA_CACHE": "1"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(missing_token.returncode, 0)
+            self.assertIn("ACTIONS_RUNTIME_TOKEN", missing_token.stderr)
+            self.assertFalse(docker_log.exists())
+
+            # Prebuilt fast-path skips building when image is already loaded.
+            prebuilt = subprocess.run(
+                [str(script)],
+                env={**base_env, "AIDASH_TEST_POSTGRES_PREBUILT": "1", "STUB_IMAGE_PRESENT": "1"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(prebuilt.returncode, 0, prebuilt.stderr)
+            self.assertEqual(
+                docker_log.read_text().splitlines(),
+                ["image inspect aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"],
+            )
 
     def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
