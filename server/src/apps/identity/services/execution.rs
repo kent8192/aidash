@@ -1122,9 +1122,9 @@ impl StepAuthority {
 /// A Subnode tool names several Agents, so a lookup that found nothing repeats
 /// the one that was named. A refusal of the Catalog stays one: an exact version
 /// without a Catalog Approval pauses the Run, as for any other tool.
-fn member_unavailable<T>(named: &EntityRef, looked_up: Result<T>) -> Result<T> {
-	match looked_up {
-		Err(Error::NotFound(_)) => Err(Error::ToolRefused(
+fn member_unavailable(named: &EntityRef, error: Error) -> Error {
+	match error {
+		Error::NotFound(_) => Error::ToolRefused(
 			aidash_domain::coordination::Refusal::Subnode(
 				aidash_domain::subnodes::Refusal::MemberUnavailable(format!(
 					"{}@{}",
@@ -1132,8 +1132,8 @@ fn member_unavailable<T>(named: &EntityRef, looked_up: Result<T>) -> Result<T> {
 				)),
 			)
 			.refused(),
-		)),
-		looked_up => looked_up,
+		),
+		error => error,
 	}
 }
 
@@ -4904,11 +4904,15 @@ impl WorkerAuthority {
 		// Only exact versions are recorded (ADR 0199).
 		let mut resolved = input.clone();
 		if let Some(leader) = &mut resolved.leader {
-			*leader = member_unavailable(leader, subnode_agent(lease, leader).await)?;
+			*leader = subnode_agent(lease, leader)
+				.await
+				.map_err(|error| member_unavailable(leader, error))?;
 		}
 		for agent in &mut resolved.members {
 			let named = agent.clone();
-			*agent = member_unavailable(&named, subnode_agent(lease, &named).await)?;
+			*agent = subnode_agent(lease, &named)
+				.await
+				.map_err(|error| member_unavailable(&named, error))?;
 			let agent = &*agent;
 			let looked_up = async {
 				let entry =
@@ -4923,7 +4927,7 @@ impl WorkerAuthority {
 				.await
 			}
 			.await;
-			let snapshot = member_unavailable(&named, looked_up)?;
+			let snapshot = looked_up.map_err(|error| member_unavailable(&named, error))?;
 			if !snapshot.agent_plugins.is_empty() {
 				return Err(Error::ToolRefused(
 					aidash_domain::coordination::Refusal::Subnode(
@@ -5035,10 +5039,11 @@ impl WorkerAuthority {
 			creator_bindings = Some(bindings);
 		}
 		let added = match command {
-			Command::Add { agent, .. } => Some(member_unavailable(
-				agent,
-				subnode_agent(lease, agent).await,
-			)?),
+			Command::Add { agent, .. } => Some(
+				subnode_agent(lease, agent)
+					.await
+					.map_err(|error| member_unavailable(agent, error))?,
+			),
 			_ => None,
 		};
 		let candidate = match command {
@@ -5077,7 +5082,9 @@ impl WorkerAuthority {
 			.await;
 			// Only `subnode_add_member` names this Agent; a Task's leader is stored.
 			let snapshot = match command {
-				Command::Add { agent, .. } => member_unavailable(agent, looked_up)?,
+				Command::Add { agent, .. } => {
+					looked_up.map_err(|error| member_unavailable(agent, error))?
+				}
 				_ => looked_up?,
 			};
 			if !snapshot.agent_plugins.is_empty() {

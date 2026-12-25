@@ -733,6 +733,35 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 }
 
 #[rstest]
+#[case::before_effect(false)]
+#[case::after_effect(true)]
+#[tokio::test]
+async fn node_unreachable_during_admission_stays_an_outage_wait_for_reconciliation(
+	#[case] after_effect: bool,
+) {
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::NodeUnreachable {
+			node: "aidash://target/node".into(),
+			after_effect,
+		},
+	));
+	let result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(Error::NodeUnreachable {
+				node,
+				after_effect: observed,
+			}) if node == "aidash://target/node" && *observed == after_effect
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
 #[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]

@@ -994,9 +994,8 @@ async fn activate_as<R: HomeRepository>(
 		.await
 		.map_err(|error| {
 			if by_tool
-				&& (error.flattened_text().as_deref()
+				&& error.flattened_text().as_deref()
 					== Some("remote execution authority unavailable")
-					|| matches!(error, Error::NodeUnreachable { .. }))
 			{
 				Error::ToolRefused(TaskRefusal::AdmissionUnanswered { task }.refused())
 			} else {
