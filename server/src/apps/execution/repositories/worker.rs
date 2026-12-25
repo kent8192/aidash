@@ -687,6 +687,13 @@ impl FailureScope for Failure {
 			.await
 			.map_err(Into::into)
 	}
+	async fn cancel(&mut self) -> Result<()> {
+		self.federation
+			.store
+			.cancel_owned_execution(&claimed(), &self.record.metadata, self.token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
 		self.federation
 			.store

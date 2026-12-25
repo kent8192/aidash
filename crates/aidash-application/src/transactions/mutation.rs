@@ -11,6 +11,7 @@ pub async fn apply(scope: &mut dyn MutationScope, node: &str, share: &Share) -> 
 	if share.part.node_id != node {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
+	scope.hold_targets(share).await?;
 	// A finished Run ends its Subnodes, and an event appended by an earlier
 	// mutation must not come before the locks that end takes.
 	for mutation in &share.part.mutations {

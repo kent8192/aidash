@@ -102,6 +102,21 @@ pub async fn start_conducted_handoff(
 					)
 					.await
 					.map_err(|error| Error::Invalid(format!("goal: {error:?}")))?;
+					// The Run is parked below, after the hand-over took locks that rank
+					// later (ADR 0256).
+					crate::database::lock_order::query_one(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.to_owned(),
+					)
+					.await?;
 					let book = conductor::validated_playbook(access, &f.store, reference).await?;
 					let key = format!("test-handoff:{}", thread.id);
 					let handoff = if let Some(document) = book.single_topology() {

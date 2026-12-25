@@ -2321,24 +2321,30 @@ async fn recover_after_missed_wake(
 	use tokio::time::timeout;
 
 	let worker = harness(s);
-	let card_lock = timeout(Duration::from_secs(30), async {
-		for _ in 0..200 {
+	let mut card_lock = None;
+	for _ in 0..200 {
+		// Limit each pass, not the way to the verdict: a pass that waits for the
+		// Card is the failure, a slow host is not.
+		timeout(Duration::from_secs(30), async {
 			if !Box::pin(worker.worker_once()).await.unwrap() {
 				Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
 					.await
 					.unwrap();
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
-			if router.lock().unwrap().item_judge_calls.contains_key("c1") {
-				return locked
+		})
+		.await
+		.expect("settlement waited on the Card");
+		if router.lock().unwrap().item_judge_calls.contains_key("c1") {
+			card_lock = Some(
+				locked
 					.await
-					.expect("provider did not install the Card lock");
-			}
+					.expect("provider did not install the Card lock"),
+			);
+			break;
 		}
-		panic!("the first verdict never reached the provider");
-	})
-	.await
-	.expect("settlement waited on the Card");
+	}
+	let card_lock = card_lock.expect("the first verdict never reached the provider");
 	drop(worker);
 	card_lock.rollback().await.unwrap();
 	let pending = s.card().await;
@@ -4164,7 +4170,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	.await;
 
 	// Temporarily revoke the reviewer Run so the initial `pass` parks the item in
-	// Judgment Hold with zero judge provider calls and `judge_until == None`.
+	// Judgment Hold with zero judge provider calls and `judge_until == None`. A
+	// revoked Run starts nothing new in its Pod, so revoke it once it has returned:
+	// while the reader, which has its answer, is about to pass.
 	let card = scenario.card().await;
 	let reviewer_task: Uuid = serde_json::from_value(
 		item_record(&card, PAGES_QUEUE, "judge-err-1")["participants"]
@@ -4196,10 +4204,19 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			Expr::value("hold_before_judge_test"),
 		])
 		.to_string(PostgresQueryBuilder);
-	query(&revoke_sql)
-		.execute(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+	let runtime = scenario.runtime.clone();
+	let mut revoke = Some(revoke_sql);
+	scenario.before_reply(move |body| {
+		let answered = extract_messages(body).0.contains("judge-err-1 approved.");
+		let sql = revoke.take_if(|_| answered && !tool_names(body).is_empty())?;
+		let runtime = runtime.clone();
+		Some(Box::pin(async move {
+			query(&sql)
+				.execute(runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+		}))
+	});
 
 	let ready_req = pending_human_request_matching(&scenario, "Ready for judge-err-1 judgment?")
 		.await
