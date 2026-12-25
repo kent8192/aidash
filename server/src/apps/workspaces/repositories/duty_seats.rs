@@ -275,9 +275,25 @@ pub(crate) async fn due(
 	limit: u64,
 ) -> Result<Vec<(String, Uuid, DateTime<Utc>)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
-	let mut past = Condition::all();
+	// orm-query-exception: filters by subqueries on another table
+	let mut due = Query::select();
+	due.columns(["tenant", "id", "created_at"].map(Alias::new))
+		.from(Alias::new("duty_seats"))
+		.and_where(Expr::col("settled_at").is_null())
+		.and_where(
+			Expr::col("ended_at")
+				.is_not_null()
+				.or(Expr::col("root_task_id").not_in_subquery(open_tasks()))
+				.or(Expr::col("send_result")
+					.eq(true)
+					.and(Expr::col("task_id").not_in_subquery(open_tasks()))),
+		)
+		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(limit);
+	// An empty condition would leave a dangling AND.
 	if let Some((at, id)) = after {
-		past = past.add(
+		due.cond_where(
 			Condition::any()
 				.add(Expr::col("created_at").gt(Expr::value(at)))
 				.add(
@@ -287,29 +303,10 @@ pub(crate) async fn due(
 				),
 		);
 	}
-	// orm-query-exception: filters by subqueries on another table
-	native::query_as(
-		&Query::select()
-			.columns(["tenant", "id", "created_at"].map(Alias::new))
-			.from(Alias::new("duty_seats"))
-			.cond_where(past)
-			.and_where(Expr::col("settled_at").is_null())
-			.and_where(
-				Expr::col("ended_at")
-					.is_not_null()
-					.or(Expr::col("root_task_id").not_in_subquery(open_tasks()))
-					.or(Expr::col("send_result")
-						.eq(true)
-						.and(Expr::col("task_id").not_in_subquery(open_tasks()))),
-			)
-			.order_by(Alias::new("created_at"), Order::Asc)
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(limit)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["tenant", "id", "created_at"])
-	.fetch_all(pool.in_scope(&scope))
-	.await
+	native::query_as(&due.to_string(PostgresQueryBuilder))
+		.columns(&["tenant", "id", "created_at"])
+		.fetch_all(pool.in_scope(&scope))
+		.await
 }
 
 /// A seat nobody settled yet, read under the Duty's lock when it has one.
