@@ -6271,20 +6271,112 @@ def check_tenant_apps(root):
 SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
 
 
+# This is a deliberately narrow static recognizer, not a SQL interpreter.
+# Pin the executable token shapes of the two known migrations (including the
+# backup/delegation statements). Only the real 0137 rejection guard's array may
+# vary. A change to the validator's control flow must update this checker.
+SCRIPT_DESCRIPTOR_BASE = "0137_script_tools_descriptor.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0141_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
+SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
+_SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
+_SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
+_SCRIPT_GUARD = re.compile(
+    r"\bOR \( transport - ARRAY \[ ((?:'[a-z_]+' , )*'[a-z_]+') \] : : text \[ \] \) < > '\{\}' : : jsonb\b"
+)
+
+
+def _descriptor_sql_tokens(sql):
+    """Preserve literals and executable tokens; discard actual SQL comments.
+
+    Recurse into dollar-quoted PL/pgSQL bodies, whose comments are SQL too.
+    Quoted values remain indivisible, so an arbitrary SELECT or literal cannot
+    masquerade as the rejection guard.
+    """
+    tokens = []
+    i = 0
+    while i < len(sql):
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = len(sql) if end < 0 else end + 1
+        elif sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth:
+                if i >= len(sql):
+                    raise ValueError("unterminated SQL comment")
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            match = _SQL_TOKEN.match(sql, i)
+            if match is None:
+                raise ValueError("unknown SQL token")
+            token = match[0]
+            i = match.end()
+            if _SQL_DOLLAR_TAG.fullmatch(token):
+                end = sql.find(token, i)
+                if end < 0:
+                    raise ValueError("unterminated SQL body")
+                tokens.extend([token, *_descriptor_sql_tokens(sql[i:end]), token])
+                i = end + len(token)
+            elif token in {"'", '"'}:
+                raise ValueError("unterminated SQL quote")
+            else:
+                tokens.append(token)
+    return tokens
+
+
+def _descriptor_shape(tokens):
+    return hashlib.sha256(tokens.encode()).hexdigest()
+
+
 def check_script_descriptor(root):
-    """The Registry's PostgreSQL check refuses a Script tool with a key it does
-    not name. A built-in app's tool with one stops every Tenant's creation."""
+    """Check keys accepted by the current, recognized Script validator chain."""
     path = root / SCRIPT_TRANSPORT
     source = path.read_text(encoding="utf-8") if path.is_file() else ""
     variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
     if variant is None:
         return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
     known = set()
-    for sql in sorted((root / "server/migrations/registry/sql/forward").glob("*.sql")):
-        text = sql.read_text(encoding="utf-8")
-        if "integration.script@1" in text:
-            known |= set(re.findall(r"[a-z_]+", " ".join(re.findall(r"'[^'\n]*'", text))))
-    return [
+    failures = []
+    forward = root / "server/migrations/registry/sql/forward"
+    for sql in sorted(forward.glob("*.sql")):
+        if sql.name < SCRIPT_DESCRIPTOR_BASE:
+            continue
+        try:
+            tokens = " ".join(_descriptor_sql_tokens(sql.read_text(encoding="utf-8")))
+        except ValueError as error:
+            failures.append(f"{sql.name}: cannot recognize descriptor SQL: {error}")
+            continue
+        if sql.name == SCRIPT_DESCRIPTOR_BASE:
+            guards = list(_SCRIPT_GUARD.finditer(tokens))
+            if len(guards) == 1:
+                guard = guards[0]
+                shape = tokens[:guard.start(1)] + "<allowed_keys>" + tokens[guard.end(1):]
+                if _descriptor_shape(shape) == SCRIPT_DESCRIPTOR_BASE_SHAPE:
+                    known = set(re.findall(r"'([a-z_]+)'", guard[1]))
+                    continue
+            failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
+        elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
+            if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
+                # 0141 checks that data_flows is an array, strips that key, and
+                # delegates to a backup of the preceding validator.
+                known.add("data_flows")
+            else:
+                failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
+        elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
+            # Later changes to the validator or opaque dynamic SQL may override
+            # or bypass the checked chain. Do not credit any older allowlist.
+            failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
+    return failures + [
         f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
         f" the Script transport key `{field}`"
         for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
