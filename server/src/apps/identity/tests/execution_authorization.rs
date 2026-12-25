@@ -7934,10 +7934,16 @@ impl SubnodeRig {
 		let response = json!({"text":"","tool_calls":[{"id":call_id,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
 		self.epoch.set(self.epoch.get() + 1);
 		// A response written before the Run's latest input is discarded as stale.
-		let included_input_seq = aidash_server::database::test_root(async |outside| {
-			self.f.store.run_inputs(outside, &TEST_FIXTURE, run).await
+		// The caller may hold a lock on this task, so the read has one of its own.
+		let store = self.f.store.clone();
+		let included_input_seq = tokio::spawn(async move {
+			aidash_server::database::test_root(async |outside| {
+				store.run_inputs(outside, &TEST_FIXTURE, run).await
+			})
+			.await
 		})
 		.await
+		.unwrap()
 		.unwrap()
 		.last()
 		.map_or(0, |input| input.seq);
@@ -8964,11 +8970,14 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// The member's worker has a task of its own, beside the one that holds the lock.
+	let worker = tokio::spawn(async move {
 		harness.worker_once().await.unwrap() || harness.worker_once().await.unwrap()
-	})
-	.await
-	.expect("member message must not wait for the creator worker's Run reference");
+	});
+	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), worker)
+		.await
+		.expect("member message must not wait for the creator worker's Run reference")
+		.unwrap();
 	creator_authority.rollback().await.unwrap();
 	assert!(leased, "member Run was never leased");
 	let inputs = aidash_server::database::test_root(async |outside| {

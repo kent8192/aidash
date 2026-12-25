@@ -4763,6 +4763,51 @@ def check_lent_lease(root):
 # 0010), so a call that opens a transaction on the token is refused at run time.
 # `beside` and `ask` open beside the lease, and the others go through the
 # authority that holds it.
+STEP_TOOL_CALLS = frozenset(
+    {
+        "beside",
+        "owner",
+        # Another method of the same tool operations.
+        "message",
+        "tenant_secret_for",
+        # Work on the lease itself, or in a transaction under it.
+        "ask_lost_call",
+        "ask_participant",
+        "assign",
+        "authorize_delegation",
+        "call_record",
+        "conduct_from_tool",
+        "filter_exposure_specifications",
+        "read_subnode_record_chunk",
+        "receiving_card",
+        "subnode_command",
+        "subnode_coordination",
+        "subnode_create",
+        # Give the lease up themselves and take it back.
+        "copy_thread_attachment",
+        "delegate_selected",
+        "direct_skill_file",
+        "direct_skills",
+        "message_files_to_home",
+        "message_with_files",
+        "thread_search",
+        # Run after the step gave the lease up (`dispatches_without_lease`):
+        # Node and Journal Query tools, and what a call to an external service
+        # needs.
+        "agent_tool",
+        "connection",
+        "execute",
+        "run_secret",
+        # Duty tools and outside versions still open on the token under the
+        # lease: #2269.
+        "book",
+        "cancel",
+        "emit",
+        "notify",
+        "record_outside_version",
+        "tenancy",
+    }
+)
 STEP_LEASE_SITES = (
     (
         "server/src/apps/execution/repositories/agent.rs",
@@ -4775,6 +4820,7 @@ STEP_LEASE_SITES = (
         frozenset(
             {
                 "ask",
+                "complete",
                 "conductor_context",
                 "handoff_answer",
                 "observation",
@@ -4785,6 +4831,11 @@ STEP_LEASE_SITES = (
         ),
     ),
     (
+        "server/src/apps/execution/repositories/tools.rs",
+        "impl ToolOperations for Operations",
+        STEP_TOOL_CALLS,
+    ),
+    (
         "server/src/apps/execution/repositories/worker.rs",
         "async fn invoke",
         frozenset({"advance", "open_stint"}),
@@ -4792,7 +4843,7 @@ STEP_LEASE_SITES = (
 )
 STEP_TOKEN_CLOSURE = re.compile(r"\|[^|;{}]*\boutside\|\s*\{")
 STEP_TOKEN_USE = re.compile(r"\boutside\b(?!\s*:)")
-STEP_TOKEN_CALLEE = re.compile(r"(\w+)\(\s*(?:&mut\s*\*\s*)?\Z")
+STEP_TOKEN_CALLEE = re.compile(r"(\w+)\((?:[^()]*,)?\s*(?:&mut\s*\*\s*)?\Z")
 
 
 def check_step_lease(root, *, sites=STEP_LEASE_SITES):

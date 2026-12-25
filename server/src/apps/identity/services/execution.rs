@@ -1665,6 +1665,26 @@ impl WorkerAuthority {
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
 	) -> Result<Option<u64>> {
+		// The step's lease is a transaction, so the call gives it up while the files
+		// move; each phase proves the Run's authority in one of its own.
+		self.outside_transaction(outside, async |outside| {
+			self.send_files_to_home(outside, store, run, home, key, content, paths, descriptions)
+				.await
+		})
+		.await?
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn send_files_to_home(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		run: &Run,
+		home: &Home,
+		key: &str,
+		content: &str,
+		paths: &[String],
+		descriptions: &std::collections::BTreeMap<String, String>,
+	) -> Result<Option<u64>> {
 		use sha2::{Digest, Sha256};
 		let receipt_key = {
 			let mut hash = Sha256::new();
@@ -1785,22 +1805,27 @@ impl WorkerAuthority {
 		};
 		// Admitted, streamed with no transaction open, then admitted again on
 		// the Run as it is now (#1168).
-		message_files::three_phases(
-			outside,
-			&mut message_files::Local {
-				worker: self,
-				store,
-				run,
-				key,
-				content,
-				paths,
-				descriptions,
-				receipt_key,
-				receipt_digest,
-				agent: run.executor_subject(store.deployment.as_str()),
-			},
-		)
-		.await
+		// The step's lease is a transaction, so the call gives it up for all of
+		// that, and each phase proves the Run's authority in one of its own.
+		self.outside_transaction(outside, async |outside| {
+			message_files::three_phases(
+				outside,
+				&mut message_files::Local {
+					worker: self,
+					store,
+					run,
+					key,
+					content,
+					paths,
+					descriptions,
+					receipt_key,
+					receipt_digest,
+					agent: run.executor_subject(store.deployment.as_str()),
+				},
+			)
+			.await
+		})
+		.await?
 	}
 	pub(crate) async fn copy_thread_attachment(
 		&self,
@@ -1822,9 +1847,17 @@ impl WorkerAuthority {
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
-		let remote_attachment = home
-			.download_confirmed_attachment(outside, attachment_id)
-			.await?;
+		let remote_attachment = {
+			// It reads the confirmed input in transactions of its own.
+			let home = home.clone();
+			crate::apps::execution::repositories::agent::output_beside_step(move |outside| {
+				Box::pin(async move {
+					home.download_confirmed_attachment(outside, attachment_id)
+						.await
+				})
+			})
+			.await??
+		};
 		let mut call = self.call(outside).await?;
 		let result = async {
 			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
