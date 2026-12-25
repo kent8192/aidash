@@ -21,6 +21,8 @@ const METADATA_BYTES: usize = 16384;
 // but small enough that the discoverable tool schemas together exceed the exposure budget.
 const SCHEMA_BYTES: usize = 8192;
 const SKILL_BYTES: usize = 2048;
+/// Eager outside the schema budget (ADR 0241).
+const MEMORY_LOOKUP: [&str; 3] = ["memory_grep", "memory_list", "memory_read"];
 const MANDATORY: [&str; 8] = [
 	"capability_describe",
 	"capability_load",
@@ -375,6 +377,7 @@ fn instructions(body: &Value) -> &str {
 fn expected_initial() -> BTreeSet<String> {
 	MANDATORY
 		.iter()
+		.chain(&MEMORY_LOOKUP)
 		.chain(&[EAGER])
 		.map(|name| (*name).to_owned())
 		.collect()
@@ -514,6 +517,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 		described
 			.iter()
 			.filter(|detail| detail["kind"] == kind)
+			.filter(|detail| !MEMORY_LOOKUP.contains(&detail["alias"].as_str().unwrap()))
 			.filter(|detail| {
 				exposed.is_none_or(|exposed| {
 					initial.contains(detail["alias"].as_str().unwrap()) == exposed
@@ -566,6 +570,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 
 /// Tenants can no longer register memory providers (#1019), so an Agent
 /// without a memory Binding gets Built-in Memory (#852) and its builtins.
+/// Preinstalled tools need `deferred@1`: a legacy Agent has none (ADR 0241).
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_without_a_memory_binding_gets_built_in_memory(
@@ -573,13 +578,20 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 ) {
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, _| Reply::Text("Done."));
-	let legacy = d.delegate(d.c.task, LEGACY).await;
-	completed(&d.drive(legacy.id).await);
+	let run = d.delegate(d.c.task, DEFERRED).await;
+	completed(&d.drive(run.id).await);
 	let requests = d.requests();
-	let legacy = tool_names(&requests[0]);
-	for tool in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
-		assert!(legacy.contains(tool), "{tool} missing from Built-in Memory");
+	let tools = tool_names(&requests[0]);
+	for tool in MEMORY_LOOKUP {
+		assert!(tools.contains(tool), "{tool} missing from Built-in Memory");
 	}
+	// An edit is loaded before its first use, so the first request only lists it.
+	assert!(!tools.contains("memory_amend"), "{tools:?}");
+	assert!(
+		instructions(&requests[0]).contains("memory_amend [tool]"),
+		"{}",
+		instructions(&requests[0])
+	);
 	d.close().await;
 }
 
@@ -2309,6 +2321,8 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	plain.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	plain.config["exposure"] = json!({"version":"deferred@1"});
 	plain.config["remove_default"] = json!(aidash_domain::registry::bindings::builtin_skills::IDS);
 	plain.config["bindings"] = json!([]);
 	register_approved(&d.c, json!(plain)).await;
@@ -2397,6 +2411,8 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 	// The fetched definition carries server-owned normalization; a new
 	// registration may not send it back (the Registry rejects it as read-only).
 	participant.binding_normalization = None;
+	// A team member's own tools do not fit the small budget of this fixture.
+	participant.config["exposure"] = json!({"version":"deferred@1"});
 	participant.config["remove_default"] = json!([]);
 	register_approved(&d.c, json!(participant)).await;
 	let mut policy = d.c.policy.clone();
