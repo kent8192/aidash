@@ -72,8 +72,24 @@ def example_failures(app):
     return failures
 
 
+# The gateway passes `/` to the app, so the app itself answers with the document
+# that loads its styles and scripts. A bare view would open without either.
+OPENS = """
+const { default: app } = await import(`file://${Deno.cwd()}/server.ts`);
+const page = await app.fetch(
+  new Request("http://app.local/", { headers: { "x-aidash-viewer-token": "t" } }),
+);
+const text = await page.text();
+if (page.status !== 200 || !/^<!doctype html>/i.test(text) || !text.includes("<script")) {
+  console.error(`GET / answers ${page.status} without the app's document`);
+  Deno.exit(1);
+}
+"""
+
+
 def commands(app):
     yield ["deno", "check", "server.ts"]
+    yield ["deno", "eval", OPENS]
     yield ["deno", "test", "--quiet", "--allow-all"]
     if any(app.rglob("test_*.py")):
         for folder in sorted({path.parent for path in app.rglob("test_*.py")}):
@@ -87,9 +103,10 @@ def main(arguments):
     failures = []
     for app in [pathlib.Path(path).resolve() for path in arguments] or packages(ROOT):
         for command in commands(app):
-            print(f"{app.name}: {' '.join(command)}", flush=True)
+            shown = "opens its document" if OPENS in command else " ".join(command)
+            print(f"{app.name}: {shown}", flush=True)
             if subprocess.run(command, cwd=app, check=False).returncode:
-                failures.append(f"{app.name}: {' '.join(command)} failed")
+                failures.append(f"{app.name}: {shown} failed")
         failures.extend(example_failures(app))
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
