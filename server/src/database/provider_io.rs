@@ -664,6 +664,33 @@ impl Drop for Held {
 	}
 }
 
+/// The task that a transaction used by several tasks in turn belongs to. A
+/// child that opens it again opens it for that task (ADR 0234).
+#[derive(Clone)]
+pub(crate) struct LeaseOwner {
+	task: aidash_application::task_group::TransactionOwner,
+	#[cfg(any(debug_assertions, test))]
+	key: counted::Key,
+}
+
+impl LeaseOwner {
+	/// The current task as the owner.
+	pub(crate) fn current() -> Self {
+		Self {
+			task: aidash_application::task_group::TransactionOwner::current(),
+			#[cfg(any(debug_assertions, test))]
+			key: counted::current(),
+		}
+	}
+
+	/// Run `work`, whose transactions belong to and count for this owner.
+	pub(crate) async fn open<T>(&self, work: impl Future<Output = T>) -> T {
+		#[cfg(any(debug_assertions, test))]
+		let work = counted::for_owner(self.key, work);
+		self.task.open(work).await
+	}
+}
+
 /// Proof that children work under the authority lease this task opened (ADR
 /// 0010). Until it is dropped, [`require_closed`] leaves one open transaction of
 /// this task out: the lease. Any other one still refuses the spawn.
@@ -711,6 +738,16 @@ mod counted {
 		Thread(std::thread::ThreadId),
 	}
 
+	tokio::task_local! {
+		/// The task that the transactions of this work count for, when it is not
+		/// the current one.
+		static OWNER: Key;
+	}
+
+	pub(super) async fn for_owner<T>(key: Key, work: impl Future<Output = T>) -> T {
+		OWNER.scope(key, work).await
+	}
+
 	static OPEN: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
 	/// Tasks whose one open lease children work under now.
 	static LENT: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
@@ -722,7 +759,10 @@ mod counted {
 	static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 	const MAX_WARNED: usize = 256;
 
-	fn current() -> Key {
+	pub(super) fn current() -> Key {
+		if let Ok(owner) = OWNER.try_with(|key| *key) {
+			return owner;
+		}
 		tokio::task::try_id()
 			.map(Key::Task)
 			.unwrap_or_else(|| Key::Thread(std::thread::current().id()))
@@ -850,6 +890,24 @@ mod tests {
 			1,
 			"the lease counts again once it is no longer lent"
 		);
+	}
+
+	#[tokio::test]
+	async fn a_lease_taken_again_by_a_child_counts_for_its_owner() {
+		let owner = LeaseOwner::current();
+		let lent = lend_lease();
+		let taken = tokio::spawn(async move {
+			let taken = owner.open(async { Held::enter() }).await;
+			assert_eq!(open(), 0, "the child holds no transaction of its own");
+			taken
+		})
+		.await
+		.unwrap();
+		assert_eq!(open(), 0, "the lease is still lent");
+		drop(lent);
+		assert_eq!(open(), 1);
+		drop(taken);
+		assert_eq!(open(), 0);
 	}
 
 	#[tokio::test]

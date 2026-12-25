@@ -81,6 +81,8 @@ pub(crate) struct ToolBatchLease {
 	held: Option<Access>,
 	meta: AuthorityMeta,
 	uses: LeaseUse,
+	/// Whose the lease's transaction is, whichever child takes it again.
+	owner: crate::database::provider_io::LeaseOwner,
 	/// Whether the step is there to call tools. Only then does a resumed
 	/// authority stay held.
 	calls: bool,
@@ -93,6 +95,7 @@ impl ToolBatchLease {
 			meta: AuthorityMeta::from_access(&access),
 			held: Some(access),
 			uses: Default::default(),
+			owner: crate::database::provider_io::LeaseOwner::current(),
 			calls: true,
 		}
 	}
@@ -103,6 +106,7 @@ impl ToolBatchLease {
 			held: None,
 			meta,
 			uses: Default::default(),
+			owner: crate::database::provider_io::LeaseOwner::current(),
 			calls: false,
 		}
 	}
@@ -432,18 +436,26 @@ impl WorkerAuthority {
 	pub(in crate::apps::identity) async fn retake(&self, lease: &mut ToolBatchLease) -> Result<()> {
 		if let Some(remote) = &self.remote {
 			lease.release().await?;
-			let (fresh, _) =
-				crate::apps::identity::services::peer::admission::worker_lease(remote, &self.run)
-					.await?
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?;
+			let (fresh, _) = lease
+				.owner
+				.open(
+					crate::apps::identity::services::peer::admission::worker_lease(
+						remote, &self.run,
+					),
+				)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			lease.install(fresh);
 			return Ok(());
 		}
 		if !lease.is_held() {
 			// The refresh below takes every lock and rechecks the sign-in, once.
-			let mut fresh = Access::begin_unproven(&self.store, lease.identity()).await?;
+			let mut fresh = lease
+				.owner
+				.open(Access::begin_unproven(&self.store, lease.identity()))
+				.await?;
 			lease.meta.restore_node(&mut fresh);
 			lease.install(fresh);
 		}
