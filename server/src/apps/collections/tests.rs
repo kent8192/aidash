@@ -2440,8 +2440,8 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 		let rollback_node = node.clone();
 		let rollback_task = tokio::spawn(async move {
 			test_root(async |outside| {
-				let mut access = crate::database::native::Open::with(outside, async || {
-					service::open_app_access(&rollback_f.store, &rollback_id).await
+				let mut access = crate::database::native::Open::with(outside, async |opening| {
+					service::open_app_access(&opening, &rollback_f.store, &rollback_id).await
 				})
 				.await
 				.unwrap();
