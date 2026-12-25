@@ -13,6 +13,7 @@ use aidash_application::ports::catalog::CatalogScope;
 use aidash_domain::identity::catalog::CatalogRestriction;
 use aidash_domain::policy::Resource;
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
@@ -84,15 +85,51 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 async fn decided_alone(access: &mut Access, reference: &EntityRef) -> Result<bool> {
 	let node = access.catalog_node().await?;
 	let tenant = access.identity.tenant.clone();
+	Ok(
+		decision(&mut **access.tx, &tenant, node.as_str(), reference)
+			.await?
+			.is_some(),
+	)
+}
+
+/// What was decided about this version on the Node: approved, withdrawn, or
+/// nothing yet.
+async fn decision(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	reference: &EntityRef,
+) -> Result<Option<bool>> {
 	let rows = AuthorizationCatalog::objects()
-		.filter(AuthorizationCatalog::field_tenant().eq(tenant))
+		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
 		.filter(AuthorizationCatalog::field_entry_key().eq(reference.id.clone()))
 		.filter(AuthorizationCatalog::field_entry_version().eq(reference.version.clone()))
-		.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
-		.all_with_executor(&mut **access.tx)
+		.filter(AuthorizationCatalog::field_node().eq(node.to_owned()))
+		.all_with_executor(tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
-	Ok(!rows.is_empty())
+	Ok((!rows.is_empty()).then(|| rows.iter().any(|row| row.enabled)))
+}
+
+/// Whether the Node may still run this Script tool, by the rule of [`document`]:
+/// a command that runs already is held to what admitted it.
+pub(crate) async fn script_tool_approved(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	entry: &Entry,
+	bundled_app: Option<&EntityRef>,
+) -> Result<bool> {
+	if aidash_application::registry::system::is_builtin_app_tool(entry) {
+		return Ok(true);
+	}
+	if let Some(decided) = decision(&mut *tx, tenant, node, &EntityRef::from(entry)).await? {
+		return Ok(decided);
+	}
+	match bundled_app {
+		Some(app) => Ok(decision(tx, tenant, node, app).await? == Some(true)),
+		None => Ok(false),
+	}
 }
 
 /// The Marketplace app whose version bundles `reference`, if one does.

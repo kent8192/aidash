@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0166_duty_seats_rules", "workspaces")
-		.add_dependency("workspaces", "0165_duty_seats")
+	Migration::new("0167_duty_seats_rules", "workspaces")
+		.add_dependency("workspaces", "0166_duty_seats")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddConstraintDefinition {
@@ -23,8 +23,8 @@ pub(super) fn migration() -> Migration {
 		})
 		// Partial indexes and row policies have no typed operation.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0166_duty_seats_rules.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0166_duty_seats_rules.sql").into()),
+			sql: include_str!("sql/forward/0167_duty_seats_rules.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0167_duty_seats_rules.sql").into()),
 		})
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "duties".into(),

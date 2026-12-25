@@ -3739,7 +3739,7 @@ pub(super) async fn observe(
 		return Err(Error::NotFound("Duty trigger".into()));
 	}
 	let id = Uuid::new_v5(&run.id, format!("task-plan-observe:{key}").as_bytes());
-	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await?;
+	register_observation(access, id, run, input, None).await?;
 	let (state, teams) = read_cached_teams(
 		&mut **access.tx,
 		run.thread_id,
@@ -3777,16 +3777,24 @@ pub(super) async fn register_duty_wait(
 		observation_only: false,
 		matches: wait.matches.clone(),
 	};
-	register_observation(access, id, run.thread_id, run.task_id, run.id, input).await
+	// An event that already came, though it still waits to be delivered, is none the
+	// document asks for.
+	let tenant = access.identity.tenant.clone();
+	let last = crate::apps::workspaces::repositories::duty_events::last_seq(
+		&mut **access.tx,
+		&tenant,
+		duty,
+	)
+	.await?;
+	register_observation(access, id, run, input, Some(last)).await
 }
 
 async fn register_observation(
 	access: &mut Access,
 	id: Uuid,
-	thread: Uuid,
-	task: Uuid,
-	run: Uuid,
+	run: &Run,
 	input: Observation,
+	after_seq: Option<i64>,
 ) -> Result<()> {
 	use reinhardt::query::OnConflict;
 	native::query(
@@ -3805,21 +3813,23 @@ async fn register_observation(
 					"matches",
 					"condition",
 					"observation_only",
+					"after_seq",
 				]
 				.map(Alias::new),
 			)
 			.values_panic([
 				Expr::value(id),
 				Expr::value(&access.identity.tenant),
-				Expr::value(thread),
-				Expr::value(task),
-				Expr::value(run),
+				Expr::value(run.thread_id),
+				Expr::value(run.task_id),
+				Expr::value(run.id),
 				Expr::value(input.duty),
 				Expr::value(input.trigger),
 				Expr::value(access.identity.subject.clone()),
 				Expr::value(input.matches),
 				Expr::value(input.condition),
 				Expr::value(input.observation_only),
+				Expr::value(after_seq),
 			])
 			.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
 			.to_string(PostgresQueryBuilder),

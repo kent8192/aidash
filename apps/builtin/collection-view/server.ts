@@ -15,21 +15,27 @@ import {
 import { Router } from "./lib/router.ts";
 import { registerRoutes, type AppDeps } from "./routes/index.ts";
 import { renderAlertBanner, renderConflictBanner } from "./views/components.ts";
+import { renderFailedDrawer } from "./views/drawers.ts";
 
 export function createHandler(
   options: AppApiClientOptions = {},
 ): (request: Request) => Promise<Response> {
   const deps: AppDeps = { api: new CollectionApi(new AppApiClient(options)) };
   const router = new Router<AppDeps>({
-    renderError: (message, _status, code, { error }) =>
-      code === "VERSION_CONFLICT"
-        ? renderConflictBanner(message)
-        : renderAlertBanner(
-            message,
-            formatErrorDetails(
-              error instanceof AppApiError ? error.details : undefined,
-            ),
-          ),
+    renderError: (message, _status, code, { error, request }) => {
+      const banner =
+        code === "VERSION_CONFLICT"
+          ? renderConflictBanner(message)
+          : renderAlertBanner(
+              message,
+              formatErrorDetails(
+                error instanceof AppApiError ? error.details : undefined,
+              ),
+            );
+      return request.headers.get("hx-target") === "drawer"
+        ? renderFailedDrawer(banner)
+        : banner;
+    },
   });
   registerRoutes(router);
   return (request) => router.handle(request, deps);

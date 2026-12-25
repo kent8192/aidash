@@ -1014,17 +1014,9 @@ async fn manual_registration_keys_require_record_authority_and_independent_confi
 		assert_eq!(manual_status, 200, "{confirmed}");
 		assert_eq!(confirmed["keys_revision"], 2);
 		assert_eq!(confirmed["authorization_revision"], 1);
-		// A Tenant Administrator's edit takes the policy and Tenant locks before
-		// it reads the pin, so it waits behind the confirmation and then refuses
-		// to replace the newly confirmed pin with the key it named.
-		assert_eq!(permission_status, 409, "{edited}");
-		assert_eq!(
-			edited,
-			json!({"error":"use independent key confirmation to replace an existing pin"})
-		);
-		// Naming the confirmed key keeps the pin and changes only permission.
-		let (permission_status, edited) = d.as_person(&racer, "POST", &registration_path, Some(&racer_context),
-			json!({"source_node":racing_source,"endpoint":endpoint,"key_id":new_id.as_str(),"atomic_transactions":true,"enabled":true,"expected_revision":1})).await;
+		// The edit read the pin before the confirmation replaced it, and waits
+		// for the registration itself. It changes only permission, so it keeps
+		// the newly confirmed key and must not deadlock on the audit cursor.
 		assert_eq!(permission_status, 200, "{edited}");
 		assert_eq!(edited["revision"], 2);
 		assert_eq!(

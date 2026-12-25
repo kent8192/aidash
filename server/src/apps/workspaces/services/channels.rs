@@ -68,6 +68,11 @@ impl Channels {
 					error
 				}
 			})?;
+			// Only a posted message reaches the Root Task's Run.
+			if action == "message.create" && !require_thread_read {
+				crate::apps::workspaces::repositories::channels::hold_subnode_root(access, thread)
+					.await?;
+			}
 			if (require_thread_read || action == "thread.read")
 				&& let Err(error) = access.require(&resource, "thread.read").await
 			{

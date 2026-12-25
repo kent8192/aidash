@@ -540,6 +540,10 @@ pub(crate) async fn open_work(
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.and_where(Expr::col("outcome").is_in(["started", "delivered"]))
+			// Results are routed before older events, so `seq` is not the order in
+			// which they reached the Task.
+			.and_where(Expr::col("delivered_at").is_not_null())
+			.order_by(Alias::new("delivered_at"), Order::Desc)
 			.order_by(Alias::new("seq"), Order::Desc)
 			.limit(1)
 			.to_owned()

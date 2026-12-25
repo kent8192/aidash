@@ -6,6 +6,23 @@ use tokio::{
 	task::{self, JoinSet},
 };
 
+/// The largest future a task may start with. The server spawns all its services
+/// in one function, and a debug build gives each its own place in that one stack
+/// frame. A few services of up to 3 MiB overflowed its 16 MiB together.
+const MAX_INLINE_TASK_BYTES: usize = 256 * 1024;
+
+/// Refuse to compile a task over the limit: put the large part of its work in a
+/// `Box::pin` of its own. Takes a reference, because a move is one more copy on
+/// the stack.
+fn assert_small<F: Future>(_: &F) {
+	const {
+		assert!(
+			size_of::<F>() <= MAX_INLINE_TASK_BYTES,
+			"this task's future is too large to spawn; `Box::pin` the work inside it"
+		);
+	}
+}
+
 /// Owns all spawned tasks; cancellation or early return cannot detach them.
 pub struct Supervisor {
 	stop: watch::Sender<bool>,
@@ -42,6 +59,7 @@ impl Supervisor {
 		name: &'static str,
 		work: impl Future<Output = Result<()>> + Send + 'static,
 	) {
+		assert_small(&work);
 		let task = self.workers.spawn(Box::pin(work));
 		self.names.insert(task.id(), name);
 	}
@@ -51,6 +69,7 @@ impl Supervisor {
 		name: &'static str,
 		work: impl Future<Output = Result<()>> + Send + 'static,
 	) {
+		assert_small(&work);
 		let task = self.services.spawn(Box::pin(work));
 		self.names.insert(task.id(), name);
 	}

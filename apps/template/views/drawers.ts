@@ -19,19 +19,15 @@ export function renderNewItemDrawer(collection: string): SafeHtml {
     html`<p class="app-muted">
         Saves a versioned record in collection <code>${collection}</code>.
       </p>
-      <div id="drawer-errors"></div>
-      <form
-        class="app-form"
-        hx-post="/items"
-        hx-target="#items-list"
-        hx-swap="beforeend"
-      >
+      <div id="drawer-error" data-aidash-notice></div>
+      <form class="app-form" hx-post="/items" hx-target="#drawer-error">
         <label class="app-field">
           <span>Title</span>
           <input
             type="text"
             name="title"
             required
+            autofocus
             maxlength="200"
             placeholder="Describe this item"
           />
@@ -47,7 +43,12 @@ export function renderNewItemDrawer(collection: string): SafeHtml {
           <textarea name="notes" rows="3" maxlength="2000"></textarea>
         </label>
         <div class="app-form-actions">
-          <button type="button" class="app-btn" data-drawer-close>
+          <button
+            type="button"
+            class="app-btn"
+            command="close"
+            commandfor="drawer"
+          >
             Cancel
           </button>
           <button type="submit" class="app-btn app-btn-primary">Create</button>

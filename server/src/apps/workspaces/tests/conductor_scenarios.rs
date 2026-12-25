@@ -4526,8 +4526,10 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		assert_eq!(response.status_code(), 200, "{}", response.text());
 		serde_json::from_slice::<Value>(response.body()).unwrap()
 	};
+	let mut answered = Value::Null;
 	for (state, matches) in [("queued", false), ("published", true)] {
 		let receipt = send(1, state).await;
+		answered = receipt["event_id"].clone();
 		let updated = scenario.card().await;
 		assert_eq!(
 			updated["task_plan"]["observations"][0]["event_id"].is_null(),
@@ -4582,6 +4584,30 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			"{card}"
 		);
 	}
+	// An event recorded before the document wrote its wait does not answer it, though
+	// it is only delivered now.
+	let answered: Uuid = serde_json::from_value(answered).unwrap();
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	sqlx::query(
+		"UPDATE duty_events SET outcome = 'pending', reason = NULL, task_id = NULL, run_id = NULL, delivered_at = NULL WHERE id = $1",
+	)
+	.bind(answered)
+	.execute(driver)
+	.await
+	.unwrap();
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	let outcome: String = sqlx::query_scalar("SELECT outcome FROM duty_events WHERE id = $1")
+		.bind(answered)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	assert_ne!(outcome, "pending");
+	let card = scenario.card().await;
+	let observations = card["task_plan"]["observations"].as_array().unwrap();
+	assert!(
+		observations.iter().any(|wait| wait["event_id"].is_null()),
+		"{card}"
+	);
 	let receipt = send(2, "published").await;
 	let card = scenario.card().await;
 	let answers: Vec<&Value> = card["task_plan"]["observations"]

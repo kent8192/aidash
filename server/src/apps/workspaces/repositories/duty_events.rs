@@ -1587,7 +1587,7 @@ pub(crate) async fn requeue_unread(
 	)
 	.await?;
 	for mut row in rows {
-		row.outcome = EventOutcome::Pending.as_str().to_owned();
+		set_outcome(&mut row, EventOutcome::Pending);
 		// Whoever is the Requester by then has to be allowed to read it.
 		row.payload_visible = EventSource::parse(&row.source)?.readable_on_arrival();
 		row.reason = None;
@@ -1765,6 +1765,38 @@ pub(crate) async fn due_pending_for_triggers(
 	.await
 }
 
+/// Namespace of the per-key lock of Delayed Events.
+const DELAYED_EVENT_LOCK: i64 = 1656;
+
+/// Serializes the creation, replacement, firing and cancellation of one Delayed
+/// Event until the transaction ends. A row lock cannot do this for a key that has
+/// no row yet: the insert would then wait for the row with the Tenant's quota
+/// held, which ranks after it (ADR 0256).
+async fn lock_delayed_key(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	topic: &str,
+	event_key: &str,
+) -> Result<()> {
+	use reinhardt::query::{IntoIden, SimpleExpr};
+	// JSON keeps the parts apart, since a topic and a key may hold any separator.
+	let key = serde_json::json!([tenant, node, topic, event_key]).to_string();
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDutyDelayedEvent,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(key).into(),
+				Expr::value(DELAYED_EVENT_LOCK).into(),
+			],
+		)],
+	)
+	.await
+}
+
 /// Upserts one scheduled Delayed Event keyed on `(tenant, node, topic, event_key)`
 /// (#1656), enforcing `retained_bytes` for any positive byte delta.
 #[allow(clippy::too_many_arguments)]
@@ -1781,6 +1813,30 @@ pub(crate) async fn upsert_delayed_event(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let new_bytes = payload_bytes(&payload)?;
+	// The key, then the event, then the quota (ADR 0256). While the key is held,
+	// the event neither appears nor changes, so its size stays as read here.
+	lock_delayed_key(&mut *tx, tenant, node, topic, event_key).await?;
+	let existing_bytes = crate::database::lock_order::scalar_optional::<i64>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyDelayedEvents,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"{tenant}:{node}:{topic}:{event_key}"
+		))],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		// orm-query-exception: the row is locked, which Model::objects() cannot do.
+		Query::select()
+			.column(Alias::new("payload_bytes"))
+			.from(Alias::new("duty_delayed_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("node").eq(node.to_owned()))
+			.and_where(Expr::col("topic").eq(topic.to_owned()))
+			.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+			.limit(1)
+			.to_owned(),
+	)
+	.await?
+	.unwrap_or(0);
 	let limits = crate::apps::execution::repositories::capacity_limits::effective(
 		tx,
 		tenant,
@@ -1788,44 +1844,11 @@ pub(crate) async fn upsert_delayed_event(
 	)
 	.await?;
 	if limits.retained_bytes.is_some() {
-		// The event ranks before the quota (ADR 0256).
-		crate::database::lock_order::scalar_optional::<i64>(
-			&mut *tx,
-			crate::database::lock_order::LockResource::DutyDelayedEvents,
-			vec![crate::database::lock_order::LockKey::Text(format!(
-				"{tenant}:{node}:{topic}:{event_key}"
-			))],
-			crate::database::lock_order::LockMode::Update,
-			None,
-			// orm-query-exception: the row is locked, which Model::objects() cannot do.
-			Query::select()
-				.column(Alias::new("payload_bytes"))
-				.from(Alias::new("duty_delayed_events"))
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("node").eq(node.to_owned()))
-				.and_where(Expr::col("topic").eq(topic.to_owned()))
-				.and_where(Expr::col("event_key").eq(event_key.to_owned()))
-				.limit(1)
-				.to_owned(),
-		)
-		.await?;
 		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
 			tx, tenant,
 		)
 		.await?;
 	}
-	// Read under the quota lock: a first event of this key may have been written
-	// while this one waited for it.
-	let existing_bytes = DutyDelayedEventRecord::objects()
-		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyDelayedEventRecord::field_node().eq(node.to_owned()))
-		.filter(DutyDelayedEventRecord::field_topic().eq(topic.to_owned()))
-		.filter(DutyDelayedEventRecord::field_event_key().eq(event_key.to_owned()))
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.map_or(0, |row| row.payload_bytes);
 	let delta = new_bytes - existing_bytes;
 	if let Some(limit) = limits.retained_bytes
 		&& delta > 0
@@ -1901,6 +1924,7 @@ pub(crate) async fn cancel_delayed_event(
 	topic: &str,
 	event_key: &str,
 ) -> Result<bool> {
+	lock_delayed_key(&mut *tx, tenant, node, topic, event_key).await?;
 	let result = native::query(
 		&Query::delete()
 			.from_table(Alias::new("duty_delayed_events"))
@@ -1960,12 +1984,13 @@ pub(crate) async fn due_delayed_events(
 		.await
 }
 
-/// The Node and topic of one Delayed Event, read without a lock.
-pub(crate) async fn delayed_event_topic(
+/// The Node, topic and key of one Delayed Event, read without a lock. They never
+/// change, but the event may be gone or replaced once it is locked.
+pub(crate) async fn delayed_event_address(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, String, String)>> {
 	Ok(DutyDelayedEventRecord::objects()
 		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyDelayedEventRecord::field_id().eq(id))
@@ -1973,7 +1998,7 @@ pub(crate) async fn delayed_event_topic(
 		.await
 		.map_err(framework)?
 		.pop()
-		.map(|row| (row.node, row.topic)))
+		.map(|row| (row.node, row.topic, row.event_key)))
 }
 
 /// Claims and removes one due `DutyDelayedEventRecord` inside its Tenant tx so
@@ -1982,9 +2007,11 @@ pub(crate) async fn delayed_event_topic(
 pub(crate) async fn take_delayed_event(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	(node, topic, event_key): (&str, &str, &str),
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<DutyDelayedEventRecord>> {
+	lock_delayed_key(&mut *tx, tenant, node, topic, event_key).await?;
 	let query = Query::select()
 		.column(reinhardt::query::ColumnRef::Asterisk)
 		.from(Alias::new(DutyDelayedEventRecord::table_name()))
@@ -2222,6 +2249,15 @@ pub(crate) async fn insert_event(
 		.ok_or_else(|| Error::Internal("duty_events insert did not return seq".into()))
 }
 
+/// Sets the outcome, and when the event reached its Task if it did.
+fn set_outcome(row: &mut DutyEventRecord, outcome: EventOutcome) {
+	row.outcome = outcome.as_str().to_owned();
+	row.delivered_at = match outcome {
+		EventOutcome::Started | EventOutcome::Delivered => row.delivered_at.or(Some(Utc::now())),
+		_ => None,
+	};
+}
+
 /// Updates an existing `duty_events` row under lock after deciding its outcome.
 pub(crate) async fn update_event(
 	tx: &mut dyn TransactionExecutor,
@@ -2248,7 +2284,7 @@ pub(crate) async fn update_event(
 	else {
 		return Ok(());
 	};
-	row.outcome = event.outcome.as_str().to_owned();
+	set_outcome(&mut row, event.outcome);
 	row.reason = event.reason.clone();
 	row.task_id = event.task_id;
 	row.run_id = run;
@@ -2460,7 +2496,7 @@ pub(crate) async fn conclude(
 		// It waits again, so its next Requester is checked again.
 		row.payload_visible = EventSource::parse(&row.source)?.readable_on_arrival();
 	}
-	row.outcome = outcome.as_str().to_owned();
+	set_outcome(&mut row, outcome);
 	row.reason = reason;
 	row.task_id = task;
 	row.run_id = run;
@@ -2928,6 +2964,29 @@ pub(crate) async fn lock_open_waits(
 	Ok(())
 }
 
+/// The last event recorded for the Duty; 0 without one. Whoever records an event
+/// holds the Duty's row, so a later one has a higher number.
+pub(crate) async fn last_seq(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duty: Uuid,
+) -> Result<i64> {
+	let last: Option<i64> = native::query_scalar(
+		// orm-query-exception: reads one column of the newest row
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new("duty_events"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.order_by(Alias::new("seq"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(last.unwrap_or_default())
+}
+
 /// Independent of the work-delivery booking. One matching event can resolve
 /// several Root Tasks' observations in the same transaction.
 pub(crate) async fn fanout_observation(
@@ -2938,6 +2997,13 @@ pub(crate) async fn fanout_observation(
 	if matches!(event.outcome, EventOutcome::Failed) || !event.payload_visible {
 		return Ok(());
 	}
+	// A result carries its Duty's id as its trigger, as a Watcher's event does. A
+	// plan that waits for the Watcher did not ask for results (#1659).
+	let triggers = if event.source.is_work_result() {
+		vec![ANY_TRIGGER]
+	} else {
+		vec![event.trigger_id, ANY_TRIGGER]
+	};
 	let requester: Option<String> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("requester"))
@@ -2957,7 +3023,12 @@ pub(crate) async fn fanout_observation(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("requester").eq(Expr::value(&requester)))
 		.and_where(Expr::col("duty_id").eq(Expr::value(event.duty_id)))
-		.and_where(Expr::col("trigger_id").is_in([event.trigger_id, ANY_TRIGGER].map(Expr::value)))
+		.and_where(Expr::col("trigger_id").is_in(triggers.into_iter().map(Expr::value)))
+		.and_where(
+			Expr::col("after_seq")
+				.is_null()
+				.or(Expr::col("after_seq").lt(event.seq)),
+		)
 		.and_where(Expr::col("event_id").is_null())
 		.and_where(Expr::col("released_at").is_null())
 		.and_where(

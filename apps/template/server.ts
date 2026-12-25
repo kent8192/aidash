@@ -10,7 +10,7 @@ import { TemplateApi } from "./api/client.ts";
 import { AppApiClient, type AppApiClientOptions } from "./lib/app_api.ts";
 import { Router } from "./lib/router.ts";
 import { registerRoutes, type AppDeps } from "./routes/index.ts";
-import { alertBanner } from "./views/components.ts";
+import { alertBanner, drawerShell } from "./views/components.ts";
 
 export interface HandlerOptions extends AppApiClientOptions {
   now?: () => Date;
@@ -25,8 +25,13 @@ export function createHandler(
     now: options.now ?? (() => new Date()),
   };
   const router = new Router<AppDeps>({
-    renderError: (message, status) =>
-      alertBanner(message, status === 409 ? "warning" : "error"),
+    renderError: (message, status, _code, { request }) => {
+      const alert = alertBanner(message, status === 409 ? "warning" : "error");
+      // A form that did not load leaves a drawer that says so and can be closed.
+      return request.headers.get("hx-target") === "drawer"
+        ? drawerShell("Could not open", alert)
+        : alert;
+    },
   });
   registerRoutes(router);
 

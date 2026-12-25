@@ -33,4 +33,8 @@ pub(crate) struct DutyPlanWait {
 	pub released_at: Option<DateTime<Utc>>,
 	#[field]
 	pub observation_only: bool,
+	/// The last event of the Duty when a document wrote this wait; only a later one
+	/// answers it. None when any event does (`task_plan_observe`).
+	#[field(null = true)]
+	pub after_seq: Option<i64>,
 }

@@ -13,6 +13,29 @@ import {
 import { attrs, html, type SafeHtml } from "../lib/html.ts";
 import { NOTHING } from "./components.ts";
 
+/** The top of `<dialog id="drawer">`: what it shows, and the way out. */
+function drawerHeader(heading: SafeHtml): SafeHtml {
+  return html`<header class="cv-drawer-header">
+    <div>${heading}</div>
+    <button
+      type="button"
+      class="cv-btn cv-btn-sm"
+      command="close"
+      commandfor="drawer"
+    >
+      Close
+    </button>
+  </header>`;
+}
+
+/** A Record that did not load leaves a drawer that says so and can be closed. */
+export function renderFailedDrawer(banner: SafeHtml): SafeHtml {
+  return html`${drawerHeader(
+      html`<h2 id="drawer-title" class="cv-title">Could not open</h2>`,
+    )}
+    <div role="alert">${banner}</div>`;
+}
+
 export function renderRecordDrawer(
   placement: PlacementEnvelope,
   record: RecordItem,
@@ -109,80 +132,54 @@ export function renderRecordDrawer(
   });
 
   return html`
-    <div
-      class="cv-drawer-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Record details"
-    >
-      <aside class="cv-drawer">
-        <header class="cv-drawer-header">
-          <div>
-            <h2 class="cv-title cv-mono">${record.id}</h2>
-            <span class="cv-badge cv-badge-brand tabular"
-              >v${record.version}</span
-            >
-          </div>
-          <button type="button" class="cv-btn cv-btn-sm" data-drawer-close>
-            Close
-          </button>
-        </header>
-        ${banner}
-        <dl class="cv-meta-grid">
-          <div>
-            <dt class="cv-meta-label">Created by</dt>
-            <dd>${record.createdBy}</dd>
-          </div>
-          <div>
-            <dt class="cv-meta-label">Updated by</dt>
-            <dd>${record.updatedBy}</dd>
-          </div>
-          <div>
-            <dt class="cv-meta-label">Updated at</dt>
-            <dd class="tabular">${record.updatedAt}</dd>
-          </div>
-        </dl>
-        <form
-          class="cv-form"
-          hx-post="/records/${urlId}"
-          hx-target="#drawer-slot"
-          hx-swap="innerHTML"
+    ${drawerHeader(html`
+      <h2 id="drawer-title" class="cv-title cv-mono">${record.id}</h2>
+      <span class="cv-badge cv-badge-brand tabular">v${record.version}</span>
+    `)}
+    <div id="drawer-error" data-aidash-notice>${banner}</div>
+    <dl class="cv-meta-grid">
+      <div>
+        <dt class="cv-meta-label">Created by</dt>
+        <dd>${record.createdBy}</dd>
+      </div>
+      <div>
+        <dt class="cv-meta-label">Updated by</dt>
+        <dd>${record.updatedBy}</dd>
+      </div>
+      <div>
+        <dt class="cv-meta-label">Updated at</dt>
+        <dd class="tabular">${record.updatedAt}</dd>
+      </div>
+    </dl>
+    <form class="cv-form" hx-post="/records/${urlId}" hx-target="#drawer-error">
+      <input type="hidden" name="expected_version" value="${record.version}" />
+      ${editInputs}
+      <div class="cv-field">
+        <label class="cv-label">Merge Patch JSON (optional, RFC 7396)</label>
+        <textarea
+          class="cv-textarea cv-mono"
+          name="patch_json"
+          placeholder='{"nested": {"field": "value"}}'
+        ></textarea>
+        <span class="cv-hint">Fields not listed are preserved untouched.</span>
+      </div>
+      <div class="cv-form-actions">
+        <button type="submit" class="cv-btn cv-btn-primary">
+          Save changes
+        </button>
+        <button
+          type="button"
+          class="cv-btn"
+          command="close"
+          commandfor="drawer"
         >
-          <input
-            type="hidden"
-            name="expected_version"
-            value="${record.version}"
-          />
-          ${editInputs}
-          <div class="cv-field">
-            <label class="cv-label"
-              >Merge Patch JSON (optional, RFC 7396)</label
-            >
-            <textarea
-              class="cv-textarea cv-mono"
-              name="patch_json"
-              placeholder='{"nested": {"field": "value"}}'
-            ></textarea>
-            <span class="cv-hint"
-              >Fields not listed are preserved untouched.</span
-            >
-          </div>
-          <div class="cv-form-actions">
-            <button type="submit" class="cv-btn cv-btn-primary">
-              Save changes
-            </button>
-            <button type="button" class="cv-btn" data-drawer-close>
-              Cancel
-            </button>
-          </div>
-        </form>
-        <details>
-          <summary class="cv-hint">Raw Record JSON</summary>
-          <pre class="cv-json-preview">
-${JSON.stringify(record.data, null, 2)}</pre
-          >
-        </details>
-      </aside>
-    </div>
+          Cancel
+        </button>
+      </div>
+    </form>
+    <details>
+      <summary class="cv-hint">Raw Record JSON</summary>
+      <pre class="cv-json-preview">${JSON.stringify(record.data, null, 2)}</pre>
+    </details>
   `;
 }

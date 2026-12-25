@@ -537,6 +537,7 @@ pub const TABLES: &[Table] = &[
 	table("registry", "registry_requests", TenantOwned),
 	table("registry", "script_tool_dependencies", TenantOwned),
 	table("registry", "script_tool_tests", TenantOwned),
+	table("registry", "script_tool_flows", TenantOwned),
 	table("registry", "script_tool_invocations", TenantOwned),
 	table("registry", "script_tool_agent_calls", TenantOwned),
 	// reinhardt

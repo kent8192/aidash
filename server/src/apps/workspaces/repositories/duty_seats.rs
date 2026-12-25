@@ -112,6 +112,26 @@ pub(crate) async fn end(
 	Ok(())
 }
 
+/// What a stop of the team on `thread` leaves of its Duties: the ones its document
+/// created end, and nothing waits for an event any more. A standing Duty stays named
+/// until the Task ends, so it still learns what came of the team.
+pub(crate) async fn stop(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+) -> Result<()> {
+	let open = open(&mut *tx, tenant, thread).await?;
+	for wait in open.iter().filter_map(|seat| seat.wait_id) {
+		release_wait(&mut *tx, wait).await?;
+	}
+	let created: Vec<Uuid> = open
+		.iter()
+		.filter(|seat| !seat.standing)
+		.map(|seat| seat.id)
+		.collect();
+	end(tx, tenant, thread, Some(&created)).await
+}
+
 /// Stops waiting for the events `waits` selects, unless they already came.
 async fn release(tx: &mut dyn TransactionExecutor, waits: SelectStatement) -> Result<()> {
 	// orm-query-exception: the rows to release are a subquery
@@ -143,7 +163,8 @@ pub(crate) async fn release_wait(tx: &mut dyn TransactionExecutor, wait: Uuid) -
 	.await
 }
 
-/// Whether `run` registered this wait. A new Run of the Card waits on its own.
+/// Whether `run` registered this wait and nothing gave it up since. A new Run of the
+/// Card waits on its own.
 pub(crate) async fn waits_for(
 	tx: &mut dyn TransactionExecutor,
 	wait: Uuid,
@@ -152,6 +173,7 @@ pub(crate) async fn waits_for(
 	Ok(!DutyPlanWait::objects()
 		.filter(DutyPlanWait::field_id().eq(wait))
 		.filter(DutyPlanWait::field_run_id().eq(run))
+		.filter(DutyPlanWait::field_released_at().is_null())
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?

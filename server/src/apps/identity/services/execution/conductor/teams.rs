@@ -1235,11 +1235,39 @@ async fn conduct_inner(
 		.filter_map(work_queues::ItemExecution::pinned_document)
 		.flat_map(|d| d.threads.iter().map(|t| t.id.clone()))
 		.collect();
+	let mut dropped = Vec::new();
 	for (thread_name, id) in std::mem::take(&mut runtime.links) {
 		if active_pinned_threads.contains(&thread_name) {
 			links.insert(thread_name, id);
-			continue;
+		} else {
+			dropped.push(id);
 		}
+	}
+	let dropped = crate::database::lock_order::SortedIds::new(dropped);
+	if !dropped.is_empty() {
+		// The document names these Threads only after later rows are locked, so
+		// they are not waited for (ADR 0256 section 1.8).
+		// orm-query-exception: `lock_order` adds the row locks to this query
+		crate::database::lock_order::late::query_all(
+			&mut **management.access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			dropped
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").is_in(dropped.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.to_owned(),
+			None,
+		)
+		.await?;
+	}
+	for id in dropped.iter().copied() {
 		// A link the new document drops becomes read-only from now on:
 		// `conducted::read_only` refuses every write to a closed nested Thread,
 		// and its Card's archive and deletion carry it. Keep the first drop time.

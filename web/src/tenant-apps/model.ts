@@ -55,6 +55,8 @@ export type BundledScriptTool = {
   runtime?: "python" | "typescript";
   description?: Record<string, string>;
   declared_effects: string[];
+  /** What it may send past its Node once each flow is approved. */
+  data_flows?: { read: string[]; to: string; coverage?: string }[];
 };
 
 /** The Marketplace Listing an app version was taken from. */

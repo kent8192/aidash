@@ -252,10 +252,11 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
 	("workspaces", "0162_app_trials"),
-	("workspaces", "0163_duty_conductor"),
-	("workspaces", "0164_duty_conductor_state"),
-	("workspaces", "0165_duty_seats"),
-	("workspaces", "0166_duty_seats_rules"),
+	("workspaces", "0163_duty_app_placement"),
+	("workspaces", "0164_duty_conductor"),
+	("workspaces", "0165_duty_conductor_state"),
+	("workspaces", "0166_duty_seats"),
+	("workspaces", "0167_duty_seats_rules"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -567,10 +568,11 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
 	("workspaces", "0162_app_trials"),
-	("workspaces", "0163_duty_conductor"),
-	("workspaces", "0164_duty_conductor_state"),
-	("workspaces", "0165_duty_seats"),
-	("workspaces", "0166_duty_seats_rules"),
+	("workspaces", "0163_duty_app_placement"),
+	("workspaces", "0164_duty_conductor"),
+	("workspaces", "0165_duty_conductor_state"),
+	("workspaces", "0166_duty_seats"),
+	("workspaces", "0167_duty_seats_rules"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -867,10 +869,11 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
 	("workspaces", "0162_app_trials"),
-	("workspaces", "0163_duty_conductor"),
-	("workspaces", "0164_duty_conductor_state"),
-	("workspaces", "0165_duty_seats"),
-	("workspaces", "0166_duty_seats_rules"),
+	("workspaces", "0163_duty_app_placement"),
+	("workspaces", "0164_duty_conductor"),
+	("workspaces", "0165_duty_conductor_state"),
+	("workspaces", "0166_duty_seats"),
+	("workspaces", "0167_duty_seats_rules"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -968,10 +971,11 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_tenant_apps_row_level_security"),
 	("workspaces", "0161_tenant_apps_state"),
 	("workspaces", "0162_app_trials"),
-	("workspaces", "0163_duty_conductor"),
-	("workspaces", "0164_duty_conductor_state"),
-	("workspaces", "0165_duty_seats"),
-	("workspaces", "0166_duty_seats_rules"),
+	("workspaces", "0163_duty_app_placement"),
+	("workspaces", "0164_duty_conductor"),
+	("workspaces", "0165_duty_conductor_state"),
+	("workspaces", "0166_duty_seats"),
+	("workspaces", "0167_duty_seats_rules"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1303,7 +1307,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0142_app_kind_state"]);
+	assert_eq!(head("registry"), ["0145_script_tool_flows_state"]);
 	assert!(
 		ancestors[&("registry".to_owned(), "0140_script_tools_state".to_owned())].contains(&(
 			"registry".to_owned(),
@@ -1313,7 +1317,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0201_journal_retention"]);
 	assert_eq!(head("execution"), ["0337_app_previews_state"]);
 	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
-	assert_eq!(head("workspaces"), ["0166_duty_seats_rules"]);
+	assert_eq!(head("workspaces"), ["0167_duty_seats_rules"]);
 	assert_eq!(head("marketplace"), ["0014_app_packages"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -1326,7 +1330,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		207
+		208
 	);
 	let tables = migrations
 		.iter()
@@ -2928,10 +2932,11 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -3310,7 +3315,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0166_duty_seats_rules".to_owned())]
+		vec![("workspaces".to_owned(), "0167_duty_seats_rules".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -3681,7 +3686,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		207
+		208
 	);
 }
 
@@ -5816,10 +5821,11 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -9924,10 +9930,11 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -10238,10 +10245,11 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -10560,10 +10568,11 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -10785,10 +10794,11 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0160_tenant_apps_row_level_security"),
 			("workspaces", "0161_tenant_apps_state"),
 			("workspaces", "0162_app_trials"),
-			("workspaces", "0163_duty_conductor"),
-			("workspaces", "0164_duty_conductor_state"),
-			("workspaces", "0165_duty_seats"),
-			("workspaces", "0166_duty_seats_rules"),
+			("workspaces", "0163_duty_app_placement"),
+			("workspaces", "0164_duty_conductor"),
+			("workspaces", "0165_duty_conductor_state"),
+			("workspaces", "0166_duty_seats"),
+			("workspaces", "0167_duty_seats_rules"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();

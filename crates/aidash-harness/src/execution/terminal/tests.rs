@@ -123,6 +123,11 @@ impl FailureScope for Scope {
 		self.paused = Some(failure.clone());
 		Ok(())
 	}
+	async fn cancel(&mut self) -> Result<()> {
+		self.calls.push("cancel");
+		self.finished = Some(TaskStatus::Cancelled);
+		Ok(())
+	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
 		self.calls.push("finish");
 		self.finished = Some(result?);
@@ -204,6 +209,25 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 	assert_eq!(scope.calls, ["admit", "pause"]);
 	assert_eq!(scope.paused, Some(unnamed_failure()));
 	assert_eq!(scope.finished, None);
+}
+
+#[rstest]
+#[case::stopped(TaskStatus::Cancelled, &["admit", "cancel"], Some(TaskStatus::Cancelled))]
+#[case::saved_failure(TaskStatus::Failed, &["admit", "pause"], None)]
+#[tokio::test]
+async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
+	mut scope: Scope,
+	#[case] target: TaskStatus,
+	#[case] calls: &[&str],
+	#[case] finished: Option<TaskStatus>,
+) {
+	scope.metadata.control = RunControl::Cancelled;
+	scope.target = target;
+	scope.denied = true;
+	let result = deliver(&mut scope).await;
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.calls, calls);
+	assert_eq!(scope.finished, finished);
 }
 
 /// A refusal nothing named, reported under the stage of failure delivery.

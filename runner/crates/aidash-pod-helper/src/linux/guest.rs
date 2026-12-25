@@ -167,11 +167,21 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		check(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) })?;
 		args = rest
 	}
+	let stage = if let ["--private-files", stage, rest @ ..] = args {
+		args = rest;
+		Some(Path::new(*stage))
+	} else {
+		None
+	};
 	let [mode @ ("docker" | "normal"), root, cwd, prog, argv @ ..] = args else {
 		bail!("invalid guest-exec")
 	};
 	let root = Path::new(root);
 	directory(root)?;
+	if let Some(stage) = stage {
+		ensure!(*mode == "normal", "private files need normal rights");
+		layer::private_files(root, stage)?;
+	}
 	let mut cmd = Command::new(prog);
 	cmd.args(argv);
 	environment(root, &mut cmd)?;

@@ -167,6 +167,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "collection_record_versions"
 		| "collection_unique_values"
 		| "script_tool_invocations"
+		| "script_tool_flows"
 		| "script_tool_agent_calls" => Node("node"),
 		"app_notifications" => Subject("recipient"),
 		"app_run_reads" => Link("run_id", Run),

@@ -86,8 +86,10 @@ export function renderBoardView(
               type="button"
               class="cv-btn cv-btn-ghost cv-btn-sm"
               hx-get="/records/${urlId}"
-              hx-target="#drawer-slot"
-              hx-swap="innerHTML"
+              hx-target="#drawer"
+              hx-indicator="#drawer"
+              command="show-modal"
+              commandfor="drawer"
             >
               Edit · v${rec.version}
             </button>

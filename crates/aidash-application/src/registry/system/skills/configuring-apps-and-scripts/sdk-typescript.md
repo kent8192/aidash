@@ -50,7 +50,7 @@ Pass either `collection` or `collectionId`, never both. Explicit type literals i
 
 The 8 read-only Aidash data kinds sit beside `records` under `data`:
 
-- `data.tasks(options?)`, `data.runs(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, sort?, limit?, offset?, selection? }`.
+- `data.tasks(options?)`, `data.runs(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, sort?, limit?, offset?, selection? }`. `data.tasks` also accepts `coverage: "COMPLETE"`: every Task of the Tenant or a refusal (`script-tools.md`).
 - `data.drive(options?)` — Accepts `{ node?, version?, filter?, sort?, limit?, offset?, selection? }`.
 - `data.people({ node?, selection? }?)` — Reads member display info and approved Agents (effect: `aidash:people`).
 - `data.driveContent(path, { node?, version? }?): Promise<Uint8Array>` — Fetches bytes from `/api/app/drive/content` (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`).

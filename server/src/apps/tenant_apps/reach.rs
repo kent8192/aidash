@@ -13,19 +13,27 @@ use super::{
 };
 use crate::{
 	Error, Result,
-	apps::{collections::service::begin_app_access, identity::models::AuthorizationCatalog},
+	apps::{
+		collections::{data_flows, service::begin_app_access},
+		identity::models::AuthorizationCatalog,
+		workspaces::repositories::duties,
+	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
 use aidash_domain::{
 	ForbiddenReason,
-	app_api::{AppCallerKind, AppCallerScope, PlacementScope},
+	app_api::{
+		AppCallerKind, AppCallerScope, PlacementScope,
+		flows::{ApprovedFlow, FlowSource},
+	},
 	apps::{PlacementScopeKind, PlacementSpec, ViewerAccess},
 	identity::catalog::CatalogRestriction,
 	nodes::NodeName,
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// The Nodes one person may use an app in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -358,8 +366,16 @@ pub(crate) async fn current_scope(
 	identity: &SubjectIdentity,
 	mut scope: AppCallerScope,
 ) -> Result<AppCallerScope> {
-	if scope.caller_kind != AppCallerKind::ViewerToken {
-		return Ok(scope);
+	match scope.caller_kind {
+		AppCallerKind::ViewerToken => {}
+		// No token carries these, so a withdrawal counts from the next request on.
+		AppCallerKind::ScriptRun => {
+			let mut access = begin_app_access(store, identity).await?;
+			let flows = data_flows::of_caller(&mut access, &scope).await;
+			scope.data_flows = access.finish(flows).await?;
+			return Ok(scope);
+		}
+		AppCallerKind::BrowserSession | AppCallerKind::InlineScript => return Ok(scope),
 	}
 	let mut access = begin_app_access(store, identity).await?;
 	let nodes = nodes_now(&mut access, &scope).await;
@@ -367,6 +383,46 @@ pub(crate) async fn current_scope(
 		scope.placement = scope.placement.map(|held| limited(held, &nodes));
 	}
 	Ok(scope)
+}
+
+/// The flows a Duty may use out of `flows`. A Duty that was made from an app's
+/// Placement reads no further than that Placement lets this person see now, and
+/// nowhere once it is gone.
+pub(crate) async fn within_placement(
+	access: &mut Access,
+	duty: Uuid,
+	flows: Vec<ApprovedFlow>,
+) -> Result<Vec<ApprovedFlow>> {
+	let tenant = access.identity.tenant.clone();
+	let Some(id) = duties::placement_of(&mut **access.tx, &tenant, duty).await? else {
+		return Ok(flows);
+	};
+	let Some(placed) = repository::get_placement(&mut **access.tx, &tenant, id).await? else {
+		return Ok(Vec::new());
+	};
+	let mut viewer = Viewer::of(access).await?;
+	let mut kept = Vec::new();
+	for flow in flows {
+		let covered = match &flow.source {
+			FlowSource::Node(node) => {
+				viewer
+					.opens(access, builtins::shipped()?, &placed, Some(node))
+					.await?
+			}
+			// Data of no Node is behind the whole Tenant only.
+			FlowSource::Tenant => {
+				placed.spec.scope == PlacementScopeKind::Tenant
+					&& placed.spec.allowed_nodes.is_none()
+					&& viewer
+						.opens(access, builtins::shipped()?, &placed, None)
+						.await?
+			}
+		};
+		if covered {
+			kept.push(flow);
+		}
+	}
+	Ok(kept)
 }
 
 /// Refuses work under a scope that [`current_scope`] narrowed, when the app has
@@ -390,7 +446,6 @@ pub(crate) async fn confirm(access: &mut Access, scope: &AppCallerScope) -> Resu
 mod tests {
 	use super::*;
 	use rstest::rstest;
-	use uuid::Uuid;
 
 	const A: &str = "calm-river-abcd1234";
 	const B: &str = "warm-stone-abcd1234";

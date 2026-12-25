@@ -3,6 +3,7 @@
 //! a cancelled Conductor Run closes the queues of every team it conducts
 //! (#1396).
 use super::*;
+use crate::apps::workspaces::repositories::duty_seats;
 use reinhardt::db::backends::TransactionExecutor;
 
 /// Stop the team on `thread`. Returns the Runs that have not ended yet.
@@ -42,13 +43,14 @@ pub(crate) async fn stop_team(
 pub(super) async fn stop_locked(
 	tx: &mut crate::database::native::Transaction,
 	store: &crate::store::Store,
-	_tenant: &str,
+	tenant: &str,
 	thread: Uuid,
 	_conductor: Uuid,
 	team: &mut Saved,
 	reason: &str,
 	orphan: Option<Uuid>,
 ) -> Result<()> {
+	duty_seats::stop(&mut **tx, tenant, thread).await?;
 	if team.state.stopped.is_none() {
 		team.change_in(
 			store,
@@ -213,6 +215,50 @@ pub(crate) async fn close_for_cancelled_run(
 	.await
 }
 
+/// Keeps the Threads of Cards open while a stop writes them. The caller holds
+/// their Card heads, which keep every other writer of a Card out. A settlement
+/// that stops part of its own Card already shares that Thread
+/// ([`settlement::lock_card_thread`]), and a Conductor that completes its Task
+/// holds it in the weakest mode. Any mode keeps an archive and a deletion out,
+/// and a held lock cannot be raised (ADR 0256), so it is left as it is.
+pub(super) async fn hold_card_threads(
+	tx: &mut dyn TransactionExecutor,
+	threads: &crate::database::lock_order::SortedIds<Uuid>,
+) -> Result<()> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, NonBlocking};
+	let open = crate::database::lock_order::not_held_in(
+		&mut *tx,
+		LockResource::Threads,
+		threads.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::KeyShare,
+	)
+	.await?;
+	if open.is_empty() {
+		return Ok(());
+	}
+	let ids: Vec<Uuid> = threads
+		.iter()
+		.copied()
+		.filter(|thread| open.contains(&LockKey::Uuid(*thread)))
+		.collect();
+	// orm-query-exception: `lock_order` adds the row locks to this query
+	crate::database::lock_order::scalar_all::<Uuid>(
+		tx,
+		LockResource::Threads,
+		open,
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::Nowait),
+		Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await?;
+	Ok(())
+}
+
 /// Records `Stop::Parent` in the Journal of `thread` and of every Subnode its
 /// Task Plan started, so `decide` cancels their items (started or not), Item
 /// Tasks, Participant Tasks and Runs in the same transaction (#1732). A flow
@@ -237,29 +283,12 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 		.await?;
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
-	crate::database::lock_order::scalar_all::<Uuid>(
-		&mut *tx,
-		crate::database::lock_order::LockResource::Threads,
-		threads
-			.iter()
-			.copied()
-			.map(crate::database::lock_order::LockKey::Uuid)
-			.collect(),
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		Some(crate::database::lock_order::NonBlocking::Nowait),
-		Query::select()
-			.column("id")
-			.from("threads")
-			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
-			.order_by("id", reinhardt::query::Order::Asc)
-			.to_owned(),
-	)
-	.await?;
+	hold_card_threads(tx, &threads).await?;
 	for thread in threads.iter().copied() {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
-			// Card head and Thread row are already locked NO KEY UPDATE above.
+			// Card head and Thread row are already locked above.
 			let live: Option<String> = native::query_scalar(
 				&Query::select()
 					.column(Alias::new("tenant"))
@@ -270,7 +299,8 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 			)
 			.scalar_optional(&mut *tx)
 			.await?;
-			live.ok_or_else(|| Error::NotFound("Card".into()))?;
+			let tenant = live.ok_or_else(|| Error::NotFound("Card".into()))?;
+			duty_seats::stop(&mut *tx, &tenant, thread).await?;
 			subnode
 				.change_in(
 					store,

@@ -350,7 +350,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					};
 					let card = if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::lock_card(
-							&mut **self.access.tx,
+							self.access.tx.native_mut(),
 							task.id,
 						)
 						.await?

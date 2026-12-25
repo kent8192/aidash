@@ -1706,6 +1706,10 @@ _Avoid_: Configurator, default agent
 An explicit capability declared by a Script tool or App version (`records:read`, `records:write`, `aidash:<kind>:read`, `notify`, `events:emit`, `external:<service>`, `model:<id>@<version>`, `agent:<id>@<version>`, or `agent:generate`). The App API enforces the declared set as an upper bound alongside the caller's permissions and Placement scope.
 _Avoid_: permission (permissions belong to People and Roles; Declared Effects bound code), scope (unqualified)
 
+**Data Flow** (#1657, #1868; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+One kind of data from one source outside a Script tool's Node to one destination, declared by an exact version and approved by a Tenant Administrator. It is used only when a Run read that source, and never adds up with another one.
+_Avoid_: cross-Node permission, Tenant-wide access
+
 **Generated Agent** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 A transient Agent drafted inside a Tenant's Generation Policy by a Script tool calling `aidash.agent.run` or `start` with a `policyId` and `reason`.
 _Avoid_: anonymous agent, subagent

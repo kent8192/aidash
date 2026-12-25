@@ -23,20 +23,21 @@ export function emptyState(message: string): SafeHtml {
   return html`<p class="app-empty">${message}</p>`;
 }
 
+/**
+ * What fills `<dialog id="drawer">`. The control that opens it both shows the
+ * dialog (`command="show-modal"`) and asks for this (`hx-get`).
+ */
 export function drawerShell(title: string, body: HtmlValue): SafeHtml {
-  return html`<div class="app-drawer-backdrop" data-drawer-close></div>
-    <aside
-      class="app-drawer"
-      role="dialog"
-      aria-modal="true"
-      aria-label="${title}"
-    >
-      <header class="app-drawer-header">
-        <h2 class="app-drawer-title">${title}</h2>
-        <button type="button" class="app-btn app-btn-sm" data-drawer-close>
-          Close
-        </button>
-      </header>
-      <div class="app-drawer-body">${body}</div>
-    </aside>`;
+  return html`<header class="app-drawer-header">
+      <h2 id="drawer-title" class="app-drawer-title">${title}</h2>
+      <button
+        type="button"
+        class="app-btn app-btn-sm"
+        command="close"
+        commandfor="drawer"
+      >
+        Close
+      </button>
+    </header>
+    <div class="app-drawer-body">${body}</div>`;
 }
