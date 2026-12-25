@@ -743,16 +743,20 @@ mod tracking {
 		lock().passed(owner, |limit, caller| !caller || !limit.stage.disposing())
 	}
 
-	/// Whether an exchange of `owner`, or of a caller it works for, runs past its
-	/// deadline and `owner` itself holds no transaction to end first. One that a
-	/// sibling holds does not count: the deadline waits for it, and `owner` still
-	/// may not send.
+	/// Whether an exchange of `owner` runs past its deadline and `owner` itself
+	/// holds no transaction to end first. One that a sibling holds does not count:
+	/// the deadline waits for it, and `owner` still may not send. A caller's
+	/// deadline holds whatever the caller does meanwhile, because it may only wait
+	/// for `owner`, except while it confirms a disposal ([`deadline_passed`]).
 	pub(super) fn exchange_expired(owner: Owner) -> bool {
 		let state = lock();
 		let own = state.transactions.get(&owner).map_or(0, |open| open.own);
 		state.passed(owner, |limit, caller| {
-			let held = if caller { 0 } else { limit.held };
-			own <= held && limit.stage.exchanging()
+			if caller {
+				own == 0 && !limit.stage.disposing()
+			} else {
+				own <= limit.held && limit.stage.exchanging()
+			}
 		})
 	}
 
@@ -1311,6 +1315,46 @@ mod tests {
 					assert_eq!(ended.load(Ordering::SeqCst), 2);
 					assert!(!sent.load(Ordering::SeqCst));
 					assert!(token.is_usable());
+
+					// The caller itself exchanges nothing: it waits for a child root
+					// that does. The child sends in time, but not after the deadline.
+					for (reads, sends) in [(LIMIT / 10, true), (LIMIT * 2, false)] {
+						let sent = Arc::new(AtomicBool::new(false));
+						let ended = token
+							.deadline(LIMIT)
+							.run(async {
+								let sent = sent.clone();
+								crate::task_group::try_spawn_independent(
+									crate::task_group::CleanupOwner::None,
+									None,
+									async move {
+										OutsideTx::with_root(
+											|_| {},
+											async |child| {
+												child
+													.exclusive(async || {
+														let open = OpenTransaction::enter();
+														tokio::time::sleep(reads).await;
+														drop(open);
+														exchange_may_continue().await;
+														sent.store(true, Ordering::SeqCst);
+													})
+													.await;
+											},
+										)
+										.await;
+									},
+								)
+								.unwrap()
+								.join()
+								.await;
+								std::future::pending::<()>().await;
+							})
+							.await;
+						assert_eq!(ended, Err(DeadlineElapsed));
+						assert_eq!(sent.load(Ordering::SeqCst), sends);
+						assert!(token.is_usable());
+					}
 					assert!(!token.deadline_passed());
 				},
 			)
