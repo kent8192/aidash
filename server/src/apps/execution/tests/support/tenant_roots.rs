@@ -449,6 +449,35 @@ pub async fn approve_agent(f: &Federation, tenant: &str, agent: &aidash_server::
 	approve_agent_on(f, tenant, agent, &node).await;
 }
 
+/// Delivers Task `task` of `thread` to `run`. A Run may name only a Task that
+/// reached it, and one that a person adds later has not (ADR 0221).
+#[allow(dead_code)]
+pub async fn deliver_task(f: &Federation, run: uuid::Uuid, thread: uuid::Uuid, task: uuid::Uuid) {
+	use aidash_server::apps::identity::models::{
+		AuthorizationRunInput, states::AuthorizationRunReadResourceKind,
+	};
+	use reinhardt::db::orm::Model as _;
+	let input = AuthorizationRunInput::build()
+		.run_id(run)
+		.resource_kind(AuthorizationRunReadResourceKind::Task)
+		.resource_id(task)
+		.tenant("acme")
+		.thread_id(thread)
+		.walk("producer")
+		.finish();
+	f.store
+		.pool
+		.atomic(&aidash_application::tenancy::TEST_FIXTURE, async |db| {
+			AuthorizationRunInput::objects()
+				.create_with_conn(db, &input)
+				.await
+				.unwrap();
+			Ok::<_, aidash_server::Error>(())
+		})
+		.await
+		.unwrap();
+}
+
 /// Approves `agent` and its dependency closure on one Node of `tenant`.
 #[allow(dead_code)]
 pub async fn approve_agent_on(

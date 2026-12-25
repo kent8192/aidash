@@ -69,7 +69,15 @@ impl WorkerEntryRepository<Access> for Entries<'_> {
 	) -> Result<()> {
 		let mut initialization = Access::under_lease(scope).await?;
 		let result: crate::Result<()> = async {
-			let task = initialization.task_read(run.task_id).await?;
+			// `authorize` just checked this Task with the lease that is still open. The authority
+			// here reaches only the Run's own Thread, so checking what the Task's creators read
+			// once more would refuse a Task whose creator works for a Run of another Thread.
+			let task = crate::apps::workspaces::repositories::goals::task(
+				&mut **initialization.tx,
+				run.task_id,
+				false,
+			)
+			.await?;
 			let thread = crate::capabilities::sessions::prepare_external_admission(
 				&self.federation.store,
 				&mut initialization,

@@ -31,13 +31,19 @@ impl AtomicParticipant {
 		.await
 	}
 
+	/// It ranks before the visibility lock, which its holder may have to queue
+	/// for. A reservation asks for it under the caller's authority, which ranks
+	/// later, and is refused instead of waiting (ADR 0256).
 	pub(crate) async fn lock(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Option<Self>> {
+		use crate::database::lock_order::{LockKey, LockMode, LockResource, late_in};
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = late_in(&mut *tx, LockResource::AtomicParticipants, &keys).await?;
 		crate::database::lock_order::queries::query_optional_model(
 			tx,
-			crate::database::lock_order::LockResource::AtomicParticipants,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			crate::database::lock_order::LockMode::Update,
-			None,
+			LockResource::AtomicParticipants,
+			keys,
+			LockMode::Update,
+			behavior,
 			Query::select()
 				.expr(Expr::asterisk())
 				.from(Alias::new(Self::table_name()))

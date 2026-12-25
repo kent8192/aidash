@@ -10,7 +10,7 @@ use crate::database::{Record, gateway_locks, native};
 use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, LockBehavior, Order,
+	Alias, DeleteStatement, Expr, ExprTrait, InsertStatement, IntoIden, LockBehavior, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
 	UpdateStatement,
 };
@@ -539,13 +539,54 @@ async fn found_as(
 	lock: GatewayLock,
 	behavior: Option<NonBlocking>,
 ) -> Result<bool> {
-	if behavior.is_none() {
-		return found(tx, lock, true).await;
-	}
-	let previous = refuse_waits(tx).await?;
-	let locked = found(tx, lock, false).await?;
-	restore_waits(tx, previous).await?;
-	Ok(locked)
+	found(tx, lock, behavior.is_none()).await
+}
+
+/// `held`, a call of a gateway function, with waiting refused only while it
+/// runs. One statement does what [`refuse_waits`], the call and
+/// [`restore_waits`] do in four: a worker step takes over 150 of these locks.
+/// PostgreSQL finishes a subquery with an `OFFSET` before the one around it,
+/// and a `CASE` evaluates its condition first, so the order is fixed.
+fn without_waiting(held: SimpleExpr) -> SelectStatement {
+	let setting = |value: SimpleExpr| {
+		SimpleExpr::FunctionCall(
+			"set_config".into_iden(),
+			vec![
+				Expr::value("lock_timeout").into(),
+				value,
+				Expr::value(true).into(),
+			],
+		)
+	};
+	let before = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"current_setting".into_iden(),
+				vec![Expr::value("lock_timeout").into()],
+			),
+			Alias::new("previous"),
+		)
+		.offset(0)
+		.to_owned();
+	let locked = Query::select()
+		.column(Alias::new("previous"))
+		.expr_as(
+			Expr::case()
+				.when(setting(Expr::value("1ms").into()).is_not_null(), held)
+				.else_result(Expr::value(false)),
+			Alias::new("locked_ok"),
+		)
+		.from_subquery(before, Alias::new("before"))
+		.offset(0)
+		.to_owned();
+	Query::select()
+		.column(Alias::new("locked_ok"))
+		.expr_as(
+			setting(Expr::col(Alias::new("previous")).into()),
+			Alias::new("restored"),
+		)
+		.from_subquery(locked, Alias::new("held"))
+		.to_owned()
 }
 
 async fn refuse_waits(tx: &mut dyn TransactionExecutor) -> Result<String> {
@@ -565,12 +606,15 @@ async fn found(
 	blocking: bool,
 ) -> Result<bool> {
 	let (function, args) = lock.sql_call();
-	let sql = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(function.into(), args),
-			Alias::new("locked_ok"),
-		)
-		.to_string(PostgresQueryBuilder);
+	let held = SimpleExpr::CustomWithExpr(function.into(), args);
+	let sql = if blocking {
+		Query::select()
+			.expr_as(held, Alias::new("locked_ok"))
+			.to_owned()
+	} else {
+		without_waiting(held)
+	}
+	.to_string(PostgresQueryBuilder);
 	let (request, reply) = make_request(lock.entries(), blocking, None, true, false);
 	super::require_tracker(tx).await?;
 	let result = super::REQUEST

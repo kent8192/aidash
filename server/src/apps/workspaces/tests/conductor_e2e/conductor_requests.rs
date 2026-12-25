@@ -285,6 +285,15 @@ pub(super) fn quoted_fields(text: &str, code: &str) -> Option<Value> {
 		.ok()
 }
 
+/// Everything the Agent reads of a refused call: the refusal's own sentence and
+/// the words it quotes (#2199).
+fn refusal_words(error: &aidash_server::Error) -> String {
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	refusal.words()
+}
+
 /// How the notice of a seat names its Participant. Match it in `unquoted` text
 /// when the text is JSON.
 pub(super) fn seat_marker(id: &str) -> String {
@@ -1490,10 +1499,8 @@ async fn a_retried_reply_replays_its_receipt_without_a_second_delivery(
 		.team_call(&s.runtime, &root, "request_reply", input, "a-new-call")
 		.await
 		.expect_err("a resolved request takes no second reply");
-	assert!(
-		refused.to_string().contains("already resolved"),
-		"{refused}"
-	);
+	let refused = refusal_words(&refused);
+	assert!(refused.contains("already resolved"), "{refused}");
 	assert_eq!(replies_to(&s, asker.id).await.len(), 1);
 	assert_wait_parity(&s).await;
 }
@@ -1987,10 +1994,8 @@ async fn a_proposal_request_refuses_a_generic_reply_and_resolves(
 		)
 		.await
 		.expect_err("a Proposal's request takes no generic reply");
-	assert!(
-		refused.to_string().contains("belongs to a Proposal"),
-		"{refused}"
-	);
+	let refused = refusal_words(&refused);
+	assert!(refused.contains("belongs to a Proposal"), "{refused}");
 	let other = plan(1, [plan_task("audit", pair("aw", "ah"))]);
 	let refused = authority
 		.task_plan_call(
@@ -2002,10 +2007,8 @@ async fn a_proposal_request_refuses_a_generic_reply_and_resolves(
 		)
 		.await
 		.expect_err("resolves never names a Proposal's request");
-	assert!(
-		refused.to_string().contains("belongs to a Proposal"),
-		"{refused}"
-	);
+	let refused = refusal_words(&refused);
+	assert!(refused.contains("belongs to a Proposal"), "{refused}");
 	let ledger = ledger(&s).await;
 	assert_eq!(open_ids(&ledger), vec![id]);
 	assert_eq!(
@@ -2627,7 +2630,7 @@ async fn an_item_moves_only_once_every_lost_call_is_confirmed(
 			.unwrap();
 	};
 
-	let refused = migrate("move-1").await.unwrap_err().to_string();
+	let refused = refusal_words(&migrate("move-1").await.unwrap_err());
 	assert!(
 		refused.contains(&first) && refused.contains(&second),
 		"{refused}"
@@ -2643,7 +2646,7 @@ async fn an_item_moves_only_once_every_lost_call_is_confirmed(
 	assert!(ask(&first, "ask-more").await.is_err(), "already confirmed");
 	let unclear = ask(&second, "ask-2").await.unwrap();
 	answer(unclear.id, json!({"outcome":"unknown"})).await;
-	let refused = migrate("move-2").await.unwrap_err().to_string();
+	let refused = refusal_words(&migrate("move-2").await.unwrap_err());
 	assert!(
 		!refused.contains(&first) && refused.contains(&second),
 		"{refused}"

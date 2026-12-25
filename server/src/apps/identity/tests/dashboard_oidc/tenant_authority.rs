@@ -2403,6 +2403,22 @@ async fn budgets_are_set_by_their_people_in_a_browser(
 	assert_eq!(status, 204);
 }
 
+/// The words that a configurator tool's refusal quotes. The refusal's own text
+/// says only that they are quoted (#2199).
+fn refusal_words(error: &aidash_server::Error) -> String {
+	use aidash_domain::coordination::{Refusal, configuration::ConfiguratorRefusal};
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	match refusal.as_ref() {
+		aidash_domain::tool::ReceiptRefusal::Coordination(Refusal::Configurator(
+			ConfiguratorRefusal::ApiRefused { words }
+			| ConfiguratorRefusal::LevelBelowFloor { words },
+		)) => words.clone(),
+		other => panic!("not a refusal of the API or of a level: {other:?}"),
+	}
+}
+
 async fn configurator_context(
 	t: &Team,
 	person: &Person,
@@ -2589,7 +2605,8 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let advance_call = |run: Uuid, name: &'static str| {
 		let (t, f, worker) = (&t, &f, &worker);
 		async move {
-			let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			// Only a Run that never ends may reach this; one step can take 20 s on a busy Mac.
+			let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
 				let mut decided = None;
 				loop {
 					let current = aidash_server::database::test_root(async |outside| f.store.run(outside, &TEST_FIXTURE, run).await).await.unwrap();
@@ -2908,7 +2925,10 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 		))
 		.await
 		.unwrap_err();
-	assert!(refused.to_string().contains("secret form"), "{refused}");
+	assert!(
+		refusal_words(&refused).contains("secret form"),
+		"{refused:?}"
+	);
 	let registered =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -3177,8 +3197,8 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 			},
 		))
 		.await
-		.unwrap_err()
-		.to_string();
+		.unwrap_err();
+	let error = refusal_words(&error);
 	let payload = error
 		.strip_prefix(&format!("400 Bad Request {settings_path}: "))
 		.unwrap();
@@ -3206,8 +3226,8 @@ async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
 			},
 		))
 		.await
-		.unwrap_err()
-		.to_string();
+		.unwrap_err();
+	let all_hosts_error = refusal_words(&all_hosts_error);
 	let all_hosts_refusal: Value = serde_json::from_str(
 		all_hosts_error
 			.strip_prefix(&format!("400 Bad Request {settings_path}: "))
@@ -3335,16 +3355,14 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 	let mut settings = space["settings"].clone();
 	settings["allowed_hosts"] = hosts;
 	assert_eq!(updated["settings"], settings);
-	assert!(
+	let stale =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
-			async |outside| configure.invoke(outside, &context, edit, "stale").await
+			async |outside| configure.invoke(outside, &context, edit, "stale").await,
 		))
 		.await
-		.unwrap_err()
-		.to_string()
-		.contains("409")
-	);
+		.unwrap_err();
+	assert!(refusal_words(&stale).contains("409"), "{stale:?}");
 
 	let service = json!({"id":"source-service","version":"1.0.0","kind":"external_service","name":{"en":"Source"},"description":{"en":"Read source data"},"config":{"base_url":"https://source.example.test/data/","methods":["GET"]}});
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -3401,7 +3419,7 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 		))
 		.await
 		.unwrap_err();
-	assert!(refused.to_string().contains("403"), "{refused}");
+	assert!(refusal_words(&refused).contains("403"), "{refused:?}");
 
 	let api = &tools["aidash_api"];
 	let thread = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| api.invoke(outside, &context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","request":"Use the prepared workspace","scratch_space_id":id,"node":address,"target_kind":"node","target":{"id":address,"version":"1"}}}),"thread").await)).await.unwrap();
@@ -3528,8 +3546,8 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 			},
 		))
 		.await
-		.unwrap_err()
-		.to_string();
+		.unwrap_err();
+	let refused = refusal_words(&refused);
 	assert!(
 		refused.contains("404") || refused.contains("403"),
 		"{refused}"
@@ -3669,10 +3687,7 @@ async fn configurator_reports_data_protection_floor(
 		))
 		.await
 		.unwrap_err();
-	assert!(
-		error.to_string().contains("Deployment floor NoTraining"),
-		"{error}"
-	);
+	assert_eq!(refusal_words(&error), "NoRestriction NoTraining");
 	let (status, saved) =
 		t.d.as_person(
 			&t.alice,

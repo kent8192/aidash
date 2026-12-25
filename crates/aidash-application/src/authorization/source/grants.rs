@@ -334,10 +334,11 @@ pub async fn revoke<R: GrantRepository>(
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
 	let mut scope = repository.source_begin(outside).await?;
 	let result = async {
-		let task = scope.task_read(task_id).await?;
-		// The grant ranks before the Thread, which the check locks (ADR 0256).
-		// Only the caller's own grant is locked, so nobody else's work waits.
+		// The grant ranks before the Thread, which both the read of the Task and
+		// the check lock (ADR 0256). Only the caller's own grant is locked, so
+		// nobody else's work waits, and what was found is used after the check.
 		let grant = scope.revocation_grant(task_id, id).await?;
+		let task = scope.task_read(task_id).await?;
 		let resource = scope.task_resource(&task).await?;
 		scope.require(&resource, "task.delegate").await?;
 		let mut grant = grant.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;

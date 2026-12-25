@@ -168,9 +168,14 @@ impl Erasable for NoticeText {
 		let changed = match self {
 			Self::Words(said) => said.text.remove_quotes(results),
 			Self::Aidash(_) => false,
-			Self::Work { words, .. } => words.iter_mut().fold(false, |changed, said| {
-				said.text.remove_quotes(results) || changed
-			}),
+			Self::Work { words, .. } => {
+				let mut changed = false;
+				// Every text is cleaned, also after the first one that changed.
+				for said in words {
+					changed |= said.text.remove_quotes(results);
+				}
+				changed
+			}
 		};
 		// A notice of Aidash that holds a result in a field of its own goes as a whole.
 		let held = serde_json::to_value(&*self).map_or(true, |value| holds(&value, results));

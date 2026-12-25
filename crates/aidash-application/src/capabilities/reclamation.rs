@@ -287,6 +287,7 @@ pub async fn sweep(
 	}
 	if let Err(error) = repository.journal(outside, &mut cursor.journal).await {
 		tracing::warn!(%error, "Journal kernel reclamation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.orphans(outside).await {
 		tracing::warn!(%error,"object ownership reconciliation pending");

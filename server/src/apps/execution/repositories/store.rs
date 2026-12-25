@@ -3464,7 +3464,7 @@ impl Store {
 		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
-		let card = settlement::lock_card(&mut **tx, id).await?;
+		let card = settlement::lock_card(tx, id).await?;
 		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
@@ -5688,7 +5688,7 @@ impl Store {
 		// A remote Run has no local Home Task. Its admitted-message
 		// fences remain the responsibility of the Home.
 		let local = if run.is_local(store.deployment.as_str()) {
-			let card = settlement::lock_card(&mut **tx, run.task_id).await?;
+			let card = settlement::lock_card(tx, run.task_id).await?;
 			let task = finalization::task(tx, run.task_id).await?;
 			if task.thread_id != run.thread_id {
 				return Err(Error::Conflict("worker lease lost".into()));
