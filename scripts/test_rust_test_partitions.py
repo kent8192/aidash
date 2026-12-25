@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -203,6 +204,124 @@ class RustPartitionCoverageTests(unittest.TestCase):
             )
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("Refused", refused.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux runner virtual-memory limit")
+    def test_restore_rust_partition_hashes_large_archive_under_memory_limit(self):
+        script = ROOT / "scripts/restore-rust-partition.sh"
+        head_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            work = temp / "work"
+            work.mkdir()
+            gh_env = temp / "github.env"
+            gh_env.write_text("")
+
+            # A sparse 128 MiB archive is larger than the 64 MiB address-space
+            # budget, but can be verified without allocating its entire contents.
+            chunk = b"\0" * (1024 * 1024)
+            digest = hashlib.sha256()
+            for _ in range(128):
+                digest.update(chunk)
+
+            for corrupt in (False, True):
+                with self.subTest(corrupt=corrupt):
+                    dl = temp / f"download-{corrupt}"
+                    dl.mkdir()
+                    archive = dl / "rust-tests-identity.tar.gz"
+                    with archive.open("wb") as f:
+                        f.truncate(128 * len(chunk))
+                        if corrupt:
+                            f.seek(-1, os.SEEK_END)
+                            f.write(b"x")
+                    (dl / "BUILD_SHA").write_text(head_sha + "\n")
+                    (dl / "rust-tests-identity.sha256").write_text(
+                        f"{digest.hexdigest()}  {archive.name}\n"
+                    )
+                    completed = subprocess.run(
+                        [
+                            "bash", "-c", 'ulimit -v 65536; exec "$@"', "limited-restore",
+                            str(script), str(dl), "identity", head_sha, "false",
+                        ],
+                        cwd=work,
+                        env={**os.environ, "GITHUB_ENV": str(gh_env)},
+                        text=True, capture_output=True, check=False,
+                    )
+                    restored = work / archive.name
+                    if corrupt:
+                        self.assertNotEqual(completed.returncode, 0)
+                        self.assertIn("SHA-256 mismatch", completed.stderr)
+                        self.assertTrue(archive.is_file())
+                        self.assertFalse(restored.exists())
+                        self.assertEqual(gh_env.read_text(), "")
+                    else:
+                        self.assertEqual(completed.returncode, 0, completed.stderr)
+                        self.assertEqual(restored.stat().st_size, 128 * len(chunk))
+                        self.assertFalse(archive.exists())
+                        self.assertIn("AIDASH_ALLOW_ARCHIVE_REBUILD=0", gh_env.read_text())
+                        restored.unlink()
+                        gh_env.write_text("")
+
+    def test_restore_rust_partition_rejects_invalid_manifest_and_artifact_entries(self):
+        script = ROOT / "scripts/restore-rust-partition.sh"
+        head_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            for case, expected_error in (
+                ("missing-checksum", "entries mismatch expected files"),
+                ("extra-checksum", "entries mismatch expected files"),
+                ("duplicate-checksum", "Duplicate entry"),
+                ("malformed-checksum", "Invalid checksum manifest entry"),
+                ("symlinked-archive", "Incomplete or symlinked"),
+                ("unexpected-file", "Unexpected entry"),
+            ):
+                with self.subTest(case=case):
+                    dl = temp / case
+                    dl.mkdir()
+                    work = dl / "work"
+                    work.mkdir()
+                    # Separate download and work directories so extra entries
+                    # in the download are not confused with our test scaffolding.
+                    download = dl / "artifact"
+                    download.mkdir()
+                    cargo_home = dl / "cargo"
+                    gh_env = dl / "github.env"
+                    gh_env.write_text("")
+                    archive = download / "rust-tests-identity.tar.gz"
+                    tool = download / "cargo-llvm-cov"
+                    archive.write_bytes(b"archive")
+                    tool.write_bytes(b"#!/bin/sh\nexit 0\n")
+                    lines = [
+                        f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}"
+                        for item in (archive, tool)
+                    ]
+                    if case == "missing-checksum":
+                        lines.pop()
+                    elif case == "extra-checksum":
+                        lines.append(f"{'0' * 64}  unexpected")
+                    elif case == "duplicate-checksum":
+                        lines.append(lines[0])
+                    elif case == "malformed-checksum":
+                        lines[0] = f"not-a-digest  {archive.name}"
+                    elif case == "symlinked-archive":
+                        outside = dl / "outside"
+                        archive.rename(outside)
+                        archive.symlink_to(outside)
+                    elif case == "unexpected-file":
+                        (download / "unexpected").write_bytes(b"extra")
+                    (download / "BUILD_SHA").write_text(head_sha + "\n")
+                    (download / "rust-tests-identity.sha256").write_text("\n".join(lines) + "\n")
+                    completed = subprocess.run(
+                        [str(script), str(download), "identity", head_sha, "true"],
+                        cwd=work,
+                        env={**os.environ, "CARGO_HOME": str(cargo_home), "GITHUB_ENV": str(gh_env)},
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertIn(expected_error, completed.stderr)
+                    self.assertTrue(archive.exists())
+                    self.assertFalse((work / archive.name).exists())
+                    self.assertFalse((cargo_home / "bin/cargo-llvm-cov").exists())
+                    self.assertEqual(gh_env.read_text(), "")
 
     def test_build_test_postgres_guards_gha_cache_tokens_and_prebuilt_fast_path(self):
         script = ROOT / "scripts/build-test-postgres.sh"
