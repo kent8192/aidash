@@ -373,6 +373,22 @@ fn reviewed_wait_paths_increase_strictly() {
 			CardJudgeRequests,
 		],
 		&[Threads, AuthorizationThreads, Duties],
+		// DataChange subscription fence: Record writes take it shared before
+		// watching Duties and Collections; trigger mutations take it exclusively
+		// before locking their Duty and its triggers.
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			DutyTriggers,
+		],
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			Collections,
+			CollectionRecords,
+		],
 		// A Deployment Administrator's policy write, by host token or session.
 		&[
 			AdvisoryAuthorityChange,
