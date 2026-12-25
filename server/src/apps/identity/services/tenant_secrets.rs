@@ -179,6 +179,7 @@ impl Management {
 		let authority = self.authority(&actor, &tenant, &name, action)?;
 		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.put_owned(
+				outside,
 				&tenant,
 				input.owner.subject(&subject),
 				&name,
@@ -195,6 +196,7 @@ impl Management {
 		if name == aidash_domain::external_agent::CLAUDE_API_KEY_SECRET
 			&& let Err(error) =
 				crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+					outside,
 					&self.runtime.store,
 					&tenant,
 				)
@@ -221,6 +223,7 @@ impl Management {
 		let authority = self.authority(&actor, &tenant, &name, action)?;
 		let result = authorized_service(&self.runtime.store, &service, &authority)
 			.delete_owned(
+				outside,
 				&tenant,
 				input.owner.subject(&subject),
 				&name,

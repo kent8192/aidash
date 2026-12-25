@@ -2,6 +2,7 @@
 //! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::PodNotice;
 use aidash_domain::deliverable::Completion;
@@ -177,10 +178,14 @@ impl Rig {
 
 	async fn dispatch(&self) {
 		// The first pass may claim the snapshot while the stop is still in flight.
-		outbox::run_layer_now(&self.store, self.layer().await.id)
-			.await
-			.unwrap();
-		outbox::run_layer_now(&self.store, self.layer().await.id)
+		{
+			let before = self.layer().await.id;
+			test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
+				.await
+		}
+		.unwrap();
+		let before = self.layer().await.id;
+		test_root(async |outside| outbox::run_layer_now(outside, &self.store, before).await)
 			.await
 			.unwrap();
 	}
@@ -204,10 +209,19 @@ impl Rig {
 			fixtures::store_blobs(&self.store, "acme", [b"folded by another Task".to_vec()]).await
 				[0];
 		let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
-		self.store
-			.publish("acme", self.space, Some(expected.parse().unwrap()), &next)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			self.store
+				.publish(
+					outside,
+					"acme",
+					self.space,
+					Some(expected.parse().unwrap()),
+					&next,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 
 	/// The Runner reported the Pod started and ready: it is Running.
@@ -261,9 +275,11 @@ impl Rig {
 	}
 
 	async fn start(&self, stint: Uuid) -> Vec<PodNotice> {
-		stint::start_task(&self.store, self.task, "acme", stint)
-			.await
-			.unwrap()
+		test_root(async |outside| {
+			stint::start_task(outside, &self.store, self.task, "acme", stint).await
+		})
+		.await
+		.unwrap()
 	}
 
 	/// The Pod never started and its placement is given up: the Layer is
@@ -341,7 +357,10 @@ impl Rig {
 	/// More root Tasks of the Thread. A completed one may close it, so they start
 	/// before.
 	async fn more<const N: usize>(&self) -> [Uuid; N] {
-		let task = self.store.task(&self.scope, self.task).await.unwrap();
+		let task =
+			test_root(async |outside| self.store.task(outside, &self.scope, self.task).await)
+				.await
+				.unwrap();
 		let mut more = [Uuid::nil(); N];
 		for id in &mut more {
 			*id = running(&self.store, &self.scope, task.thread_id, None)
@@ -361,9 +380,11 @@ impl Rig {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let row = bases::ensure(&self.store, "acme", self.space)
-			.await
-			.unwrap();
+		let row = test_root(async |outside| {
+			bases::ensure(outside, &self.store, "acme", self.space).await
+		})
+		.await
+		.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
 			.await
 			.unwrap()
@@ -509,7 +530,11 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	rig.settings.capacity_bytes = 128 << 30;
 	let first = rig.place().await;
 	rig.run(&first).await;
-	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let parent = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap();
 	let child = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id)).await;
 	for _ in 0..2 {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -626,12 +651,12 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 	let db = database.await;
 	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
 	let mut rig = Rig::new(&db, &url).await;
-	let thread = rig
-		.store
-		.task(&rig.scope, rig.task)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut later = Vec::new();
 	for _ in 0..3 {
 		later.push(running(&rig.store, &rig.scope, thread, None).await.id);
@@ -664,12 +689,16 @@ async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database
 		("shared/notes.txt", &y, false),
 		("shared/copy.txt", &x, false),
 	] {
-		let found = unchanged(
-			&rig.store,
-			"acme",
-			rig.task,
-			BTreeMap::from([(path, content.as_str())]),
-		)
+		let found = crate::database::test_root(async |outside| {
+			unchanged(
+				outside,
+				&rig.store,
+				"acme",
+				rig.task,
+				BTreeMap::from([(path, content.as_str())]),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert_eq!(
@@ -714,12 +743,16 @@ async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: Dat
 	assert_eq!(rig.pod().await.state, "running");
 	assert!(calls.lock().unwrap().is_empty());
 	let x = Digest::from_bytes(sha2::Sha256::digest(b"x").into()).to_string();
-	let found = unchanged(
-		&rig.store,
-		"acme",
-		kept,
-		BTreeMap::from([("shared/notes.txt", x.as_str())]),
-	)
+	let found = crate::database::test_root(async |outside| {
+		unchanged(
+			outside,
+			&rig.store,
+			"acme",
+			kept,
+			BTreeMap::from([("shared/notes.txt", x.as_str())]),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -809,7 +842,11 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 	let db = database.await;
 	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
 	let mut rig = Rig::new(&db, &url).await;
-	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let parent = crate::database::test_root(async |outside| {
+		rig.store.task(outside, &rig.scope, rig.task).await
+	})
+	.await
+	.unwrap();
 	rig.task = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id))
 		.await
 		.id;
@@ -823,11 +860,13 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 	assert!(pending.fold_pending);
 	assert!(pending.result_version_id.is_none());
 	assert!(calls.lock().unwrap().is_empty());
-	let events = rig
-		.store
-		.events(&rig.scope, 0, Some(parent.thread_id), 1000)
-		.await
-		.unwrap();
+	let events = test_root(async |outside| {
+		rig.store
+			.events(outside, &rig.scope, 0, Some(parent.thread_id), 1000)
+			.await
+	})
+	.await
+	.unwrap();
 	let completions: Vec<_> = events
 		.iter()
 		.filter(|e| e.kind == "task.completed" && e.data["task"]["id"] == json!(rig.task))

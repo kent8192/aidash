@@ -29,7 +29,11 @@ use crate::{
 };
 
 /// Resolve an operator-named Space before opening its Tenant transaction.
-pub(crate) async fn tenant_by_id(pool: &crate::database::native::Pool, id: Uuid) -> Result<String> {
+pub(crate) async fn tenant_by_id(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+	id: Uuid,
+) -> Result<String> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant);
 	let tenant: Option<String> = crate::database::native::query_scalar(
@@ -39,7 +43,7 @@ pub(crate) async fn tenant_by_id(pool: &crate::database::native::Pool, id: Uuid)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(pool.in_scope(&scope))
+	.scalar_optional(pool.in_scope_with(outside, &scope))
 	.await?;
 	tenant.ok_or_else(|| Error::NotFound("Scratch Space".into()))
 }
@@ -1247,7 +1251,11 @@ async fn claim_pending_thread_wipe(
 	}
 }
 
-async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<()> {
+async fn execute_thread_wipe(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	wipe: &PendingThreadWipe,
+) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
 
 	if wipe.deleted {
@@ -1255,28 +1263,26 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 		// already on their way to this Pod before removing the directory, so
 		// they cannot recreate it after the wipe.
 		let runner = crate::bootstrap::operation_runner(store)?;
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				for run in &wipe.runs {
-					runner
-						.stop_run(
-							outside,
-							&wipe.space_id.to_string(),
-							&run.to_string(),
-							RunStopReason::RunCancelled,
+		async {
+			for run in &wipe.runs {
+				runner
+					.stop_run(
+						outside,
+						&wipe.space_id.to_string(),
+						&run.to_string(),
+						RunStopReason::RunCancelled,
+					)
+					.await
+					.map_err(|error| {
+						Error::upstream(
+							aidash_application::upstream::Service::Runner,
+							"stop Run",
+							error.to_string(),
 						)
-						.await
-						.map_err(|error| {
-							Error::upstream(
-								aidash_application::upstream::Service::Runner,
-								"stop Run",
-								error.to_string(),
-							)
-						})?;
-				}
-				Ok::<(), Error>(())
-			},
-		))
+					})?;
+			}
+			Ok::<(), Error>(())
+		}
 		.await?;
 	}
 	let request = crate::apps::execution::repositories::task_pods::ThreadWipe {
@@ -1288,6 +1294,7 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 		generation: wipe.generation,
 	};
 	crate::apps::execution::repositories::task_pods::wipe_thread(
+		outside,
 		store,
 		&request,
 		Some(&wipe.settings),
@@ -1296,48 +1303,48 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 }
 
 pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
-	let Some(profile) = store.capabilities.0.runner.as_ref() else {
-		return Ok(());
-	};
-	let Some(bound) = store.in_process.get() else {
-		return Ok(());
-	};
-	let claimed = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			claim_pending_thread_wipe_state(
-				outside,
-				store,
-				&profile.image,
-				&bound.config.scratch_policy,
-			)
-			.await
-		},
-	))
-	.await?;
-	let wipe = match claimed {
-		ClaimedThreadWipe::None => return Ok(()),
-		ClaimedThreadWipe::Inactive(inactive) => {
-			let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
-				tenant: &inactive.tenant,
-				thread: inactive.thread,
-				space: inactive.space_id,
-				ticket: &inactive.ticket,
-				deleted: inactive.deleted,
-				generation: inactive.generation,
-			};
-			crate::apps::execution::repositories::task_pods::wipe_thread(store, &wipe, None)
-				.await?;
-			wipe_done(inactive.thread);
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let Some(profile) = store.capabilities.0.runner.as_ref() else {
 			return Ok(());
+		};
+		let Some(bound) = store.in_process.get() else {
+			return Ok(());
+		};
+		let claimed = claim_pending_thread_wipe_state(
+			outside,
+			store,
+			&profile.image,
+			&bound.config.scratch_policy,
+		)
+		.await?;
+		let wipe = match claimed {
+			ClaimedThreadWipe::None => return Ok(()),
+			ClaimedThreadWipe::Inactive(inactive) => {
+				let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
+					tenant: &inactive.tenant,
+					thread: inactive.thread,
+					space: inactive.space_id,
+					ticket: &inactive.ticket,
+					deleted: inactive.deleted,
+					generation: inactive.generation,
+				};
+				crate::apps::execution::repositories::task_pods::wipe_thread(
+					outside, store, &wipe, None,
+				)
+				.await?;
+				wipe_done(inactive.thread);
+				return Ok(());
+			}
+			ClaimedThreadWipe::Ready(wipe) => wipe,
+		};
+		if let Err(error) = execute_thread_wipe(outside, store, &wipe).await {
+			wipe_failed(wipe.thread);
+			return Err(error);
 		}
-		ClaimedThreadWipe::Ready(wipe) => wipe,
-	};
-	if let Err(error) = execute_thread_wipe(store, &wipe).await {
-		wipe_failed(wipe.thread);
-		return Err(error);
-	}
-	wipe_done(wipe.thread);
-	Ok(())
+		wipe_done(wipe.thread);
+		Ok(())
+	}))
+	.await
 }
 
 /// Return a conservative set of the subjects who may see the destination.

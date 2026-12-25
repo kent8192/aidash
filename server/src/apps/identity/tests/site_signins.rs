@@ -27,9 +27,17 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 	let app = fixture.application;
 	let (mut policy, alice, _) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let store = Arc::new(
-		PostgresStore::new(f.store.control_pool.clone(), "11".repeat(32).into(), vec![])
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
 			.await
-			.unwrap(),
+		})
+		.await
+		.unwrap(),
 	);
 	let service = Arc::new(Service {
 		repository: Arc::new(NativeRepository {
@@ -41,41 +49,68 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 	f.store.site_signins = Some(service.clone());
 	app.context.set_singleton(f.clone());
 	// Act
-	service
-		.save(
-			"acme",
-			"alice",
-			None,
-			&state("sid", ".example.com", "alice-secret"),
-		)
-		.await
-		.unwrap();
-	service
-		.save(
-			"acme",
-			"bob",
-			None,
-			&state("sid", "example.com", "bob-secret"),
-		)
-		.await
-		.unwrap();
-	let loaded = service.load("acme", "alice").await.unwrap().unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"acme",
+				"alice",
+				None,
+				&state("sid", ".example.com", "alice-secret"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"acme",
+				"bob",
+				None,
+				&state("sid", "example.com", "bob-secret"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let loaded = aidash_server::database::test_root(async |outside| {
+		service.load(outside, "acme", "alice").await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	// Assert: each person loads only their own value
 	assert_eq!(loaded["cookies"][0]["value"], "alice-secret");
-	let bob = service.load("acme", "bob").await.unwrap().unwrap();
+	let bob = aidash_server::database::test_root(async |outside| {
+		service.load(outside, "acme", "bob").await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(bob["cookies"][0]["value"], "bob-secret");
 	// Act: a second save replaces the value in place
-	service
-		.save(
-			"acme",
-			"alice",
-			Some(&loaded),
-			&state("sid", ".example.com", "renewed"),
-		)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"acme",
+				"alice",
+				Some(&loaded),
+				&state("sid", ".example.com", "renewed"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let listed = service.list("acme", "alice").await.unwrap();
-	let renewed = service.load("acme", "alice").await.unwrap().unwrap();
+	let renewed = aidash_server::database::test_root(async |outside| {
+		service.load(outside, "acme", "alice").await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	// Assert
 	assert_eq!(listed.len(), 1);
 	assert_eq!(listed[0].domain, "example.com");
@@ -104,26 +139,58 @@ async fn saved_site_sign_ins_belong_to_one_person_and_tenant_and_can_be_deleted(
 		(200, json!({"deleted":1}))
 	);
 	assert_eq!(send(&alice, "GET", &mine).await, (200, json!([])));
-	assert!(service.load("acme", "alice").await.unwrap().is_none());
-	assert!(service.load("acme", "bob").await.unwrap().is_some());
+	assert!(
+		aidash_server::database::test_root(async |outside| service
+			.load(outside, "acme", "alice")
+			.await)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert!(
+		aidash_server::database::test_root(async |outside| service
+			.load(outside, "acme", "bob")
+			.await)
+		.await
+		.unwrap()
+		.is_some()
+	);
 	assert_eq!(
 		send(&alice, "DELETE", &format!("{base}?subject=bob")).await,
 		(200, json!({"deleted":1}))
 	);
-	assert!(service.load("acme", "bob").await.unwrap().is_none());
-	service
-		.save(
-			"acme",
-			"alice",
-			None,
-			&state("sid", "another.example", "new-secret"),
-		)
+	assert!(
+		aidash_server::database::test_root(async |outside| service
+			.load(outside, "acme", "bob")
+			.await)
 		.await
-		.unwrap();
+		.unwrap()
+		.is_none()
+	);
+	aidash_server::database::test_root(async |outside| {
+		service
+			.save(
+				outside,
+				"acme",
+				"alice",
+				None,
+				&state("sid", "another.example", "new-secret"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		send(&alice, "DELETE", base).await,
 		(200, json!({"deleted":1}))
 	);
-	assert!(service.load("acme", "alice").await.unwrap().is_none());
+	assert!(
+		aidash_server::database::test_root(async |outside| service
+			.load(outside, "acme", "alice")
+			.await)
+		.await
+		.unwrap()
+		.is_none()
+	);
 	common::cleanup(f, &url, &schema).await;
 }

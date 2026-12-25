@@ -273,7 +273,7 @@ impl SandboxRepository for Repository {
 			result
 		})
 	}
-	async fn purge(&self) -> Result<u64> {
+	async fn purge(&self, _outside: &mut crate::OutsideTx) -> Result<u64> {
 		panic!("admission uses atomic abandoned-slot expiry")
 	}
 }
@@ -309,13 +309,25 @@ impl ExecutionRepository for Repository {
 	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission scope required")
 	}
-	async fn read_session(&self, _: Uuid) -> Result<TestSession> {
+	async fn read_session(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<TestSession> {
 		panic!("continuation must use the admission scope")
 	}
-	async fn progress(&self, _: Uuid, _: Value, _: Value, _: Value) -> Result<()> {
+	async fn progress(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: Value,
+		_: Value,
+		_: Value,
+	) -> Result<()> {
 		panic!("admission must not execute")
 	}
-	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()> {
+	async fn finish(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		outcome: &TestOutcome,
+	) -> Result<()> {
 		assert_eq!(id, session().id);
 		assert_eq!(outcome.status, "failed");
 		let mut state = self.state.lock().unwrap();

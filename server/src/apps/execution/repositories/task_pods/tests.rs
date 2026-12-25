@@ -1,6 +1,8 @@
 use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use aidash_application::scratch::space_base::SpaceBaseRepository;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};
 use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
@@ -63,7 +65,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let below_minimum = ExecutionPodSettings {
@@ -642,25 +644,42 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let expected: Digest = a.base_manifest.parse().unwrap();
 	let other = Digest::from_bytes([1; 32]);
 	assert!(
-		store
-			.publish("acme", space, Some(other), &SpaceBaseManifest::default())
-			.await
-			.is_err()
+		test_root(async |outside| store
+			.publish(
+				outside,
+				"acme",
+				space,
+				Some(other),
+				&SpaceBaseManifest::default()
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert_eq!(
-		store
-			.publish("acme", space, Some(expected), &SpaceBaseManifest::default())
-			.await
-			.unwrap(),
+		test_root(async |outside| store
+			.publish(
+				outside,
+				"acme",
+				space,
+				Some(expected),
+				&SpaceBaseManifest::default()
+			)
+			.await)
+		.await
+		.unwrap(),
 		expected
 	);
 
 	let hash = fixtures::store_blobs(&store, "acme", [b"pinned file".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), hash)].into()).unwrap();
-	let next_digest = store
-		.publish("acme", space, Some(expected), &next)
-		.await
-		.unwrap();
+	let next_digest = test_root(async |outside| {
+		store
+			.publish(outside, "acme", space, Some(expected), &next)
+			.await
+	})
+	.await
+	.unwrap();
 	// A detached child result pins content without advancing the Space Base.
 	let private = [("child/file".to_owned(), hash)].into();
 	let detached = fixtures::store_version(&store, "acme", space, private, false).await;
@@ -923,7 +942,7 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 		tenant_id: Some("acme".into()),
 	};
 	let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old, &settings)
 		.await
@@ -964,7 +983,9 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 	successor.fence.task_generation = generation(layer.task_generation).unwrap();
 	assert!(successor.fence.pod_generation > placed.fence.pod_generation);
 	assert!(successor.fence.task_generation > placed.fence.task_generation);
-	current_deadline(&store, &successor, true).await.unwrap();
+	test_root(async |outside| current_deadline(outside, &store, &successor, true).await)
+		.await
+		.unwrap();
 	for invalid in [
 		placed,
 		TaskPlacement {
@@ -984,7 +1005,7 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 		},
 	] {
 		assert!(matches!(
-			current_deadline(&store, &invalid, true).await,
+			test_root(async |outside| current_deadline(outside, &store, &invalid, true).await).await,
 			Err(Error::Conflict(reason)) if reason == "stale Task Pod generation"
 		));
 	}
@@ -1036,7 +1057,7 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old.id, &settings)
 		.await
@@ -1308,6 +1329,11 @@ mod stint_rebase;
 mod wait_release;
 mod wipe;
 
+/// One observation poll, on a root of its own.
+async fn poll(store: &Store) -> Result<()> {
+	test_root(async |outside| observations::poll(outside, store).await).await
+}
+
 /// Run the Materializer until no command is due, and the Folds its trees
 /// unblock, as their workers would.
 pub(super) async fn settle_trees(store: &Store) {
@@ -1318,8 +1344,13 @@ pub(super) async fn settle_trees(store: &Store) {
 		..materialize::Timing::PRODUCTION
 	};
 	for _ in 0..16 {
-		if !materialize::once(store, timing, &stopping).await.unwrap() {
-			return events::folds(store).await.unwrap();
+		if !test_root(async |outside| materialize::once(outside, store, timing, &stopping).await)
+			.await
+			.unwrap()
+		{
+			return test_root(async |outside| events::folds(outside, store).await)
+				.await
+				.unwrap();
 		}
 	}
 	panic!("the Materializer kept finding work");
@@ -1353,7 +1384,11 @@ pub(super) async fn place_inheriting(
 			}
 		}
 		.await;
-		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+		if let std::ops::ControlFlow::Break(outcome) = crate::database::test_root(async |outside| {
+			attempts.settle(outside, store, attempt).await
+		})
+		.await
+		{
 			return outcome;
 		}
 	}
@@ -1564,7 +1599,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		tenant_id: Some("acme".into()),
 	};
 
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let first = place(&store, &mut tx, "acme", space, task.id, &settings)
 		.await
@@ -1691,7 +1726,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		tenant_id: Some("acme".into()),
 	};
 
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
 		.await
@@ -1832,7 +1867,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		tenant_id: Some("acme".into()),
 	};
 
-	ensure_base(&store, "acme", space).await;
+	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	work_queue_signals::mark_work_queue_item(&mut tx, "acme", worker.id)
 		.await

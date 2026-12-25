@@ -49,21 +49,6 @@ pub(crate) async fn prepare(
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn bound(
-	store: &Store,
-	scope: &TenancyScope,
-	operation: &Operation,
-	binding: &Binding,
-) -> Result<Record> {
-	aidash_application::semantic::remote_journal::bound(
-		&crate::bootstrap::semantic_journal_repository(store, scope.clone()),
-		operation,
-		binding,
-	)
-	.await
-	.map(Into::into)
-	.map_err(Into::into)
-}
 pub(crate) async fn resume_in(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,

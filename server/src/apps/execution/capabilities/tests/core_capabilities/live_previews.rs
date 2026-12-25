@@ -1,5 +1,6 @@
 //! Live previews: status, tickets, limits and the lifecycle stops that need no Pod.
 use super::*;
+use aidash_server::database::test_root;
 use chrono::{Duration, Utc};
 
 async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
@@ -342,7 +343,11 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	// The stub Runner.
 	let released = Arc::new(AtomicBool::new(false));
 	let dispatched = Arc::new(AtomicUsize::new(0));
@@ -416,10 +421,12 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	let (runtime, _runner_tls) = common::runner_stub(profile).await;
 	store.capabilities = runtime;
 	store.preview_domain = Some("preview.example.test".into());
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, &run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, &run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let start = {
 		let (store, run) = (store.clone(), run.clone());
 		tokio::spawn(async move {
@@ -719,10 +726,12 @@ async fn start_live(
 	run: &aidash_server::domain::Run,
 	port: u16,
 ) -> aidash_server::Result<Value> {
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&c.f, run)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &c.f, run)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	authority
 		.live_preview_start(store, run, "npm run dev", port)
 		.await
@@ -872,7 +881,11 @@ async fn a_live_preview_reaches_its_pod_only_through_the_gateway_and_stops_when_
 ) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1033,7 +1046,11 @@ async fn a_replacement_and_the_absolute_limit_stop_a_live_preview_and_proof_sett
 ) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1131,7 +1148,11 @@ async fn a_viewer_who_loses_read_stops_the_live_preview_at_the_next_request(
 ) {
 	let mut c = capability_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let app = pod_web_server().await;
 	let port = port_of(&app);
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
@@ -1243,7 +1264,11 @@ async fn a_hot_reload_socket_is_tunnelled_and_keeps_its_preview_slot_until_it_cl
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	let (port, heads) = hot_reload_server().await;
 	let runner = preview_runner(format!("127.0.0.1:{port}")).await;
 	let (store, _runner_tls) = runner_store(&c, &runner).await;

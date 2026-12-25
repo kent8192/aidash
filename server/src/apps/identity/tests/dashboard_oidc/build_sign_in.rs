@@ -83,28 +83,41 @@ impl SignInProvider for FixtureSignIn {
 	// is shown the sign-in page.
 	async fn login(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		query: LoginQuery,
 	) -> aidash_server::Result<reinhardt::Response> {
 		let destination = sign_in::return_path(query.return_to.as_deref())?;
-		match sign_in::session_issuer(f, &headers).await {
-			Some(issuer) => sign_in::begin(f, &headers, destination, issuer, self.callback()).await,
+		match sign_in::session_issuer(outside, f, &headers).await {
+			Some(issuer) => {
+				sign_in::begin(outside, f, &headers, destination, issuer, self.callback()).await
+			}
 			None => sign_in::sign_in_page(&[("return_to", destination)]),
 		}
 	}
 	async fn discover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		input: LoginDiscovery,
 	) -> aidash_server::Result<reinhardt::Response> {
 		sign_in::require_origin(&headers, &self.0.public_origin)?;
 		let destination = sign_in::return_path(input.return_to.as_deref())?;
-		sign_in::begin(f, &headers, destination, ISSUER.into(), self.callback()).await
+		sign_in::begin(
+			outside,
+			f,
+			&headers,
+			destination,
+			ISSUER.into(),
+			self.callback(),
+		)
+		.await
 	}
 	async fn transaction(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_server::federation::Federation,
 		_: http::HeaderMap,
 		_: String,
@@ -115,13 +128,14 @@ impl SignInProvider for FixtureSignIn {
 	// its provider verified for the pending login's issuer.
 	async fn exchange(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &aidash_server::federation::Federation,
 		headers: http::HeaderMap,
 		state: String,
 		id_token: String,
 	) -> aidash_server::Result<reinhardt::Response> {
 		sign_in::require_origin(&headers, &self.0.public_origin)?;
-		let pending = sign_in::pending(f, &headers, &state, &self.callback()).await?;
+		let pending = sign_in::pending(outside, f, &headers, &state, &self.callback()).await?;
 		let signed_in = aidash_domain::identity::dashboard::SignIn {
 			issuer: pending.issuer,
 			subject: id_token,
@@ -129,10 +143,10 @@ impl SignInProvider for FixtureSignIn {
 			verified_email: None,
 			display_name: None,
 		};
-		let existing = sign_in::existing_identity(f, &signed_in).await?;
-		let identity = sign_in::admit(f, &signed_in).await?;
+		let existing = sign_in::existing_identity(outside, f, &signed_in).await?;
+		let identity = sign_in::admit(outside, f, &signed_in).await?;
 		assert!(existing.is_none_or(|id| id == identity.id));
-		sign_in::start_session(f, &headers, &state, &identity, signed_in.auth_time).await
+		sign_in::start_session(outside, f, &headers, &state, &identity, signed_in.auth_time).await
 	}
 }
 
@@ -356,13 +370,22 @@ impl Build {
 		if let Some(cookie) = cookie {
 			headers.insert("cookie", cookie.parse().unwrap());
 		}
-		self.federation
-			.config
-			.sign_in
-			.as_ref()
-			.unwrap()
-			.exchange(&self.federation, headers, state.into(), subject.into())
-			.await
+		aidash_server::database::test_root(async |outside| {
+			self.federation
+				.config
+				.sign_in
+				.as_ref()
+				.unwrap()
+				.exchange(
+					outside,
+					&self.federation,
+					headers,
+					state.into(),
+					subject.into(),
+				)
+				.await
+		})
+		.await
 	}
 
 	async fn session(&self, cookie: &str) -> u16 {

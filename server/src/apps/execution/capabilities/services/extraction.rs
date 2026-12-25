@@ -591,6 +591,7 @@ pub(crate) async fn render_page(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use std::time::Duration;
 	use tokio::time::timeout;
 

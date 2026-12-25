@@ -168,6 +168,7 @@ impl Draft {
 	/// The others are left out.
 	pub(super) async fn sizes(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		digests: impl IntoIterator<Item = Digest>,
 	) -> Result<HashMap<Digest, u64>> {
 		let mut sizes = HashMap::new();
@@ -189,7 +190,7 @@ impl Draft {
 		let mut tx = self
 			.store
 			.control_pool
-			.begin(&TenancyScope::tenant(&self.tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(&self.tenant)?)
 			.await?;
 		for chunk in stored.chunks(staging::CHUNK) {
 			sizes.extend(catalogued(&mut tx, &self.tenant, chunk).await?);
@@ -392,6 +393,7 @@ impl Staged {
 pub(crate) mod fixtures {
 	use super::*;
 	use crate::apps::execution::repositories::task_pods::locks;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// Store `contents` outside any transaction and keep them catalogued.
 	pub(crate) async fn store_blobs(

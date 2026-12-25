@@ -34,16 +34,20 @@ fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 }
 
 /// Runs the collection retention sweep at the current UTC timestamp.
-pub async fn sweep(store: &Store) -> Result<()> {
-	sweep_at(store, Utc::now()).await
+pub async fn sweep(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
+	sweep_at(outside, store, Utc::now()).await
 }
 
 /// Runs the collection retention sweep as of `now` (deterministic for tests).
-pub async fn sweep_at(store: &Store, now: DateTime<Utc>) -> Result<()> {
+pub async fn sweep_at(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let tenants: Vec<String> = store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			let mut set = BTreeSet::new();
 			let cols: Vec<String> = native::query_scalar(
 				&Query::select()
@@ -60,7 +64,7 @@ pub async fn sweep_at(store: &Store, now: DateTime<Utc>) -> Result<()> {
 		.await?;
 
 	for tenant in tenants {
-		let result = sweep_tenant(store, &tenant, now).await;
+		let result = sweep_tenant(outside, store, &tenant, now).await;
 		if let Err(error) = result
 			&& !matches!(error, Error::TenantDeleted)
 		{
@@ -70,11 +74,16 @@ pub async fn sweep_at(store: &Store, now: DateTime<Utc>) -> Result<()> {
 	Ok(())
 }
 
-async fn sweep_tenant(store: &Store, tenant: &str, now: DateTime<Utc>) -> Result<()> {
+async fn sweep_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	store
 		.pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			purge_expired_collections(&mut *tx, tenant, now).await?;
 			purge_expired_records(&mut *tx, tenant, now).await?;
 			prune_superseded_versions(&mut *tx, tenant, now).await?;

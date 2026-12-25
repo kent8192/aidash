@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::{dispatch_provider, provider_io::open, run_owner, run_root};
 use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::query::{
@@ -777,7 +778,7 @@ async fn owner_teardown_reclaims_orphaned_disposal_fence() {
 	run_owner(run_root(async |outside| {
 		let fence = outside.disposal_fence("orphaned op");
 		let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
-		crate::database::disposal::scope(slot, async || {
+		crate::database::disposal::scope(slot, async {
 			let pending =
 				crate::database::disposal::take_slot(crate::database::disposal::BackendKey {
 					system_id: 1,

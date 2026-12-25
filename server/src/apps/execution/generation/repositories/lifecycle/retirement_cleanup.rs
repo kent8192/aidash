@@ -45,7 +45,7 @@ pub(in crate::apps::execution::generation::repositories) async fn reconcile(
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&columns)
-	.fetch_all(store.pool.in_scope(&deployment_scope))
+	.fetch_all(store.pool.in_scope_with(outside, &deployment_scope))
 	.await?;
 	for (id, tenant, node, agent_id, agent_version) in pending {
 		let node = store.deployment.node(NodeName::parse(&node)?);
@@ -74,7 +74,11 @@ pub(in crate::apps::execution::generation::repositories) async fn reconcile(
 				.and_where(Expr::col("subnode_cleanup_at").is_not_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(store.pool.in_scope(&TenancyScope::tenant(&tenant)?))
+		.execute(
+			store
+				.pool
+				.in_scope_with(outside, &TenancyScope::tenant(&tenant)?),
+		)
 		.await?;
 	}
 	Ok(())

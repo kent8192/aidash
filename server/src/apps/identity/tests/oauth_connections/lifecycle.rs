@@ -7,6 +7,7 @@ use super::common;
 use aidash_application::oauth_connections::Owner;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{agent_plugin::ConnectionCause, oauth_connections::ConnectionState};
+use aidash_server::database::test_root;
 use aidash_server::{
 	federation::{Federation, Home},
 	tool::{PluginTool, Tool, ToolContext},
@@ -631,7 +632,13 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 		"research",
 	)
 	.await;
-	let run = t.f.store.runs(&TEST_FIXTURE).await.unwrap().pop().unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		t.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.pop()
+	.unwrap();
 	let entry = json!({"id":"personal-mcp","version":"1.0.0","kind":"tool","name":{"en":"personal MCP"},"description":{"en":"owner connection"},"schema":{"type":"object"},"config":{"registry_deployment":t.f.config.deployment,"provider":"integration.mcp@1","operation":"invoke","default_alias":"personal_mcp","tier":"integration","transport":{"transport":"mcp","endpoint":t.resource,"tool_name":"lookup","replay":"idempotent","idempotency_argument":"request_id"}}});
 	let context = ToolContext {
 		home: Home::new(t.f.clone(), run.clone()),
@@ -845,8 +852,12 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();
-	t.f.registry.register(&tenant, tool).await.unwrap();
-	t.f.registry.register(&tenant, agent.clone()).await.unwrap();
+	test_root(async |outside| t.f.registry.register(outside, &tenant, tool).await)
+		.await
+		.unwrap();
+	test_root(async |outside| t.f.registry.register(outside, &tenant, agent.clone()).await)
+		.await
+		.unwrap();
 	common::approve_agent(&t.f, "acme", &agent).await;
 	common::start_agent_on_node(
 		&t.browser.app,
@@ -861,7 +872,14 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	let worker = aidash_server::harness::Harness {
 		federation: t.f.for_workers().await.unwrap(),
 	};
-	let run_of = async || t.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run_of = async || {
+		aidash_server::database::test_root(async |outside| {
+			t.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
+	};
 	let tools_called = |t: &Lifecycle| {
 		t.issuer
 			.calls_to("/mcp")
@@ -1033,12 +1051,13 @@ async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnect
 	let id: uuid::Uuid = listed[0]["id"].as_str().unwrap().parse().unwrap();
 	let service = t.f.store.oauth_connections.as_ref().unwrap();
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.store
-			.versions("acme", &service.store.connection_resource(id))
-			.await
-			.unwrap()
-			.is_empty(),
+			.versions(outside, "acme", &service.store.connection_resource(id))
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		"a refused consent stores no token version"
 	);
 
@@ -1062,12 +1081,13 @@ async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnect
 	assert_eq!(listed[0]["state"], "pending");
 	assert_eq!(listed[0]["revision"], 1, "a failure keeps the pending row");
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.store
-			.versions("acme", &service.store.connection_resource(id))
-			.await
-			.unwrap()
-			.is_empty(),
+			.versions(outside, "acme", &service.store.connection_resource(id))
+			.await)
+		.await
+		.unwrap()
+		.is_empty(),
 		"a failed exchange stores no token version"
 	);
 
@@ -1127,30 +1147,40 @@ async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_perm
 			"context_window":8192,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	t.f.registry.register(&tenant, model).await.unwrap();
-	t.f.registry
-		.register(
-			&tenant,
-			tool(
-				"other-resource",
-				json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
+	test_root(async |outside| t.f.registry.register(outside, &tenant, model).await)
+		.await
+		.unwrap();
+	test_root(async |outside| {
+		t.f.registry
+			.register(
+				outside,
+				&tenant,
+				tool(
+					"other-resource",
+					json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
 					"tool_name":"lookup","replay":"read_only","idempotency_argument":null,
 					"scopes":["read"]}),
-			),
-		)
-		.await
-		.unwrap();
-	t.f.registry
-		.register(
-			&tenant,
-			tool(
-				"this-resource",
-				json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		t.f.registry
+			.register(
+				outside,
+				&tenant,
+				tool(
+					"this-resource",
+					json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
 					"replay":"read_only","idempotency_argument":null,"scopes":["read"]}),
-			),
-		)
-		.await
-		.unwrap();
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let start = async |body: Value| {
 		t.browser
 			.send("POST", "/api/tenants/acme/connections/authorizations", body)
@@ -1317,7 +1347,10 @@ async fn a_probe_requires_registry_or_secret_authority_and_a_canonical_resource(
 	let auth = aidash_server::authorization::Authorization {
 		pool: t.f.store.pool.clone(),
 	};
-	let snapshot = auth.snapshot("acme").await.unwrap();
+	let snapshot =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"] = json!([{"id":"read-only","effect":"allow",
 		"subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]}}]);

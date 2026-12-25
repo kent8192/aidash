@@ -7,6 +7,8 @@
 //! - Tenant cross-Node guard, and only shareable Node facts for the Tenant's model
 //! - One turn per route and interval
 use super::*;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
@@ -498,7 +500,9 @@ async fn cross_topic_supersession_and_winner_revocation_resurrects_emptied_topic
 		10,
 	)
 	.await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(
 		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 			.await
@@ -527,7 +531,9 @@ async fn cross_topic_supersession_and_winner_revocation_resurrects_emptied_topic
 	assert_eq!(judge.calls(), 1);
 
 	withdraw(&fx.store, new_src, SourceRevocationKind::Deletion).await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	let restored = load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 		.await
 		.expect("emptied topic must resurrect when winner source is revoked");
@@ -544,7 +550,9 @@ async fn human_undo_restores_fact_and_fact_pin_blocks_paraphrased_resupersession
 	let topic = "topics/style.md";
 	let (_, _, old) = learned(&fx.store, topic, "Use tabs for indentation", 0).await;
 	let (_, _, new) = learned(&fx.store, topic, "Use spaces for indentation", 5).await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	let judge = StubJudge::new(vec![supersede(new, old)]);
 	cycle(&fx.store, &scope, false, &judge, None).await;
 
@@ -609,12 +617,16 @@ async fn a_verdict_rebuilds_every_topic_that_its_class_reaches(
 	let (_, _, old) = learned(&fx.store, "topics/auth.md", "Timeout is 30 seconds", 0).await;
 	let (_, _, same) = learned(&fx.store, "topics/http.md", "Wait 30 s at most", 5).await;
 	let (new_src, _, new) = learned(&fx.store, "topics/new.md", "Timeout is 60 seconds", 10).await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 
 	let judge = StubJudge::new(vec![duplicate(same, old), supersede(new, old)]);
 	let counts = cycle(&fx.store, &scope, false, &judge, None).await;
 	assert_eq!(counts.supersessions, 2);
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	for path in ["topics/auth.md", "topics/http.md"] {
 		assert!(
 			load_live_topic_body(&fx.store, &scope, path)
@@ -637,7 +649,9 @@ async fn a_verdict_rebuilds_every_topic_that_its_class_reaches(
 	} else {
 		withdraw(&fx.store, new_src, SourceRevocationKind::Deletion).await;
 	}
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	let body = load_live_topic_body(&fx.store, &scope, "topics/http.md")
 		.await
 		.expect("the topic of the representative comes back");
@@ -654,7 +668,9 @@ async fn an_undo_protects_the_fact_from_a_verdict_against_its_duplicate(
 	let (_, _, same) = learned(&fx.store, "topics/http.md", "Wait 30 s at most", 0).await;
 	let (_, _, kept) = learned(&fx.store, "topics/auth.md", "Timeout is 30 seconds", 5).await;
 	let (_, _, new) = learned(&fx.store, "topics/new.md", "Timeout is 60 seconds", 10).await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	let judge = StubJudge::new(vec![
 		duplicate(kept, same),
 		supersede(new, kept),
@@ -673,7 +689,9 @@ async fn an_undo_protects_the_fact_from_a_verdict_against_its_duplicate(
 		rooted(async |outside| undo_supersession(outside, &fx.store, fx.alice.clone(), id).await)
 			.await
 			.unwrap();
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(
 		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 			.await
@@ -687,7 +705,9 @@ async fn an_undo_protects_the_fact_from_a_verdict_against_its_duplicate(
 	})
 	.await
 	.unwrap();
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	assert!(
 		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
 			.await
@@ -706,7 +726,9 @@ async fn erasure_purges_supersessions_pins_states_and_verified_counter_evidence(
 	let (old_src, old_doc, old) =
 		learned(&fx.store, topic, "Manual deploy only, except hotfixes", 0).await;
 	let (new_src, _, new) = learned(&fx.store, topic, "Automated deploy enabled", 5).await;
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 
 	let tenancy = TenancyScope::tenant(TENANT).unwrap();
 	let amendment_id = Uuid::new_v4();
@@ -826,7 +848,9 @@ async fn a_newer_version_holds_the_pair_and_enforcement_replaces_a_shadow_verdic
 			.2,
 		);
 	}
-	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	test_root(async |outside| phase2::sweep_tenant(outside, &fx.store.pool, TENANT).await)
+		.await
+		.unwrap();
 	let judge = StubJudge::new(vec![supersede(facts[1], facts[0])]);
 
 	// Nobody pays for a verdict on a replaced text.

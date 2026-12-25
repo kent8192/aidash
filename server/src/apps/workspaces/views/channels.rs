@@ -41,7 +41,10 @@ pub async fn channel_attachment_upload(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ChannelAttachmentFromUpload>,
 ) -> ViewResult<Response> {
-	crate::http::json(channels.attach_upload(id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(channels.attach_upload(outside, id, input).await)
+	}))
+	.await
 }
 
 #[put(

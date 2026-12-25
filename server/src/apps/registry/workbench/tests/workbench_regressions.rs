@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::authorization::identity::Actor;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::registry::Registry;
 use reinhardt::http::{Handler, Middleware, ViewResult};
 use reinhardt::{Request, Response, ServerRouter};
@@ -79,10 +81,13 @@ impl Workbench {
 	}
 
 	async fn policy_revision(&self) -> i64 {
-		aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap()
 		.revision
@@ -117,10 +122,13 @@ impl Workbench {
 	}
 
 	async fn observed_finished(&self, started: &Value, subject: &str) -> Value {
-		let observer = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.issue_credential("acme", subject, 3600, "deployment_administrator")
+		let observer = test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.issue_credential(outside, "acme", subject, 3600, "deployment_administrator")
+			.await
+		})
 		.await
 		.unwrap()
 		.token;
@@ -192,12 +200,12 @@ fn workbench(
 				json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{endpoint}/effect"),"replay":"read_only"}}),
 			),
 		] {
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap();
 		}
 		assert_eq!(request(&app, &common::administrator_token(&f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
@@ -228,10 +236,13 @@ fn workbench(
 async fn crowded_workbench(#[future(awt)] workbench: Workbench) -> Workbench {
 	let wb = workbench;
 	// An older shared draft must also survive the invisible newer batch.
-	let bob = aidash_server::authorization::Authorization {
-		pool: wb.f.store.pool.clone(),
-	}
-	.issue_credential("acme", "bob", 3600, "deployment_administrator")
+	let bob = test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: wb.f.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "bob", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -504,9 +515,11 @@ async fn expired_real_tests_keep_profile_and_continuation_metadata_in_trust(
 	.await
 	.unwrap();
 	assert_eq!(
-		aidash_server::workbench::purge_expired(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::workbench::purge_expired(outside, &wb.f.store.pool).await
+		})
+		.await
+		.unwrap(),
 		2
 	);
 	let sessions = wb
@@ -686,14 +699,16 @@ async fn registry_reload_preserves_registered_behavior_flags(#[future(awt)] work
 		serde_json::from_value(registered["entry"].clone()).unwrap();
 	let reloaded = Registry::new(wb.f.store.pool.clone(), &wb.f.config.deployment).unwrap();
 	assert_eq!(
-		reloaded
+		aidash_server::database::test_root(async |outside| reloaded
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		entry
 	);
 	wb.cleanup().await;
@@ -707,12 +722,22 @@ async fn revoked_workbench(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: wb.f.store.pool.clone(),
 	};
-	let actor = authorization.authenticate(&wb.token).await.unwrap();
-	let credential = authorization.credentials("acme").await.unwrap().remove(0);
-	authorization
-		.revoke_credential("acme", credential.id)
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &wb.token).await
+	})
+	.await
+	.unwrap();
+	let credential = test_root(async |outside| authorization.credentials(outside, "acme").await)
 		.await
-		.unwrap();
+		.unwrap()
+		.remove(0);
+	test_root(async |outside| {
+		authorization
+			.revoke_credential(outside, "acme", credential.id)
+			.await
+	})
+	.await
+	.unwrap();
 	// Act: capture this scenario actor after the domain authority mutation.
 	let app = captured_actor_application(&wb.f, actor).await;
 	(wb, app)
@@ -787,13 +812,21 @@ async fn hidden_incident_backlog(
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let other = aidash_domain::tenancy::TenantName::new("other").unwrap();
 		for id in ["fixture-model", "fixture-tool"] {
-			let entry = wb.f.registry.get(&acme, id, "1.0.0").await.unwrap();
-			wb.f.registry.register(&other, entry).await.unwrap();
+			let entry = aidash_server::database::test_root(async |outside| {
+				wb.f.registry.get(outside, &acme, id, "1.0.0").await
+			})
+			.await
+			.unwrap();
+			test_root(async |outside| wb.f.registry.register(outside, &other, entry).await)
+				.await
+				.unwrap();
 		}
 		let mut agent: aidash_server::registry::Entry =
 			serde_json::from_value(registered["entry"].clone()).unwrap();
 		agent.binding_normalization = None;
-		wb.f.registry.register(&other, agent).await.unwrap();
+		test_root(async |outside| wb.f.registry.register(outside, &other, agent).await)
+			.await
+			.unwrap();
 	}
 	let mut hidden = Vec::new();
 	// Bob files the incidents in his own Tenant: a Deployment Administrator
@@ -1068,8 +1101,8 @@ async fn pre_dispatch_revocation_is_denied_without_an_unknown_external_outcome(
 		"profile" => assert_eq!(request(&wb.app, &wb.token, "PUT", "/api/workbench/test-profiles/acme/sandbox", json!({"expected_revision":1,"enabled":false,"rules":[]})).await.0, 200),
 		"credential" => {
 			let authorization = aidash_server::authorization::Authorization {pool:wb.f.store.pool.clone()};
-			let credential = authorization.credentials("acme").await.unwrap().remove(0);
-			authorization.revoke_credential("acme", credential.id).await.unwrap();
+			let credential = test_root(async |outside| authorization.credentials(outside, "acme").await).await.unwrap().remove(0);
+			test_root(async |outside| authorization.revoke_credential(outside, "acme", credential.id).await).await.unwrap();
 		}
 		"policy" => assert_eq!(request(&wb.app, &common::administrator_token(&wb.f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"test-denial","effect":"deny","subjects":{"any":true},"actions":["agent_draft.test"],"resources":{"kinds":["agent_draft"]}}]}})).await.0, 200),
 		_ => unreachable!(),
@@ -1462,12 +1495,22 @@ async fn revoked_incident_workbench(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: wb.f.store.pool.clone(),
 	};
-	let actor = authorization.authenticate(&wb.token).await.unwrap();
-	let credential = authorization.credentials("acme").await.unwrap().remove(0);
-	authorization
-		.revoke_credential("acme", credential.id)
+	let actor = aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &wb.token).await
+	})
+	.await
+	.unwrap();
+	let credential = test_root(async |outside| authorization.credentials(outside, "acme").await)
 		.await
-		.unwrap();
+		.unwrap()
+		.remove(0);
+	test_root(async |outside| {
+		authorization
+			.revoke_credential(outside, "acme", credential.id)
+			.await
+	})
+	.await
+	.unwrap();
 	// Act: capture this scenario actor after the domain authority mutation.
 	let app = captured_actor_application(&wb.f, actor).await;
 	(wb, app, incident)
@@ -1495,10 +1538,13 @@ async fn incident_mutations_reject_a_revoked_authenticated_actor(
 	};
 	let (status, result) = request(&app, &wb.token, if update {"PUT"} else {"POST"}, &path, if update { json!({"expected_revision":1,"severity":"critical","status":"resolved","owner":"alice","notes":"Must not commit"}) } else { json!({"severity":"critical","owner":"alice","notes":"Must not commit"}) }).await;
 	assert_eq!(status, 401, "stale incident actor: {result}");
-	let observer = aidash_server::authorization::Authorization {
-		pool: wb.f.store.pool.clone(),
-	}
-	.issue_credential("acme", "alice", 3600, "deployment_administrator")
+	let observer = test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: wb.f.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -2244,9 +2290,11 @@ async fn recent_workbench_activity_preserves_an_old_sessions_running_slot(
 	.execute(wb.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	aidash_server::workbench::purge_expired(&wb.f.store.pool)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::workbench::purge_expired(outside, &wb.f.store.pool).await
+	})
+	.await
+	.unwrap();
 	let retained: (String, Option<uuid::Uuid>) = sqlx::query_as(
 		&Query::select()
 			.columns([Alias::new("status"), Alias::new("active_slot")])

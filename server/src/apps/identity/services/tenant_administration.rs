@@ -68,35 +68,44 @@ impl TenantAdministrations {
 
 	pub(crate) async fn credential_maximum(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let maximum = routes.home.config.credential_max_seconds;
 		let home = Self {
 			runtime: routes.home,
 		};
-		home.run(actor, origin, &tenant, async |administrator| {
-			home.runtime
-				.store
-				.pool
-				.atomic(&administrator.scope()?, async |tx| {
-					let snapshot = administrator.lock_policy(tx, false).await?;
-					let seconds = crate::apps::identity::models::Tenant::credential_maximum(
-						tx, &tenant, maximum, false,
-					)
-					.await?;
-					administrator.hold(tx, snapshot).await?;
-					Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
-				})
-				.await
-		})
+		home.run(
+			outside,
+			actor,
+			origin,
+			&tenant,
+			async |outside, administrator| {
+				home.runtime
+					.store
+					.pool
+					.atomic_with(outside, &administrator.scope()?, async |tx| {
+						let snapshot = administrator.lock_policy(tx, false).await?;
+						let seconds = crate::apps::identity::models::Tenant::credential_maximum(
+							tx, &tenant, maximum, false,
+						)
+						.await?;
+						administrator.hold(tx, snapshot).await?;
+						Ok(crate::apps::identity::serializers::tenant_administration::CredentialMaximum { seconds })
+					})
+					.await
+			},
+		)
 		.await
 	}
 
 	pub(crate) async fn set_credential_maximum(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -104,21 +113,29 @@ impl TenantAdministrations {
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
 		let deployment = self.runtime.config.credential_max_seconds;
 		aidash_domain::identity::credentials::validate_tenant_maximum(input.seconds, deployment)?;
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		Self {
 			runtime: routes.home.clone(),
 		}
-		.run(actor, origin, &tenant, async |administrator| {
-			administrator
-				.set_credential_maximum(&routes, input.seconds, deployment)
-				.await
-		})
+		.run(
+			outside,
+			actor,
+			origin,
+			&tenant,
+			async |outside, administrator| {
+				administrator
+					.set_credential_maximum(outside, &routes, input.seconds, deployment)
+					.await
+			},
+		)
 		.await?;
 		Ok(input)
 	}
 	/// Bearer Subject Credentials and Deployment Administrators are never Tenant Administrators.
 	pub(crate) async fn administrator(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: &str,
@@ -136,7 +153,9 @@ impl TenantAdministrations {
 			));
 		}
 		// Persist a removed Tenant Binding's disablement before any lease.
-		identity.check_binding(&self.runtime.store.pool).await?;
+		identity
+			.check_binding(outside, &self.runtime.store.pool)
+			.await?;
 		Ok(Arc::new(TenantAdministrator::new(
 			identity,
 			identity_id,
@@ -164,38 +183,46 @@ impl TenantAdministrations {
 	/// of `tenant`, and audits a denial.
 	pub(crate) async fn run<T>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: &str,
-		operation: impl AsyncFnOnce(&Arc<TenantAdministrator>) -> Result<T>,
+		operation: impl AsyncFnOnce(
+			&mut aidash_application::OutsideTx,
+			&Arc<TenantAdministrator>,
+		) -> Result<T>,
 	) -> Result<T> {
-		let administrator = self.administrator(actor, origin, tenant).await?;
-		let result = operation(&administrator).await;
+		let administrator = self.administrator(outside, actor, origin, tenant).await?;
+		let result = operation(&mut *outside, &administrator).await;
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn cache_diagnostics(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		filters: crate::apps::execution::repositories::cache_report::Filters,
 	) -> Result<aidash_domain::provider::cache::report::Report> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = administrator
-			.cache_diagnostics(&self.runtime.store.pool, &filters)
+			.cache_diagnostics(outside, &self.runtime.store.pool, &filters)
 			.await;
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn overview(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<TenantAdministration> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
-		let mut overview = administrator.overview(&self.runtime.store.pool).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
+		let mut overview = administrator
+			.overview(outside, &self.runtime.store.pool)
+			.await?;
 		// With Invitations turned off for the Deployment nobody may issue one,
 		// whatever the policy allows, so the page offers no issue form;
 		// existing links stay listed and revocable.
@@ -209,29 +236,31 @@ impl TenantAdministrations {
 
 	pub(crate) async fn invitation_approvals(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Vec<InvitationApprovalNotice>> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = administrator
-			.invitation_approvals(&self.runtime.store.pool)
+			.invitation_approvals(outside, &self.runtime.store.pool)
 			.await;
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn subnode_limits(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<aidash_domain::subnodes::SubnodeLimits> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
 				let snapshot = administrator.lock_policy(tx, false).await?;
 				// The Tenant ranks between the policy and the identity (ADR 0256).
@@ -245,17 +274,18 @@ impl TenantAdministrations {
 
 	pub(crate) async fn set_subnode_limits(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		input: aidash_domain::subnodes::SubnodeLimits,
 	) -> Result<aidash_domain::subnodes::SubnodeLimits> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
 				let snapshot = administrator.lock_policy(tx, false).await?;
 				// The Tenant ranks between the policy and the identity, and the
@@ -280,20 +310,22 @@ impl TenantAdministrations {
 
 	pub(crate) async fn registrations(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		offset: u64,
 	) -> Result<Vec<TenantRegistration>> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = administrator
-			.registrations(&self.runtime.store.pool, offset)
+			.registrations(outside, &self.runtime.store.pool, offset)
 			.await;
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn approve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -301,7 +333,7 @@ impl TenantAdministrations {
 		input: TenantApproval,
 	) -> Result<ApprovedMapping> {
 		validate(&input)?;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		aidash_application::usage::require(
 			self.runtime.store.admission.as_ref(),
 			&tenant,
@@ -310,8 +342,14 @@ impl TenantAdministrations {
 		.await?;
 		let policy = Some(administrator.policy().clone());
 		let actor = AdministrationActor::TenantAdministrator(administrator.clone());
-		let approve = || {
-			DashboardRegistrationRequest::approve(
+		// A previous owner's connection must be gone before the subject is
+		// mapped again; approval refuses while one remains (ADR 0007). It is
+		// retired only for an approval refused for that alone, so an invalid
+		// or stale decision changes nothing, and the approval is then retried.
+		let mut retired = false;
+		let result = loop {
+			let result = DashboardRegistrationRequest::approve(
+				outside,
 				&self.runtime.store.pool,
 				id,
 				Approval {
@@ -325,41 +363,42 @@ impl TenantAdministrations {
 				digest(&random_secret()),
 				policy.clone(),
 			)
-		};
-		let mut result = approve().await;
-		// A previous owner's connection must be gone before the subject is
-		// mapped again; approval refuses while one remains (ADR 0007). It is
-		// retired only for an approval refused for that alone, so an invalid
-		// or stale decision changes nothing, and the approval is then retried.
-		if result.as_ref().is_err_and(
-			crate::apps::identity::repositories::plan_connections::refused_shared_holder,
-		) {
+			.await;
+			if retired
+				|| !result.as_ref().is_err_and(
+					crate::apps::identity::repositories::plan_connections::refused_shared_holder,
+				) {
+				break result;
+			}
 			super::plan_connections::retire_unmapped(
+				outside,
 				&self.runtime,
 				&tenant,
 				&input.subject,
 				&actor.decision_actor(),
 			)
 			.await?;
-			result = approve().await;
-		}
+			retired = true;
+		};
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn reject(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		id: Uuid,
 	) -> Result<Registration> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let idle_seconds = self
 			.runtime
 			.config
 			.dashboard_session()
 			.map(|config| config.session_idle_seconds);
 		let result = DashboardRegistrationRequest::reject(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			&AdministrationActor::TenantAdministrator(administrator.clone()),
@@ -372,20 +411,22 @@ impl TenantAdministrations {
 
 	pub(crate) async fn mappings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		offset: u64,
 	) -> Result<Vec<TenantMapping>> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = administrator
-			.mappings(&self.runtime.store.pool, offset)
+			.mappings(outside, &self.runtime.store.pool, offset)
 			.await;
 		self.finish(&administrator, result).await
 	}
 
 	pub(crate) async fn disable_mapping(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -393,9 +434,10 @@ impl TenantAdministrations {
 		input: MappingRevision,
 	) -> Result<http::StatusCode> {
 		validate(&input)?;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let actor = AdministrationActor::TenantAdministrator(administrator.clone());
 		let result = DashboardMapping::disable(
+			outside,
 			&self.runtime.store.pool,
 			id,
 			input.expected_revision,
@@ -405,6 +447,7 @@ impl TenantAdministrations {
 		.await;
 		self.finish(&administrator, result).await?;
 		super::plan_connections::retire_disabled_mapping(
+			outside,
 			&self.runtime,
 			id,
 			&actor.decision_actor(),
@@ -418,18 +461,19 @@ impl TenantAdministrations {
 	/// through the Tenant's Binding cannot leave, since signing in maps it again.
 	pub(crate) async fn leave(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<http::StatusCode> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let actor = AdministrationActor::Identity {
 			identity: administrator.identity_id,
 			mapping: Some(administrator.mapping_id),
 		};
 		let pool = &self.runtime.store.pool;
 		let result = pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let policy = administrator.lock_policy(tx, true).await?;
 				crate::apps::identity::models::DashboardIdentity::lock_each(
 					tx,
@@ -487,6 +531,7 @@ impl TenantAdministrations {
 			.await;
 		self.finish(&administrator, result).await?;
 		super::plan_connections::retire_disabled_mapping(
+			outside,
 			&self.runtime,
 			administrator.mapping_id,
 			&actor.decision_actor(),
@@ -497,6 +542,7 @@ impl TenantAdministrations {
 
 	pub(crate) async fn update_memberships(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -504,9 +550,10 @@ impl TenantAdministrations {
 		input: MembershipUpdate,
 	) -> Result<Membership> {
 		validate(&input)?;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = administrator
 			.update_memberships(
+				outside,
 				&self.runtime.store.pool,
 				&AdministrationActor::TenantAdministrator(administrator.clone()),
 				subject,

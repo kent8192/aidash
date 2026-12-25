@@ -11,29 +11,27 @@ pub struct RecoveryRepository {
 impl ExecutionRecoveryStore for RecoveryRepository {
 	async fn connection_wait_policy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_application::connection_wait::Policy>> {
-		let Some(owner) =
-			crate::apps::identity::repositories::oauth_connections::owner_of_run(&self.store, run)
-				.await?
+		let Some(owner) = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+			outside,
+			&self.store,
+			run,
+		)
+		.await?
 		else {
 			return Ok(None);
 		};
 		let snapshot = crate::apps::identity::services::core::Authorization {
 			pool: self.store.pool.clone(),
 		}
-		.snapshot(&owner.tenant)
+		.snapshot(outside, &owner.tenant)
 		.await?;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&owner.tenant)?;
-		let mut tx = self
-			.store
-			.control_pool
-			.begin(&scope)
-			.await?
-			.into_executor()
-			.await?;
+		let mut tx = self.store.control_pool.begin_with(outside, &scope).await?;
 		let covering = crate::apps::identity::repositories::approval_preferences::covering(
-			tx.as_mut(),
+			&mut **tx,
 			&snapshot.bundle,
 			self.store.deployment.as_str(),
 			Some(&owner.subject),
@@ -66,13 +64,17 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 	}
 	async fn connection_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		prompt: &str,
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		let Some(owner) =
-			crate::apps::identity::repositories::oauth_connections::owner_of_run(&self.store, run)
-				.await?
+		let Some(owner) = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+			outside,
+			&self.store,
+			run,
+		)
+		.await?
 		else {
 			return Err(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
@@ -89,12 +91,17 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.await
 			.map_err(Into::into)
 	}
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		// Losing the lease while a step fails belongs to its new owner.
 		let id = match aidash_application::ports::execution::worker::WorkerLeases::current_id(
 			&worker::Leases {
 				store: self.store.clone(),
 			},
+			outside,
 			token,
 		)
 		.await
@@ -103,7 +110,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			Err(_) => return Ok(None),
 		};
 		self.store
-			.run(&worker::claimed(), id)
+			.run(outside, &worker::claimed(), id)
 			.await
 			.map(Some)
 			.map_err(Into::into)

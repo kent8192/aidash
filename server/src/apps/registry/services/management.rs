@@ -201,7 +201,7 @@ impl RegistryManagement {
 						tenant: identity.tenant.clone(),
 						subject: identity.subject.clone(),
 					};
-					match plan_service.models(&owner).await {
+					match plan_service.models(outside, &owner).await {
 						Ok(models) => {
 							if let Some(reported) =
 								models.iter().find(|listed| listed.slug == model.model_id)

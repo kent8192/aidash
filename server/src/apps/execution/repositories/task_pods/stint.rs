@@ -256,13 +256,19 @@ pub(super) struct NewPatch {
 /// The patch that carries `changes` to a mounted upper; `None` when there are
 /// none.
 async fn patch(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &mut Draft,
 	changes: BTreeMap<String, Option<Digest>>,
 ) -> Result<Option<NewPatch>> {
 	if changes.is_empty() {
 		return Ok(None);
 	}
-	let sizes = fold::blob_sizes(draft, changes.values().flatten().copied().collect()).await?;
+	let sizes = fold::blob_sizes(
+		outside,
+		draft,
+		changes.values().flatten().copied().collect(),
+	)
+	.await?;
 	let mut restore_bytes = 0u64;
 	for digest in changes.values().flatten() {
 		let size = sizes
@@ -527,6 +533,7 @@ impl First {
 /// Merge `children` over `files`, the lower with manifest digest `lower`,
 /// before the placement that records the Layer.
 pub(super) async fn prepare_first(
+	outside: &mut aidash_application::OutsideTx,
 	draft: &mut Draft,
 	lower: String,
 	files: Files,
@@ -538,7 +545,7 @@ pub(super) async fn prepare_first(
 		lower,
 		children,
 		folds,
-		patch: patch(draft, diff(&files, &view)).await?,
+		patch: patch(outside, draft, diff(&files, &view)).await?,
 	})
 }
 
@@ -602,23 +609,25 @@ fn same_space(held: &ScratchSpace, expected: Uuid) -> Result<i64> {
 
 /// Start `claim`'s Stint on the Layer of `task_id`, its Run's Task.
 pub(crate) async fn start(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
 	claim: &Claim,
 ) -> Result<Vec<PodNotice>> {
-	start_with(store, task_id, tenant, claim.stint, Some(claim)).await
+	start_with(outside, store, task_id, tenant, claim.stint, Some(claim)).await
 }
 
 /// [`start`] for a Task no worker runs.
 #[cfg(test)]
 pub(super) async fn start_task(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
 	stint: Uuid,
 ) -> Result<Vec<PodNotice>> {
-	start_with(store, task_id, tenant, stint, None).await
+	start_with(outside, store, task_id, tenant, stint, None).await
 }
 
 /// Rebase `task_id`'s Layer at a Stint boundary. The first transaction plans
@@ -628,6 +637,7 @@ pub(super) async fn start_task(
 /// children are still the ones that were read, and `claim` still holds the Run
 /// and its authority over the Scratch Space.
 async fn start_with(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
@@ -636,7 +646,16 @@ async fn start_with(
 ) -> Result<Vec<PodNotice>> {
 	let mut rebased: Option<Rebased> = None;
 	for _ in 0..=REBASES {
-		let step = attempt(store, task_id, tenant, stint, claim, rebased.as_ref()).await;
+		let step = attempt(
+			outside,
+			store,
+			task_id,
+			tenant,
+			stint,
+			claim,
+			rebased.as_ref(),
+		)
+		.await;
 		let computed = rebased.take();
 		let retry = computed.is_some();
 		if let Some(staged) = computed.and_then(|rebased| rebased.staged) {
@@ -645,9 +664,11 @@ async fn start_with(
 		match step {
 			Ok(Step::Done(notices)) => return Ok(notices),
 			Ok(Step::NoBase(space)) => {
-				bases::ensure(store, tenant, space).await?;
+				bases::ensure(outside, store, tenant, space).await?;
 			}
-			Ok(Step::Rebase(inputs)) => rebased = Some(rebase(store, tenant, *inputs).await?),
+			Ok(Step::Rebase(inputs)) => {
+				rebased = Some(rebase(outside, store, tenant, *inputs).await?)
+			}
 			Err(error) if retry && contended(&error) => {}
 			Err(error) => return Err(error),
 		}
@@ -759,6 +780,7 @@ struct Rebased {
 }
 
 async fn attempt(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	task_id: Uuid,
 	tenant: &str,
@@ -767,21 +789,21 @@ async fn attempt(
 	rebased: Option<&Rebased>,
 ) -> Result<Step> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope).await?;
 	let held = match claim {
 		Some(claim) => Some(claim.authority.hold(&mut tx).await?),
 		None => None,
 	};
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 	else {
 		return Ok(Step::Done(Vec::new()));
 	};
-	if inspection::task_info(&mut *tx, task_id, true)
+	if inspection::task_info(&mut **tx, task_id, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
 	{
@@ -792,7 +814,7 @@ async fn attempt(
 	if let Some(staged) = rebased.and_then(|rebased| rebased.staged.as_ref()) {
 		staged.lock(&mut tx).await?;
 	}
-	locks::space(&mut *tx, tenant, space)
+	locks::space(&mut **tx, tenant, space)
 		.await
 		.map_err(|error| match error {
 			Error::TransactionPending => {
@@ -810,7 +832,7 @@ async fn attempt(
 			}
 			other => other,
 		})?;
-	locks::layers(&mut *tx, space, task_id, true).await?;
+	locks::layers(&mut **tx, space, task_id, true).await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let step = start_locked(&mut locked, space, &layer, stint, wipe, rebased).await?;
 	if matches!(step, Step::Done(_)) {
@@ -999,7 +1021,12 @@ async fn observe(
 
 /// Merge the new Space Base and the children outside any transaction and
 /// stage what that adds.
-async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> {
+async fn rebase(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	inputs: Inputs,
+) -> Result<Rebased> {
 	let mut draft = Draft::new(store, tenant).await?;
 	let lower = draft.files(&inputs.lower).await?;
 	// `kept` is what the next incarnation finds without a new patch: an
@@ -1065,7 +1092,7 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 				projected.remove(&p);
 			}
 		}
-		match patch(&mut draft, diff(&projected, &next)).await? {
+		match patch(outside, &mut draft, diff(&projected, &next)).await? {
 			Some(patch) => PatchChange::Set(patch),
 			// The new lower already shows what the old patch changed;
 			// installing that patch later would undo a newer base.
@@ -1077,6 +1104,7 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 		if let Some(source) = &inputs.restore {
 			restore_bytes = Some(
 				fold::restore_bytes(
+					outside,
 					&draft,
 					source,
 					&next_lower,
@@ -1086,7 +1114,7 @@ async fn rebase(store: &Store, tenant: &str, inputs: Inputs) -> Result<Rebased> 
 				.await?,
 			);
 		}
-		patch(&mut draft, changes)
+		patch(outside, &mut draft, changes)
 			.await?
 			.map_or(PatchChange::Clear, PatchChange::Set)
 	};
@@ -1160,6 +1188,7 @@ fn notices(layer: &TaskLayer) -> Result<Vec<PodNotice>> {
 /// A child freezes its parent's view on admission, even if its first tool never opens a Pod.
 /// A committed patch must be installed before a second Stint or a completion snapshot.
 pub(crate) async fn needs_mount(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
@@ -1171,12 +1200,12 @@ pub(crate) async fn needs_mount(
 	}
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1194,7 +1223,7 @@ pub(crate) async fn needs_mount(
 			.and_where(Expr::col("parent_id").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.scalar_optional(&mut **tx)
 	.await?
 	.is_some();
 	if is_child {
@@ -1207,7 +1236,7 @@ pub(crate) async fn needs_mount(
 			.expr(Expr::exists(pending_layers(space, task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut *tx)
+	.scalar_one(&mut **tx)
 	.await
 }
 
@@ -1216,6 +1245,7 @@ pub(crate) async fn needs_mount(
 /// for the placement and the patch that were staged, while `claim` still
 /// holds the Run and its authority over the Scratch Space (ADR 0255 §4).
 pub(crate) async fn mounted(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	placement: &TaskPlacement,
@@ -1224,16 +1254,16 @@ pub(crate) async fn mounted(
 	let fence = placement.fence;
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	if let Some(claim) = claim {
 		let held = claim.authority.hold(&mut tx).await?;
 		same_space(&held, placement.scratch_space_id)?;
 	}
-	lock_generation(&mut *tx, tenant, fence).await?;
+	lock_generation(&mut **tx, tenant, fence).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
@@ -1251,7 +1281,7 @@ pub(crate) async fn mounted(
 				.ok_or(Error::Internal("a Task Pod has no Task Layer".into()))?),
 		)
 		.filter(TaskLayer::field_task_id().eq(fence.task_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
@@ -1263,7 +1293,7 @@ pub(crate) async fn mounted(
 		}
 		p.0["installed"] = true.into();
 		TaskLayer::objects()
-			.save_with_executor(&mut *tx, &layer)
+			.save_with_executor(&mut **tx, &layer)
 			.await
 			.map_err(DbError::from)?;
 	}

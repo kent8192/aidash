@@ -1,7 +1,7 @@
 use super::*;
 use crate::ports::generation::{
 	dispatch::DispatchVisibility,
-	protocol::{GenerationProtocolLease, GenerationProtocolReservation},
+	protocol::{GenerationProtocolLease, GenerationProtocolReservation, OperationEvidence},
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
@@ -231,6 +231,32 @@ fn world() -> World {
 		charges: 0,
 	})))
 }
+impl State {
+	/// What this node's journal says about `operation`.
+	fn evidence(&self, operation: &Operation) -> OperationEvidence {
+		OperationEvidence {
+			record: aidash_domain::semantic::remote::journal::Record {
+				id: operation.id,
+				home_node: operation.home_node.clone(),
+				grant_id: operation.grant_id,
+				admission_id: operation.admission_id,
+				digest: operation.digest().unwrap(),
+				binding: json!({"operation":operation,"semantic":self.description.semantic}),
+				state: "RUNNING".into(),
+				cycle: 1,
+				failures: 0,
+				attempt_id: None,
+				fence: 1,
+				lease_until: None,
+				next_attempt: None,
+				error: None,
+				receipt: None,
+			},
+			step: self.run.step,
+			inputs: vec![],
+		}
+	}
+}
 impl World {
 	fn input(&self) -> Input {
 		self.0.lock().unwrap().input.clone()
@@ -380,33 +406,66 @@ impl GenerationProtocolAuthority for World {
 	fn node_id(&self) -> &str {
 		"aidash://executor"
 	}
-	async fn leaf(&self, _: &str, _: Uuid, _: Uuid) -> Result<Box<dyn GenerationProtocolLease>> {
+	async fn leaf(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: Uuid,
+		_: Uuid,
+	) -> Result<Box<dyn GenerationProtocolLease>> {
 		self.point("leaf").await?;
 		Ok(self.lease())
 	}
-	async fn grant(&self, _: &str, _: Uuid) -> Result<Box<dyn GenerationProtocolLease>> {
+	async fn grant(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: Uuid,
+	) -> Result<Box<dyn GenerationProtocolLease>> {
 		self.point("grant").await?;
 		Ok(self.lease())
 	}
-	async fn worker(&self, run: &Run) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
+	async fn worker(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
 		assert_eq!(run.id, self.0.lock().unwrap().run.id);
 		self.point("worker").await?;
 		let available = self.0.lock().unwrap().worker_available;
 		Ok(available.then(|| self.lease() as Box<dyn GenerationProtocolReservation>))
 	}
-	async fn verify_semantic(&self, _: &Description, operation: &Operation) -> Result<()> {
+	async fn operation_evidence(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation: &Operation,
+	) -> Result<OperationEvidence> {
 		assert_eq!(operation.query, "日本");
-		self.point("semantic.verify").await
+		self.point("semantic.evidence").await?;
+		let state = self.0.lock().unwrap();
+		assert_eq!(state.active, 0);
+		Ok(state.evidence(operation))
 	}
-	async fn verify_peer(&self, _: &str, input: &Input) -> Result<bool> {
+	async fn verify_peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		input: &Input,
+	) -> Result<bool> {
 		assert!(matches!(
 			input.usage.purpose,
 			Purpose::Inference | Purpose::Summary
 		));
+		assert_eq!(self.0.lock().unwrap().active, 0);
 		self.point("peer.verify").await?;
 		Ok(self.0.lock().unwrap().peer_verified)
 	}
-	async fn reserve_peer(&self, home: &str, input: &Input) -> Result<Vec<Reserved>> {
+	async fn reserve_peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		home: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>> {
 		assert_eq!(home, "aidash://home");
 		assert_eq!(self.0.lock().unwrap().active, 0);
 		self.point("peer.reserve").await?;
@@ -424,20 +483,31 @@ impl GenerationProtocolAuthority for World {
 }
 #[async_trait]
 impl GenerationProtocolRepository for World {
-	async fn description(&self, run: Uuid, home: &str) -> Result<Description> {
+	async fn description(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: Uuid,
+		home: &str,
+	) -> Result<Description> {
 		self.point("description").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(run, state.run.id);
 		assert_eq!(home, state.run.home_node);
 		Ok(state.description.clone())
 	}
-	async fn run(&self, admission: Uuid) -> Result<Run> {
+	async fn run(&self, _outside: &mut crate::OutsideTx, admission: Uuid) -> Result<Run> {
 		self.point("run").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(admission, state.run.id);
 		Ok(state.run.clone())
 	}
-	async fn semantic_ready(&self, admission: Uuid, grant: Uuid, step: i32) -> Result<bool> {
+	async fn semantic_ready(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		admission: Uuid,
+		grant: Uuid,
+		step: i32,
+	) -> Result<bool> {
 		self.point("semantic.ready").await?;
 		let state = self.0.lock().unwrap();
 		assert_eq!(
@@ -450,13 +520,17 @@ impl GenerationProtocolRepository for World {
 struct Visibility(World);
 #[async_trait]
 impl DispatchVisibility for Visibility {
-	async fn terminal_record(&mut self, _: Uuid) -> Result<Option<Record>> {
+	async fn terminal_record(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Record>> {
 		Ok(self.0.0.lock().unwrap().record.clone())
 	}
-	async fn abort_stale_preparations(&mut self) -> Result<()> {
+	async fn abort_stale_preparations(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		panic!("admission does not reconcile")
 	}
-	async fn pending(&mut self) -> Result<Vec<Uuid>> {
+	async fn pending(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		panic!("admission does not reconcile")
 	}
 }
@@ -482,11 +556,16 @@ impl GenerationDispatchRepository for World {
 		self.0.lock().unwrap().record = Some(record);
 		Ok(())
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
+	async fn record(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
 		self.point("dispatch.record").await?;
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		input: &Input,
+		receipts: &[Reserved],
+	) -> Result<u64> {
 		self.point("dispatch.admit").await?;
 		assert_eq!(self.0.lock().unwrap().active, 0);
 		assert_eq!(receipts.len(), 2);
@@ -500,7 +579,14 @@ impl GenerationDispatchRepository for World {
 		self.0.lock().unwrap().record.as_mut().unwrap().state = "DISPATCHED".into();
 		Ok(1)
 	}
-	async fn finalize(&self, _: Uuid, from: &str, state: &str, result: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		from: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<u64> {
 		self.point("dispatch.finalize").await?;
 		let mut data = self.0.lock().unwrap();
 		let record = data.record.as_mut().unwrap();
@@ -511,11 +597,14 @@ impl GenerationDispatchRepository for World {
 		record.finalization = Some(result.clone());
 		Ok(1)
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		self.point("visibility").await?;
 		Ok(Box::new(Visibility(self.clone())))
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		self.point("peer.finalized").await?;
 		self.0
 			.lock()
@@ -529,11 +618,21 @@ impl GenerationDispatchRepository for World {
 }
 #[async_trait]
 impl GenerationDispatchSettlement for World {
-	async fn local(&self, _: &Usage, result: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Usage,
+		result: &Finalization,
+	) -> Result<()> {
 		assert_eq!(result, &Finalization::Aborted {});
 		self.point("local.abort").await
 	}
-	async fn peer(&self, _: &str, input: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		input: &FinalizeInput,
+	) -> Result<bool> {
 		assert_eq!(input.result, Finalization::Aborted {});
 		self.point("peer.abort").await?;
 		Ok(true)
@@ -594,34 +693,48 @@ fn semantic_provider_must_match_every_pin_and_dispatcher(world: World, #[case] p
 #[tokio::test]
 async fn inference_reservation_verifies_the_peer_before_any_local_charge(world: World) {
 	let input = world.input();
-	let receipts = reserve(&world, "aidash://executor", input).await.unwrap();
+	let receipts = crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://executor", input).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(receipts.len(), 1);
 	assert_eq!(
 		world.events(),
 		[
 			"grant",
 			"binding",
+			"lease.finish",
 			"peer.verify",
+			"grant",
+			"binding",
 			"local.reserve",
 			"lease.finish"
 		]
 	);
 	let state = world.0.lock().unwrap();
-	assert_eq!((state.active, state.charges, state.commits), (0, 1, 1));
+	assert_eq!((state.active, state.charges, state.commits), (0, 1, 2));
 }
 #[rstest]
 #[tokio::test]
 async fn summary_reservation_follows_the_inference_authority_path(world: World) {
 	let mut input = world.input();
 	input.usage.purpose = Purpose::Summary;
-	let receipts = reserve(&world, "aidash://executor", input).await.unwrap();
+	let receipts = crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://executor", input).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(receipts.len(), 1);
 	assert_eq!(
 		world.events(),
 		[
 			"grant",
 			"binding",
+			"lease.finish",
 			"peer.verify",
+			"grant",
+			"binding",
 			"local.reserve",
 			"lease.finish"
 		]
@@ -632,10 +745,14 @@ async fn summary_reservation_follows_the_inference_authority_path(world: World) 
 #[tokio::test]
 async fn embedding_reservation_verifies_the_exact_utf8_body_without_a_callback(world: World) {
 	let input = world.embedding_input();
-	reserve(&world, "aidash://home", input).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://home", input).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		world.events(),
-		["leaf", "semantic.verify", "local.reserve", "lease.finish"]
+		["semantic.evidence", "leaf", "local.reserve", "lease.finish"]
 	);
 }
 #[rstest]
@@ -659,12 +776,38 @@ async fn embedding_body_mismatch_rolls_back_before_local_charge(world: World, #[
 		input.usage.input_digest = aidash_domain::registry::rules::digest(&input.boundary);
 	}
 	assert!(matches!(
-		reserve(&world, "aidash://home", input).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(world.events(), ["leaf", "lease.finish"]);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.charges, state.rollbacks, state.denials), (0, 1, 1));
+}
+#[rstest]
+#[tokio::test]
+async fn an_embedding_for_a_step_the_run_left_never_charges(world: World) {
+	let input = world.embedding_input();
+	world.0.lock().unwrap().run.step += 1;
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	let state = world.0.lock().unwrap();
+	assert_eq!((state.active, state.charges, state.denials), (0, 0, 1));
 }
 #[rstest]
 #[case("binding")]
@@ -680,7 +823,14 @@ async fn rejected_binding_or_peer_never_charges(world: World, #[case] rejected: 
 		}
 	}
 	assert!(matches!(
-		reserve(&world, "aidash://executor", world.input()).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://executor",
+			world.input()
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	let state = world.0.lock().unwrap();
@@ -692,7 +842,14 @@ async fn a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
 	let mut input = world.input();
 	input.boundary = json!("not a step boundary");
 	assert!(matches!(
-		reserve(&world, "aidash://executor", input).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://executor",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(world.0.lock().unwrap().charges, 0);
@@ -705,7 +862,16 @@ async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_refused(world
 	let mut input = world.input();
 	input.boundary = boundary;
 	assert!(matches!(
-		verify(&world, &world, &world, "aidash://home", input).await,
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 }
@@ -722,7 +888,7 @@ async fn reservation_failures_preserve_adapter_errors_and_no_charge(
 ) {
 	world.0.lock().unwrap().failure = Some(failed);
 	assert!(
-		matches!(reserve(&world, "aidash://executor", world.input()).await,
+		matches!(crate::OutsideTx::test_root(async |outside|reserve(outside,&world, "aidash://executor", world.input()).await).await,
         Err(Error::Internal(message)) if message == format!("{failed} failed"))
 	);
 	let state = world.0.lock().unwrap();
@@ -732,7 +898,14 @@ async fn reservation_failures_preserve_adapter_errors_and_no_charge(
 #[tokio::test]
 async fn wrong_authenticated_dispatcher_is_rejected_before_authority_lookup(world: World) {
 	assert!(matches!(
-		reserve(&world, "aidash://other", world.input()).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://other",
+			world.input()
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(world.events(), Vec::<String>::new());
@@ -744,7 +917,13 @@ async fn cancellation_rolls_back_the_owned_lease(world: World) {
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(10),
-			reserve(&world, "aidash://executor", world.input())
+			crate::OutsideTx::test_root(async |outside| reserve(
+				outside,
+				&world,
+				"aidash://executor",
+				world.input()
+			)
+			.await)
 		)
 		.await
 		.is_err()
@@ -754,19 +933,29 @@ async fn cancellation_rolls_back_the_owned_lease(world: World) {
 }
 #[rstest]
 #[tokio::test]
-async fn verification_holds_leaf_authority_through_exact_step_and_semantic_readiness(world: World) {
+async fn verification_decides_about_the_exact_step_and_readiness_under_the_leaf_authority(
+	world: World,
+) {
 	assert!(
-		verify(&world, &world, &world, "aidash://home", world.input())
-			.await
-			.unwrap()
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			world.input()
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	assert_eq!(
 		world.events(),
 		[
-			"leaf",
 			"dispatch.record",
 			"run",
 			"semantic.ready",
+			"leaf",
 			"lease.finish"
 		]
 	);
@@ -790,7 +979,16 @@ async fn changed_dispatch_binding_never_passes_verification(world: World, #[case
 		}
 	}
 	assert!(matches!(
-		verify(&world, &world, &world, "aidash://home", world.input()).await,
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			world.input()
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	let state = world.0.lock().unwrap();
@@ -801,7 +999,16 @@ async fn changed_dispatch_binding_never_passes_verification(world: World, #[case
 async fn missing_semantic_readiness_preserves_pending_and_rolls_back(world: World) {
 	world.0.lock().unwrap().ready = false;
 	assert!(matches!(
-		verify(&world, &world, &world, "aidash://home", world.input()).await,
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			world.input()
+		)
+		.await)
+		.await,
 		Err(Error::RemoteSemantic(Failure::Pending))
 	));
 	let state = world.0.lock().unwrap();
@@ -809,33 +1016,55 @@ async fn missing_semantic_readiness_preserves_pending_and_rolls_back(world: Worl
 }
 #[rstest]
 #[tokio::test]
-async fn disabled_semantics_skip_only_the_ready_query(world: World) {
-	world.0.lock().unwrap().description.semantic = Binding::Disabled {};
+async fn disabled_semantics_need_no_ready_retrieval(world: World) {
+	{
+		let mut state = world.0.lock().unwrap();
+		state.description.semantic = Binding::Disabled {};
+		state.ready = false;
+	}
 	assert!(
-		verify(&world, &world, &world, "aidash://home", world.input())
-			.await
-			.unwrap()
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			world.input()
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	assert_eq!(
 		world.events(),
-		["leaf", "dispatch.record", "run", "lease.finish"]
+		[
+			"dispatch.record",
+			"run",
+			"semantic.ready",
+			"leaf",
+			"lease.finish"
+		]
 	);
 }
 async fn admit_fixture(world: &World) -> Result<Input> {
 	let run = world.0.lock().unwrap().run.clone();
 	let input = world.input();
-	admit(
-		world,
-		world,
-		world,
-		world,
-		Admission {
-			run: &run,
-			attempt: input.usage.attempt_id,
-			purpose: input.usage.purpose,
-			input_digest: input.usage.input_digest,
-		},
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		admit(
+			outside,
+			world,
+			world,
+			world,
+			world,
+			Admission {
+				run: &run,
+				attempt: input.usage.attempt_id,
+				purpose: input.usage.purpose,
+				input_digest: input.usage.input_digest,
+			},
+		)
+		.await
+	})
 	.await
 }
 #[rstest]
@@ -985,7 +1214,11 @@ async fn a_step_with_its_own_ready_retrieval_cites_nothing(world: World) {
 #[tokio::test]
 async fn the_home_admits_a_current_citation_before_verifying_the_peer(world: World) {
 	let input = reuse_input(&world);
-	reserve(&world, "aidash://executor", input).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		reserve(outside, &world, "aidash://executor", input).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		world.events(),
 		[
@@ -994,7 +1227,13 @@ async fn the_home_admits_a_current_citation_before_verifying_the_peer(world: Wor
 			"semantic.operation",
 			"semantic.sources",
 			"corpus",
+			"lease.finish",
 			"peer.verify",
+			"grant",
+			"binding",
+			"semantic.operation",
+			"semantic.sources",
+			"corpus",
 			"local.reserve",
 			"lease.finish"
 		]
@@ -1016,7 +1255,14 @@ async fn the_home_refuses_a_foreign_citation_or_revoked_grant(
 	change(&mut world.0.lock().unwrap());
 	let input = reuse_input(&world);
 	assert!(matches!(
-		reserve(&world, "aidash://executor", input).await,
+		crate::OutsideTx::test_root(async |outside| reserve(
+			outside,
+			&world,
+			"aidash://executor",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_refused_before_the_peer(&world);
@@ -1040,7 +1286,8 @@ async fn the_home_sends_changed_sources_to_invalidation_and_a_changed_corpus_to_
 	change(&mut world.0.lock().unwrap());
 	let input = reuse_input(&world);
 	assert!(matches!(
-		reserve(&world, "aidash://executor", input).await,
+		crate::OutsideTx::test_root(async |outside|
+		reserve(outside,&world, "aidash://executor", input).await).await,
 		Err(Error::RemoteSemantic(reason)) if reason == expected
 	));
 	assert_refused_before_the_peer(&world);
@@ -1056,16 +1303,24 @@ async fn the_executing_peer_verifies_its_own_citation_instead_of_the_exact_step(
 	world.0.lock().unwrap().ready = false;
 	let input = reuse_input(&world);
 	assert!(
-		verify(&world, &world, &world, "aidash://home", input)
-			.await
-			.unwrap()
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 	assert_eq!(
 		world.events(),
 		[
-			"leaf",
 			"dispatch.record",
 			"run",
+			"leaf",
 			"semantic.operation",
 			"lease.finish"
 		]
@@ -1085,7 +1340,16 @@ async fn the_executing_peer_refuses_a_foreign_citation(
 	change(&mut world.0.lock().unwrap());
 	let input = reuse_input(&world);
 	assert!(matches!(
-		verify(&world, &world, &world, "aidash://home", input).await,
+		crate::OutsideTx::test_root(async |outside| verify(
+			outside,
+			&world,
+			&world,
+			&world,
+			"aidash://home",
+			input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	let state = world.0.lock().unwrap();

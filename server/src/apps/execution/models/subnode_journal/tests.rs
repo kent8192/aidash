@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::topology::journal::{AppliedTopology, Change};
 use serde_json::json;
@@ -799,10 +800,17 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 		compare_projections(&mut *tx, &stream).await;
 		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 4);
 		tx.commit().await.unwrap();
-		let cancelled = store.task(&scope, item.id).await.unwrap();
+		let cancelled =
+			crate::database::test_root(async |outside| store.task(outside, &scope, item.id).await)
+				.await
+				.unwrap();
 		assert_eq!(cancelled.status, TaskStatus::Cancelled, "{status:?}");
 		assert_eq!(cancelled.revision, before.revision + 1, "{status:?}");
-		let other = store.task(&scope, unrelated.id).await.unwrap();
+		let other = crate::database::test_root(async |outside| {
+			store.task(outside, &scope, unrelated.id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			(other.status, other.revision),
 			(unrelated.status, unrelated.revision)

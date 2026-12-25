@@ -1212,6 +1212,7 @@ impl Runtime {
 	/// Remove durable local upload intents and spools for a deleted Tenant.
 	pub(crate) async fn purge_tenant_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {
@@ -1226,7 +1227,7 @@ impl Runtime {
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(pool.in_scope(&MAINTENANCE))
+		.scalar_optional(pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		if transferring.is_some() {
 			return Err(transfer::busy());
@@ -1939,17 +1940,6 @@ impl Runtime {
 		}
 		Ok(bytes)
 	}
-	/// Transfer chunks are provisional until the receiving side verifies the
-	/// complete size and digest; they must never be disclosed as verified text.
-	pub(crate) async fn read_chunk(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_range(access, entry, offset, 4 << 20).await
-	}
-
 	pub(crate) async fn read_range(
 		&self,
 		access: &mut Access,

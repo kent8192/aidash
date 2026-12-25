@@ -88,6 +88,7 @@ impl Admitted {
 /// Every refusal up to and including the signature answers the same
 /// `Unauthorized`, so a caller cannot tell a wrong Node name from a wrong key.
 pub async fn accept(
+	outside: &mut crate::OutsideTx,
 	inbound: Inbound,
 	request: &RequestDigest<'_>,
 	repository: &dyn InboundRepository,
@@ -105,21 +106,21 @@ pub async fn accept(
 	}
 	// 2. The receiving Node names a Tenant.
 	let tenant = repository
-		.node_tenant(&receiver.node)
+		.node_tenant(outside, &receiver.node)
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	// 3. The Tenant is not deleted: its Nodes refuse Federation (ADR 0060).
-	if !repository.tenant_live(&tenant).await? {
+	if !repository.tenant_live(outside, &tenant).await? {
 		return Err(Error::Unauthorized);
 	}
 	// 4. The sender.
 	let sender_tenant = match (&proof, sender.deployment == *own) {
 		(Proof::InProcess, true) => {
 			let holder = repository
-				.node_tenant(&sender.node)
+				.node_tenant(outside, &sender.node)
 				.await?
 				.ok_or(Error::Unauthorized)?;
-			if !repository.tenant_live(&holder).await? {
+			if !repository.tenant_live(outside, &holder).await? {
 				return Err(Error::Unauthorized);
 			}
 			Some(holder)
@@ -136,6 +137,7 @@ pub async fn accept(
 	// 5. Within a Tenant, no registration or mapping: the policy decides.
 	if sender_tenant.as_ref() == Some(&tenant) {
 		require_node_authority(
+			outside,
 			repository,
 			&tenant,
 			&receiver,
@@ -156,7 +158,7 @@ pub async fn accept(
 		}
 		// 7. Policy.
 		if !repository
-			.subject_may_use(&tenant, &receiver.node, &subject)
+			.subject_may_use(outside, &tenant, &receiver.node, &subject)
 			.await?
 		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
@@ -171,7 +173,7 @@ pub async fn accept(
 	// 6. Another Tenant: a Node Registration, and for a Node of another
 	// Deployment a signature that verifies with the key it pinned.
 	let registration = repository
-		.registration(&tenant, &receiver.node, &sender)
+		.registration(outside, &tenant, &receiver.node, &sender)
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	let owner = ReceivingKeyOwner::Registration {
@@ -185,7 +187,7 @@ pub async fn accept(
 		(Proof::InProcess, Counterpart::SameDeployment) => {}
 		(Proof::Token(raw), Counterpart::OtherDeployment { .. }) => {
 			let stored = repository
-				.receiving_keys(&owner)
+				.receiving_keys(outside, &owner)
 				.await?
 				.ok_or(Error::Unauthorized)?;
 			let (claims, candidate) = super::registrations::verify_request(
@@ -213,6 +215,7 @@ pub async fn accept(
 		_ => return Err(Error::Unauthorized),
 	}
 	let live_authority = require_node_authority(
+		outside,
 		repository,
 		&tenant,
 		&receiver,
@@ -229,7 +232,7 @@ pub async fn accept(
 		// A missing mapping after authentication is a denial. No trust write is
 		// performed until this last admission check has passed.
 		let mapping = repository
-			.mapping(&tenant, &receiver.node, &sender, &subject)
+			.mapping(outside, &tenant, &receiver.node, &sender, &subject)
 			.await?
 			.filter(|mapping| mapping.enabled)
 			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
@@ -245,6 +248,7 @@ pub async fn accept(
 	if let Some((jti, exp)) = token
 		&& !repository
 			.record_token(
+				outside,
 				&tenant,
 				&receiver.node,
 				&sender.deployment,
@@ -258,11 +262,12 @@ pub async fn accept(
 	if let Some((keys_revision, keys)) = advancement {
 		let advanced = if live_authority {
 			repository
-				.advance_keys(&owner, keys_revision, registration.revision, &keys)
+				.advance_keys(outside, &owner, keys_revision, registration.revision, &keys)
 				.await?
 		} else {
 			repository
 				.advance_recovery_keys(
+					outside,
 					&owner,
 					keys_revision,
 					registration.revision,
@@ -290,6 +295,7 @@ pub async fn accept(
 /// or a normal trust CAS. A recovery CAS must revalidate the same proof in its transaction.
 #[allow(clippy::too_many_arguments)] // Explicit verified identity and request bindings.
 pub async fn require_node_authority(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn InboundRepository,
 	tenant: &TenantName,
 	receiver: &NodeAddress,
@@ -299,16 +305,18 @@ pub async fn require_node_authority(
 	registration_enabled: bool,
 	request: &RequestDigest<'_>,
 ) -> Result<bool> {
-	let receiver_live = repository.node_live(tenant, &receiver.node).await?;
+	let receiver_live = repository
+		.node_live(outside, tenant, &receiver.node)
+		.await?;
 	let sender_live = match sender_tenant {
-		Some(holder) => repository.node_live(holder, &sender.node).await?,
+		Some(holder) => repository.node_live(outside, holder, &sender.node).await?,
 		None => true,
 	};
 	if registration_enabled && receiver_live && sender_live {
 		return Ok(true);
 	}
 	if repository
-		.closed_node_request(tenant, receiver, sender, subject, request)
+		.closed_node_request(outside, tenant, receiver, sender, subject, request)
 		.await?
 	{
 		return Ok(false);

@@ -14,10 +14,15 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 		aidash_domain::nodes::DeploymentId::parse("aidash://allocation-journal-test").unwrap();
 	let one = Uuid::new_v4();
 	let two = Uuid::new_v4();
-	let (first, second) = tokio::join!(
-		confirm(&first_replica, &deployment, one),
-		confirm(&second_replica, &deployment, two),
-	);
+	// Each replica is a process of its own, so its root is on a task of its own.
+	let pin = |replica: &crate::database::native::Pool, instance: Uuid| {
+		let (replica, deployment) = (replica.clone(), deployment.clone());
+		tokio::spawn(crate::database::test_root(async move |outside| {
+			confirm(outside, &replica, &deployment, instance).await
+		}))
+	};
+	let (first, second) = tokio::join!(pin(&first_replica, one), pin(&second_replica, two));
+	let (first, second) = (first.unwrap(), second.unwrap());
 	assert_ne!(
 		first.is_ok(),
 		second.is_ok(),
@@ -31,11 +36,26 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	confirm(&restarted, &deployment, winner).await.unwrap();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, winner).await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(
-		confirm(&restarted, &deployment, rejected).await,
+		crate::database::test_root(async |outside| confirm(
+			outside,
+			&restarted,
+			&deployment,
+			rejected
+		)
+		.await)
+		.await,
 		Err(Error::Internal(_))
 	));
 	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
-	confirm(&restarted, &deployment, winner).await.unwrap();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, winner).await
+	})
+	.await
+	.unwrap();
 }

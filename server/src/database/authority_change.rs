@@ -346,6 +346,7 @@ pub async fn enter(pool: &Pool, tenant: &str) {
 /// [`enter`] for work that pauses visibility checks while waiting and rechecks
 /// its Visibility Epoch afterward.
 pub(crate) async fn enter_releasing(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	tenant: &str,
 	visibility: &mut crate::database::visibility::VisibilityEpoch,
@@ -355,7 +356,7 @@ pub(crate) async fn enter_releasing(
 	}
 	visibility.suspend().await?;
 	enter(&store.pool, tenant).await;
-	visibility.resume(store).await
+	visibility.resume(outside, store).await
 }
 
 #[cfg(test)]

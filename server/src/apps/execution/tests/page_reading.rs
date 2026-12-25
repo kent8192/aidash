@@ -216,10 +216,13 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		approve(id, "1.0.0").await;
 	}
 	let token = subject_credential(&f.store, "acme", "alice").await;
@@ -270,7 +273,11 @@ async fn intent_rows(world: &World) -> Vec<(Option<String>, Value, String)> {
 }
 
 async fn only_run(world: &World) -> Run {
-	let mut runs = world.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let mut runs = aidash_server::database::test_root(async |outside| {
+		world.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1, "one Run was admitted");
 	runs.remove(0)
 }
@@ -281,7 +288,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 	};
 	for _ in 0..60 {
 		harness.worker_once().await.unwrap();
-		let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
@@ -292,7 +303,11 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 			current.causes
 		);
 	}
-	let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		world.f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -357,12 +372,15 @@ async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 	let run = only_run(&world).await;
 	let rows = intent_rows(&world).await;
 	assert_eq!(rows, vec![(None, json!([guide]), "alice".to_owned())]);
-	let task = world
-		.f
-		.store
-		.task(&TEST_FIXTURE, run.task_id)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.description, description);
 
 	let finished = step_until(&world, run.id, |run| run.phase().as_str() == "COMPLETED").await;
@@ -448,7 +466,16 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 		assert!(body.to_string().contains("INVALID_URL_INTENT"), "{body}");
 	}
 	assert!(intent_rows(&world).await.is_empty());
-	assert!(world.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| world
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 	assert!(world.pages.all_calls().is_empty());
 	world.close().await;
 }

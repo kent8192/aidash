@@ -360,15 +360,15 @@ async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowa
 	.await;
 	assert_eq!(status, 200, "{created_a}");
 	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
-	let run_a_id =
-		l.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.thread_id == thread_a)
-			.unwrap()
-			.id;
+	let run_a_id = aidash_server::database::test_root(async |outside| {
+		l.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == thread_a)
+	.unwrap()
+	.id;
 	let worker = Harness {
 		federation: l.f.clone(),
 	};
@@ -631,7 +631,11 @@ async fn a_refused_summary_fails_the_root_and_its_owner_resumes_it_without_a_com
 	assert_eq!(detail["stopped"]["unrecorded_calls"], json!([]));
 
 	// Act: the owner keeps the Goal and continues, and repeats the request.
-	let task = l.f.store.task(&TEST_FIXTURE, l.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		l.f.store.task(outside, &TEST_FIXTURE, l.task).await
+	})
+	.await
+	.unwrap();
 	let change = json!({"goal":task.goal,"expected_revision":task.revision,"resume":true,
 		"operation_id":Uuid::new_v4()});
 	for _ in 0..2 {
@@ -681,13 +685,14 @@ async fn settlements(l: &LongRun) -> Vec<Settled> {
 
 /// The text of every Completion Message in the Thread.
 async fn completions(l: &LongRun, thread: Uuid) -> Vec<String> {
-	l.f.store
-		.snapshot(&TEST_FIXTURE, thread)
-		.await
-		.unwrap()
-		.messages
-		.into_iter()
-		.filter(|message| message.completion.is_some())
-		.map(|message| message.content)
-		.collect()
+	aidash_server::database::test_root(async |outside| {
+		l.f.store.snapshot(outside, &TEST_FIXTURE, thread).await
+	})
+	.await
+	.unwrap()
+	.messages
+	.into_iter()
+	.filter(|message| message.completion.is_some())
+	.map(|message| message.content)
+	.collect()
 }

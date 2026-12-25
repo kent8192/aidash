@@ -126,13 +126,17 @@ enum Answer {
 const PARALLEL: usize = 8;
 
 /// Run the commands that are due.
-pub(crate) async fn run(store: &Store) -> Result<()> {
-	run_due(store, None).await
+pub(crate) async fn run(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
+	run_due(outside, store, None).await
 }
 
 /// Run the due commands of one Layer now, for a caller that waits on them.
-pub(crate) async fn run_layer_now(store: &Store, layer: Uuid) -> Result<()> {
-	run_due(store, Some(layer)).await
+pub(crate) async fn run_layer_now(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	layer: Uuid,
+) -> Result<()> {
+	run_due(outside, store, Some(layer)).await
 }
 
 struct Claim {
@@ -141,7 +145,11 @@ struct Claim {
 	previous_attempts: i32,
 }
 
-async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
+async fn run_due(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	layer: Option<Uuid>,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_outbox");
 	let mut due = Query::select();
 	// Materialize commands run only on the dedicated Materializer (ADR 0255
@@ -157,7 +165,7 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 	let mut result = Ok(());
 	loop {
 		let candidates =
-			match events::page(store, due.clone(), "next_attempt_at", "id", after).await {
+			match events::page(outside, store, due.clone(), "next_attempt_at", "id", after).await {
 				Ok(candidates) => candidates,
 				Err(error) => {
 					// Do not strand the leases already acquired in this pass.
@@ -168,7 +176,7 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 		let full = candidates.len() == events::BATCH as usize;
 		for item in candidates {
 			after = Some(item);
-			match sweep::attempt("layer_claim", item.id, claim(store, item)).await {
+			match sweep::attempt("layer_claim", item.id, claim(outside, store, item)).await {
 				Ok(Some(claim)) => claims.push(claim),
 				Ok(None) => {}
 				Err(error) if sweep::busy(&error) => {
@@ -198,7 +206,7 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 					if result.as_ref().is_err_and(sweep::busy) {
 						// The call is over. A live worker can release its own
 						// lease early; crash recovery still has the full lease.
-						restore_due(&store, &claim).await?;
+						restore_due(outside, &store, &claim).await?;
 					}
 					result
 				})
@@ -272,9 +280,13 @@ async fn snapshot_head(tx: &mut dyn TransactionExecutor, slot: &Slot) -> Result<
 
 /// Inspect the complete slot before charging an attempt. Only snapshot
 /// requests are ordered. Stop and delete must still be able to make progress.
-async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
-	let Some(mut row) = lock_command(&mut *tx, item.id).await? else {
+async fn claim(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	item: events::Candidate,
+) -> Result<Option<Claim>> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+	let Some(mut row) = lock_command(&mut **tx, item.id).await? else {
 		return Ok(None);
 	};
 	if row.next_attempt_at != item.at {
@@ -282,14 +294,14 @@ async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> 
 	}
 	let command: Command = serde_json::from_value(row.command.0.clone())?;
 	if let Some(layer) = row.layer_id {
-		let rows = lifecycle::load(&mut tx, layer).await?;
+		let rows = lifecycle::load(&mut **tx, layer).await?;
 		if matches!(command, Command::DeleteVolume { .. })
 			&& lifecycle::deletion_generation(&row).is_none()
 		{
 			// Queued before deletions named their issuer: never send it, or
 			// a hand-over could let it delete the successor's volume.
 			let now = lifecycle::clock(Utc::now());
-			lifecycle::reissue_unbound_deletion(&mut *tx, rows.as_ref(), &row, now).await?;
+			lifecycle::reissue_unbound_deletion(&mut **tx, rows.as_ref(), &row, now).await?;
 			tx.commit().await?;
 			wake();
 			return Ok(None);
@@ -302,7 +314,7 @@ async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> 
 		{
 			let slot = lifecycle::slot_of(&rows)?;
 			if slot.can_snapshot(*checkpoint, *task_generation)
-				&& snapshot_head(&mut *tx, &slot).await? != Some(row.id)
+				&& snapshot_head(&mut **tx, &slot).await? != Some(row.id)
 			{
 				return Ok(None);
 			}
@@ -315,7 +327,7 @@ async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> 
 	row.attempts = row.attempts.saturating_add(1);
 	row.next_attempt_at = lifecycle::clock(Utc::now()) + claim_for(&command);
 	TaskLayerCommand::objects()
-		.save_with_executor(&mut *tx, &row)
+		.save_with_executor(&mut **tx, &row)
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
@@ -335,13 +347,17 @@ async fn owned(
 	}))
 }
 
-async fn restore_due(store: &Store, claim: &Claim) -> Result<()> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
-	if let Some(mut row) = owned(&mut *tx, &claim.row).await? {
+async fn restore_due(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	claim: &Claim,
+) -> Result<()> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+	if let Some(mut row) = owned(&mut **tx, &claim.row).await? {
 		row.next_attempt_at = claim.previous_due;
 		row.attempts = claim.previous_attempts;
 		TaskLayerCommand::objects()
-			.save_with_executor(&mut *tx, &row)
+			.save_with_executor(&mut **tx, &row)
 			.await
 			.map_err(DbError::from)?;
 	}
@@ -375,9 +391,12 @@ async fn execute(
 		_ => None,
 	};
 	let Some(reservations) = reservations else {
-		return settle(store, row, outcome).await?.after(store).await;
+		return settle(outside, store, row, outcome)
+			.await?
+			.after(store)
+			.await;
 	};
-	match settle(store, row, outcome).await {
+	match settle(outside, store, row, outcome).await {
 		Ok(settled) => {
 			if !settled.promoted {
 				// A late or ignored answer: nothing took the object over.
@@ -394,7 +413,7 @@ async fn execute(
 			// The object is being collected, the reservation changed or the
 			// Tenant's storage is full: take the snapshot again later.
 			tracing::debug!(%error, command = %row.id, "Task Layer snapshot promotion deferred");
-			settle(store, row, Outcome::Repeat(backoff(row.attempts)))
+			settle(outside, store, row, Outcome::Repeat(backoff(row.attempts)))
 				.await?
 				.after(store)
 				.await
@@ -438,7 +457,12 @@ impl Settled {
 	}
 }
 
-async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Result<Settled> {
+async fn settle(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	row: &TaskLayerCommand,
+	outcome: Outcome,
+) -> Result<Settled> {
 	let mut settled = Settled {
 		released: false,
 		poll: false,
@@ -446,12 +470,12 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 		promoted: false,
 		materialize: false,
 	};
-	let mut tx = store.control_pool.begin(&scope()).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	if let Outcome::Answered(Some(Answer::Snapshot { reservations, .. })) = &outcome {
 		// Digests come before the command, the Space and the Layer (ADR 0256).
 		staging::lock(&mut tx, reservations).await?;
 	}
-	let Some(mut current) = owned(&mut *tx, row).await? else {
+	let Some(mut current) = owned(&mut **tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
 		return Ok(settled);
 	};
@@ -613,11 +637,15 @@ struct Current {
 	version: Option<SpaceBaseVersion>,
 }
 
-async fn current(store: &Store, layer: Uuid) -> Result<Option<Current>> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
+async fn current(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	layer: Uuid,
+) -> Result<Option<Current>> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let Some(layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
@@ -626,7 +654,7 @@ async fn current(store: &Store, layer: Uuid) -> Result<Option<Current>> {
 	};
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -635,13 +663,13 @@ async fn current(store: &Store, layer: Uuid) -> Result<Option<Current>> {
 			crate::apps::execution::models::task_pods::LayerCheckpoint::field_layer_id()
 				.eq(layer.id),
 		)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
 	checkpoints.sort_by_key(|c| c.position);
 	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -702,10 +730,10 @@ async fn run_layer_with_outside(
 			..
 		}
 	) {
-		let mut tx = store.control_pool.begin(&scope()).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 		let commands = TaskLayerCommand::objects()
 			.filter(TaskLayerCommand::field_layer_id().eq(Some(layer_id)))
-			.all_with_executor(&mut *tx)
+			.all_with_executor(&mut **tx)
 			.await
 			.map_err(DbError::from)?;
 		tx.commit().await?;
@@ -715,7 +743,7 @@ async fn run_layer_with_outside(
 			}
 		}
 	}
-	let Some(current) = current(store, layer_id).await? else {
+	let Some(current) = current(outside, store, layer_id).await? else {
 		return Ok(Outcome::Obsolete);
 	};
 	let slot = &current.slot;
@@ -738,7 +766,7 @@ async fn run_layer_with_outside(
 				return Ok(Outcome::Obsolete);
 			};
 			let body = aidash_application::ports::capabilities::runner::ensure_pod(
-				serde_json::to_value(ensure_settings(store, &current, &placement).await?)?,
+				serde_json::to_value(ensure_settings(outside, store, &current, &placement).await?)?,
 				*pod_generation,
 				*task_generation,
 				claim_uid.as_deref(),
@@ -887,7 +915,7 @@ async fn run_layer_with_outside(
 			let Some(placement) = placement(&current, None)? else {
 				return Ok(Outcome::Obsolete);
 			};
-			preservation::pin_inputs(store, &current.layer, placement.fence).await?;
+			preservation::pin_inputs(outside, store, &current.layer, placement.fence).await?;
 			let capture = lifecycle::Capture::of(&current.layer, *task_generation);
 			let body = aidash_application::ports::capabilities::runner::layer_snapshot(
 				checkpoint,
@@ -1167,8 +1195,7 @@ async fn stage_snapshot(
 			let (digest, bytes) = (staged.digest(), staged.size());
 			let reserved = staging::reserve(
 				&runtime,
-				&pool,
-				outside,
+				&pool, outside,
 				&tenant,
 				staging::Purpose::Snapshot,
 				layer_id,
@@ -1331,6 +1358,7 @@ fn volume_gone(
 /// The Scratch Space settings an `EnsurePod` carries, with the placement and
 /// capacity from the database.
 async fn ensure_settings(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	current: &Current,
 	placement: &TaskPlacement,
@@ -1338,10 +1366,10 @@ async fn ensure_settings(
 	let tenant = &current.layer.tenant;
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let space = crate::apps::workspaces::repositories::scratch::hold_for_use(
-		&mut *tx,
+		&mut **tx,
 		tenant,
 		current.layer.scratch_space_id,
 	)
@@ -1383,11 +1411,11 @@ async fn run_warm(
 	let Some(pod_id) = row.pod_id else {
 		return Ok(Outcome::Obsolete);
 	};
-	let mut tx = store.control_pool.begin(&scope()).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let found = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod_id))
 		.filter(TaskPod::field_layer_id().is_null())
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
@@ -1403,7 +1431,7 @@ async fn run_warm(
 				return Ok(Outcome::Obsolete);
 			}
 			let Some(mut settings) =
-				pool::warm_settings(store, &found.tenant, found.scratch_space_id).await?
+				pool::warm_settings(outside, store, &found.tenant, found.scratch_space_id).await?
 			else {
 				return Ok(Outcome::Repeat(chrono::Duration::seconds(30)));
 			};

@@ -23,34 +23,39 @@ pub async fn list(
 	repository: &dyn GenerationReads,
 	tenant: &str,
 ) -> Result<Vec<Request>> {
-	// The existing ORM lease is acquired before principal dispatch. Subject reads
-	// scan until 200 visible rows or EOF.
 	let mut pages = repository.pages().await?;
 	same_tenant(repository.principal(), tenant)?;
-	crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
-		Box::pin(async move {
-			let mut visible = vec![];
-			let mut offset = 0;
-			loop {
-				let requests = pages.page(tenant, offset).await?;
-				let exhausted = requests.len() < 200;
-				for request in requests {
-					if visibility::visible(scope, &request).await? {
-						visible.push(request);
+	// Subject reads scan until 200 visible rows or EOF. Each page is read before
+	// the scope that decides on its rows opens, and the scope opens also for an
+	// empty page, so a caller without authority is always refused.
+	let mut visible = vec![];
+	let mut offset = 0;
+	loop {
+		let requests = pages.page(outside, tenant, offset).await?;
+		let exhausted = requests.len() < 200;
+		let wanted = 200 - visible.len();
+		visible.extend(
+			crate::ports::generation::reads::in_scope(repository, outside, move |scope, _| {
+				Box::pin(async move {
+					let mut allowed = vec![];
+					for request in requests {
+						if visibility::visible(scope, &request).await? {
+							allowed.push(request);
+						}
+						if allowed.len() == wanted {
+							break;
+						}
 					}
-					if visible.len() == 200 {
-						break;
-					}
-				}
-				if exhausted || visible.len() == 200 {
-					break;
-				}
-				offset += 200;
-			}
-			Ok(visible)
-		})
-	})
-	.await
+					Ok(allowed)
+				})
+			})
+			.await?,
+		);
+		if exhausted || visible.len() == 200 {
+			return Ok(visible);
+		}
+		offset += 200;
+	}
 }
 pub async fn history(
 	outside: &mut crate::OutsideTx,

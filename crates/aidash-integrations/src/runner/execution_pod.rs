@@ -294,7 +294,7 @@ impl RunnerHttp {
 			)?;
 			let run = parse(body.get("run_id"))?;
 			let op = parse(body.get("operation_id"))?;
-			let placements = directory.placements(space, run, op).await?;
+			let placements = directory.placements(outside, space, run, op).await?;
 			let mut replies = Vec::new();
 			for placement in placements {
 				replies.push(self.at_placement(outside, path, &body, &placement).await?);
@@ -315,7 +315,8 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
-		let (route, body, deadline, fence) = self.placement_request(path, body, binding).await?;
+		let (route, body, deadline, fence) =
+			self.placement_request(outside, path, body, binding).await?;
 		self.pod_http(outside, &route, &body, deadline, &fence)
 			.await
 	}
@@ -323,6 +324,7 @@ impl RunnerHttp {
 	/// The route, body and wait limit of a call at `binding`'s placement.
 	async fn placement_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		path: &str,
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
@@ -363,7 +365,7 @@ impl RunnerHttp {
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
-				let expires = directory.expires_at(binding, cleanup).await?;
+				let expires = directory.expires_at(outside, binding, cleanup).await?;
 				// An ended handed-over Layer is pruned and its replaced Pods are
 				// searched with the same confirmed owner (#1710).
 				if matches!(
@@ -1188,7 +1190,7 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<SnapshotStream<'a>> {
 		let (route, body, deadline, fence) = self
-			.placement_request("/v2/layer/checkpoint", body, binding)
+			.placement_request(outside, "/v2/layer/checkpoint", body, binding)
 			.await?;
 		let reader = self
 			.pod_stream(outside, &route, &body, deadline, &fence)

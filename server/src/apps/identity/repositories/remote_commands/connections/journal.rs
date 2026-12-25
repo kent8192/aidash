@@ -21,6 +21,7 @@ fn identity(call: &ConnectionCall) -> Result<Value> {
 	)
 }
 pub(super) async fn start(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	grant: Uuid,
@@ -29,9 +30,7 @@ pub(super) async fn start(
 ) -> Result<Start> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
-		.await?
-		.into_executor()
+		.begin_with(outside, &scope(owner)?)
 		.await?;
 	let id = Uuid::now_v7();
 	let tool_key = identity(call)?;
@@ -80,7 +79,7 @@ pub(super) async fn start(
 		.await
 		.map_err(crate::Error::from)?;
 	if inserted.is_some() {
-		tx.commit().await.map_err(crate::Error::from)?;
+		tx.commit().await?;
 		return Ok(Start::Send(id));
 	}
 	let row = RemoteConnectionCall::objects()
@@ -110,10 +109,11 @@ pub(super) async fn start(
 		// result from SQL NULL. The status/CHECK constraint preserves that distinction.
 		row.result.map_or(Value::Null, |result| result.0)
 	};
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(Start::Replay(value))
 }
 pub(super) async fn authentication(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	id: Uuid,
@@ -140,17 +140,16 @@ pub(super) async fn authentication(
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
-		.await?
-		.into_executor()
+		.begin_with(outside, &scope(owner)?)
 		.await?;
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }
 pub(super) async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	id: Uuid,
@@ -159,9 +158,7 @@ pub(super) async fn finish(
 ) -> Result<()> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
-		.await?
-		.into_executor()
+		.begin_with(outside, &scope(owner)?)
 		.await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("remote_connection_calls"))
@@ -176,16 +173,19 @@ pub(super) async fn finish(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }
 
-pub(super) async fn abandon(store: &crate::store::Store, owner: &Owner, id: Uuid) -> Result<()> {
+pub(super) async fn abandon(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	owner: &Owner,
+	id: Uuid,
+) -> Result<()> {
 	let mut tx = store
 		.control_pool
-		.begin(&scope(owner)?)
-		.await?
-		.into_executor()
+		.begin_with(outside, &scope(owner)?)
 		.await?;
 	let (sql, values) = Query::delete()
 		.from_table(Alias::new("remote_connection_calls"))
@@ -194,6 +194,6 @@ pub(super) async fn abandon(store: &crate::store::Store, owner: &Owner, id: Uuid
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	tx.commit().await.map_err(crate::Error::from)?;
+	tx.commit().await?;
 	Ok(())
 }

@@ -26,6 +26,7 @@ impl Unchanged {
 /// between itself and the Space Base, so both must have the file. Reads the
 /// manifests outside the transaction that finds them.
 pub(crate) async fn unchanged(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	task: Uuid,
@@ -33,13 +34,13 @@ pub(crate) async fn unchanged(
 ) -> Result<Unchanged> {
 	let mut tx = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
 		.await?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_discarded().eq(false))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();

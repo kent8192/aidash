@@ -14,58 +14,67 @@ fn participant(
 }
 
 pub async fn reserve(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	crate::apps::federation::transactions::repositories::participation::require_live_participant(
-		f, manifest,
+		outside, f, manifest,
 	)
 	.await?;
 	participant(f, admitted)
-		.reserve(caller, manifest)
+		.reserve(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
 pub async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	crate::apps::federation::transactions::repositories::participation::require_live_participant(
-		f, manifest,
+		outside, f, manifest,
 	)
 	.await?;
 	participant(f, admitted)
-		.prepare(caller, manifest)
+		.prepare(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
 pub async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	manifest: &Share,
 ) -> Result<LocalStatus> {
 	participant(f, admitted)
-		.finish(caller, manifest)
+		.finish(outside, caller, manifest)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
-pub async fn recover_once(f: &Federation) -> Result<usize> {
+pub async fn recover_once(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<usize> {
 	crate::bootstrap::transaction_participant(f)
-		.recover_once()
+		.recover_once(outside)
 		.await
 		.map_err(Into::into)
 }
 
-pub async fn run(f: Federation) -> Result<()> {
-	aidash_runtime::transactions::run_participant(crate::bootstrap::transaction_participant(&f))
-		.await
-		.map_err(Into::into)
+pub async fn run(outside: &mut aidash_application::OutsideTx, f: Federation) -> Result<()> {
+	aidash_runtime::transactions::run_participant(
+		outside,
+		crate::bootstrap::transaction_participant(&f),
+	)
+	.await
+	.map_err(Into::into)
 }

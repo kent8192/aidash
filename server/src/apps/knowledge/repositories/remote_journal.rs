@@ -208,11 +208,9 @@ impl JournalRepository for Repository<'_> {
 				})
 		})
 	}
-	async fn bound(&self, id: Uuid) -> Result<State> {
-		let result: NativeResult<Record> = run_settlement(
-			"remote_journal_bound",
-			SETTLE_POLICY,
-			|deadline| async move {
+	async fn bound(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<State> {
+		let result: NativeResult<Record> =
+			leased_settlement::settle!("remote_journal_bound", SETTLE_POLICY, |deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_bound"));
 				}
@@ -225,23 +223,26 @@ impl JournalRepository for Repository<'_> {
 					)
 					.to_owned()))
 				.bind(id)
-				.fetch_optional(store.pool.in_scope(&self.scope))
+				.fetch_optional(store.pool.in_scope_with(outside, &self.scope))
 				.await?
 				.ok_or(NativeError::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
 				))?;
 				Ok(record)
-			},
-		)
-		.await
-		.map_err(SettlementError::into_error);
+			},)
+			.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
-		let result: NativeResult<()> = run_settlement(
+	async fn expire_cached(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()> {
+		let result: NativeResult<()> = leased_settlement::settle!(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
-			|deadline| async move {
+			|deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_expire_cached"));
 				}
@@ -262,13 +263,12 @@ impl JournalRepository for Repository<'_> {
 							))
 							.to_string(PostgresQueryBuilder),
 					)
-					.execute(store.pool.in_scope(&self.scope))
+					.execute(store.pool.in_scope_with(outside, &self.scope))
 					.await?
 				};
 				Ok(())
 			},
 		)
-		.await
 		.map_err(SettlementError::into_error);
 		result.map_err(Into::into)
 	}

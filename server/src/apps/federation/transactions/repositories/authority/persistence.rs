@@ -129,12 +129,15 @@ pub(crate) async fn bind(
 }
 
 pub(crate) async fn binding<T: serde::de::DeserializeOwned>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	table: &str,
 	id: Uuid,
 ) -> Result<Option<T>> {
 	binding_with(
-		f.store.control_pool.in_scope(&TenancyScope::NoTenant),
+		f.store
+			.control_pool
+			.in_scope_with(outside, &TenancyScope::NoTenant),
 		table,
 		id,
 	)
@@ -266,7 +269,13 @@ pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
 	output.value
 }
 
-pub(crate) async fn settle(f: &Federation, id: Uuid, node: &str, outcome: &str) -> Result<()> {
+pub(crate) async fn settle(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+	node: &str,
+	outcome: &str,
+) -> Result<()> {
 	{
 		let query_bind_1 = id;
 		let query_bind_2 = node;
@@ -290,7 +299,11 @@ pub(crate) async fn settle(f: &Federation, id: Uuid, node: &str, outcome: &str) 
 				))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(f.store.control_pool.in_scope(&TenancyScope::NoTenant))
+		.execute(
+			f.store
+				.control_pool
+				.in_scope_with(outside, &TenancyScope::NoTenant),
+		)
 		.await?
 	};
 	Ok(())
@@ -299,6 +312,7 @@ pub(crate) async fn settle(f: &Federation, id: Uuid, node: &str, outcome: &str) 
 /// Conservative unknown outcomes are safe to display as pending even before
 /// revocation. A terminal acknowledgment is the only completion evidence.
 pub(crate) async fn pending(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	credential: Option<Uuid>,
@@ -323,12 +337,22 @@ pub(crate) async fn pending(
 		query = query.bind(credential.to_string());
 	}
 	query
-		.scalar_all(f.store.control_pool.in_scope(&TenancyScope::NoTenant))
+		.scalar_all(
+			f.store
+				.control_pool
+				.in_scope_with(outside, &TenancyScope::NoTenant),
+		)
 		.await
 }
 
-pub(crate) async fn scoped(f: &Federation, id: Uuid) -> Result<bool> {
-	Ok(binding::<Origin>(f, "atomic_subjects", id).await?.is_some())
+pub(crate) async fn scoped(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	id: Uuid,
+) -> Result<bool> {
+	Ok(binding::<Origin>(outside, f, "atomic_subjects", id)
+		.await?
+		.is_some())
 }
 
 /// The submitting subject's Node registered `node` for atomic transactions,

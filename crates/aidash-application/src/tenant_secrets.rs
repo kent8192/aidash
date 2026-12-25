@@ -658,11 +658,20 @@ impl Service {
 
 	/// Stores a new Tenant Secret, or replaces the value and the hosts of an
 	/// existing one. A replacement changes no definition version.
-	pub async fn put(&self, tenant: &str, name: &str, input: Put, actor: &str) -> Result<Metadata> {
-		self.put_owned(tenant, None, name, input, actor).await
+	pub async fn put(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		name: &str,
+		input: Put,
+		actor: &str,
+	) -> Result<Metadata> {
+		self.put_owned(outside, tenant, None, name, input, actor)
+			.await
 	}
 	pub async fn put_owned(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		owner: Option<&str>,
 		name: &str,
@@ -673,7 +682,7 @@ impl Service {
 		if let Some(value) = &input.value {
 			validate_value(value)?;
 		}
-		self.put_validated(tenant, owner, name, input, actor, None)
+		self.put_validated(outside, tenant, owner, name, input, actor, None)
 			.await
 	}
 
@@ -681,6 +690,7 @@ impl Service {
 	/// Tenant Secret management retains its printable ASCII input contract.
 	pub async fn put_setting(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: Uuid,
 		tenant: &str,
 		name: &str,
@@ -700,6 +710,7 @@ impl Service {
 			Err(error) => return Err(error),
 		};
 		self.put_validated(
+			outside,
 			tenant,
 			None,
 			name,
@@ -715,6 +726,7 @@ impl Service {
 	}
 	async fn put_validated(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		owner: Option<&str>,
 		name: &str,
@@ -753,6 +765,7 @@ impl Service {
 						));
 					};
 					self.create(
+						outside,
 						NewSecret {
 							tenant,
 							owner,
@@ -791,7 +804,13 @@ impl Service {
 						let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
 						let version = self
 							.store
-							.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
+							.add_secret_version(
+								outside,
+								tenant,
+								&row.secret_resource,
+								sealed_hosts,
+								value,
+							)
 							.await?;
 						row.pinned_version = Some(version);
 						row.fingerprint = fingerprint;
@@ -818,13 +837,13 @@ impl Service {
 						.await
 					{
 						if added {
-							self.settle_failed_write(claim, &row).await;
+							self.settle_failed_write(outside, claim, &row).await;
 						}
 						return Err(error);
 					}
 					// The pin is durable; an old version that cannot be disabled now
 					// is retried by reconciliation.
-					if added && self.store.disable(tenant, &old).await.is_err() {
+					if added && self.store.disable(outside, tenant, &old).await.is_err() {
 						tracing::warn!("Tenant Secret replaced; old version cleanup is pending");
 					}
 					Ok(row.into())
@@ -836,6 +855,7 @@ impl Service {
 
 	async fn create(
 		&self,
+		outside: &mut crate::OutsideTx,
 		input: NewSecret<'_>,
 		claim: Claim,
 		actor: &str,
@@ -869,10 +889,10 @@ impl Service {
 		self.repository
 			.insert_fenced(tenant, claim, self.max_per_tenant, &row)
 			.await?;
-		self.store.create_secret(tenant, id).await?;
+		self.store.create_secret(outside, tenant, id).await?;
 		let version = self
 			.store
-			.add_secret_version(tenant, &row.secret_resource, &row.hosts, &value)
+			.add_secret_version(outside, tenant, &row.secret_resource, &row.hosts, &value)
 			.await?;
 		let pending = self
 			.repository
@@ -880,7 +900,9 @@ impl Service {
 			.await?;
 		if pending.is_none_or(|p| p.id != id || p.state != State::Pending) {
 			// Reconciliation may win while the Secret Store write is in flight.
-			self.store.delete(tenant, &row.secret_resource).await?;
+			self.store
+				.delete(outside, tenant, &row.secret_resource)
+				.await?;
 			return Err(Error::Conflict("Tenant Secret creation expired".into()));
 		}
 		row.pinned_version = Some(version);
@@ -899,7 +921,7 @@ impl Service {
 			)
 			.await
 		{
-			self.settle_failed_write(claim, &row).await;
+			self.settle_failed_write(outside, claim, &row).await;
 			return Err(error);
 		}
 		Ok(row.into())
@@ -909,9 +931,14 @@ impl Service {
 	/// read again under the same claim, decides: a commit that only lost its
 	/// answer pinned the version, which then stays. If the claim was lost,
 	/// nothing is destroyed here and reconciliation settles from the record.
-	async fn settle_failed_write(&self, claim: Claim, row: &TenantSecret) {
+	async fn settle_failed_write(
+		&self,
+		outside: &mut crate::OutsideTx,
+		claim: Claim,
+		row: &TenantSecret,
+	) {
 		if self
-			.settle_candidate_fenced(claim, row, true)
+			.settle_candidate_fenced(outside, claim, row, true)
 			.await
 			.is_err()
 		{
@@ -924,16 +951,18 @@ impl Service {
 	/// destroyed. Cleanup that fails here is retried by reconciliation.
 	pub async fn delete(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		name: &str,
 		expected_revision: i64,
 		actor: &str,
 	) -> Result<Metadata> {
-		self.delete_owned(tenant, None, name, expected_revision, actor)
+		self.delete_owned(outside, tenant, None, name, expected_revision, actor)
 			.await
 	}
 	pub async fn delete_owned(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		owner: Option<&str>,
 		name: &str,
@@ -973,7 +1002,11 @@ impl Service {
 				Ok(row)
 			})
 			.await?;
-		if self.reconcile_candidate(row.clone()).await.is_err() {
+		if self
+			.reconcile_candidate(outside, row.clone())
+			.await
+			.is_err()
+		{
 			tracing::warn!("Tenant Secret deleted; Secret Store cleanup is pending");
 		}
 		Ok(row.into())
@@ -1076,7 +1109,10 @@ impl Service {
 			.reader
 			.as_ref()
 			.ok_or_else(|| Error::Unavailable("Secret Store is not readable".into()))?;
-		match reader.read(tenant, &row.secret_resource, &pinned).await {
+		match reader
+			.read_isolated(tenant, &row.secret_resource, &pinned)
+			.await
+		{
 			Ok(value) => Ok(Resolved::Value(value)),
 			// A rejected pin is permanent; a store outage stays retryable.
 			Err(Error::Invalid(_)) => Err(unavailable()),
@@ -1215,11 +1251,15 @@ impl Service {
 
 	/// Destroys every Tenant Secret of a Tenant and its Secret Store contents,
 	/// for Tenant Deletion's purge.
-	pub async fn purge_tenant(&self, tenant: &str) -> Result<usize> {
+	pub async fn purge_tenant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+	) -> Result<usize> {
 		let mut purged = 0;
 		for row in self.repository.all(tenant).await? {
 			self.with_claim(tenant, async |claim| {
-				self.destroy_contents(&row).await?;
+				self.destroy_contents(outside, &row).await?;
 				self.repository.remove_fenced(tenant, claim, row.id).await
 			})
 			.await?;
@@ -1230,7 +1270,12 @@ impl Service {
 
 	/// Removes only the departing person's values, retaining shared and other
 	/// people's values. Store destruction completes before metadata is removed.
-	pub async fn retire_subject(&self, tenant: &str, subject: &str) -> Result<usize> {
+	pub async fn retire_subject(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		subject: &str,
+	) -> Result<usize> {
 		let mut count = 0;
 		for candidate in self
 			.repository
@@ -1248,7 +1293,7 @@ impl Service {
 						.await?
 						.filter(|row| row.owner.as_deref() == Some(subject))
 					{
-						self.destroy_contents(&row).await?;
+						self.destroy_contents(outside, &row).await?;
 						self.repository.remove_fenced(tenant, claim, row.id).await?;
 						Ok(true)
 					} else {
@@ -1263,19 +1308,25 @@ impl Service {
 		Ok(count)
 	}
 
-	async fn destroy_contents(&self, row: &TenantSecret) -> Result<()> {
+	async fn destroy_contents(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &TenantSecret,
+	) -> Result<()> {
 		for version in self
 			.store
-			.versions(&row.tenant, &row.secret_resource)
+			.versions(outside, &row.tenant, &row.secret_resource)
 			.await?
 		{
-			self.store.destroy(&row.tenant, &version).await?;
+			self.store.destroy(outside, &row.tenant, &version).await?;
 		}
-		self.store.delete(&row.tenant, &row.secret_resource).await
+		self.store
+			.delete(outside, &row.tenant, &row.secret_resource)
+			.await
 	}
 
-	pub async fn reconcile(&self) -> Result<usize> {
-		let result = self.reconcile_page(None).await?;
+	pub async fn reconcile(&self, outside: &mut crate::OutsideTx) -> Result<usize> {
+		let result = self.reconcile_page(outside, None).await?;
 		if result.failed != 0 {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -1287,7 +1338,11 @@ impl Service {
 	}
 	/// Runs one bounded page. Callers keep `next` and delay before the next
 	/// pass, so one outage cannot starve later Tenants.
-	pub async fn reconcile_page(&self, after: Option<Uuid>) -> Result<Reconciliation> {
+	pub async fn reconcile_page(
+		&self,
+		outside: &mut crate::OutsideTx,
+		after: Option<Uuid>,
+	) -> Result<Reconciliation> {
 		let candidates = self
 			.repository
 			.reconciliation_candidates(after, RECONCILIATION_BATCH_SIZE)
@@ -1303,7 +1358,7 @@ impl Service {
 			next,
 		};
 		for candidate in candidates {
-			match self.reconcile_candidate(candidate).await {
+			match self.reconcile_candidate(outside, candidate).await {
 				Ok(true) => result.cleaned += 1,
 				Ok(false) => {}
 				Err(_) => result.failed += 1,
@@ -1311,7 +1366,11 @@ impl Service {
 		}
 		Ok(result)
 	}
-	async fn reconcile_candidate(&self, candidate: TenantSecret) -> Result<bool> {
+	async fn reconcile_candidate(
+		&self,
+		outside: &mut crate::OutsideTx,
+		candidate: TenantSecret,
+	) -> Result<bool> {
 		let ClaimOutcome::Acquired(claim) = self
 			.repository
 			.acquire_claim(&candidate.tenant, CLAIM_LEASE_SECONDS)
@@ -1319,7 +1378,9 @@ impl Service {
 		else {
 			return Ok(false);
 		};
-		let result = self.settle_candidate_fenced(claim, &candidate, false).await;
+		let result = self
+			.settle_candidate_fenced(outside, claim, &candidate, false)
+			.await;
 		let _ = self
 			.repository
 			.release_claim(&candidate.tenant, claim)
@@ -1330,6 +1391,7 @@ impl Service {
 	/// version it pins there is then the one the write stored.
 	async fn settle_candidate_fenced(
 		&self,
+		outside: &mut crate::OutsideTx,
 		claim: Claim,
 		candidate: &TenantSecret,
 		abandoned: bool,
@@ -1346,7 +1408,9 @@ impl Service {
 		match row.state {
 			State::Pending if abandoned || row.created_at <= Utc::now() - PENDING_EXPIRY => {
 				// Deleting is idempotent across crashes before and after the write.
-				self.store.delete(&row.tenant, &row.secret_resource).await?;
+				self.store
+					.delete(outside, &row.tenant, &row.secret_resource)
+					.await?;
 				row.state = State::Deleted;
 				row.revision += 1;
 				self.repository
@@ -1365,7 +1429,7 @@ impl Service {
 			State::Active => {
 				let versions = self
 					.store
-					.versions(&row.tenant, &row.secret_resource)
+					.versions(outside, &row.tenant, &row.secret_resource)
 					.await?;
 				// Listed first, then confirmed: see `settle_versions`.
 				self.repository
@@ -1374,6 +1438,7 @@ impl Service {
 					.ok_or_else(|| Error::NotFound("Tenant Secret".into()))?
 					.check_revision(row.revision)?;
 				settle_versions(
+					outside,
 					self.store.as_ref(),
 					&row.tenant,
 					versions,
@@ -1383,7 +1448,7 @@ impl Service {
 				.await?;
 			}
 			State::Deleted if row.pinned_version.is_some() => {
-				self.destroy_contents(&row).await?;
+				self.destroy_contents(outside, &row).await?;
 				row.pinned_version = None;
 				self.repository
 					.save_fenced(

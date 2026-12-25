@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::test_root;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
@@ -56,13 +57,19 @@ async fn register_remote_discovery_peer(
 	b_token: &str,
 ) -> (NodeAddress, NodeAddress) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = b.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| {
+		b.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	entry.id = "remote-only".into();
 	entry.binding_normalization = None;
 	entry
 		.description
 		.insert("en".into(), "remote-private-metadata".into());
-	b.registry.register(&tenant, entry).await.unwrap();
+	test_root(async |outside| b.registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 	let b_node = common::default_node(&b.store, "acme").await;
 	let a_node = common::default_node(&a.store, "acme").await;
 	let (status, approved) = common::request(
@@ -167,11 +174,13 @@ async fn attach_remote_registry_read_to_run(
 	b_node: &NodeAddress,
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let remote_entry = b
-		.registry
-		.get(&tenant, "remote-only", "1.0.0")
-		.await
-		.unwrap();
+	let remote_entry = aidash_server::database::test_root(async |outside| {
+		b.registry
+			.get(outside, &tenant, "remote-only", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	let metadata = serde_json::to_value(&remote_entry).unwrap();
 	let hash = aidash_domain::registry::rules::digest(&metadata);
 	sqlx::query(
@@ -423,10 +432,12 @@ async fn setup_waiting_plan_scenario(
 		federation: a.clone(),
 	};
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &root)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &a, &root)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -610,7 +621,11 @@ async fn task_plan_read_distinguishes_refusal_silent_node_and_recovery(
 	silent.store(true, Ordering::SeqCst);
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
-		let run = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
 		if run.recovery.retry.as_ref().is_some_and(|r| r.count >= 1) {
 			assert_eq!(
 				run.recovery.outage.as_ref().map(|o| o.service.as_str()),
@@ -666,7 +681,11 @@ async fn task_plan_read_distinguishes_refusal_silent_node_and_recovery(
 	tx.commit().await.unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
-		let run = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
 		if let Some(plan_result) = root_tool_result(&run, "task_plan_read") {
 			assert_eq!(plan_result["unconfirmed"], json!(false), "{plan_result}");
 			assert!(plan_result["plan"]["entries"]["local"].is_object());
@@ -992,7 +1011,11 @@ async fn wait_for_run_on_thread_and_pause(
 			.unwrap();
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
 		loop {
-			let run = a.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				a.store.run(outside, &TEST_FIXTURE, run_id).await
+			})
+			.await
+			.unwrap();
 			if run.control.as_str() == "PAUSED" {
 				break;
 			}
@@ -1071,10 +1094,12 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		federation: a.clone(),
 	};
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &root)
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(outside, &a, &root)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -1114,7 +1139,11 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 	for attempt in 1..=6_u32 {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 		loop {
-			let run = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+			})
+			.await
+			.unwrap();
 			if run
 				.recovery
 				.retry
@@ -1228,7 +1257,11 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
-		let run = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
 		if let Some(plan_result) = root_tool_result(&run, "task_plan_read") {
 			assert_eq!(plan_result["plan"]["revision"], json!(7), "{plan_result}");
 			assert_eq!(plan_result["unconfirmed"], json!(false), "{plan_result}");
@@ -1267,13 +1300,13 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 	let outage_thread: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	let outage_run_id = loop {
-		if let Some(run) = a
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.thread_id == outage_thread && r.phase() == RunPhase::Waiting)
+		if let Some(run) = aidash_server::database::test_root(async |outside| {
+			a.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == outage_thread && r.phase() == RunPhase::Waiting)
 		{
 			break run.id;
 		}
@@ -1283,11 +1316,21 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		);
 		Box::pin(tick(&worker)).await;
 	};
-	let outage_run = a.store.run(&TEST_FIXTURE, outage_run_id).await.unwrap();
-	let authority =
-		aidash_server::authorization::services::execution::StepAuthority::begin(&a, &outage_run)
-			.await
-			.unwrap();
+	let outage_run = aidash_server::database::test_root(async |outside| {
+		a.store.run(outside, &TEST_FIXTURE, outage_run_id).await
+	})
+	.await
+	.unwrap();
+	let authority = test_root(async |outside| {
+		aidash_server::authorization::services::execution::StepAuthority::begin(
+			outside,
+			&a,
+			&outage_run,
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&a,
@@ -1324,7 +1367,11 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
-		let run = a.store.run(&TEST_FIXTURE, outage_run_id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, outage_run_id).await
+		})
+		.await
+		.unwrap();
 		if run.recovery.retry.is_some() && run.recovery.outage.is_some() {
 			assert_eq!(
 				run.recovery.outage.as_ref().map(|o| o.service.as_str()),
@@ -1365,13 +1412,19 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
-		let run = a.store.run(&TEST_FIXTURE, outage_run_id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, outage_run_id).await
+		})
+		.await
+		.unwrap();
 		if run.control.as_str() == "PAUSED" {
-			let events = a
-				.store
-				.events(&TEST_FIXTURE, 0, Some(outage_thread), 200)
-				.await
-				.unwrap();
+			let events = test_root(async |outside| {
+				a.store
+					.events(outside, &TEST_FIXTURE, 0, Some(outage_thread), 200)
+					.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				events
 					.iter()

@@ -6,6 +6,7 @@ use super::targeted_leases::run_fixtures::run;
 use crate::apps::execution::models::{Run as Record, RunInput, RunLease};
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;

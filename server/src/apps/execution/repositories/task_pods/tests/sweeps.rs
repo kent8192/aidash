@@ -3,6 +3,7 @@ use super::{
 	machines::{Rig, observation_runner, observed, started},
 	*,
 };
+use crate::database::test_root;
 use crate::{
 	apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd},
 	database::sweep,
@@ -131,7 +132,12 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 	rig.end_task(b).await;
 	let before = rig.rows(first).await;
 	assert_eq!(before.checkpoints.len(), 2);
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	match required {
 		Required::Task => {
 			inspection::task_info(&mut *holder, a, true)
@@ -185,10 +191,13 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 			);
 		}
 	}
-	timeout(Duration::from_secs(5), events::deliver(&rig.store))
-		.await
-		.expect("one required row must not stall the feed")
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::deliver(outside, &rig.store).await),
+	)
+	.await
+	.expect("one required row must not stall the feed")
+	.unwrap();
 	let peer = rig.slot(second).await;
 	assert!(peer.layer.task_ended);
 	assert_eq!(peer.pod.unwrap().state, PodState::Draining);
@@ -200,7 +209,9 @@ async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
 		after.checkpoints, before.checkpoints,
 		"no false failures, rescheduling or fallback"
 	);
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let retried = rig.slot(first).await;
 	assert!(retried.layer.task_ended);
 	assert_eq!(retried.pod.unwrap().state, PodState::Draining);
@@ -243,7 +254,12 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<LayerStintEnd>(
 			&mut *holder,
@@ -264,15 +280,22 @@ async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head
 		.len(),
 		1
 	);
-	timeout(Duration::from_secs(5), events::deliver(&rig.store))
-		.await
-		.expect("discovery must advance past a blocked page")
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::deliver(outside, &rig.store).await),
+	)
+	.await
+	.expect("discovery must advance past a blocked page")
+	.unwrap();
 	assert!(rig.rows(first).await.checkpoints.is_empty());
 	assert_eq!(rig.rows(second).await.checkpoints[0].stint_id, Some(other));
 	holder.rollback().await.unwrap();
-	events::deliver(&rig.store).await.unwrap();
-	events::deliver(&rig.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
+	test_root(async |outside| events::deliver(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let delivered: Vec<_> = rig
 		.rows(first)
 		.await
@@ -350,14 +373,18 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	let holder = lock_busy().await;
 	let waiter = rig.task().await;
 	let drain = || {
-		super::super::wait_release::release_for_capacity(
-			&rig.store,
-			"acme",
-			rig.space,
-			waiter,
-			false,
-			Some(&rig.settings),
-		)
+		test_root(async |outside| {
+			super::super::wait_release::release_for_capacity(
+				outside,
+				&rig.store,
+				"acme",
+				rig.space,
+				waiter,
+				false,
+				Some(&rig.settings),
+			)
+			.await
+		})
 	};
 	let blocked = timeout(Duration::from_secs(5), drain())
 		.await
@@ -389,7 +416,7 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 		*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":1,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":receipts});
 	};
 	publish(vec![receipt(busy, 1), receipt(free, 1)]);
-	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+	let error = timeout(Duration::from_secs(5), poll(&rig.store))
 		.await
 		.unwrap()
 		.unwrap_err();
@@ -401,14 +428,14 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	assert!(occupied(&charged).cpu_millis > 0);
 	holder.rollback().await.unwrap();
 	publish(vec![receipt(busy, 2)]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert_eq!(
 		rig.pods().await,
 		charged,
 		"a different generation cannot free the reservation"
 	);
 	publish(vec![receipt(busy, 1), receipt(free, 1)]);
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	assert!(rig.pods().await.is_empty());
 }
 
@@ -470,7 +497,7 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 		.len(),
 		1
 	);
-	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+	let error = timeout(Duration::from_secs(5), poll(&rig.store))
 		.await
 		.unwrap()
 		.unwrap_err();
@@ -480,7 +507,7 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 	assert_eq!(after[0], pods[0]);
 	assert_eq!(after[1].state, PodState::Lost.as_str());
 	holder.rollback().await.unwrap();
-	observations::poll(&rig.store).await.unwrap();
+	poll(&rig.store).await.unwrap();
 	let mut replay = rig.pods().await;
 	replay.sort_by_key(|pod| pod.id);
 	assert_eq!(replay[0].state, PodState::Lost.as_str());
@@ -527,7 +554,12 @@ async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer
 		}
 	}
 	let before = rig.rows(first).await.checkpoints;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<LayerCheckpoint>(
 			&mut *holder,
@@ -548,16 +580,21 @@ async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer
 		.len(),
 		1
 	);
-	timeout(Duration::from_secs(5), events::tick(&rig.store))
-		.await
-		.unwrap()
-		.unwrap();
+	timeout(
+		Duration::from_secs(5),
+		test_root(async |outside| events::tick(outside, &rig.store).await),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	let peer = rig.rows(second).await.checkpoints;
 	assert_eq!(peer[0].state, "pending");
 	assert!(peer[0].requested);
 	holder.rollback().await.unwrap();
 	assert_eq!(rig.rows(first).await.checkpoints, before);
-	events::tick(&rig.store).await.unwrap();
+	test_root(async |outside| events::tick(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let after = rig.rows(first).await.checkpoints;
 	assert_eq!(after[0], before[0]);
 	assert_eq!(after[1].state, "pending");

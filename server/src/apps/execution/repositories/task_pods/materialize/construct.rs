@@ -69,6 +69,7 @@ pub(super) struct Built {
 
 /// Derive and construct the claimed checkpoint's tree.
 pub(super) async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	claimed: &Claimed,
 	permit: Option<snapshot::SpoolPermit>,
@@ -79,15 +80,15 @@ pub(super) async fn run(
 	let transient = |error| Failure::classify(error, MaterializationErrorKind::Transient);
 	let mut tx = store
 		.control_pool
-		.begin(&claim::scope())
+		.begin_with(outside, &claim::scope())
 		.await
 		.map_err(transient)?;
-	let row = checkpoint_row(&mut *tx, claimed.checkpoint)
+	let row = checkpoint_row(&mut **tx, claimed.checkpoint)
 		.await
 		.map_err(transient)?
 		.filter(publishable)
 		.ok_or(Failure::Stale)?;
-	let inputs = provenance(&mut *tx, &row).await;
+	let inputs = provenance(&mut **tx, &row).await;
 	tx.commit().await.map_err(transient)?;
 	let inputs = inputs?;
 	let Some(permit) = permit else {
@@ -478,6 +479,7 @@ impl BlobSource for TreeSource {
 /// Phase C: publish the built tree in one transaction fenced by the claim. `Ok`
 /// means that this attempt committed it.
 pub(super) async fn finalize(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	claimed: &Claimed,
 	built: Built,
@@ -485,14 +487,14 @@ pub(super) async fn finalize(
 	let transient = |error| Failure::classify(error, MaterializationErrorKind::Transient);
 	let mut tx = store
 		.control_pool
-		.begin(&claim::scope())
+		.begin_with(outside, &claim::scope())
 		.await
 		.map_err(transient)?;
-	let rows = lifecycle::load(&mut *tx, claimed.layer)
+	let rows = lifecycle::load(&mut **tx, claimed.layer)
 		.await
 		.map_err(transient)?
 		.ok_or(Failure::Stale)?;
-	if !claim::hold(&mut *tx, claimed).await.map_err(transient)? {
+	if !claim::hold(&mut **tx, claimed).await.map_err(transient)? {
 		// The claim lapsed: whoever holds it now publishes.
 		return Err(Failure::Stale);
 	}
@@ -509,7 +511,7 @@ pub(super) async fn finalize(
 	versions.sort_by_key(|&(_, _, digest)| digest);
 	for (id, members, digest) in versions {
 		let mut row = bases::lock_digest_version(
-			&mut *tx,
+			&mut **tx,
 			claimed.space,
 			&digest.to_string(),
 		)
@@ -528,7 +530,7 @@ pub(super) async fn finalize(
 						.and_where(Expr::col("version_id").eq(Expr::value(id)))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_one(&mut *tx)
+				.scalar_one(&mut **tx)
 				.await
 				.map_err(transient)?;
 				if usize::try_from(recorded).ok() != Some(members) {
@@ -539,7 +541,7 @@ pub(super) async fn finalize(
 				}
 				row.constructing_for = None;
 				SpaceBaseVersion::objects()
-					.save_with_executor(&mut *tx, &row)
+					.save_with_executor(&mut **tx, &row)
 					.await
 					.map_err(DbError::from)
 					.map_err(|error| transient(error.into()))?;
@@ -552,7 +554,7 @@ pub(super) async fn finalize(
 		}
 	}
 	let applied = lifecycle::apply_rows(
-		&mut *tx,
+		&mut **tx,
 		rows,
 		&Event::Materialized {
 			checkpoint: claimed.checkpoint,
@@ -566,7 +568,7 @@ pub(super) async fn finalize(
 		// Rolled back with the dropped transaction.
 		return Err(Failure::Stale);
 	}
-	claim::finish(&mut *tx, claimed).await.map_err(transient)?;
+	claim::finish(&mut **tx, claimed).await.map_err(transient)?;
 	tx.commit().await.map_err(transient)?;
 	super::super::wait_release::notify();
 	Ok(())

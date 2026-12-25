@@ -23,6 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -314,6 +315,7 @@ fn escape(value: &str) -> String {
 /// request to their browser session. A person who is not signed in is sent
 /// to sign in and back.
 pub(crate) async fn consent_page(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: HeaderMap,
 	input: ConsentQuery,
@@ -325,7 +327,7 @@ pub(crate) async fn consent_page(
 		.and_where(Expr::col(table("id")).eq(Expr::value(input.request)))
 		.to_string(PostgresQueryBuilder);
 	let pending: Pending = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	if pending.expires_at <= Utc::now()
@@ -334,7 +336,7 @@ pub(crate) async fn consent_page(
 	{
 		return Err(Error::Unauthorized);
 	}
-	let session = match oidc::browser_session_from_headers(f, &headers).await {
+	let session = match oidc::browser_session_from_headers(outside, f, &headers).await {
 		Ok(session) => session,
 		Err(Error::Unauthorized) => {
 			return Ok(Response::new(StatusCode::SEE_OTHER).with_location(&format!(
@@ -359,7 +361,7 @@ pub(crate) async fn consent_page(
 		)
 		.to_string(PostgresQueryBuilder);
 	if execute_query(&bind)
-		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.rows_affected()
 		!= 1
@@ -404,7 +406,7 @@ pub(crate) async fn consent(
 	input: Consent,
 ) -> Result<Response> {
 	let config = own_server(f)?;
-	let session = oidc::browser_session_from_headers(f, &headers).await?;
+	let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
@@ -567,18 +569,18 @@ async fn exchange(
 		.cond_where(proof.clone())
 		.to_string(PostgresQueryBuilder);
 	let browser_id = query_scalar::<Option<Uuid>>(&lookup)
-		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.flatten()
 		.ok_or(TokenError::InvalidGrant)?;
-	let browser = browser_session(f, None, browser_id).await?;
+	let browser = browser_session(outside, f, browser_id).await?;
 	if !browser_current(&browser, &config) {
 		return Err(TokenError::InvalidGrant);
 	}
 	let identity_id = browser.identity_id();
 	// Provider validation may use pooled connections; finish it before taking
 	// a transaction connection.
-	oidc::validate_session_identity(f, browser).await?;
+	oidc::validate_session_identity(outside, f, browser).await?;
 	let tokens = f
 		.store
 		.pool
@@ -602,7 +604,7 @@ async fn exchange(
 			if pending.browser_session_id != Some(browser_id) {
 				return Err(Error::Unauthorized);
 			}
-			let browser = browser_session(f, Some(tx), browser_id).await?;
+			let browser = locked_browser_session(tx, browser_id).await?;
 			if browser.identity_id() != identity_id || !browser_current(&browser, &config) {
 				return Err(Error::Unauthorized);
 			}
@@ -692,34 +694,35 @@ fn browser_current(browser: &BrowserSession, config: &crate::config::SessionConf
 }
 
 async fn browser_session(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
-	tx: Option<&mut Transaction>,
 	id: Uuid,
 ) -> Result<BrowserSession> {
-	let mut query = Query::select();
-	query
+	query_as(&browser_session_query(id).to_string(PostgresQueryBuilder))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
+		.await?
+		.ok_or(Error::Unauthorized)
+}
+
+async fn locked_browser_session(tx: &mut Transaction, id: Uuid) -> Result<BrowserSession> {
+	crate::database::lock_order::queries::query_optional_as(
+		&mut **tx,
+		crate::database::lock_order::LockResource::DashboardSessions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		browser_session_query(id),
+	)
+	.await?
+	.ok_or(Error::Unauthorized)
+}
+
+fn browser_session_query(id: Uuid) -> SelectStatement {
+	Query::select()
 		.columns(SESSION_COLUMNS.map(table))
 		.from(table("dashboard_sessions"))
-		.and_where(Expr::col(table("id")).eq(Expr::value(id)));
-	let session: Option<BrowserSession> = match tx {
-		Some(tx) => {
-			crate::database::lock_order::queries::query_optional_as(
-				&mut **tx,
-				crate::database::lock_order::LockResource::DashboardSessions,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::Share,
-				None,
-				query,
-			)
-			.await?
-		}
-		None => {
-			query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
-				.await?
-		}
-	};
-	session.ok_or(Error::Unauthorized)
+		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
+		.to_owned()
 }
 
 async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Result<()> {
@@ -775,12 +778,12 @@ async fn refresh(
 		)
 		.to_string(PostgresQueryBuilder);
 	let id: Uuid = query_scalar(&lookup)
-		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.scalar_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(TokenError::InvalidGrant)?;
-	let candidate = browser_session(f, None, id).await?;
+	let candidate = browser_session(outside, f, id).await?;
 	let identity_id = candidate.identity_id();
-	oidc::validate_session_identity(f, candidate).await?;
+	oidc::validate_session_identity(outside, f, candidate).await?;
 	let tokens = f
 		.store
 		.pool
@@ -791,6 +794,7 @@ async fn refresh(
 				crate::database::lock_order::LockMode::Share,
 			)
 			.await?;
+			// orm-query-exception: the row is read under a FOR UPDATE lock.
 			let query = Query::select()
 				.columns(SESSION_COLUMNS.map(table))
 				.from(table("dashboard_sessions"))
@@ -982,6 +986,7 @@ fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 /// The session behind an MCP access token, with the client that holds it.
 /// Only MCP sessions qualify, so a Desktop or browser token never passes.
 pub(crate) async fn session_record(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	token: &str,
 ) -> Result<(BrowserSession, McpClient)> {
@@ -994,7 +999,7 @@ pub(crate) async fn session_record(
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(token))))
 		.to_string(PostgresQueryBuilder);
 	let session: BrowserSession = query_as(&query)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	valid_session(&session, true)?;
@@ -1004,7 +1009,7 @@ pub(crate) async fn session_record(
 		.and_where(Expr::col(table("session_id")).eq(Expr::value(session.id)))
 		.to_string(PostgresQueryBuilder);
 	let client: McpClient = query_as(&client)
-		.fetch_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	Ok((session, client))
@@ -1012,10 +1017,11 @@ pub(crate) async fn session_record(
 
 /// The MCP clients the signed-in person has authorized and not revoked.
 pub(crate) async fn list_clients(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 ) -> Result<Vec<AuthorizedClient>> {
-	let session = oidc::browser_session_from_headers(f, headers).await?;
+	let session = oidc::browser_session_from_headers(outside, f, headers).await?;
 	let query = Query::select()
 		.expr_as(
 			Expr::col((table("dashboard_sessions"), table("id"))),
@@ -1056,14 +1062,19 @@ pub(crate) async fn list_clients(
 		)
 		.to_string(PostgresQueryBuilder);
 	query_as(&query)
-		.fetch_all(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.fetch_all(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await
 }
 
 /// Revokes one of the signed-in person's MCP clients.
-pub(crate) async fn revoke_client(f: &Federation, headers: &HeaderMap, id: Uuid) -> Result<()> {
+pub(crate) async fn revoke_client(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	headers: &HeaderMap,
+	id: Uuid,
+) -> Result<()> {
 	let config = required_config(f)?;
-	let session = oidc::browser_session_from_headers(f, headers).await?;
+	let session = oidc::browser_session_from_headers(outside, f, headers).await?;
 	if !oidc::csrf_allowed(config, headers, &session, &http::Method::DELETE) {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed,
@@ -1085,7 +1096,7 @@ pub(crate) async fn revoke_client(f: &Federation, headers: &HeaderMap, id: Uuid)
 		)
 		.to_string(PostgresQueryBuilder);
 	let done = execute_query(&query)
-		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.rows_affected();
 	if done != 1 {

@@ -246,6 +246,13 @@ impl ExecutionTool for Probe {
 		self.execute("dispatch", admitted, key).await
 	}
 }
+/// The contract a Run's Binding of a core operation dispatches with.
+fn bound_contract(operation: &str) -> ToolContract {
+	core_descriptor(NODE, operation)
+		.unwrap()
+		.declared_contract(reference(operation))
+		.unwrap()
+}
 fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 	let working_area = || ConcurrentCall {
 		claims: vec![ResourceClaim::shared(Resource::WorkingArea)],
@@ -267,6 +274,8 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 			(pinned, Some(working_area()))
 		}
 		"shell" | "workspace_read" => (builtin_contract(name).unwrap(), None),
+		// As a Binding resolves it: the contract names the descriptor.
+		"journal_query" => (bound_contract(name), None),
 		"unsafe_test" => (builtin_contract("live_preview_start").unwrap(), None),
 		// An Authority Change, such as `node_create` (#1012), without its
 		// Tool call approval so the fixture reaches the call at once.
@@ -329,6 +338,8 @@ struct Desk {
 	/// Whether this test expects lease suspension and resumption. Only tests
 	/// exercising those boundaries opt in and check the ordered `lease:` events.
 	releases: std::sync::atomic::AtomicBool,
+	/// Whether the Run's authority is withdrawn while its lease is given up.
+	withdrawn: std::sync::atomic::AtomicBool,
 	/// Expected Visibility Epoch supplied through `ExecutionVisibility::expected_epoch`.
 	expected_epoch: Mutex<Option<aidash_application::task_group::ExpectedVisibilityEpoch>>,
 }
@@ -528,6 +539,7 @@ fn bench(
 		saves: Mutex::new(vec![]),
 		reports: Mutex::new(vec![]),
 		releases: std::sync::atomic::AtomicBool::new(false),
+		withdrawn: std::sync::atomic::AtomicBool::new(false),
 		expected_epoch: Mutex::new(None),
 	};
 	(Bench(Arc::new(desk)), run)
@@ -585,6 +597,7 @@ impl ExecutionStore for Bench {
 	}
 	async fn wait_events(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: i64,
 		_: &aidash_domain::WaitFilter,
@@ -605,7 +618,13 @@ impl ExecutionStore for Bench {
 			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
-	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
+	async fn emit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_thread: Option<Uuid>,
+		_kind: &str,
+		_data: Value,
+	) -> Result<Event> {
 		unexpected("ExecutionStore.emit")
 	}
 	async fn start_inference(
@@ -634,7 +653,11 @@ impl ExecutionStore for Bench {
 	) -> Result<()> {
 		unexpected("ExecutionStore.finish_inference")
 	}
-	async fn run_inputs(&self, _run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>> {
+	async fn run_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: Uuid,
+	) -> Result<Vec<aidash_domain::run_input::RunInput>> {
 		Ok(self.0.inputs.lock().unwrap().clone())
 	}
 	async fn begin_final_completion(&self, _run: &Run, _token: Uuid) -> Result<bool> {
@@ -729,7 +752,13 @@ impl ExecutionStore for Bench {
 			(saved == key || saved.starts_with(&rounds)) && (open || finished)
 		}))
 	}
-	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {
+	async fn invocation_unplaced(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		token: Uuid,
+		key: &str,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
 		let row = journal.get_mut(key).unwrap();
@@ -908,11 +937,16 @@ impl ExecutionStore for Bench {
 	) -> Result<()> {
 		unexpected("ExecutionStore.complete_usage_record")
 	}
-	async fn run_message_has_media(&self, _messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(false)
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: Uuid,
 		_from: u64,
 		_through: u64,
@@ -976,20 +1010,35 @@ impl ExecutionHome for Bench {
 	fn has_local_authority(&self) -> bool {
 		false
 	}
-	async fn task(&self) -> Result<Task> {
+	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.0.task.clone())
 	}
-	async fn claim(&self, _task: &Task, _agent: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_task: &Task,
+		_agent: &Entry,
+	) -> Result<Task> {
 		unexpected("ExecutionHome.claim")
 	}
-	async fn transition(&self, _next: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_next: TaskStatus,
+	) -> Result<Task> {
 		unexpected("ExecutionHome.transition")
 	}
-	async fn read_record(&self, _kind: &str, _id: &str) -> Result<Value> {
+	async fn read_record(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_kind: &str,
+		_id: &str,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.read_record")
 	}
 	async fn read_record_chunk(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_kind: &str,
 		_id: &str,
 		_offset: usize,
@@ -997,35 +1046,62 @@ impl ExecutionHome for Bench {
 	) -> Result<Value> {
 		unexpected("ExecutionHome.read_record_chunk")
 	}
-	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.observation")
 	}
-	async fn step_observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn step_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		unexpected("ExecutionHome.step_observation")
 	}
 	async fn observation_fitted(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_offset: usize,
 		_limit: usize,
 		_fits: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>> {
 		unexpected("ExecutionHome.observation_fitted")
 	}
-	async fn child_summary(&self, _parent: Uuid) -> Result<ChildTaskSummary> {
+	async fn child_summary(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_parent: Uuid,
+	) -> Result<ChildTaskSummary> {
 		unexpected("ExecutionHome.child_summary")
 	}
 	async fn complete(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_key: &str,
 		_completion: &aidash_domain::deliverable::Completion,
 		_abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
 		unexpected("ExecutionHome.complete")
 	}
-	async fn abandon_unassigned(&self, _parent: Uuid, _ids: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_parent: Uuid,
+		_ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		unexpected("ExecutionHome.abandon_unassigned")
 	}
-	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		kind: &str,
+		data: Value,
+	) -> Result<()> {
 		assert_eq!(kind, "remote.tool.completed");
 		self.0
 			.reports
@@ -1054,13 +1130,24 @@ impl ExecutionAuthority for Bench {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, action: &str, _kind: &str, _id: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		action: &str,
+		_kind: &str,
+		_id: Uuid,
+	) -> Result<()> {
 		unexpected(action)
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		unexpected("ExecutionAuthority.inference")
 	}
-	async fn tool(&self, call: &ToolCall, _contract: &ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		call: &ToolCall,
+		_contract: &ToolContract,
+	) -> Result<()> {
 		self.0.consulted.lock().unwrap().push(call.id.clone());
 		if self.0.refused.lock().unwrap().contains(&call.id) {
 			return Err(Error::AuthorityRefused(Box::new(
@@ -1086,11 +1173,16 @@ impl ExecutionAuthority for Bench {
 		}
 		Ok(())
 	}
-	async fn human_read(&self, _id: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_id: Uuid,
+	) -> Result<()> {
 		unexpected("ExecutionAuthority.human_read")
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_request: ToolCallRequest,
 	) -> Result<ToolCallApproval> {
@@ -1098,15 +1190,21 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		unexpected("ExecutionAuthority.approval_mode")
 	}
-	async fn answer_deadline(&self, _run: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Option<i64>> {
 		unexpected("ExecutionAuthority.answer_deadline")
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 	) -> Result<Option<aidash_application::capabilities::approvals::JudgeRequest>> {
@@ -1114,6 +1212,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 		_settlement: aidash_application::capabilities::approvals::Settlement,
@@ -1137,6 +1236,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_token: Uuid,
 		_request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -1148,8 +1248,14 @@ impl ExecutionAuthority for Bench {
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
 	}
-	async fn resume(&self) -> Result<()> {
-		self.lease("authority.resume")
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.lease("authority.resume")?;
+		if self.0.withdrawn.load(SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		Ok(())
 	}
 }
 
@@ -1161,14 +1267,18 @@ impl ExecutionVisibility for Bench {
 	async fn suspend(&mut self) -> Result<()> {
 		self.lease("visibility.suspend")
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.lease("visibility.resume")
 	}
 }
 
 #[async_trait]
 impl BindingResolver for Bench {
-	async fn tools(&self, _run: &Run) -> Result<Tools> {
+	async fn tools(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Tools> {
 		Ok(self.0.tools.clone())
 	}
 }
@@ -1180,7 +1290,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn context_source(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1189,7 +1299,7 @@ impl ExecutionEnvironment for Bench {
 		let result = match source.as_str() {
 			"thread" => self
 				.home(run)
-				.step_observation(0, context::observation::DEFAULT_LIMIT)
+				.step_observation(outside, 0, context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			"semantic_memory" => {
@@ -1249,15 +1359,25 @@ impl ExecutionEnvironment for Bench {
 		self
 	}
 
-	async fn recheck_source_observation(&self, _run: &Run, _content: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_content: &Value,
+	) -> Result<()> {
 		unexpected("ExecutionEnvironment.recheck_source_observation")
 	}
 
-	async fn direct_skills(&self, _run: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
 	async fn direct_skill_body(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_skill_id: Uuid,
 		_digest: &str,
@@ -1266,22 +1386,32 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn source_revision(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_source: &ContextSourceHandle,
 		_run: &Run,
 	) -> Result<Option<i64>> {
 		unexpected("ExecutionEnvironment.skill_revision")
 	}
-	async fn cache_scope(&self, _run: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "fixture".into(),
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _run: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<RetrievalScope> {
 		unexpected("ExecutionEnvironment.retrieval_scope")
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_bindings: &str,
 		_frame: ContextSourceFrame<'_>,
@@ -1289,20 +1419,37 @@ impl ExecutionEnvironment for Bench {
 		unexpected("ExecutionEnvironment.source_retrieval_key")
 	}
 
-	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<usize> {
 		Ok(16000)
 	}
-	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _run: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _run: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn transition_terminal_run_messages(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_status: TaskStatus,
 	) -> Result<()> {
@@ -1338,6 +1485,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -1899,6 +2047,155 @@ async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refus
 		]
 	);
 	assert_eq!(adopted(&run).len(), 1);
+}
+
+/// A Journal Query waits for the Runner, so the Run's authority lease must not
+/// stay open around it, whether its cell answers or fails (ADR 0234).
+#[rstest::rstest]
+#[case::answered(false)]
+#[case::failed(true)]
+#[tokio::test]
+async fn a_journal_query_runs_with_the_runs_authority_released(#[case] failed: bool) {
+	let lab = Lab::new(move |_, call| {
+		async move {
+			if failed {
+				Err(Error::Invalid("the cell failed".into()))
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
+	deferred(&mut run, &["journal_query"], &["journal_query"]);
+	bench.0.releases.store(true, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"admit:p0".to_owned(),
+			"lease:authority.release".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("dispatch:{}", key(&run, 0)),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+		]
+	);
+	assert_eq!(adopted(&run).len(), 1);
+}
+
+/// The Run's authority can be withdrawn while a call has given the lease up.
+/// The call was sent, so its record must not say that nothing ran, and its
+/// answer is not adopted.
+#[tokio::test]
+async fn a_withdrawal_during_a_released_call_leaves_the_invocation_started() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
+	bench.0.releases.store(true, SeqCst);
+	bench.0.withdrawn.store(true, SeqCst);
+
+	let error = advance(&bench, &mut run).await.unwrap_err();
+
+	assert!(matches!(error, Error::ForbiddenBecause(_)), "{error:?}");
+	assert_eq!(lab.attempts(&key(&run, 0)), 1);
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+	assert!(adopted(&run).is_empty());
+}
+
+/// Which calls the step runs with its authority lease given up. A bound tool is
+/// recognised by its Binding, whatever name its contract carries.
+#[test]
+fn a_call_that_waits_outside_runs_without_the_lease() {
+	use aidash_domain::{
+		browser::{FORWARDED_TOOLS, HANDOVER_TOOL},
+		registry::EntityRef,
+		tool::{
+			AgentPluginTool, ToolConfig, ToolIdentity,
+			providers::{PAGE_READING_IDENTITY, research_contract},
+		},
+	};
+	let lab = Lab::echo();
+	let released: Vec<&str> = FORWARDED_TOOLS
+		.iter()
+		.copied()
+		.chain([HANDOVER_TOOL, "journal_query"])
+		.collect();
+	// These give the lease up themselves, are sent by a worker later, or only
+	// read and write the database.
+	let kept = [
+		"file_read",
+		"apply_patch",
+		"attachment_copy",
+		"drive_copy",
+		"outbound_get",
+		aidash_domain::external_agent::TOOL,
+		"shell",
+		"journal_read",
+		"journal_search",
+		"thread_search",
+		"task_delegate",
+		"human_request",
+	];
+	let (_, mut run) = bench(&lab, &["shell"], 1, None);
+	let every: Vec<&str> = released.iter().copied().chain(kept).collect();
+	deferred(&mut run, &every, &[]);
+	for operation in &every {
+		assert_eq!(
+			dispatches_without_lease(&run, &bound_contract(operation)),
+			released.contains(operation),
+			"{operation}"
+		);
+	}
+
+	let entry = || EntityRef {
+		id: "service".into(),
+		version: "1.0.0".into(),
+	};
+	let config = |value: Value| serde_json::from_value::<ToolConfig>(value).unwrap();
+	let http = config(json!({
+		"transport": "http",
+		"endpoint": "https://example.invalid",
+		"replay": "unsafe",
+	}));
+	let native = |operation: &str| ToolConfig::Native {
+		operation: operation.into(),
+		allowed_hosts: vec![],
+	};
+	let agent = ToolConfig::Agent {
+		node_id: "node".into(),
+		agent: entry(),
+	};
+	for (config, expected) in [
+		(&http, true),
+		(&native("http_get"), true),
+		(&native("echo"), false),
+		(&agent, false),
+	] {
+		let mut contract = ToolContract::registry(entry(), config);
+		assert_eq!(dispatches_without_lease(&run, &contract), expected);
+		contract.identity = ToolIdentity::Descriptor(reference("service"));
+		assert_eq!(dispatches_without_lease(&run, &contract), expected);
+	}
+
+	let page = research_contract(aidash_domain::research::Operation::Fetch);
+	assert_eq!(
+		page.identity,
+		ToolIdentity::Builtin(PAGE_READING_IDENTITY.into())
+	);
+	assert!(dispatches_without_lease(&run, &page));
+
+	let plugin = AgentPluginTool {
+		plugin: "acme".to_owned().try_into().unwrap(),
+		digest: "a".repeat(64),
+		server: "local".to_owned().try_into().unwrap(),
+		tool: "search".into(),
+	};
+	assert!(dispatches_without_lease(
+		&run,
+		&ToolContract::agent_plugin_stdio(plugin)
+	));
 }
 
 #[tokio::test]

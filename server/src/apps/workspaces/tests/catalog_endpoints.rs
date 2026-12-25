@@ -1,5 +1,6 @@
 use crate::endpoint::{EndpointFixture, assert_json, endpoint, thread};
 use aidash_server::apps::workspaces::models::Task;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::db::orm::Model;
 use rstest::rstest;
 use serde_json::json;

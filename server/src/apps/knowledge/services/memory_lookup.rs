@@ -65,17 +65,20 @@ async fn switches<'a>(
 }
 
 pub(crate) async fn local(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: &Run,
 	request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
-	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
+	let mut access =
+		execution::required_access_for_run(outside, store, &run.metadata(), true).await?;
 	let result = async {
 		execution::memory_run_check(&mut access, &run.metadata()).await?;
+		let tenant = access.identity.tenant.clone();
 		if document_lookup_disabled(
 			&mut **access.tx,
-			&access.identity.tenant,
+			&tenant,
 			run.context.binding_snapshot.as_deref(),
 		)
 		.await?

@@ -5,6 +5,7 @@
 //! locks it holds. Joining a child ends its future, not its transaction: the
 //! rollback of a cancelled transaction reaches the database later. The lease
 //! therefore has to outlast that rollback, whoever ends the lease and however.
+use super::drain::{self, DisposalHold};
 use std::{any::Any, future::Future, sync::Arc};
 use tokio::sync::watch;
 
@@ -105,17 +106,45 @@ impl LentLease {
 }
 
 tokio::task_local! {
-	static CURRENT: SharedLease;
+	static CURRENT: Option<SharedLease>;
 }
 
 /// The lease the current task works under, for the database adapter.
 pub fn current_shared_lease() -> Option<SharedLease> {
-	CURRENT.try_with(Clone::clone).ok()
+	CURRENT.try_with(Clone::clone).ok().flatten()
+}
+
+/// Whose transaction it is that several tasks use in turn, such as the lease
+/// itself: what surrounded the task it was made for. A child that takes the
+/// lease again opens it here. As the child's own, the transaction would keep
+/// the child's drain barrier closed after the child, and keep alive the very
+/// lease that holds it, which could then never end.
+#[derive(Clone)]
+pub struct TransactionOwner {
+	lease: Option<SharedLease>,
+	hold: Option<DisposalHold>,
+}
+
+impl TransactionOwner {
+	/// The current task as the owner.
+	pub fn current() -> Self {
+		Self {
+			lease: current_shared_lease(),
+			hold: drain::current_disposal_hold(),
+		}
+	}
+
+	/// Run `work`, whose transactions belong to this owner.
+	pub async fn open<F: Future>(&self, work: F) -> F::Output {
+		CURRENT
+			.scope(self.lease.clone(), drain::held_by(self.hold.clone(), work))
+			.await
+	}
 }
 
 pub(super) async fn under<F: Future>(lease: Option<SharedLease>, work: F) -> F::Output {
 	match lease {
-		Some(lease) => CURRENT.scope(lease, work).await,
+		Some(lease) => CURRENT.scope(Some(lease), work).await,
 		None => work.await,
 	}
 }

@@ -66,6 +66,7 @@ impl AuthorizationCredential {
 impl TenantAdministrator {
 	pub(crate) async fn set_credential_maximum(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		routes: &Routes<'_>,
 		seconds: i64,
 		deployment: i64,
@@ -73,7 +74,7 @@ impl TenantAdministrator {
 		use reinhardt::db::orm::query::FieldAssignment;
 		let action = aidash_domain::identity::tenancy::TENANT_UPDATE;
 		let db = &routes.home.store.pool;
-		let may_change = self.may_change(db, action).await?;
+		let may_change = self.may_change(outside, db, action).await?;
 		// Only a caller who may change it opens other Cells. A right that arrives
 		// after this read finds them closed and has to ask again.
 		let mut cells = if may_change {
@@ -81,7 +82,7 @@ impl TenantAdministrator {
 		} else {
 			CrossCellPrepared::empty()
 		};
-		db.atomic(&self.scope()?, async |tx| {
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			let waiting = if may_change {
 				Some(crate::database::authority_change::raise(tx, self.tenant()).await?)
 			} else {
@@ -213,6 +214,7 @@ impl TenantAdministrator {
 	/// only a browser Mapping acts here.
 	pub(crate) async fn issue_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		routes: &Routes<'_>,
 		subject: &str,
 		lifetime: i64,
@@ -221,12 +223,12 @@ impl TenantAdministrator {
 		aidash_domain::policy::identifier(subject)?;
 		let token = credentials::subject_token(&TenantName::new(self.tenant())?);
 		let own = subject == self.identity.subject;
-		let mut cells = routes.open_issue(self.tenant(), subject).await?;
+		let mut cells = routes.open_issue(outside, self.tenant(), subject).await?;
 		let credential = routes
 			.home
 			.store
 			.pool
-			.atomic(&self.scope()?, async |tx| {
+			.atomic_with(outside, &self.scope()?, async |tx| {
 				let snapshot = self.lock_policy(tx, false).await?;
 				// The Tenant row ranks before this administrator's own rows (ADR 0256).
 				let maximum = if own {
@@ -291,6 +293,7 @@ impl TenantAdministrator {
 	/// those this member issued through its Mapping.
 	pub(crate) async fn credentials(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		routes: &Routes<'_>,
 		offset: u64,
 		mine: bool,
@@ -300,7 +303,7 @@ impl TenantAdministrator {
 		// them opens other Cells.
 		let everywhere = !mine
 			&& self
-				.may_change(&routes.home.store.pool, rules::CREDENTIAL_READ)
+				.may_change(outside, &routes.home.store.pool, rules::CREDENTIAL_READ)
 				.await?;
 		let mut cells = if everywhere {
 			routes.open_page(self.tenant()).await?
@@ -311,7 +314,7 @@ impl TenantAdministrator {
 			.home
 			.store
 			.pool
-			.atomic(&self.scope()?, async |tx| {
+			.atomic_with(outside, &self.scope()?, async |tx| {
 				let snapshot = self.lock(tx, false).await?;
 				if !mine {
 					self.require(
@@ -341,15 +344,18 @@ impl TenantAdministrator {
 	/// the Tenant's under `credential.revoke`.
 	pub(crate) async fn revoke_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		routes: &Routes<'_>,
 		id: Uuid,
 	) -> Result<Credential> {
 		let db = &routes.home.store.control_pool;
-		let may_revoke = self.may_change(db, rules::CREDENTIAL_REVOKE).await?;
-		let (mut cells, located) = routes
-			.open_revocation(self.tenant(), id, may_revoke)
+		let may_revoke = self
+			.may_change(outside, db, rules::CREDENTIAL_REVOKE)
 			.await?;
-		db.atomic(&self.scope()?, async |tx| {
+		let (mut cells, located) = routes
+			.open_revocation(outside, self.tenant(), id, may_revoke)
+			.await?;
+		db.atomic_with(outside, &self.scope()?, async |tx| {
 			// Revoking waits for the work holding the credential, so it is an
 			// Authority Change, except for someone this is about to refuse.
 			if !may_revoke

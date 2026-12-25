@@ -1123,6 +1123,7 @@ pub struct LineageRepository {
 impl LineageRepositoryPort for LineageRepository {
 	async fn load_graph(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 	) -> aidash_application::Result<LineageGraph> {
@@ -1131,7 +1132,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let graph = load_graph_in(tx.as_mut(), tenant.as_str(), root_task_id).await?;
 		tx.commit().await?;
 		Ok(graph)
@@ -1139,6 +1140,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_produced(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		deliverable: &ProducedDeliverable,
@@ -1148,7 +1150,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_produced_in(tx.as_mut(), tenant.as_str(), root_task_id, deliverable).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1156,6 +1158,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_binding(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		binding: &DeliverableBinding,
@@ -1165,7 +1168,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_binding_in(tx.as_mut(), tenant.as_str(), root_task_id, binding).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1173,6 +1176,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_confirmed_result(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		result: &ConfirmedResult,
@@ -1182,7 +1186,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_confirmed_result_in(tx.as_mut(), tenant.as_str(), root_task_id, result).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1190,6 +1194,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_consumed_input(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		input: &ConsumedInput,
@@ -1199,7 +1204,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_consumed_input_in(tx.as_mut(), tenant.as_str(), root_task_id, input).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1207,6 +1212,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_derivation(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		derived: DeliverableId,
@@ -1217,7 +1223,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_derivation_in(tx.as_mut(), tenant.as_str(), root_task_id, derived, inputs).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1225,6 +1231,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_dispute(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		dispute: &TaintDispute,
@@ -1234,7 +1241,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_dispute_in(tx.as_mut(), tenant.as_str(), root_task_id, dispute).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1242,6 +1249,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn confirm_dispute(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		source_event_id: Uuid,
@@ -1255,7 +1263,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let record = confirm_dispute_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1273,6 +1281,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn apply_replace(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		replaced_task_id: &str,
@@ -1286,7 +1295,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let records = apply_replace_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1304,6 +1313,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn apply_correction_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		source_event_id: Uuid,
 		correction_task_id: Uuid,
@@ -1317,7 +1327,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let records = apply_correction_request_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1335,6 +1345,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn record_waivers(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		waivers: &[TaintWaiver],
@@ -1344,7 +1355,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		record_waivers_in(tx.as_mut(), tenant.as_str(), root_task_id, waivers).await?;
 		tx.commit().await?;
 		Ok(())
@@ -1352,6 +1363,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn verify_unblocked_dispatch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		task_id: &str,
@@ -1362,7 +1374,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let eval = verify_unblocked_dispatch_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1377,6 +1389,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn verify_deliverable_reuse(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		consumer_task_id: &str,
@@ -1387,7 +1400,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let eval = verify_deliverable_reuse_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1402,6 +1415,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn verify_clean_parent_completion(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		parent_task_id: &str,
@@ -1412,7 +1426,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let eval = verify_clean_parent_completion_in(
 			tx.as_mut(),
 			tenant.as_str(),
@@ -1427,6 +1441,7 @@ impl LineageRepositoryPort for LineageRepository {
 
 	async fn roots_with_confirmed_taints(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		root_task_ids: &[Uuid],
 	) -> aidash_application::Result<BTreeSet<Uuid>> {
@@ -1435,7 +1450,7 @@ impl LineageRepositoryPort for LineageRepository {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
+		let mut tx = self.store.pool.begin_with(outside, scope).await?;
 		let tainted =
 			roots_with_confirmed_taints_in(tx.as_mut(), tenant.as_str(), root_task_ids).await?;
 		tx.commit().await?;

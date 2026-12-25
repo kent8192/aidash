@@ -12,6 +12,7 @@ use crate::domain::{RecoveryState, RunState, ToolCallState};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::provider::{ModelResponse, ToolCall};
 use aidash_domain::tool::{AuthorityRefusal, RefusalCheck, RefusalKind, RefusedCall};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
@@ -100,7 +101,11 @@ impl World {
 		}
 	}
 	async fn run(&self) -> crate::domain::Run {
-		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
+		crate::database::test_root(async |outside| {
+			self.store.run(outside, &TEST_FIXTURE, self.id).await
+		})
+		.await
+		.unwrap()
 	}
 	/// Journal the call as `status` says: nothing, refused, started or completed.
 	async fn journal(&self, status: &str) {

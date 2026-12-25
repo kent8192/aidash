@@ -10,6 +10,7 @@ use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
 	recovery::{Attempt, Outcome, Settlement, Stage, SummaryAllowance, SummaryScope},
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	database::lock_order::LockResource, domain::Run, federation::Federation, store::Store,
 };
@@ -216,18 +217,22 @@ async fn saves_journal_original_events_with_their_origin(
 		]
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.context
-			.history
-			.len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.context
+		.history
+		.len(),
 		2
 	);
-	let range = ExecutionStore::context_journal(&f.store.for_run(TEST_FIXTURE), run.id, 2, 3)
-		.await
-		.unwrap();
+	let range = aidash_server::database::test_root(async |outside| {
+		ExecutionStore::context_journal(&f.store.for_run(TEST_FIXTURE), outside, run.id, 2, 3).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		range,
 		vec![
@@ -241,11 +246,13 @@ async fn saves_journal_original_events_with_their_origin(
 			},
 		]
 	);
-	let exported = f
-		.store
-		.export(&TEST_FIXTURE, run.id, run.id, Some((2, 3)))
-		.await
-		.unwrap();
+	let exported = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &TEST_FIXTURE, run.id, run.id, Some((2, 3)))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		exported
 			.iter()
@@ -254,10 +261,17 @@ async fn saves_journal_original_events_with_their_origin(
 		vec![(2, Some("observation 2")), (3, Some("observation 3"))]
 	);
 	assert!(
-		ExecutionStore::context_journal(&f.store.for_run(TEST_FIXTURE), run.id, 5, 9)
-			.await
-			.unwrap()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| ExecutionStore::context_journal(
+			&f.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			5,
+			9
+		)
+		.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
@@ -284,26 +298,33 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	// reader exists, but the named target does not; this is a correctable
 	// input error, not a missing reader or a lost execution lease.
 	let tenant = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let missing_target = f
-		.store
-		.export(&tenant, reader.id, reader.task_id, None)
-		.await;
+	let missing_target = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &tenant, reader.id, reader.task_id, None)
+			.await
+	})
+	.await;
 	assert!(
 		matches!(missing_target, Err(aidash_application::Error::Invalid(_))),
 		"{missing_target:?}"
 	);
-	let missing_reader = f
-		.store
-		.export(&tenant, Uuid::new_v4(), target.id, None)
-		.await;
+	let missing_reader = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &tenant, Uuid::new_v4(), target.id, None)
+			.await
+	})
+	.await;
 	assert!(
 		matches!(missing_reader, Err(aidash_application::Error::NotFound(_))),
 		"{missing_reader:?}"
 	);
-	f.store
-		.export(&TEST_FIXTURE, reader.id, target.id, None)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &TEST_FIXTURE, reader.id, target.id, None)
+			.await
+	})
+	.await
+	.unwrap();
 	let tracked: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
 		.bind(reader.id).bind(target.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(tracked, 1);
@@ -317,10 +338,12 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let result = f
-		.store
-		.export(&TEST_FIXTURE, denied_reader.id, other.id, None)
-		.await;
+	let result = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &TEST_FIXTURE, denied_reader.id, other.id, None)
+			.await
+	})
+	.await;
 	assert!(
 		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"
@@ -364,14 +387,19 @@ async fn a_remote_run_reads_only_its_own_journal(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	f.store
-		.export(&TEST_FIXTURE, remote.id, remote.id, None)
-		.await
-		.unwrap();
-	let cross = f
-		.store
-		.export(&TEST_FIXTURE, remote.id, other.id, None)
-		.await;
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &TEST_FIXTURE, remote.id, remote.id, None)
+			.await
+	})
+	.await
+	.unwrap();
+	let cross = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(outside, &TEST_FIXTURE, remote.id, other.id, None)
+			.await
+	})
+	.await;
 	assert!(
 		matches!(&cross, Err(error) if error.is_forbidden()),
 		"{cross:?}"
@@ -540,13 +568,15 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 		Err(aidash_application::Error::Conflict(_))
 	));
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.context
-			.history
-			.len(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.context
+		.history
+		.len(),
 		3
 	);
 	assert_eq!(
@@ -610,7 +640,11 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	.await
 	.unwrap();
 	// Assert: projection, attempt and event changed together.
-	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(saved.context.history.len(), 1);
 	assert_eq!(saved.context.compactions, run.context.compactions + 1);
 	assert_eq!(
@@ -701,13 +735,15 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 		.await
 		.unwrap();
 	assert!(
-		!f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.recovery
-			.degraded
-			.outage
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.recovery
+		.degraded
+		.outage
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
@@ -1148,13 +1184,15 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 				.unwrap();
 		assert_eq!(last, 4);
 		assert_eq!(
-			f.store
-				.run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.context
-				.journal
-				.head,
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.context
+			.journal
+			.head,
 			3
 		);
 		let (status, details) = request(
@@ -1502,7 +1540,9 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 	.execute(db)
 	.await
 	.unwrap();
-	store.sweep_context_journals().await.unwrap();
+	aidash_server::database::test_root(async |outside| store.sweep_context_journals(outside).await)
+		.await
+		.unwrap();
 	for (run, expected) in [(&a, "unextracted_expired"), (&b, "not_applicable")] {
 		let (state, outcome, key, size): (String, String, String, i64) = sqlx::query_as(
 			"SELECT journal_state,extraction_outcome,archive_digest,archive_bytes FROM \
@@ -1517,10 +1557,13 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 		assert!(size > 0 && blobs.exists("acme", key.parse().unwrap()).await.unwrap());
 		assert!(journal_rows(&store, run.id).await.is_empty());
 	}
-	let lines = store
-		.export(&TEST_FIXTURE, reader.id, a.id, Some((129, 130)))
-		.await
-		.unwrap();
+	let lines = aidash_server::database::test_root(async |outside| {
+		store
+			.export(outside, &TEST_FIXTURE, reader.id, a.id, Some((129, 130)))
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [129, 130]);
 	assert_eq!(lines[0].text.as_deref(), Some("observation 129"));
 	sqlx::query(
@@ -1532,10 +1575,15 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 	.await
 	.unwrap();
 	assert!(matches!(
-		store.export(&TEST_FIXTURE, reader.id, b.id, None).await,
+		aidash_server::database::test_root(async |outside| store
+			.export(outside, &TEST_FIXTURE, reader.id, b.id, None)
+			.await)
+		.await,
 		Err(aidash_application::Error::JournalExpired)
 	));
-	store.sweep_context_journals().await.unwrap();
+	aidash_server::database::test_root(async |outside| store.sweep_context_journals(outside).await)
+		.await
+		.unwrap();
 	let expired: bool = sqlx::query_scalar(
 		"SELECT journal_state='Expired' AND archive_digest IS NULL FROM run_context_journals \
 		 WHERE run_id=$1",
@@ -1562,7 +1610,10 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	assert!(matches!(
-		store.export(&TEST_FIXTURE, denied.id, a.id, None).await,
+		aidash_server::database::test_root(async |outside| store
+			.export(outside, &TEST_FIXTURE, denied.id, a.id, None)
+			.await)
+		.await,
 		Err(aidash_application::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible
 		))
@@ -1579,7 +1630,10 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 	.unwrap();
 	assert!(erased);
 	assert!(matches!(
-		store.export(&TEST_FIXTURE, a.id, a.id, None).await,
+		aidash_server::database::test_root(async |outside| store
+			.export(outside, &TEST_FIXTURE, a.id, a.id, None)
+			.await)
+		.await,
 		Err(aidash_application::Error::JournalExpired)
 	));
 	// The reader holds a copy. The Run that was refused does not.
@@ -1616,7 +1670,11 @@ async fn journal_lifecycle_mandatory_archive_failure_retries_without_deleting(
 		})
 		.unwrap();
 	for _ in 0..2 {
-		store.sweep_context_journals().await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			store.sweep_context_journals(outside).await
+		})
+		.await
+		.unwrap();
 	}
 	let state: (String, i32, bool) = sqlx::query_as(
 		"SELECT journal_state,archive_failures,maintenance_at>now() FROM run_context_journals \
@@ -1635,7 +1693,9 @@ async fn journal_lifecycle_mandatory_archive_failure_retries_without_deleting(
 		.execute(store.pool.fixture_driver())
 		.await
 		.unwrap();
-	store.sweep_context_journals().await.unwrap();
+	aidash_server::database::test_root(async |outside| store.sweep_context_journals(outside).await)
+		.await
+		.unwrap();
 	assert!(journal_rows(&store, run.id).await.is_empty());
 	let expired: String =
 		sqlx::query_scalar("SELECT journal_state FROM run_context_journals WHERE run_id=$1")
@@ -1703,7 +1763,11 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 	// and nothing is redacted that the worker could write again.
 	f.store.erase_run_journal("acme", id).await.unwrap();
 	assert!(matches!(
-		f.store.export(&TEST_FIXTURE, id, id, None).await,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, id, id, None)
+			.await)
+		.await,
 		Err(aidash_application::Error::JournalExpired)
 	));
 	assert_eq!(journal_rows(&f.store, id).await.len(), 3);
@@ -1806,7 +1870,11 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 			.execute(db)
 			.await
 			.unwrap();
-		f.store.sweep_context_journals().await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.store.sweep_context_journals(outside).await
+		})
+		.await
+		.unwrap();
 	};
 	let operations = async || {
 		sqlx::query_scalar::<_, Value>(
@@ -1946,7 +2014,11 @@ async fn journal_lifecycle_expiration_preserves_finalized_item(
 	.execute(db)
 	.await
 	.unwrap();
-	f.store.sweep_context_journals().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.store.sweep_context_journals(outside).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(journal_rows(&f.store, run.id).await.len(), 2);
 	sqlx::query("UPDATE subnode_journal_items SET status='completed' WHERE child_task=$1")
 		.bind(run.task_id)
@@ -1958,7 +2030,11 @@ async fn journal_lifecycle_expiration_preserves_finalized_item(
 		.execute(db)
 		.await
 		.unwrap();
-	f.store.sweep_context_journals().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.store.sweep_context_journals(outside).await
+	})
+	.await
+	.unwrap();
 	let retained: Value =
 		sqlx::query_scalar("SELECT record FROM subnode_journal_items WHERE child_task=$1")
 			.bind(run.task_id)
@@ -2127,7 +2203,9 @@ mod fault_injection {
 		store.capabilities = store.capabilities.clone().with_blob_store(faults.clone());
 		tokio::time::timeout(
 			std::time::Duration::from_secs(15),
-			store.sweep_context_journals(),
+			aidash_server::database::test_root(async |outside| {
+				store.sweep_context_journals(outside).await
+			}),
 		)
 		.await
 		.unwrap()
@@ -2153,15 +2231,20 @@ mod fault_injection {
 				.await
 				.unwrap();
 		}
-		store.sweep_context_journals().await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			store.sweep_context_journals(outside).await
+		})
+		.await
+		.unwrap();
 		for run in [&a, &b] {
 			assert!(journal_rows(&store, run.id).await.is_empty());
 			assert_eq!(
-				store
-					.export(&TEST_FIXTURE, run.id, run.id, None)
-					.await
-					.unwrap()
-					.len(),
+				aidash_server::database::test_root(async |outside| store
+					.export(outside, &TEST_FIXTURE, run.id, run.id, None)
+					.await)
+				.await
+				.unwrap()
+				.len(),
 				run.context.history.len()
 			);
 		}

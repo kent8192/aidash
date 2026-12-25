@@ -31,13 +31,14 @@ pub(crate) struct Repository {
 
 /// Cross-node transaction records are Deployment-wide.
 pub(crate) async fn plumbing<T>(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	work: impl for<'t> AsyncFnOnce(&'t mut reinhardt::db::orm::AtomicTransaction) -> Result<T>,
 ) -> Result<T> {
 	runtime
 		.store
 		.control_pool
-		.atomic(&TenancyScope::NoTenant, work)
+		.atomic_with(outside, &TenancyScope::NoTenant, work)
 		.await
 }
 
@@ -49,21 +50,39 @@ struct Recovery {
 
 #[async_trait]
 impl RecoveryScope for Recovery {
-	async fn touch(&mut self) -> ApplicationResult<()> {
-		coordinator_records::touch(&self.runtime.store.control_pool, self.id)
+	async fn touch(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> ApplicationResult<()> {
+		coordinator_records::touch(outside, &self.runtime.store.control_pool, self.id)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn acknowledge(&mut self, node: &str, phase: &str) -> ApplicationResult<()> {
+	async fn acknowledge(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+		phase: &str,
+	) -> ApplicationResult<()> {
 		let phase: AtomicVotePhase = serde_json::from_value(json!(phase))?;
-		coordinator_records::acknowledge(&self.runtime.store.control_pool, self.id, node, phase)
-			.await
-			.map_err(Into::into)
+		coordinator_records::acknowledge(
+			outside,
+			&self.runtime.store.control_pool,
+			self.id,
+			node,
+			phase,
+		)
+		.await
+		.map_err(Into::into)
 	}
 
-	async fn record_error(&mut self, error: &str) -> ApplicationResult<()> {
-		coordinator_records::record_error(&self.runtime.store.control_pool, self.id, error)
+	async fn record_error(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		error: &str,
+	) -> ApplicationResult<()> {
+		coordinator_records::record_error(outside, &self.runtime.store.control_pool, self.id, error)
 			.await
 			.map_err(Into::into)
 	}
@@ -98,8 +117,12 @@ impl CoordinatorRepository for Repository {
 		Utc::now()
 	}
 
-	async fn status(&self, id: Uuid) -> ApplicationResult<Status> {
-		plumbing(&self.runtime, async |tx| {
+	async fn status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<Status> {
+		plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::status(tx, id).await
 		})
 		.await
@@ -107,8 +130,12 @@ impl CoordinatorRepository for Repository {
 		.map_err(Into::into)
 	}
 
-	async fn votes(&self, id: Uuid) -> ApplicationResult<Vec<Vote>> {
-		plumbing(&self.runtime, async |tx| {
+	async fn votes(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<Vec<Vote>> {
+		plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::votes(tx, id).await
 		})
 		.await
@@ -118,6 +145,7 @@ impl CoordinatorRepository for Repository {
 
 	async fn transition(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		change: CoordinatorTransition,
 		detail: &str,
@@ -125,6 +153,7 @@ impl CoordinatorRepository for Repository {
 		let point = format!("coordinator.{}", change.phase().to_ascii_lowercase());
 		fault::cut(id, &format!("{point}.before")).await?;
 		coordinator_records::transition(
+			outside,
 			&self.runtime.store.control_pool,
 			id,
 			change.into(),
@@ -135,9 +164,14 @@ impl CoordinatorRepository for Repository {
 		Ok(())
 	}
 
-	async fn acquire_recovery(&self, id: Uuid) -> ApplicationResult<Box<dyn RecoveryScope>> {
+	async fn acquire_recovery(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<Box<dyn RecoveryScope>> {
 		let lease =
-			coordinator_records::recovery_lease(&self.runtime.store.control_pool, id).await?;
+			coordinator_records::recovery_lease(outside, &self.runtime.store.control_pool, id)
+				.await?;
 		Ok(Box::new(Recovery {
 			id,
 			runtime: self.runtime.clone(),
@@ -145,28 +179,47 @@ impl CoordinatorRepository for Repository {
 		}))
 	}
 
-	async fn recovery_batch(&self, aborted: bool) -> ApplicationResult<Box<dyn RecoveryBatch>> {
-		let ids = plumbing(&self.runtime, async |tx| {
+	async fn recovery_batch(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		aborted: bool,
+	) -> ApplicationResult<Box<dyn RecoveryBatch>> {
+		let ids = plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::recovery_candidates(tx, aborted).await
 		})
 		.await?;
 		Ok(Box::new(Batch { ids }))
 	}
 
-	async fn issue_authority(&self, state: &Status, node: &str) -> ApplicationResult<()> {
-		authority::issue(&self.runtime, state, node)
+	async fn issue_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		state: &Status,
+		node: &str,
+	) -> ApplicationResult<()> {
+		authority::issue(outside, &self.runtime, state, node)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> ApplicationResult<()> {
-		authority::settle(&self.runtime, id, node, phase)
+	async fn settle_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		node: &str,
+		phase: &str,
+	) -> ApplicationResult<()> {
+		authority::settle(outside, &self.runtime, id, node, phase)
 			.await
 			.map_err(Into::into)
 	}
 
-	async fn scoped(&self, id: Uuid) -> ApplicationResult<bool> {
-		authority::scoped(&self.runtime, id)
+	async fn scoped(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> ApplicationResult<bool> {
+		authority::scoped(outside, &self.runtime, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -182,10 +235,14 @@ pub(crate) struct Transport {
 
 #[async_trait]
 impl ParticipantTransport for Transport {
-	async fn decision(&self, share: &Share) -> ApplicationResult<Decision> {
+	async fn decision(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		share: &Share,
+	) -> ApplicationResult<Decision> {
 		transport::remote::<native::Decision>(
 			&self.runtime,
-			transport::as_node(&self.runtime, &share.part.node_id).await?,
+			transport::as_node(outside, &self.runtime, &share.part.node_id).await?,
 			&share.coordinator,
 			"GET",
 			&format!("/transactions/{}/decision", share.id),
@@ -197,6 +254,7 @@ impl ParticipantTransport for Transport {
 
 	async fn send(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		share: &Share,
 		node: &str,
 		operation: ParticipantOperation,
@@ -206,20 +264,35 @@ impl ParticipantTransport for Transport {
 			{
 				match operation {
 					ParticipantOperation::Reserve => {
-						participant::reserve(&self.runtime, None, &share.coordinator, share).await
+						participant::reserve(
+							outside,
+							&self.runtime,
+							None,
+							&share.coordinator,
+							share,
+						)
+						.await
 					}
 					ParticipantOperation::Prepare => {
-						participant::prepare(&self.runtime, None, &share.coordinator, share).await
+						participant::prepare(
+							outside,
+							&self.runtime,
+							None,
+							&share.coordinator,
+							share,
+						)
+						.await
 					}
 					ParticipantOperation::Finish => {
-						participant::finish(&self.runtime, None, &share.coordinator, share).await
+						participant::finish(outside, &self.runtime, None, &share.coordinator, share)
+							.await
 					}
 				}
 				.map_err(Into::into)
 			} else {
 				transport::remote(
 					&self.runtime,
-					transport::as_node(&self.runtime, &share.coordinator).await?,
+					transport::as_node(outside, &self.runtime, &share.coordinator).await?,
 					node,
 					"POST",
 					&format!("/transactions/{}", operation.as_str()),

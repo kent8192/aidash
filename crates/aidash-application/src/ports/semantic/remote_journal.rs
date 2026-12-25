@@ -63,10 +63,15 @@ pub trait JournalRepository: Send + Sync {
 		outside: &'o mut OutsideTx,
 		work: JournalScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
-	async fn bound(&self, id: Uuid) -> Result<Record>;
+	async fn bound(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Record>;
 	/// Forget the READY receipt stored under `fence`. A receipt that a newer
 	/// attempt stored since is kept.
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()>;
+	async fn expire_cached(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()>;
 	/// Complete `attempt` with a receipt whose provider work is already paid.
 	/// An adapter whose store can refuse for a moment repeats this same save.
 	async fn save(

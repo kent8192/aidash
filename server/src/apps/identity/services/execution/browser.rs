@@ -2,7 +2,7 @@
 //! Run's own authority: its Execution Pod with the Run's browser credential, the dispatch gates
 //! of a bound sandbox tool, the person the Run acts for, Saved Site Sign-ins and the Run's
 //! human requests.
-use super::{Access, AuthoritySlot, WorkerAuthority};
+use super::{Access, WorkerAuthority};
 use crate::{domain::Run, store::Store};
 use aidash_application::{
 	Error, Result,
@@ -14,7 +14,6 @@ use aidash_application::{
 use aidash_domain::{entities::HumanRequest, registry::EntityRef};
 use async_trait::async_trait;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 impl WorkerAuthority {
 	/// The host of this Run's Agent Browser, reading under the step's authority. A Run
@@ -23,21 +22,15 @@ impl WorkerAuthority {
 	pub(crate) fn browser_host(&self, store: &Store, run: &Run) -> Arc<dyn BrowserHost> {
 		Arc::new(Host {
 			store: store.clone(),
-			access: self.access.clone(),
-			authority: WorkerAuthority {
-				access: self.access.clone(),
-				remote: self.remote.clone(),
-			},
+			authority: self.clone(),
 			run: run.clone(),
-			local: self.remote.is_none() && run.is_local(store.deployment.as_str()),
+			local: self.remote().is_none() && run.is_local(store.deployment.as_str()),
 		})
 	}
 }
 
 struct Host {
 	store: Store,
-	access: Arc<RwLock<AuthoritySlot>>,
-	/// The same lease, for Pod work it runs released.
 	authority: WorkerAuthority,
 	run: Run,
 	local: bool,
@@ -45,7 +38,7 @@ struct Host {
 
 impl Host {
 	async fn tenancy(&self) -> Result<TenancyScope> {
-		Ok(self.access.read().await.tenancy()?)
+		Ok(self.authority.tenancy().await?)
 	}
 
 	/// A bound sandbox tool's dispatch checks under the Run's lease: a writable Subnode and
@@ -89,15 +82,19 @@ impl BrowserHost for Host {
 	// Pod call.
 	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<PodContext>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let tenant = self.access.read().await.identity().tenant.clone();
-		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
-			.await?;
+		let tenant = self.authority.meta().await.identity.tenant;
+		pods::require_app_writable_storage(
+			outside,
+			&self.store,
+			&tenant,
+			self.run.metadata().task_id,
+		)
+		.await?;
 		let mut rounds = super::OutsideRounds::default();
 		let attempted = loop {
 			let placed = rounds.take();
 			let attempt = async {
-				let outer = self.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let mut access = self.authority.under_lease(outside).await?;
 				let result = async {
 					let context = pods::context_under_lease(
 						&self.store,
@@ -138,19 +135,22 @@ impl BrowserHost for Host {
 		};
 		// Only the browser needs this credential, so only it is issued one (#1822).
 		context.browser_credential =
-			pods::browser_credential(&self.store, &tenant, &context, self.run.id).await?;
+			pods::browser_credential(outside, &self.store, &tenant, &context, self.run.id).await?;
 		Ok(Some(context))
 	}
 
-	async fn admit_call(&self, tool: &str) -> Result<()> {
+	async fn admit_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tool: &str,
+	) -> Result<()> {
 		if !aidash_domain::browser::is_browser_tool(tool) {
 			return Err(Error::Invalid(format!("{tool} is not a browser tool")));
 		}
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = self.authority.under_lease(outside).await?;
 		let result = self.gate(&mut access, tool).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -166,14 +166,14 @@ impl BrowserHost for Host {
 		if !self.local {
 			return Ok(None);
 		}
-		let outer = self.access.read().await;
+		let meta = self.authority.meta().await;
 		// The chain's root is the person the Run acts for: the requester of a request, a
 		// Duty or a Tenant Configurator Thread, inherited by child Tasks.
-		let Some(person) = outer.subjects().first().cloned() else {
+		let Some(person) = meta.subjects.first().cloned() else {
 			return Ok(None);
 		};
 		Ok(Some(ActingPerson {
-			tenant: outer.identity().tenant.clone(),
+			tenant: meta.identity.tenant,
 			person,
 		}))
 	}

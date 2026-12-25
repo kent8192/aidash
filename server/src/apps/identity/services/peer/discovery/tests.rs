@@ -1,4 +1,5 @@
 use super::{StreamExt, peer_responses};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	Error,
 	apps::execution::test_database::{DatabaseFixture, database},

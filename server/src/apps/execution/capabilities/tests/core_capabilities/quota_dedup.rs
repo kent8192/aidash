@@ -1,5 +1,6 @@
 use super::reference_set_tests::{add, file};
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 
 #[rstest::rstest]
 #[tokio::test]

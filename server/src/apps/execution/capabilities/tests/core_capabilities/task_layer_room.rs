@@ -52,8 +52,7 @@ async fn second_run(c: &CoreFixture) -> aidash_server::domain::Run {
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
-	c.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -122,7 +121,11 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	loop {
 		harness.worker_once().await.unwrap();
-		let task = c.f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.status.is_terminal() {
 			break;
 		}

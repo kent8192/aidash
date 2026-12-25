@@ -82,6 +82,7 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 
 	async fn add_version(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		secret: &SecretString,
@@ -91,22 +92,35 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 			.await
 	}
 
-	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()> {
 		let resource = self.store.webhook_resource(trigger);
 		self.store
-			.disable(tenant, &format!("{resource}/versions/{version}"))
+			.disable(outside, tenant, &format!("{resource}/versions/{version}"))
 			.await
 	}
 
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()> {
 		let resource = self.store.webhook_resource(trigger);
 		self.store
-			.destroy(tenant, &format!("{resource}/versions/{version}"))
+			.destroy(outside, tenant, &format!("{resource}/versions/{version}"))
 			.await
 	}
 
 	async fn retire_older(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		version: &str,
@@ -114,17 +128,17 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 	) -> Result<()> {
 		let pinned = version.parse::<u64>().map_err(|_| unavailable())?;
 		if let Some(previous) = previous {
-			self.disable(tenant, trigger, previous).await?;
+			self.disable(outside, tenant, trigger, previous).await?;
 		}
 		let resource = self.store.webhook_resource(trigger);
-		for version in self.store.versions(tenant, &resource).await? {
+		for version in self.store.versions(outside, tenant, &resource).await? {
 			let number = version.rsplit('/').next();
 			if number != previous
 				&& number
 					.and_then(|id| id.parse::<u64>().ok())
 					.is_some_and(|id| id < pinned)
 			{
-				self.store.disable(tenant, &version).await?;
+				self.store.disable(outside, tenant, &version).await?;
 			}
 		}
 		Ok(())
@@ -183,9 +197,14 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 		Ok(result.valid)
 	}
 
-	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()> {
+	async fn delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+	) -> Result<()> {
 		self.store
-			.delete(tenant, &self.store.webhook_resource(trigger))
+			.delete(outside, tenant, &self.store.webhook_resource(trigger))
 			.await
 	}
 }

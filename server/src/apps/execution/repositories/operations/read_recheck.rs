@@ -61,7 +61,7 @@ async fn check_operation(
 	repository: &Repository<'_>,
 	id: Uuid,
 ) -> NativeResult<()> {
-	let snapshot = repository.snapshot(id).await?;
+	let snapshot = repository.snapshot(outside, id).await?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: snapshot.credential_id,
@@ -84,7 +84,7 @@ async fn check_stdio(
 	store: &Store,
 	run: Uuid,
 ) -> NativeResult<()> {
-	let Some(session) = pod_sessions::stdio(store, run).await? else {
+	let Some(session) = pod_sessions::stdio(outside, store, run).await? else {
 		return Ok(());
 	};
 	check_run(
@@ -101,28 +101,31 @@ async fn check_stdio(
 impl Repository<'_> {
 	/// Durable targets stay eligible for maintenance until the Runner confirms
 	/// the outcome. Runner timeouts must not delay the authorization pass.
-	pub(crate) async fn maintain_read_recheck_targets(&self) -> Result<()> {
+	pub(crate) async fn maintain_read_recheck_targets(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		use std::{future::Future, pin::Pin};
 		const CONCURRENT_CALLS: usize = 4;
-		let background = background_runs(self.store).await?;
+		let background = background_runs(outside, self.store).await?;
 		let mut tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
 		for id in background {
 			let store = self.store.clone();
 			tasks.push(Box::pin(async move {
-				let result: Result<()> = async {
-					let snapshot = Repository { store: &store }.snapshot(id).await?;
-					retire_ended_background(&store, &snapshot).await?;
-					Ok(())
-				}
-				.await;
+				let result: NativeResult<()> =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						let snapshot = Repository { store: &store }.snapshot(outside, id).await?;
+						retire_ended_background(outside, &store, &snapshot).await
+					}))
+					.await;
 				if let Err(error) = result {
 					tracing::warn!(%id, %error, "Background retirement pending");
 				}
 			}));
 		}
 		let mut sessions = BTreeSet::new();
-		for id in pod_sessions::python_targets(self.store).await? {
-			match self.snapshot(id).await {
+		for id in pod_sessions::python_targets(outside, self.store).await? {
+			match self.snapshot(outside, id).await {
 				Ok(snapshot) => {
 					if let Some(space) = snapshot.input["scratch_space_id"].as_str() {
 						sessions.insert((snapshot.tenant, snapshot.run_id, space.to_owned()));
@@ -131,8 +134,8 @@ impl Repository<'_> {
 				Err(error) => tracing::warn!(%id, %error, "Python session lookup pending"),
 			}
 		}
-		for run in pod_sessions::stdio_targets(self.store).await? {
-			match pod_sessions::stdio(self.store, run).await {
+		for run in pod_sessions::stdio_targets(outside, self.store).await? {
+			match pod_sessions::stdio(outside, self.store, run).await {
 				Ok(Some(session)) => {
 					sessions.insert((session.tenant, run, session.space));
 				}
@@ -163,6 +166,7 @@ impl Repository<'_> {
 }
 
 async fn retire_ended_background(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	snapshot: &aidash_domain::capabilities::operations::reconciliation::Snapshot,
 ) -> NativeResult<()> {
@@ -178,20 +182,15 @@ async fn retire_ended_background(
 	let Ok(runner) = crate::bootstrap::operation_runner(store) else {
 		return Ok(());
 	};
-	let evidence = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			runner
-				.background_ended(
-					outside,
-					space,
-					&snapshot.run_id.to_string(),
-					&snapshot.id.to_string(),
-					snapshot.result["pod_uid"].as_str(),
-				)
-				.await
-		},
-	))
-	.await;
+	let evidence = runner
+		.background_ended(
+			outside,
+			space,
+			&snapshot.run_id.to_string(),
+			&snapshot.id.to_string(),
+			snapshot.result["pod_uid"].as_str(),
+		)
+		.await;
 	if !matches!(evidence, Ok(true)) {
 		return Ok(());
 	}
@@ -214,13 +213,16 @@ async fn retire_ended_background(
 	.execute(
 		store
 			.pool
-			.in_scope(&TenancyScope::tenant(&snapshot.tenant)?),
+			.in_scope_with(outside, &TenancyScope::tenant(&snapshot.tenant)?),
 	)
 	.await?;
 	Ok(())
 }
 
-async fn running_commands(store: &Store) -> NativeResult<Vec<Uuid>> {
+async fn running_commands(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -228,9 +230,10 @@ async fn running_commands(store: &Store) -> NativeResult<Vec<Uuid>> {
 			.and_where(Expr::col(Alias::new("state")).is_in(["prepared", "submitted", "running"]))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(store.pool.in_scope(&TenancyScope::Deployment(
-		DeploymentScopeReason::CapabilityMaintenance,
-	)))
+	.scalar_all(store.pool.in_scope_with(
+		outside,
+		&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+	))
 	.await
 }
 
@@ -274,11 +277,15 @@ fn background_runs_query() -> String {
 /// Runs not yet refused. Background processes outlive their command and the
 /// Run, and use its credential, so their Run's reads are rechecked like a
 /// running command's (ADR 0136). A refusal marks the Run, which ends the target.
-async fn background_runs(store: &Store) -> NativeResult<Vec<Uuid>> {
+async fn background_runs(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> NativeResult<Vec<Uuid>> {
 	crate::database::native::query_scalar(&background_runs_query())
-		.scalar_all(store.pool.in_scope(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		)))
+		.scalar_all(store.pool.in_scope_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+		))
 		.await
 }
 
@@ -410,27 +417,25 @@ pub(crate) async fn stop_pending_run_with_runner(
 
 #[async_trait]
 impl ReadRecheckRepository for Repository<'_> {
-	async fn targets(&self) -> Result<Vec<Target>> {
-		let operations: BTreeSet<_> = running_commands(self.store)
+	async fn targets(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
+		let operations: BTreeSet<_> = running_commands(outside, self.store)
 			.await?
 			.into_iter()
-			.chain(background_runs(self.store).await?)
-			.chain(pod_sessions::python_targets(self.store).await?)
+			.chain(background_runs(outside, self.store).await?)
+			.chain(pod_sessions::python_targets(outside, self.store).await?)
 			.collect();
 		let mut targets: Vec<_> = operations.into_iter().map(Target::Operation).collect();
 		targets.extend(
-			pod_sessions::stdio_targets(self.store)
+			pod_sessions::stdio_targets(outside, self.store)
 				.await?
 				.into_iter()
 				.map(Target::StdioSession),
 		);
 		targets.extend(
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async |outside| live_previews::serving(outside, self.store).await,
-			))
-			.await?
-			.into_iter()
-			.map(Target::LivePreview),
+			live_previews::serving(outside, self.store)
+				.await?
+				.into_iter()
+				.map(Target::LivePreview),
 		);
 		let pending: Vec<Uuid> = crate::database::native::query_scalar(
 			&Query::select()
@@ -439,38 +444,40 @@ impl ReadRecheckRepository for Repository<'_> {
 				.and_where(Expr::col("stopped_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(self.store.pool.in_scope(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		)))
+		.scalar_all(self.store.pool.in_scope_with(
+			outside,
+			&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+		))
 		.await?;
 		targets.extend(pending.into_iter().map(Target::RevokedRun));
 		Ok(targets)
 	}
-	async fn check(&self, target: Target) -> Result<Outcome> {
+	async fn check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		target: Target,
+	) -> Result<Outcome> {
 		// Each independently scheduled target gets a fresh audit step, even
 		// when the scheduler checks several Runs concurrently.
-		let checked = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| match target {
-				Target::Operation(id) => crate::authorization::access::audit_worker_step(
-					check_operation(outside, self, id),
-				)
-				.await
-				.map(|()| true),
-				Target::StdioSession(id) => crate::authorization::access::audit_worker_step(
-					check_stdio(outside, self.store, id),
-				)
-				.await
-				.map(|()| true),
-				Target::LivePreview(id) => {
-					crate::authorization::access::audit_worker_step(live_previews::read_recheck(
-						outside, self.store, id,
-					))
+		let checked = match target {
+			Target::Operation(id) => {
+				crate::authorization::access::audit_worker_step(check_operation(outside, self, id))
 					.await
-				}
-				Target::RevokedRun(_) => Ok(true),
-			}),
-		)
-		.await;
+					.map(|()| true)
+			}
+			Target::StdioSession(id) => crate::authorization::access::audit_worker_step(
+				check_stdio(outside, self.store, id),
+			)
+			.await
+			.map(|()| true),
+			Target::LivePreview(id) => {
+				crate::authorization::access::audit_worker_step(live_previews::read_recheck(
+					outside, self.store, id,
+				))
+				.await
+			}
+			Target::RevokedRun(_) => Ok(true),
+		};
 		if matches!(target, Target::RevokedRun(_)) {
 			return Ok(Outcome::Refused);
 		}
@@ -489,111 +496,105 @@ impl ReadRecheckRepository for Repository<'_> {
 			Err(error) => Err(error.into()),
 		}
 	}
-	async fn stop_refused(&self, target: Target) -> Result<()> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| match target {
-				Target::RevokedRun(id) => {
-					let tenant: Option<String> = crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("tenant"))
-							.from(Alias::new("egress_run_revocations"))
-							.and_where(Expr::col("run_id").eq(Expr::value(id)))
-							.and_where(Expr::col("stopped_at").is_null())
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(self.store.pool.in_scope(&TenancyScope::Deployment(
-						DeploymentScopeReason::CapabilityMaintenance,
-					)))
+	async fn stop_refused(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		target: Target,
+	) -> Result<()> {
+		match target {
+			Target::RevokedRun(id) => {
+				let tenant: Option<String> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("tenant"))
+						.from(Alias::new("egress_run_revocations"))
+						.and_where(Expr::col("run_id").eq(Expr::value(id)))
+						.and_where(Expr::col("stopped_at").is_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(self.store.pool.in_scope_with(
+					outside,
+					&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+				))
+				.await?;
+				match tenant {
+					Some(tenant) => stop_pod_run(outside, self.store, &tenant, id).await,
+					None => Ok(()),
+				}
+			}
+			Target::StdioSession(id) => {
+				if let Some(session) = pod_sessions::stdio(outside, self.store, id).await? {
+					stop_pod_run(outside, self.store, &session.tenant, id).await?;
+				}
+				Ok(())
+			}
+			Target::Operation(id) => {
+				let snapshot = self.snapshot(outside, id).await?;
+				let pod_stop =
+					stop_pod_run(outside, self.store, &snapshot.tenant, snapshot.run_id).await;
+				let legacy_stop = self.withdraw(outside, &snapshot).await;
+				pod_stop.and(legacy_stop)
+			}
+			Target::LivePreview(id) => {
+				use crate::apps::execution::capabilities::models::CoreLivePreviews;
+				let maintenance =
+					TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+				let preview = self
+					.store
+					.pool
+					.scoped_with(outside, &maintenance, async |tx| {
+						Ok(CoreLivePreviews::objects()
+							.filter(CoreLivePreviews::field_id().eq(id))
+							.all_with_executor(&mut **tx)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)
+							.map_err(Error::from)?
+							.pop())
+					})
 					.await?;
-					match tenant {
-						Some(tenant) => stop_pod_run(outside, self.store, &tenant, id).await,
-						None => Ok(()),
-					}
-				}
-				Target::StdioSession(id) => {
-					if let Some(session) = pod_sessions::stdio(self.store, id).await? {
-						stop_pod_run(outside, self.store, &session.tenant, id).await?;
-					}
-					Ok(())
-				}
-				Target::Operation(id) => {
-					let snapshot = self.snapshot(id).await?;
-					let pod_stop =
-						stop_pod_run(outside, self.store, &snapshot.tenant, snapshot.run_id).await;
-					let legacy_stop = self.withdraw(outside, &snapshot).await;
-					pod_stop.and(legacy_stop)
-				}
-				Target::LivePreview(id) => {
-					use crate::apps::execution::capabilities::models::CoreLivePreviews;
-					let maintenance =
-						TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-					let preview = self
-						.store
-						.pool
-						.scoped_with(outside, &maintenance, async |tx| {
-							Ok(CoreLivePreviews::objects()
-								.filter(CoreLivePreviews::field_id().eq(id))
-								.all_with_executor(&mut **tx)
-								.await
-								.map_err(reinhardt::core::exception::Error::from)
-								.map_err(Error::from)?
-								.pop())
-						})
-						.await?;
-					let Some(preview) = preview else {
-						return Ok(());
-					};
-					let pod_stop =
-						stop_pod_run(outside, self.store, &preview.tenant, preview.run_id).await;
-					let legacy_stop = live_previews::stop_serving(
-						outside,
-						self.store,
-						id,
-						StopReason::RunAuthorityRevoked,
-					)
-					.await
-					.map_err(Into::into);
-					pod_stop.and(legacy_stop)
-				}
-			},
-		))
-		.await
-	}
-	async fn withhold(&self, preview: Uuid) -> Result<Option<DateTime<Utc>>> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				live_previews::set_unconfirmed(outside, self.store, preview, true)
-					.await
-					.map_err(Into::into)
-			},
-		))
-		.await
-	}
-	async fn serve_again(&self, preview: Uuid) -> Result<()> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				live_previews::set_unconfirmed(outside, self.store, preview, false)
-					.await
-					.map(|_| ())
-					.map_err(Into::into)
-			},
-		))
-		.await
-	}
-	async fn stop_unconfirmed(&self, preview: Uuid) -> Result<()> {
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				live_previews::stop_serving(
+				let Some(preview) = preview else {
+					return Ok(());
+				};
+				let pod_stop =
+					stop_pod_run(outside, self.store, &preview.tenant, preview.run_id).await;
+				let legacy_stop = live_previews::stop_serving(
 					outside,
 					self.store,
-					preview,
-					StopReason::NodeUnreachable,
+					id,
+					StopReason::RunAuthorityRevoked,
 				)
 				.await
-				.map_err(Into::into)
-			},
-		))
-		.await
+				.map_err(Into::into);
+				pod_stop.and(legacy_stop)
+			}
+		}
+	}
+	async fn withhold(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		preview: Uuid,
+	) -> Result<Option<DateTime<Utc>>> {
+		live_previews::set_unconfirmed(outside, self.store, preview, true)
+			.await
+			.map_err(Into::into)
+	}
+	async fn serve_again(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		preview: Uuid,
+	) -> Result<()> {
+		live_previews::set_unconfirmed(outside, self.store, preview, false)
+			.await
+			.map(|_| ())
+			.map_err(Into::into)
+	}
+	async fn stop_unconfirmed(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		preview: Uuid,
+	) -> Result<()> {
+		live_previews::stop_serving(outside, self.store, preview, StopReason::NodeUnreachable)
+			.await
+			.map_err(Into::into)
 	}
 }
 

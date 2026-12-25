@@ -6,6 +6,7 @@ mod common;
 #[path = "../../tests/support/late_subnode.rs"]
 mod late_subnode;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use common::upstream_fixtures;
 use common::{
 	bootstrap, cleanup, request, tus_metadata, tus_reference, tus_request, tus_upload,
@@ -29,15 +30,18 @@ async fn working_files_require_explicit_agent_settings(
 	let app = application.application;
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let mut stripped = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut stripped = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	stripped.version = "1.0.1".into();
 	stripped.binding_normalization = None;
 	for name in ["file_read", "file_search"] {
@@ -46,13 +50,17 @@ async fn working_files_require_explicit_agent_settings(
 			removed.push(json!(name));
 		}
 	}
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			stripped,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				stripped,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	policy["subjects"][aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
@@ -384,7 +392,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let mut entry = f.registry.get(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await.unwrap();
+	let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await).await.unwrap();
 	entry.version = "1.1.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);
@@ -746,7 +754,10 @@ async fn admit(c: &CoreFixture) -> aidash_server::domain::Run {
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+		.remove(0)
 }
 async fn source(c: &CoreFixture, thread: Uuid, text: &str) -> Uuid {
 	let (status, response) = request(
@@ -803,8 +814,7 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 		404
 	);
 	assert!(
-		c.f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty(),
@@ -822,8 +832,7 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 		"{denied}"
 	);
 	assert!(
-		c.f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
 			.await
 			.unwrap()
 			.is_empty()
@@ -836,7 +845,10 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 			.0,
 		200
 	);
-	let inputs = c.f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	let inputs =
+		test_root(async |outside| c.f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(inputs.len(), 1);
 	assert_eq!(inputs[0].content, "Prioritize the current question");
 	c.close().await;
@@ -1093,16 +1105,15 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 	let authorization = aidash_server::authorization::Authorization {
 		pool: c.f.store.pool.clone(),
 	};
-	let revision = authorization
-		.catalog("acme", &run.node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| {
-			binding.entry_id == run.agent_id && binding.entry_version == run.agent_version
-		})
-		.unwrap()
-		.revision;
+	let revision = aidash_server::database::test_root(async |outside| {
+		authorization.catalog(outside, "acme", &run.node).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == run.agent_id && binding.entry_version == run.agent_version)
+	.unwrap()
+	.revision;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		authorization
 			.set_catalog(

@@ -269,7 +269,7 @@ impl Turn {
 		scope: &TenancyScope,
 		evaluation: Option<DateTime<Utc>>,
 	) -> Result<Step> {
-		let creator = match f.store.run(scope, self.creator).await {
+		let creator = match f.store.run(outside, scope, self.creator).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(Step::Idle),
 			Err(e) => return Err(e),

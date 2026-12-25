@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
@@ -309,7 +310,11 @@ async fn complete(f: &Federation, id: Uuid) {
 			.await
 			.unwrap();
 		if phase == "COMPLETED" || start.elapsed() >= Duration::from_secs(20) {
-			let run = f.store.run(&TEST_FIXTURE, id).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				f.store.run(outside, &TEST_FIXTURE, id).await
+			})
+			.await
+			.unwrap();
 			if run.phase().as_str() == "COMPLETED" {
 				break;
 			}
@@ -647,12 +652,14 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	tx.rollback().await.unwrap();
 	assert_eq!(count(&f, "TRUE").await, original);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"ACTIVE"
 	);
 	// Start the timer with the original notification already published and
@@ -687,12 +694,14 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	std::fs::remove_file(&pause).unwrap();
 	tokio::time::sleep(Duration::from_millis(1200)).await;
 	assert!(
-		f.store
-			.run(&TEST_FIXTURE, run)
-			.await
-			.unwrap()
-			.lease_owner
-			.is_none()
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run)
+			.await)
+		.await
+		.unwrap()
+		.lease_owner
+		.is_none()
 	);
 	assert!(
 		count(
@@ -789,12 +798,14 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	}
 	assert_eq!(calls.load(Ordering::SeqCst), before);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
 	// New accepted input during inference is deferred by another free worker,
@@ -821,17 +832,23 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	)
 	.await;
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, active)
-			.await
-			.unwrap()
-			.observed_input_seq,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, active)
+			.await)
+		.await
+		.unwrap()
+		.observed_input_seq,
 		0
 	);
 	blocked.store(false, Ordering::SeqCst);
 	permits.add_permits(1);
 	complete(&f, active).await;
-	let finished = f.store.run(&TEST_FIXTURE, active).await.unwrap();
+	let finished = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, active).await
+	})
+	.await
+	.unwrap();
 	let seq: i64 = sqlx::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("MAX(seq)"))
@@ -1056,12 +1073,14 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	)
 	.await;
 	assert!(
-		f.store
-			.run(&TEST_FIXTURE, fourth)
-			.await
-			.unwrap()
-			.lease_owner
-			.is_none()
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, fourth)
+			.await)
+		.await
+		.unwrap()
+		.lease_owner
+		.is_none()
 	);
 	// Let the failed publisher finish before opening the consumer slots.
 	tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1111,12 +1130,14 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 		tokio::time::sleep(Duration::from_millis(25)).await;
 	}
 	assert!(
-		f.store
-			.run(&TEST_FIXTURE, fifth)
-			.await
-			.unwrap()
-			.lease_owner
-			.is_none()
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, fifth)
+			.await)
+		.await
+		.unwrap()
+		.lease_owner
+		.is_none()
 	);
 	restored.context.update_stream(baseline).await.unwrap();
 	std::fs::remove_file(&pause).unwrap();
@@ -1206,7 +1227,11 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	std::fs::write(&barrier, b"crash checkpoint").unwrap();
 	let id = admit(&f, &token, task).await;
 	wait_count(&f, "state = 'claimed'", 1).await;
-	let leased = f.store.run(&TEST_FIXTURE, id).await.unwrap();
+	let leased = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap();
 	let owner = leased.lease_owner.unwrap();
 	let lease_until: chrono::DateTime<chrono::Utc> =
 		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
@@ -1234,7 +1259,11 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	std::fs::remove_file(&replacement_pause).unwrap();
 	// Keep the real lease duration. No SQL timestamp shortening hides early takeover.
 	loop {
-		let current = f.store.run(&TEST_FIXTURE, id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, id).await
+		})
+		.await
+		.unwrap();
 		let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("CURRENT_TIMESTAMP"))
@@ -2071,7 +2100,11 @@ fn prepared_activation(
 		// grow. These process scenarios only request a model reply or task_wait.
 		let f = &runtime.federation;
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.id = "activation".into();
 		agent.binding_normalization = None;
 		agent.config["bindings"] = json!([]);
@@ -2082,7 +2115,11 @@ fn prepared_activation(
 				.filter(|name| *name != "task_wait")
 				.collect::<Vec<_>>()
 		);
-		f.registry.register(&tenant, agent.clone()).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry.register(outside, &tenant, agent.clone()).await
+		})
+		.await
+		.unwrap();
 		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),

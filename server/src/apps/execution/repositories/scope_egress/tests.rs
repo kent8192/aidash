@@ -1,5 +1,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;
 use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
@@ -316,25 +318,31 @@ impl BudgetRig {
 				}),
 			),
 		] {
-			f.registry
-				.register(
-					&name,
-					serde_json::from_value(serde_json::json!({
-						"id": id, "version": "1.0.0", "kind": kind,
-						"name": {"en": id}, "description": {"en": "Traffic accounting fixture"},
-						"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-						"config": config,
-					}))
-					.unwrap(),
-				)
-				.await
-				.unwrap();
-		}
-		let agent = f
-			.registry
-			.get(&name, "traffic-agent", "1.0.0")
+			test_root(async |outside| {
+				f.registry
+					.register(
+						outside,
+						&name,
+						serde_json::from_value(serde_json::json!({
+							"id": id, "version": "1.0.0", "kind": kind,
+							"name": {"en": id}, "description": {"en": "Traffic accounting fixture"},
+							"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+							"config": config,
+						}))
+						.unwrap(),
+					)
+					.await
+			})
 			.await
 			.unwrap();
+		}
+		let agent = crate::database::test_root(async |outside| {
+			f.registry
+				.get(outside, &name, "traffic-agent", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		let new_run = async |title: &str| {
 			let task = f
 				.store
@@ -372,7 +380,10 @@ impl BudgetRig {
 			f.store.clone(),
 			f.config.scratch_policy.clone(),
 		));
-		let credential = authority.credential("acme", space, run).await.unwrap();
+		let credential =
+			test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+				.await
+				.unwrap();
 		let durable = DurableScopes::new(f.store.clone(), authority.clone());
 		let scope = durable.resolve(&credential).await.unwrap();
 		Self {
@@ -544,11 +555,13 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let credential = rig
-		.authority
-		.credential("acme", rig.space, rig.sibling)
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		rig.authority
+			.credential(outside, "acme", rig.space, rig.sibling)
+			.await
+	})
+	.await
+	.unwrap();
 	let sibling = rig.durable.resolve(&credential).await.unwrap();
 	let result = rig.durable.admit_connection(&sibling).await;
 	assert!(budget_refused(&result), "{result:?}");
@@ -714,12 +727,27 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 		.get("pid")
 		.unwrap();
 
-	let purge = async {
+	// The purge has a task of its own: this one holds the charge.
+	let purging = store.clone();
+	let purge = tokio::spawn(async move {
+		let store = &purging;
 		if whole_tenant {
-			let deletion = tenant_purge::claim(store).await.unwrap().pop().unwrap();
-			tenant_purge::purge_tenant(store, deletion).await.unwrap();
+			let deletion = crate::database::test_root(async |outside| {
+				tenant_purge::claim(outside, store).await
+			})
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+			test_root(async |outside| tenant_purge::purge_tenant(outside, store, deletion).await)
+				.await
+				.unwrap();
 		} else {
-			let deletion = node_purge::claim(store).await.unwrap().pop().unwrap();
+			let deletion = test_root(async |outside| node_purge::claim(outside, store).await)
+				.await
+				.unwrap()
+				.pop()
+				.unwrap();
 			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 				async |outside| {
 					node_purge::purge_node(outside, store, deletion)
@@ -729,7 +757,7 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 			))
 			.await;
 		}
-	};
+	});
 	let finish_charge = async {
 		tokio::time::timeout(std::time::Duration::from_secs(30), async {
 			while !sqlx::query_scalar::<_, bool>(
@@ -747,7 +775,8 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 		.expect("purge must wait for the in-flight charge");
 		charge.commit().await.unwrap();
 	};
-	tokio::join!(purge, finish_charge);
+	let (purged, ()) = tokio::join!(purge, finish_charge);
+	purged.unwrap();
 	for table in ["egress_scope_daily", "egress_scope_state"] {
 		let remaining: i64 =
 			sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE scope_id = $1"))
@@ -1185,14 +1214,11 @@ async fn initialization_cache_is_bounded_and_evicted_scopes_keep_their_budget(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = authority
-		.credential(
-			"acme",
-			space,
-			tenant_roots::egress_run(&federation.store, "acme").await,
-		)
-		.await
-		.unwrap();
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
+	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let scope = durable.resolve(&credential).await.unwrap();
 	let day = Utc::now().date_naive();
@@ -1311,10 +1337,13 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	let run_id = tenant_roots::egress_run(&federation.store, "acme").await;
 	let mut policy = federation.config.scratch_policy.clone();
 	let default_authority = ScratchAuthority::new(federation.store.clone(), policy.clone());
-	let credential = default_authority
-		.credential("acme", space, run_id)
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		default_authority
+			.credential(outside, "acme", space, run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let default_scope = default_authority.authenticate(&credential).await.unwrap();
 	assert!(
 		default_scope
@@ -1385,19 +1414,19 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	assert!(
 		matches!(&durable.check_active(&resolved, &credential).await, Err(error) if error.is_forbidden())
 	);
-	let other = authority
-		.credential(
-			"acme",
-			space,
-			tenant_roots::egress_run(&federation.store, "acme").await,
-		)
-		.await
-		.unwrap();
+	let other = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
+	.unwrap();
 	assert!(durable.resolve(&other).await.is_ok());
-	let preparation = authority
-		.preparation_credential("acme", space, run_id)
-		.await
-		.unwrap();
+	let preparation = test_root(async |outside| {
+		authority
+			.preparation_credential(outside, "acme", space, run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(&durable.resolve(&preparation).await, Err(error) if error.is_forbidden())); // No active preparation operation owns this ID.
 
 	let mut tx = federation
@@ -1460,17 +1489,27 @@ async fn a_credential_needs_no_second_connection_of_the_work_pool(
 		.await
 		.unwrap();
 
-	let issued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-		(
-			authority.credential("acme", space, run).await.unwrap(),
-			authority
-				.browser_credential("acme", space, run)
+	// On a task of its own: this one holds the pool's only connection.
+	let issued = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		tokio::spawn(async move {
+			(
+				test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+					.await
+					.unwrap(),
+				test_root(async |outside| {
+					authority
+						.browser_credential(outside, "acme", space, run)
+						.await
+				})
 				.await
 				.unwrap(),
-		)
-	})
+			)
+		}),
+	)
 	.await
-	.expect("a credential waited for the connection its caller holds");
+	.expect("a credential waited for the connection its caller holds")
+	.unwrap();
 
 	assert_ne!(issued.0, issued.1);
 	held.rollback().await.unwrap();
@@ -1512,11 +1551,17 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 	};
 
 	let (authority, durable) = durable_for(federation.config.scratch_policy.clone());
-	let browser = authority
-		.browser_credential("acme", space, run)
-		.await
-		.unwrap();
-	let run_credential = authority.credential("acme", space, run).await.unwrap();
+	let browser = test_root(async |outside| {
+		authority
+			.browser_credential(outside, "acme", space, run)
+			.await
+	})
+	.await
+	.unwrap();
+	let run_credential =
+		test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+			.await
+			.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert_eq!(resolved.run_id, Some(run));
 	assert!(reach(&resolved, "example.org"), "any host for the browser");
@@ -1538,10 +1583,13 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 	let mut off = federation.config.scratch_policy.clone();
 	off.ceilings.all_hosts_allowed = false;
 	let (authority, durable) = durable_for(off);
-	let browser = authority
-		.browser_credential("acme", space, run)
-		.await
-		.unwrap();
+	let browser = test_root(async |outside| {
+		authority
+			.browser_credential(outside, "acme", space, run)
+			.await
+	})
+	.await
+	.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert!(!reach(&resolved, "example.org"));
 	assert!(reach(&resolved, "registry.npmjs.org"));
@@ -1552,10 +1600,13 @@ async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
 		.tenant_hosts
 		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
 	let (authority, durable) = durable_for(listed);
-	let browser = authority
-		.browser_credential("acme", space, run)
-		.await
-		.unwrap();
+	let browser = test_root(async |outside| {
+		authority
+			.browser_credential(outside, "acme", space, run)
+			.await
+	})
+	.await
+	.unwrap();
 	let resolved = durable.resolve(&browser).await.unwrap();
 	assert!(!reach(&resolved, "example.org"));
 
@@ -1583,22 +1634,26 @@ async fn a_spent_budget_refuses_an_external_service_request_before_its_record(
 		.await
 		.unwrap();
 	tenant_roots::tenant_scope(&federation.store, "acme").await;
-	federation
-		.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(serde_json::json!({
-				"id": "maps", "version": "1.0.0", "kind": "external_service",
-				"name": {"en": "maps"}, "description": {"en": "Fixture service"},
-				"config": {
-					"base_url": "https://maps.example.test/", "methods": ["GET"],
-					"limits": {"sent_bytes": 5, "received_bytes": 5, "requests": 10},
-				},
-			}))
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		federation
+			.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(serde_json::json!({
+					"id": "maps", "version": "1.0.0", "kind": "external_service",
+					"name": {"en": "maps"}, "description": {"en": "Fixture service"},
+					"config": {
+						"base_url": "https://maps.example.test/", "methods": ["GET"],
+						"limits": {"sent_bytes": 5, "received_bytes": 5, "requests": 10},
+					},
+				}))
+				.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let node = tenant_roots::fixture_node_name("acme");
 	crate::egress_tests::set_approval(&federation, &node, "maps", "1.0.0", true).await;
 	let space = insert_space(
@@ -1621,7 +1676,10 @@ async fn a_spent_budget_refuses_an_external_service_request_before_its_record(
 	};
 	let (authority, durable) = durable_for(federation.store.clone());
 	let run = tenant_roots::egress_run(&federation.store, "acme").await;
-	let credential = authority.credential("acme", space, run).await.unwrap();
+	let credential =
+		test_root(async |outside| authority.credential(outside, "acme", space, run).await)
+			.await
+			.unwrap();
 	let digest = "0".repeat(64);
 	let pool = federation.store.pool.fixture_driver();
 	// Every request record of the Run, and those never finished.
@@ -1745,14 +1803,11 @@ async fn deleting_the_tenant_or_the_node_closes_the_scope_credential_until_it_is
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = authority
-		.credential(
-			"acme",
-			space,
-			tenant_roots::egress_run(&federation.store, "acme").await,
-		)
-		.await
-		.unwrap();
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
+	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();
 	let node = tenant_roots::fixture_node_name("acme").to_string();
@@ -1835,14 +1890,11 @@ async fn forwarded_bytes_count_for_the_scope_while_its_authority_is_refused(
 		federation.store.clone(),
 		federation.config.scratch_policy.clone(),
 	));
-	let credential = authority
-		.credential(
-			"acme",
-			space,
-			tenant_roots::egress_run(&federation.store, "acme").await,
-		)
-		.await
-		.unwrap();
+	let credential = {
+		let before = tenant_roots::egress_run(&federation.store, "acme").await;
+		test_root(async |outside| authority.credential(outside, "acme", space, before).await).await
+	}
+	.unwrap();
 	let durable = DurableScopes::new(federation.store.clone(), authority);
 	let open = durable.resolve(&credential).await.unwrap();
 	let day = Utc::now().date_naive();
@@ -1956,7 +2008,10 @@ async fn a_real_listener_records_host_connections_in_the_database(
 		federation.config.scratch_policy.clone(),
 	));
 	let run_id = tenant_roots::egress_run(&federation.store, "acme").await;
-	let credential = authority.credential("acme", space, run_id).await.unwrap();
+	let credential =
+		test_root(async |outside| authority.credential(outside, "acme", space, run_id).await)
+			.await
+			.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
 	let (stop, receiver) = tokio::sync::watch::channel(false);

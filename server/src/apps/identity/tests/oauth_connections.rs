@@ -9,6 +9,8 @@ use aidash_application::{
 use aidash_server::apps::identity::repositories::oauth_connections::{
 	NativeRepository, answer_pending,
 };
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -163,34 +165,43 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 		execution: f.store.pool.clone(),
 	});
 	let store = std::sync::Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
 	let service=aidash_application::oauth_connections::Service {repository,store:store.clone(),reader:Some(store),calls:None,discovery:std::sync::Arc::new(FixtureOAuth),tokens:std::sync::Arc::new(FixtureOAuth),policy:std::sync::Arc::new(aidash_server::apps::identity::repositories::connection_policy::NativeConnectionPolicy {pool:f.store.control_pool.clone()})};
-	let began = service
-		.begin(
-			&owner,
-			resource,
-			&["read".into()],
-			None,
-			&mut NoTool,
-			&"https://aidash.example/auth/connections/callback"
-				.parse()
-				.unwrap(),
-			"/dashboard",
-		)
-		.await
-		.unwrap();
-	assert_eq!(
+	let began = test_root(async |outside| {
 		service
-			.complete(began.pending, Some("accepted"), None)
+			.begin(
+				outside,
+				&owner,
+				resource,
+				&["read".into()],
+				None,
+				&mut NoTool,
+				&"https://aidash.example/auth/connections/callback"
+					.parse()
+					.unwrap(),
+				"/dashboard",
+			)
 			.await
-			.unwrap(),
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		test_root(async |outside| service
+			.complete(outside, began.pending, Some("accepted"), None)
+			.await)
+		.await
+		.unwrap(),
 		aidash_application::oauth_connections::Outcome::Connected
 	);
 	let mut tx = f
@@ -498,27 +509,40 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 		)
 		.await
 		.unwrap();
-	let bob = authorization
-		.issue_credential("acme", "bob", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
-	let charlie = authorization
-		.issue_credential("acme", "charlie", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
-	let bot = authorization
-		.issue_credential("acme", "bot", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.token;
+	let bob = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "bob", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
+	let charlie = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "charlie", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
+	let bot = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "bot", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
 	let store = Arc::new(
-		aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -542,7 +566,9 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 	let now = chrono::Utc::now();
 	let ids: [Uuid; 2] = std::array::from_fn(|_| Uuid::now_v7());
 	for (id, subject) in ids.iter().zip(["alice", "bob"]) {
-		store.create_connection("acme", *id).await.unwrap();
+		test_root(async |outside| store.create_connection(outside, "acme", *id).await)
+			.await
+			.unwrap();
 		let row = aidash_domain::oauth_connections::OAuthConnection {
 			id: *id,
 			tenant: "acme".into(),
@@ -740,15 +766,14 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 	let worker = Uuid::now_v7();
 	let mut run = f.store.lease_run(worker, 600).await.unwrap().unwrap();
 	assert_eq!(run.id, handoff.agent_run.id);
-	let included_input_seq = f
-		.store
-		.run_inputs(&scope, run.id)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|input| input.seq)
-		.max()
-		.expect("the handoff delivered the first Run input");
+	let included_input_seq =
+		test_root(async |outside| f.store.run_inputs(outside, &scope, run.id).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.map(|input| input.seq)
+			.max()
+			.expect("the handoff delivered the first Run input");
 	run.state =
 		aidash_domain::RunState::ToolCall(Box::new(aidash_domain::run_state::ToolCallState {
 			included_input_seq,
@@ -786,7 +811,11 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 			.await
 			.is_err()
 	);
-	let unchanged = f.store.run(&scope, run.id).await.unwrap();
+	let unchanged = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		unchanged.state.tool().unwrap().connection.is_none(),
 		"a stale worker cannot persist the typed fact"
@@ -799,7 +828,11 @@ async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_othe
 		.connection_refused(&scope, &run, worker, "already-completed")
 		.await
 		.unwrap();
-	let recovered = f.store.run(&scope, run.id).await.unwrap();
+	let recovered = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		recovered
 			.state

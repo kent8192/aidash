@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 #[rstest::fixture]

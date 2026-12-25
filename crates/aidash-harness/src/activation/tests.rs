@@ -91,7 +91,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
@@ -851,7 +854,10 @@ impl ActivationRepository for WakeRepo {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(WakeVisibility(self.0.clone())))
 	}
 	async fn claim_envelope(

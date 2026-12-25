@@ -45,10 +45,11 @@ pub trait SemanticSearchScope: Send {
 		controls: &AgentConfig,
 	) -> Result<PreparedSearch>;
 	async fn reserve_home(&mut self, usage: &Usage) -> Result<Vec<Reserved>>;
+	/// Decide again on each of `points` and disclose only the current ones.
 	async fn finish_search(
 		&mut self,
 		prepared: PreparedSearch,
-		vector: &[f32],
+		points: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult>;
 	async fn native_stamp(
 		&mut self,
@@ -91,6 +92,16 @@ pub trait SemanticSearchRepository: Send + Sync {
 		grant: Uuid,
 	) -> Result<(Self::Scope<'a>, Description)>;
 	/// Preserve the current peer check and typed bounded response under the same source lease.
-	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool>;
-	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>>;
+	async fn verify_operation(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		operation: &Operation,
+	) -> Result<bool>;
+	async fn receiver_reservations(
+		&self,
+		outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>>;
 }

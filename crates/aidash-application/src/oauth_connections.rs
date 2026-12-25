@@ -382,6 +382,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	pub async fn begin(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		requested: &[String],
@@ -444,15 +445,21 @@ impl Service {
 				"authorization server must support PKCE S256".into(),
 			));
 		}
-		let ceiling = self.policy.scope_ceiling(&owner.tenant, &resource).await?;
+		let ceiling = self
+			.policy
+			.scope_ceiling(outside, &owner.tenant, &resource)
+			.await?;
 		let scopes = domain::admissible_scopes(
 			requested,
 			declared.as_deref(),
 			prm.scopes_supported.as_deref(),
 			ceiling.as_deref(),
 		)?;
-		let client = self.pick_client(owner, &server, redirect_uri).await?;
+		let client = self
+			.pick_client(outside, owner, &server, redirect_uri)
+			.await?;
 		self.begin_grant(
+			outside,
 			owner,
 			resource,
 			server,
@@ -467,6 +474,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	pub async fn begin_configured(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		issuer: &str,
 		scratch_space: Option<Uuid>,
@@ -477,7 +485,7 @@ impl Service {
 	) -> Result<Begin> {
 		let (person, tenant) = self
 			.policy
-			.registered_clients(&owner.tenant, &owner.subject, issuer)
+			.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
 			.await?;
 		let client = domain::pick_client(person.as_ref(), tenant.as_ref())
 			.ok_or_else(|| Error::Invalid("Register the OAuth Client before connecting.".into()))?;
@@ -491,7 +499,10 @@ impl Service {
 				"OAuth resource does not match the provider".into(),
 			));
 		}
-		let ceiling = self.policy.scope_ceiling(&owner.tenant, &resource).await?;
+		let ceiling = self
+			.policy
+			.scope_ceiling(outside, &owner.tenant, &resource)
+			.await?;
 		let scopes = domain::admissible_scopes(
 			if requested.is_empty() {
 				&provider.scopes
@@ -516,6 +527,7 @@ impl Service {
 			client_secret: None,
 		};
 		self.begin_grant(
+			outside,
 			owner,
 			resource,
 			server,
@@ -530,6 +542,7 @@ impl Service {
 	#[allow(clippy::too_many_arguments)]
 	async fn begin_grant(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: String,
 		server: AuthorizationServer,
@@ -550,7 +563,7 @@ impl Service {
 		// a new connection with a resource of its own.
 		let existing = match existing {
 			Some(row) if self.repository.is_disconnecting(owner, row.id).await? => {
-				match self.disconnect(owner, row.id).await {
+				match self.disconnect(outside, owner, row.id).await {
 					Ok(_) | Err(Error::NotFound(_)) => None,
 					Err(error) => return Err(error),
 				}
@@ -562,7 +575,9 @@ impl Service {
 			None => {
 				let id = Uuid::now_v7();
 				let now = Utc::now();
-				self.store.create_connection(&owner.tenant, id).await?;
+				self.store
+					.create_connection(outside, &owner.tenant, id)
+					.await?;
 				let secret_resource = self.store.connection_resource(id);
 				let candidate = OAuthConnection {
 					id,
@@ -590,13 +605,20 @@ impl Service {
 					Err(error) => {
 						// A refused start leaves no resource that no row names.
 						if error.is_forbidden() {
-							let _ = self.store.delete(&owner.tenant, &secret_resource).await;
+							let _ = self
+								.store
+								.delete(outside, &owner.tenant, &secret_resource)
+								.await;
 						}
 						return Err(error);
 					}
 				};
 				if !inserted {
-					let _ = gone(self.store.delete(&owner.tenant, &secret_resource).await);
+					let _ = gone(
+						self.store
+							.delete(outside, &owner.tenant, &secret_resource)
+							.await,
+					);
 				}
 				winner
 			}
@@ -635,13 +657,14 @@ impl Service {
 	}
 	async fn pick_client(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		server: &AuthorizationServer,
 		redirect_uri: &Url,
 	) -> Result<(ClientRef, ClientCredentials)> {
 		let (person, tenant) = self
 			.policy
-			.registered_clients(&owner.tenant, &owner.subject, &server.issuer)
+			.registered_clients(outside, &owner.tenant, &owner.subject, &server.issuer)
 			.await?;
 		if let Some(client) = domain::pick_client(person.as_ref(), tenant.as_ref()) {
 			if client.provider.is_some() {
@@ -651,7 +674,7 @@ impl Service {
 			}
 			let secret = match (&client.secret_resource, &client.pinned_version) {
 				(Some(r), Some(v)) if self.calls.is_none() => {
-					Some(self.reader()?.read(&owner.tenant, r, v).await?)
+					Some(self.reader()?.read(outside, &owner.tenant, r, v).await?)
 				}
 				(Some(_), Some(_)) => None,
 				(None, None) => None,
@@ -679,13 +702,16 @@ impl Service {
 			let id = Uuid::now_v7();
 			let resource = self.store.connection_resource(id);
 			let pin = if issued.client_secret.is_some() {
-				self.store.create_connection(&owner.tenant, id).await?;
+				self.store
+					.create_connection(outside, &owner.tenant, id)
+					.await?;
 				let payload = seal(
 					&serde_json::json!({"client_secret":issued.client_secret.as_ref().map(ExposeSecret::expose_secret)}),
 				)?;
 				let written = self
 					.store
 					.add_client_version(
+						outside,
 						&owner.tenant,
 						&resource,
 						ClientBinding {
@@ -699,7 +725,7 @@ impl Service {
 					.await;
 				if written.is_err() {
 					// No row names this resource yet.
-					let _ = self.store.delete(&owner.tenant, &resource).await;
+					let _ = self.store.delete(outside, &owner.tenant, &resource).await;
 				}
 				written?
 			} else {
@@ -725,7 +751,7 @@ impl Service {
 				Err(error) => {
 					match self.repository.settled_client(&candidate).await {
 						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
-							let _ = self.store.delete(&owner.tenant, &resource).await;
+							let _ = self.store.delete(outside, &owner.tenant, &resource).await;
 						}
 						_ => tracing::warn!(
 							"an unconfirmed OAuth registration keeps its client secret"
@@ -735,7 +761,7 @@ impl Service {
 				}
 			};
 			if winner.id != id {
-				gone(self.store.delete(&owner.tenant, &resource).await)?;
+				gone(self.store.delete(outside, &owner.tenant, &resource).await)?;
 			}
 			winner
 		};
@@ -743,6 +769,7 @@ impl Service {
 			let secret = self
 				.reader()?
 				.read(
+					outside,
 					&owner.tenant,
 					&cached.secret_resource,
 					&cached.pinned_version,
@@ -766,13 +793,18 @@ impl Service {
 			},
 		))
 	}
-	async fn exchange_grant(&self, owner: &Owner, p: &Pending) -> Result<ExchangeGrant> {
+	async fn exchange_grant(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		p: &Pending,
+	) -> Result<ExchangeGrant> {
 		use aidash_capability::connection::{ClientKind, ClientSecretRef};
 		let (client_id, client) = match &p.client {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
 				let (person, tenant) = self
 					.policy
-					.registered_clients(&owner.tenant, &owner.subject, &p.issuer)
+					.registered_clients(outside, &owner.tenant, &owner.subject, &p.issuer)
 					.await?;
 				let c = person
 					.into_iter()
@@ -827,26 +859,30 @@ impl Service {
 	}
 	pub async fn brokered_route(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
-		self.brokered_route_inner(owner, resource, None, call).await
+		self.brokered_route_inner(outside, owner, resource, None, call)
+			.await
 	}
 	/// A cached session must never switch to a replacement connection between
 	/// its identity check and token minting. Recheck before minting the route.
 	pub async fn brokered_route_for(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		connection: Uuid,
 		call: SecretCall,
 	) -> Result<SecretRoute> {
-		self.brokered_route_inner(owner, resource, Some(connection), call)
+		self.brokered_route_inner(outside, owner, resource, Some(connection), call)
 			.await
 	}
 	async fn brokered_route_inner(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		expected: Option<Uuid>,
@@ -864,7 +900,7 @@ impl Service {
 		admit(&row, expected, space)?;
 		if !fresh(&row)
 			&& let Some(claim) = self
-				.acquire_refresh_claim_waiting(owner, &mut row, expected, space)
+				.acquire_refresh_claim_waiting(outside, owner, &mut row, expected, space)
 				.await?
 		{
 			if let Err(error) = self
@@ -953,6 +989,7 @@ impl Service {
 	}
 	async fn credentials(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		issuer: &str,
 		client: &ClientRef,
@@ -962,7 +999,7 @@ impl Service {
 			ClientRef::Registered { client: id } | ClientRef::Configured { client: id, .. } => {
 				let (person, tenant) = self
 					.policy
-					.registered_clients(&owner.tenant, &owner.subject, issuer)
+					.registered_clients(outside, &owner.tenant, &owner.subject, issuer)
 					.await?;
 				let c = person
 					.into_iter()
@@ -973,7 +1010,7 @@ impl Service {
 					client_id: c.client_id,
 					client_secret: match (c.secret_resource, c.pinned_version) {
 						(Some(r), Some(v)) => {
-							Some(self.reader()?.read(&owner.tenant, &r, &v).await?)
+							Some(self.reader()?.read(outside, &owner.tenant, &r, &v).await?)
 						}
 						(None, None) => None,
 						_ => return Err(unavailable()),
@@ -992,7 +1029,12 @@ impl Service {
 				let client_secret = if self.calls.is_none() && !c.pinned_version.is_empty() {
 					let secret = self
 						.reader()?
-						.read(&owner.tenant, &c.secret_resource, &c.pinned_version)
+						.read(
+							outside,
+							&owner.tenant,
+							&c.secret_resource,
+							&c.pinned_version,
+						)
 						.await?;
 					let payload: serde_json::Value =
 						serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())?;
@@ -1012,6 +1054,7 @@ impl Service {
 	/// The transport consumes the pending state once and verifies its browser/session and live actor first.
 	pub async fn complete(
 		&self,
+		outside: &mut crate::OutsideTx,
 		pending: Pending,
 		code: Option<&str>,
 		error: Option<&str>,
@@ -1039,7 +1082,7 @@ impl Service {
 			})
 			.ok_or_else(|| Error::Conflict("connection changed while authorizing".into()))?;
 		if let Some(calls) = &self.calls {
-			let grant = self.exchange_grant(&owner, &pending).await?;
+			let grant = self.exchange_grant(outside, &owner, &pending).await?;
 			let receipt = calls
 				.exchange(
 					&owner.tenant,
@@ -1055,6 +1098,7 @@ impl Service {
 				let _ = self
 					.store
 					.destroy(
+						outside,
 						&row.tenant,
 						&format!("{}/versions/{}", row.secret_resource, receipt.version),
 					)
@@ -1073,7 +1117,10 @@ impl Service {
 					Settled::Stored => {}
 					Settled::Refused => {
 						let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
-						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						let _ = self
+							.store
+							.destroy(outside, &row.tenant, &row.pinned_version)
+							.await;
 						return Err(e);
 					}
 					Settled::Unknown => return Err(e),
@@ -1092,6 +1139,7 @@ impl Service {
 		let server = self.grant_server(&pending.issuer, &pending.client).await?;
 		let client = self
 			.credentials(
+				outside,
 				&owner,
 				&pending.issuer,
 				&pending.client,
@@ -1127,7 +1175,12 @@ impl Service {
 		let written = async {
 			let pin = self
 				.store
-				.add_version(&owner.tenant, &row.secret_resource, &seal(&stored)?)
+				.add_version(
+					outside,
+					&owner.tenant,
+					&row.secret_resource,
+					&seal(&stored)?,
+				)
 				.await?;
 			row.pinned_version = pin;
 			row.client = pending.client;
@@ -1160,7 +1213,10 @@ impl Service {
 					);
 					let _ = self.tokens.revoke(&server, &client, &token).await;
 					if added {
-						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						let _ = self
+							.store
+							.destroy(outside, &row.tenant, &row.pinned_version)
+							.await;
 					}
 					return Err(e);
 				}
@@ -1203,10 +1259,15 @@ impl Service {
 			}
 		}
 	}
-	async fn read(&self, row: &OAuthConnection, pin: &str) -> Result<Journal> {
+	async fn read(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+		pin: &str,
+	) -> Result<Journal> {
 		let secret = self
 			.reader()?
-			.read(&row.tenant, &row.secret_resource, pin)
+			.read(outside, &row.tenant, &row.secret_resource, pin)
 			.await
 			.map_err(|_| unavailable())?;
 		serde_json::from_str(secret.expose_secret()).map_err(|_| unavailable())
@@ -1214,6 +1275,7 @@ impl Service {
 	/// Scan one page from the server's credential reconciliation pass.
 	pub async fn prune_page(
 		&self,
+		outside: &mut crate::OutsideTx,
 		after: Option<Uuid>,
 	) -> Result<crate::provider_credentials::Reconciliation> {
 		use crate::provider_credentials::{RECONCILIATION_BATCH_SIZE, Reconciliation};
@@ -1232,7 +1294,7 @@ impl Service {
 			failed: 0,
 		};
 		for row in rows {
-			match self.prune(&row).await {
+			match self.prune(outside, &row).await {
 				Ok(true) => result.cleaned += 1,
 				Ok(false) => {}
 				Err(_) => result.failed += 1,
@@ -1241,7 +1303,11 @@ impl Service {
 		Ok(result)
 	}
 
-	async fn prune(&self, candidate: &OAuthConnection) -> Result<bool> {
+	async fn prune(
+		&self,
+		outside: &mut crate::OutsideTx,
+		candidate: &OAuthConnection,
+	) -> Result<bool> {
 		let owner = Owner {
 			tenant: candidate.tenant.clone(),
 			subject: candidate.subject.clone(),
@@ -1270,7 +1336,7 @@ impl Service {
 			let current = numeric_pin(&row.pinned_version)?;
 			let versions = self
 				.store
-				.versions(&row.tenant, &row.secret_resource)
+				.versions(outside, &row.tenant, &row.secret_resource)
 				.await?;
 			// A newer version can be an uncommitted refresh intent or receipt. Only
 			// the route's recovery protocol can resolve it. Keep the whole journal.
@@ -1287,7 +1353,7 @@ impl Service {
 				}
 			}
 			for pin in &older {
-				gone(self.store.destroy(&row.tenant, pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, pin).await)?;
 			}
 			Ok(!older.is_empty())
 		}
@@ -1302,6 +1368,7 @@ impl Service {
 	/// written before a database commit can instead finish that exact rotation.
 	async fn recover_uncertain(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		row: &mut OAuthConnection,
 		generation: i64,
@@ -1326,13 +1393,13 @@ impl Service {
 		let mut receipt = None;
 		for pin in self
 			.store
-			.versions(&row.tenant, &row.secret_resource)
+			.versions(outside, &row.tenant, &row.secret_resource)
 			.await?
 		{
 			if pin == row.pinned_version {
 				continue;
 			}
-			match self.read(row, &pin).await? {
+			match self.read(outside, row, &pin).await? {
 				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
 				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
 					receipt = Some((pin, s))
@@ -1381,6 +1448,7 @@ impl Service {
 	/// again.
 	async fn acquire_refresh_claim_waiting(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		row: &mut OAuthConnection,
 		expected: Option<Uuid>,
@@ -1406,8 +1474,14 @@ impl Service {
 					intent_version,
 					..
 				}) => {
-					self.recover_uncertain(owner, row, generation, intent_version.as_deref())
-						.await?;
+					self.recover_uncertain(
+						outside,
+						owner,
+						row,
+						generation,
+						intent_version.as_deref(),
+					)
+					.await?;
 				}
 			}
 			*row = self.active_row(owner, &row.resource).await?;
@@ -1431,19 +1505,32 @@ impl Service {
 			.expire_access(owner, row.id, row.revision)
 			.await
 	}
-	pub async fn bearer(&self, owner: &Owner, resource: &str) -> Result<Bearer> {
-		self.bearer_inner(owner, resource, None)
+	pub async fn bearer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		resource: &str,
+	) -> Result<Bearer> {
+		self.bearer_inner(outside, owner, resource, None)
 			.await
 			.map_err(|e| match e {
 				Error::Invalid(ref code) if code == domain::CONNECTION_REQUIRED => e,
 				_ => unavailable(),
 			})
 	}
-	pub async fn space_bearer(&self, owner: &Owner, resource: &str, space: Uuid) -> Result<Bearer> {
-		self.bearer_inner(owner, resource, Some(space)).await
+	pub async fn space_bearer(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		resource: &str,
+		space: Uuid,
+	) -> Result<Bearer> {
+		self.bearer_inner(outside, owner, resource, Some(space))
+			.await
 	}
 	async fn bearer_inner(
 		&self,
+		outside: &mut crate::OutsideTx,
 		owner: &Owner,
 		resource: &str,
 		space: Option<Uuid>,
@@ -1455,7 +1542,7 @@ impl Service {
 		let mut row = self.active_row(owner, &resource).await?;
 		admit(&row, None, space)?;
 		if fresh(&row) {
-			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
+			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};
 			return Ok(Bearer {
@@ -1464,10 +1551,10 @@ impl Service {
 			});
 		}
 		let Some(claim) = self
-			.acquire_refresh_claim_waiting(owner, &mut row, None, space)
+			.acquire_refresh_claim_waiting(outside, owner, &mut row, None, space)
 			.await?
 		else {
-			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
+			let Journal::Tokens(old) = self.read(outside, &row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};
 			return Ok(Bearer {
@@ -1475,7 +1562,7 @@ impl Service {
 				access_token: old.access_token.into(),
 			});
 		};
-		let Journal::Tokens(old) = (match self.read(&row, &row.pinned_version).await {
+		let Journal::Tokens(old) = (match self.read(outside, &row, &row.pinned_version).await {
 			Ok(journal) => journal,
 			Err(error) => {
 				let _ = self
@@ -1514,7 +1601,7 @@ impl Service {
 			}
 		};
 		// The callback URI is persisted with the encrypted token payload's client cache key.
-		let redirect = match self.redirect_for(&row).await {
+		let redirect = match self.redirect_for(outside, &row).await {
 			Ok(redirect) => redirect,
 			Err(error) => {
 				let _ = self
@@ -1525,7 +1612,7 @@ impl Service {
 			}
 		};
 		let client = match self
-			.credentials(owner, &row.issuer, &row.client, &redirect)
+			.credentials(outside, owner, &row.issuer, &row.client, &redirect)
 			.await
 		{
 			Ok(client) => client,
@@ -1545,6 +1632,7 @@ impl Service {
 		let intent_pin = match self
 			.store
 			.add_version(
+				outside,
 				&row.tenant,
 				&row.secret_resource,
 				&seal(&Journal::Intent {
@@ -1568,7 +1656,7 @@ impl Service {
 			.mark_refresh_dispatched(owner, claim, &intent_pin)
 			.await
 		{
-			let _ = gone(self.store.destroy(&row.tenant, &intent_pin).await);
+			let _ = gone(self.store.destroy(outside, &row.tenant, &intent_pin).await);
 			let _ = self
 				.repository
 				.release_refresh_claim(owner, claim, None)
@@ -1587,7 +1675,7 @@ impl Service {
 		{
 			Ok(v) => v,
 			Err(RefreshFailure::Unavailable(_)) => {
-				gone(self.store.destroy(&row.tenant, &intent_pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, &intent_pin).await)?;
 				let _ = self
 					.repository
 					.release_refresh_claim(owner, claim, Some(&intent_pin))
@@ -1634,7 +1722,7 @@ impl Service {
 		};
 		let pin = match self
 			.store
-			.add_version(&row.tenant, &row.secret_resource, &seal(&stored)?)
+			.add_version(outside, &row.tenant, &row.secret_resource, &seal(&stored)?)
 			.await
 		{
 			Ok(pin) => pin,
@@ -1678,12 +1766,21 @@ impl Service {
 			access_token: stored.access_token.into(),
 		})
 	}
-	async fn redirect_for(&self, row: &OAuthConnection) -> Result<String> {
+	async fn redirect_for(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+	) -> Result<String> {
 		// Dynamic caches may contain multiple redirect URIs; the exact grant key is
 		// kept in its private Store envelope, alongside tokens.
 		let secret = self
 			.reader()?
-			.read(&row.tenant, &row.secret_resource, &row.pinned_version)
+			.read(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&row.pinned_version,
+			)
 			.await?;
 		let value: serde_json::Value = serde_json::from_str(secret.expose_secret())?;
 		value["redirect_uri"]
@@ -1691,7 +1788,12 @@ impl Service {
 			.map(str::to_owned)
 			.ok_or_else(unavailable)
 	}
-	pub async fn disconnect(&self, owner: &Owner, id: Uuid) -> Result<Disconnection> {
+	pub async fn disconnect(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<Disconnection> {
 		// Commit access closure and cancel pending attempts before deleting any secrets.
 		let row = self
 			.repository
@@ -1699,7 +1801,7 @@ impl Service {
 			.await?;
 		if let Some(calls) = &self.calls {
 			let mut revoked = true;
-			for pin in self.held_versions(&row).await? {
+			for pin in self.held_versions(outside, &row).await? {
 				if calls
 					.revoke(&row.tenant, row.id, numeric_pin(&pin)?)
 					.await
@@ -1707,11 +1809,11 @@ impl Service {
 				{
 					revoked = false
 				}
-				gone(self.store.destroy(&row.tenant, &pin).await)?;
+				gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
 			}
 			gone(
 				self.store
-					.delete_emptied(&row.tenant, &row.secret_resource)
+					.delete_emptied(outside, &row.tenant, &row.secret_resource)
 					.await,
 			)?;
 			self.finish_disconnection(owner, &row).await?;
@@ -1719,13 +1821,16 @@ impl Service {
 		}
 		let mut revoked = true;
 		let server = self.grant_server(&row.issuer, &row.client).await;
-		let redirect = self.redirect_for(&row).await;
+		let redirect = self.redirect_for(outside, &row).await;
 		let client = match redirect {
-			Ok(ref r) => self.credentials(owner, &row.issuer, &row.client, r).await,
+			Ok(ref r) => {
+				self.credentials(outside, owner, &row.issuer, &row.client, r)
+					.await
+			}
 			Err(_) => Err(unavailable()),
 		};
-		for pin in self.held_versions(&row).await? {
-			match self.read(&row, &pin).await {
+		for pin in self.held_versions(outside, &row).await? {
+			match self.read(outside, &row, &pin).await {
 				Ok(Journal::Tokens(t)) => {
 					let token = SecretString::from(t.refresh_token.unwrap_or(t.access_token));
 					match (&server, &client) {
@@ -1740,11 +1845,11 @@ impl Service {
 				Ok(Journal::Intent { .. }) => {}
 				Err(_) => revoked = false,
 			}
-			gone(self.store.destroy(&row.tenant, &pin).await)?;
+			gone(self.store.destroy(outside, &row.tenant, &pin).await)?;
 		}
 		gone(
 			self.store
-				.delete_emptied(&row.tenant, &row.secret_resource)
+				.delete_emptied(outside, &row.tenant, &row.secret_resource)
 				.await,
 		)?;
 		self.finish_disconnection(owner, &row).await?;
@@ -1752,8 +1857,16 @@ impl Service {
 	}
 	/// The versions left to destroy. A disconnection that ran at the same time
 	/// may have deleted the resource already.
-	async fn held_versions(&self, row: &OAuthConnection) -> Result<Vec<String>> {
-		match self.store.versions(&row.tenant, &row.secret_resource).await {
+	async fn held_versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		row: &OAuthConnection,
+	) -> Result<Vec<String>> {
+		match self
+			.store
+			.versions(outside, &row.tenant, &row.secret_resource)
+			.await
+		{
 			Err(Error::NotFound(_)) => Ok(Vec::new()),
 			versions => versions,
 		}
@@ -1776,29 +1889,47 @@ impl Service {
 		}
 		deleted
 	}
-	pub async fn force_disconnect(&self, owner: &Owner, id: Uuid) -> Result<Disconnection> {
-		self.disconnect(owner, id).await
+	pub async fn force_disconnect(
+		&self,
+		outside: &mut crate::OutsideTx,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<Disconnection> {
+		self.disconnect(outside, owner, id).await
 	}
-	pub async fn retire_subject(&self, tenant: &str, subject: &str) -> Result<()> {
+	pub async fn retire_subject(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		subject: &str,
+	) -> Result<()> {
 		let owner = Owner {
 			tenant: tenant.into(),
 			subject: subject.into(),
 		};
 		let rows = self.repository.cancel_attempts_and_list(&owner).await?;
 		for row in rows {
-			self.disconnect(&owner, row.id).await?;
+			self.disconnect(outside, &owner, row.id).await?;
 		}
 		Ok(())
 	}
-	pub async fn retire_tenant(&self, tenant: &str) -> Result<()> {
+	pub async fn retire_tenant(&self, outside: &mut crate::OutsideTx, tenant: &str) -> Result<()> {
 		for owner in self.repository.owners(tenant).await? {
-			self.retire_subject(tenant, &owner.subject).await?;
+			self.retire_subject(outside, tenant, &owner.subject).await?;
 		}
 		for client in self.repository.dynamic_clients(tenant).await? {
-			for pin in self.store.versions(tenant, &client.secret_resource).await? {
-				gone(self.store.destroy(tenant, &pin).await)?;
+			for pin in self
+				.store
+				.versions(outside, tenant, &client.secret_resource)
+				.await?
+			{
+				gone(self.store.destroy(outside, tenant, &pin).await)?;
 			}
-			gone(self.store.delete(tenant, &client.secret_resource).await)?;
+			gone(
+				self.store
+					.delete(outside, tenant, &client.secret_resource)
+					.await,
+			)?;
 			self.repository
 				.delete_dynamic_client(tenant, client.id)
 				.await?;

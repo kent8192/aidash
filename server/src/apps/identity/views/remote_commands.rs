@@ -75,7 +75,12 @@ pub async fn delivery_chunk(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::delivery_chunk(service.runtime.clone(), peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			api::delivery_chunk(outside, service.runtime.clone(), peer.0, input).await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -91,5 +96,10 @@ pub async fn delivery_commit(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::delivery_commit(service.runtime.clone(), peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			api::delivery_commit(outside, service.runtime.clone(), peer.0, input).await,
+		)
+	}))
+	.await
 }

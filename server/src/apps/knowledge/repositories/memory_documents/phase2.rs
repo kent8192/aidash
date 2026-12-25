@@ -504,7 +504,11 @@ fn dirty_query() -> reinhardt::query::SelectStatement {
 		.limit(128)
 		.to_owned()
 }
-async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
+async fn run_dirty(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	rows: Vec<native::Row>,
+) -> Result<usize> {
 	let mut by_tenant = BTreeMap::<String, Vec<Uuid>>::new();
 	for row in rows {
 		by_tenant
@@ -514,7 +518,9 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 	}
 	let mut jobs = BTreeMap::new();
 	for (tenant, ids) in by_tenant {
-		let mut tx = pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let mut tx = pool
+			.begin_with(outside, &TenancyScope::tenant(&tenant)?)
+			.await?;
 		let tenant_enabled = candidates::tenant_dreaming_enabled(&mut tx, &tenant).await?;
 		for doc in documents(&mut tx, &tenant, ids).await? {
 			let scope = scope(&doc)?;
@@ -555,37 +561,60 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 	let pool = pool.clone();
 	parallel(jobs.into_values().collect(), move |job| {
 		let pool = pool.clone();
-		Box::pin(async move { run(&pool, job).await })
+		Box::pin(async move {
+			crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(async move { run(outside, &pool, job).await })
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?
+		})
 	})
 	.await
 }
 /// Orient using only changed inputs. The marker is written with the derived
 /// revision, never as an acknowledgement before processing.
-pub(crate) async fn sweep(pool: &Pool) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<usize> {
 	let maintenance = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let rows = native::query(&dirty_query().to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&maintenance))
+		.fetch_all(pool.in_scope_with(outside, &maintenance))
 		.await?;
-	run_dirty(pool, rows).await
+	run_dirty(outside, pool, rows).await
 }
 /// Run differential synthesis/rebuilds strictly within one Tenant (used after
 /// opt-in Episode Promotion and deterministic Unshare so unaffected Tenants are
 /// not touched).
-pub(crate) async fn sweep_tenant(pool: &Pool, tenant: &str) -> Result<usize> {
+pub(crate) async fn sweep_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+) -> Result<usize> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut query = dirty_query();
 	query.and_where(Expr::col("tenant").eq(tenant));
 	let rows = native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
-	run_dirty(pool, rows).await
+	run_dirty(outside, pool, rows).await
 }
-async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
-	run_job(pool, job).await.map(|(attempt, _)| attempt)
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: Job,
+) -> Result<Attempt> {
+	run_job(outside, pool, job)
+		.await
+		.map(|(attempt, _)| attempt)
 }
-async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftStatus)> {
+async fn run_job(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	job: Job,
+) -> Result<(Attempt, candidates::DraftStatus)> {
 	let tenant = TenancyScope::tenant(&job.tenant)?;
-	let mut tx = pool.begin(&tenant).await?;
+	let mut tx = pool.begin_with(outside, &tenant).await?;
 	let mut input = gather(&mut tx, &job).await?;
 	tx.commit().await?;
 	if input.undecided {
@@ -596,7 +625,7 @@ async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftSta
 	let pages = tokio::task::spawn_blocking(move || signal.consolidate())
 		.await
 		.map_err(|_| Error::SemanticUnavailable)?;
-	let mut tx = pool.begin(&tenant).await?;
+	let mut tx = pool.begin_with(outside, &tenant).await?;
 	// Even while sibling publishers wait on topic locks, this task must
 	// own exactly its own write transaction.
 	#[cfg(all(test, debug_assertions))]

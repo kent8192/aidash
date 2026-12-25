@@ -8,6 +8,7 @@ use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
+use aidash_server::database::test_root;
 use std::future::Future;
 
 fn worker(s: &Scenario) -> Harness {
@@ -28,7 +29,11 @@ fn results(run: &Run, name: &str) -> Vec<Value> {
 }
 
 async fn conductor(s: &Scenario) -> Run {
-	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await
+	})
+	.await
+	.unwrap()
 }
 
 /// The approval mode a Thread holds, if any.
@@ -41,14 +46,14 @@ async fn mode_of(s: &Scenario, thread: Uuid) -> Option<String> {
 }
 
 async fn run_of(s: &Scenario, task: Uuid) -> Run {
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.expect("the Task has a Run")
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.expect("the Task has a Run")
 }
 
 /// Tick the worker until `done` holds.
@@ -303,12 +308,15 @@ async fn team_stop_ends_the_team_and_a_stopped_team_takes_no_new_work(
 		run_of(probe, child).await.phase() == RunPhase::Cancelled
 	})
 	.await;
-	let task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(task.status.is_terminal(), "{:?}", task.status);
 }
 
@@ -363,9 +371,10 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	)
 	.await;
 	let root = conductor(&scenario).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let plan = source_plan();
 	let refused = authority
 		.task_plan_call(
@@ -433,9 +442,10 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		)
 		.await;
 	assert_eq!(status, 200, "{mode}");
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -484,15 +494,14 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	assert_eq!(status, 200, "{trigger}");
 	let hook = trigger;
 	let trigger: Uuid = serde_json::from_value(hook["id"].clone()).unwrap();
-	let worker = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| members.contains(&r.thread_id))
-		.unwrap();
+	let worker = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| members.contains(&r.thread_id))
+	.unwrap();
 	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
 		.await
 		.unwrap();
@@ -563,9 +572,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 	fixture: common::ApplicationFixture,
 ) {
 	let (scenario, root) = parked_conductor(&fixture).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -1552,12 +1562,15 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 		.await;
 	let new_task = second.recovery.team_tasks[0];
 	assert_ne!(new_task, old_task);
-	let old = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, old_task)
-		.await
-		.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, old_task)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	let applied = results(&second, "topology_apply");
 	assert!(
@@ -1696,25 +1709,28 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			"{}host-return:",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX
 		);
-		scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| {
-				assert!(
-					input
-						.content
-						.contains("Ended without work_return; the host returned its last message."),
-					"{}",
-					input.content
-				);
-				quoted_fields(&input.content, "host_returned").unwrap()
-			})
-			.collect::<Vec<_>>()
+		test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|input| input.idempotency_key.starts_with(&prefix))
+		.map(|input| {
+			assert!(
+				input
+					.content
+					.contains("Ended without work_return; the host returned its last message."),
+				"{}",
+				input.content
+			);
+			quoted_fields(&input.content, "host_returned").unwrap()
+		})
+		.collect::<Vec<_>>()
 	};
 	if corrected {
 		assert_eq!(

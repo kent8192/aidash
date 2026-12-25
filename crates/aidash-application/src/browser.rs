@@ -56,7 +56,7 @@ pub trait BrowserHost: Send + Sync {
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
-	async fn admit_call(&self, tool: &str) -> Result<()>;
+	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a
 	/// person; such a Run never loads or saves a Saved Site Sign-in (ADR 0164).
@@ -116,7 +116,7 @@ impl BrowserSessions {
 		if tool == HANDOVER_TOOL {
 			browser::validate_reason(input["reason"].as_str().unwrap_or_default())?;
 		}
-		host.admit_call(tool).await?;
+		host.admit_call(outside, tool).await?;
 		let mut state = self.lock(run, &host).await;
 		state.host = host;
 		ensure_started(outside, &mut state, run).await?;
@@ -238,7 +238,7 @@ impl BrowserSessions {
 			{
 				Ok(stopped) => {
 					if let Some(current) = stopped.storage_state {
-						save(browser, run, current).await;
+						save(outside, browser, run, current).await;
 					}
 				}
 				// Nothing to stop: the Pod lost it, or never had it.
@@ -300,7 +300,7 @@ async fn ensure_started(
 	let signins = state.host.site_signins();
 	let loaded = match (&person, &signins) {
 		(Some(person), Some(signins)) => signins
-			.load(&person.tenant, &person.person)
+			.load(outside, &person.tenant, &person.person)
 			.await
 			.unwrap_or_else(|error| {
 				// The browser still starts, signed out.
@@ -356,7 +356,7 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 		.browser_state(outside, &run.to_string())
 		.await
 	{
-		Ok(current) => save(browser, run, current.storage_state).await,
+		Ok(current) => save(outside, browser, run, current.storage_state).await,
 		Err(error) => {
 			tracing::warn!(%run, %error, "the browser's state was not read after a handover");
 			// The next call or the Run's end tries again.
@@ -367,12 +367,13 @@ async fn save_after_handover(outside: &mut crate::OutsideTx, state: &mut RunBrow
 
 /// Saves `current` for the person the Run acts for, if any. A failure is logged without the
 /// state; the Run's end saves again.
-async fn save(browser: &mut Browser, run: Uuid, current: Value) {
+async fn save(outside: &mut crate::OutsideTx, browser: &mut Browser, run: Uuid, current: Value) {
 	let (Some(person), Some(signins)) = (&browser.person, &browser.signins) else {
 		return;
 	};
 	match signins
 		.save(
+			outside,
 			&person.tenant,
 			&person.person,
 			browser.loaded.as_ref(),

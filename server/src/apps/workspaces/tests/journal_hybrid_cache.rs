@@ -238,24 +238,30 @@ async fn run_api_and_worker_hybrid_e2e(fixture: common::ApplicationFixture) {
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run_id = api_federation
-		.store
-		.runs(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == thread)
-		.unwrap()
-		.id;
+	let run_id = aidash_server::database::test_root(async |outside| {
+		api_federation
+			.store
+			.runs(outside, &aidash_application::tenancy::TEST_FIXTURE)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.thread_id == thread)
+	.unwrap()
+	.id;
 
 	// Drive real worker loop so Conductor applies plan (and runs `activity_cached` on `worker_cache`).
 	for _ in 0..40 {
 		let worked = Box::pin(worker.worker_once()).await.unwrap();
-		let run = worker_federation
-			.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, run_id)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			worker_federation
+				.store
+				.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if !worked {
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
@@ -271,11 +277,14 @@ async fn run_api_and_worker_hybrid_e2e(fixture: common::ApplicationFixture) {
 			run.causes
 		);
 	}
-	let root_after = worker_federation
-		.store
-		.run(&aidash_application::tenancy::TEST_FIXTURE, run_id)
-		.await
-		.unwrap();
+	let root_after = aidash_server::database::test_root(async |outside| {
+		worker_federation
+			.store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		root_after.phase(),
 		RunPhase::Waiting,

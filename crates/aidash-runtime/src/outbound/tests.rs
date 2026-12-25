@@ -46,12 +46,19 @@ impl OutboundRepository for Repository {
 			output_bytes: 0,
 		}
 	}
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		self.scans.fetch_add(1, Ordering::SeqCst);
 		self.entered.notify_one();
 		Ok(self.ids.clone())
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
+	async fn snapshot(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Record> {
 		self.snapshots.fetch_add(1, Ordering::SeqCst);
 		let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
 		self.maximum.fetch_max(active, Ordering::SeqCst);
@@ -100,7 +107,12 @@ impl OutboundRepository for Repository {
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
-	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {
+	async fn fail(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		message: &str,
+	) -> Result<()> {
 		assert_eq!(message, "OUTBOUND_EFFECT_UNCERTAIN");
 		Ok(())
 	}
@@ -118,6 +130,26 @@ impl OutboundTransport for Repository {
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
+}
+
+/// The loop would log every later refusal and never work again.
+#[rstest]
+#[tokio::test]
+async fn the_loop_ends_when_its_token_may_not_go_on() {
+	let repository = Arc::new(Repository::new(0, false));
+	let (_stop, receiver) = watch::channel(false);
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			outside
+				.exclusive_disposing("lost session", async || ((), false))
+				.await;
+			run(outside, repository.clone(), repository.clone(), receiver).await
+		},
+	))
+	.await;
+	assert!(matches!(ended, Err(Error::TemporaryDatabase(_))));
+	assert_eq!(repository.scans.load(Ordering::SeqCst), 1);
 }
 
 #[rstest]

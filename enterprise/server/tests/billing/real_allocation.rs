@@ -798,20 +798,23 @@ impl Dispatch {
 			.await;
 		assert_eq!(status, 200);
 		let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-		let bundles: Vec<_> = f
-			.registry
-			.list(
-				&name,
-				&aidash_server::registry::Search {
-					kind: Some("bundle".into()),
-					..Default::default()
-				},
-			)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|entry| entry.tags.iter().any(|tag| tag == "sandboxed"))
-			.collect();
+		let bundles: Vec<_> = test_root(async |outside| {
+			f.registry
+				.list(
+					outside,
+					&name,
+					&aidash_server::registry::Search {
+						kind: Some("bundle".into()),
+						..Default::default()
+					},
+				)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|entry| entry.tags.iter().any(|tag| tag == "sandboxed"))
+		.collect();
 		assert!(!bundles.is_empty());
 		let bindings: Vec<_> = bundles.iter().map(|entry| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":entry.id,"version":entry.version},"narrow":{}})).collect();
 		// The model is admitted but never invoked by this capability-only worker.
@@ -831,13 +834,18 @@ impl Dispatch {
 				json!({"model":{"id":"allocation-model","version":"1.0.0"},"instructions":"Model-neutral capability acceptance","bindings":bindings,"remove_default":[]}),
 			),
 		] {
-			f.registry.register(&name, serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Acceptance"},"schema":{},"config":config})).unwrap()).await.unwrap();
+			let entry = serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Acceptance"},"schema":{},"config":config})).unwrap();
+			test_root(async |outside| f.registry.register(outside, &name, entry).await)
+				.await
+				.unwrap();
 		}
-		let registered = f
-			.registry
-			.get(&name, "allocation-agent", "1.0.0")
-			.await
-			.unwrap();
+		let registered = test_root(async |outside| {
+			f.registry
+				.get(outside, &name, "allocation-agent", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		common::approve_agent_on(f, &tenant, &registered, &node).await;
 		// A separate work credential shares the actual area-owning Subject with
 		// the browser; revoking it must leave the browser's own credential live.
@@ -882,14 +890,16 @@ impl Dispatch {
 		)
 		.await;
 		assert_eq!(status, 200);
-		let run = f
-			.store
-			.runs(&TenancyScope::tenant(&tenant).unwrap())
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			f.store
+				.runs(outside, &TenancyScope::tenant(&tenant).unwrap())
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id.to_string() == task["id"].as_str().unwrap())
+		.unwrap();
 		Self {
 			tenant,
 			context,
@@ -1141,7 +1151,11 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 
 	// Acquire the real capacity barrier before the provider's normal idle stop.
 	// No authority transition is attempted while this lock is held.
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &dispatch.tenant)
 		.await
 		.unwrap();
@@ -1353,7 +1367,11 @@ async fn actual_allocation_receipts_reach_frozen_usage_before_independent_ack(
 		"authority loss must precede the real shell's natural/deadline completion"
 	);
 	assert!(evidence.receipt(&authority_uid, 0).is_none());
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &dispatch.tenant)
 		.await
 		.unwrap();
@@ -1480,15 +1498,17 @@ assert_eq!(only(&json!(native), &["operation_id","run_id","scratch_space_id","po
 		.await
 		.unwrap()
 	);
-	let run = d
-		.federation
-		.store
-		.runs(&TenancyScope::tenant(&dispatch.tenant).unwrap())
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.id == dispatch.run.id)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		d.federation
+			.store
+			.runs(outside, &TenancyScope::tenant(&dispatch.tenant).unwrap())
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.id == dispatch.run.id)
+	.unwrap();
 	assert!(run.state.phase().is_terminal());
 	evidence.record(json!({"kind":"run_terminal","run":run.id,"phase":run.state.phase().as_str()}));
 	let pending = controller

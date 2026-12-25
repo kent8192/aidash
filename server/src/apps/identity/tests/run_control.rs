@@ -3,6 +3,8 @@
 //! The owner's resume of every Run a suspension paused goes through the same checks (#876).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -79,12 +81,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -157,13 +159,14 @@ impl World {
 			pool: self.f.store.pool.clone(),
 		};
 		let node = common::default_node(&self.f.store, "acme").await;
-		let current = authorization
-			.catalog("acme", &node.node)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|binding| binding.entry_id == id)
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.catalog(outside, "acme", &node.node).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| binding.entry_id == id)
+		.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -182,10 +185,13 @@ impl World {
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -673,12 +679,12 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -698,7 +704,11 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await
 	.unwrap();
 	let name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let normalized = |entry: &aidash_server::registry::Entry| {
 		entry
 			.binding_normalization
@@ -735,15 +745,18 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await;
 
 	// Assert: the version keeps a consistent normalization, and its Run starts.
-	let migrated = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	let migrated = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	assert_eq!(migrated.config["bindings"], json!([]));
 	assert!(!normalized(&migrated));
 	common::subject_claim(&f, "acme", &task, &agent)
 		.await
 		.expect("the Run of the migrated Agent starts");
 	assert!(
-		f.store
-			.runs(&acme)
+		aidash_server::database::test_root(async |outside| f.store.runs(outside, &acme).await)
 			.await
 			.unwrap()
 			.iter()
@@ -830,10 +843,13 @@ async fn manual_recompaction_exposes_exhaustion_diagnostics_and_requires_matchin
 	assert_eq!(status, 403, "{body}");
 
 	let node = common::default_node(&w.f.store, "acme").await;
-	let current = aidash_server::authorization::Authorization {
-		pool: w.f.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let current = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: w.f.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -905,13 +921,16 @@ async fn ordinary_and_bulk_resume_and_explicit_scope_grant_no_manual_recompactio
 	assert_eq!(body["control"], "ACTIVE");
 	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
 	assert!(
-		w.f.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
-			.await
-			.unwrap()
-			.recovery
-			.manual_summary
-			.is_none()
+		aidash_server::database::test_root(async |outside| w
+			.f
+			.store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.await)
+		.await
+		.unwrap()
+		.recovery
+		.manual_summary
+		.is_none()
 	);
 
 	// Bulk suspended resume does not grant manual recompaction either.
@@ -923,13 +942,16 @@ async fn ordinary_and_bulk_resume_and_explicit_scope_grant_no_manual_recompactio
 	assert_eq!(body["runs"][0]["outcome"], "resumed");
 	assert!(manual_recompaction_events(&w.f, w.run).await.is_empty());
 	assert!(
-		w.f.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
-			.await
-			.unwrap()
-			.recovery
-			.manual_summary
-			.is_none()
+		aidash_server::database::test_root(async |outside| w
+			.f
+			.store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.await)
+		.await
+		.unwrap()
+		.recovery
+		.manual_summary
+		.is_none()
 	);
 
 	// Explicit run scope rejects manual recompaction.
@@ -1085,16 +1107,24 @@ async fn manual_recompaction_does_not_cascade_grants_to_subnodes(
 			.await
 			.is_empty()
 	);
-	let creator =
+	let creator = aidash_server::database::test_root(async |outside| {
 		w.f.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, w.run)
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, w.run)
 			.await
-			.unwrap();
-	let member =
+	})
+	.await
+	.unwrap();
+	let member = aidash_server::database::test_root(async |outside| {
 		w.f.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, member_run.id)
+			.run(
+				outside,
+				&aidash_application::tenancy::TEST_FIXTURE,
+				member_run.id,
+			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(creator.recovery.manual_summary.is_some());
 	assert!(member.recovery.manual_summary.is_none());
 }

@@ -92,13 +92,7 @@ pub(crate) async fn deliver(
 			.await?;
 		run
 	};
-	let limit = if continuation {
-		let tenant =
-			aidash_domain::tenancy::TenantName::new(lease.access_mut().identity.tenant.as_str())?;
-		f.new_run_message_limit(&run, &tenant).await?
-	} else {
-		f.run_message_limit(&run).await?
-	};
+	let limit = f.message_limit_in(&mut **lease.tx(), &run).await?;
 	RunInput::admit_channel_message(
 		&mut **lease.tx(),
 		f.config.deployment.as_str(),

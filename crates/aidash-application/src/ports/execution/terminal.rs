@@ -12,11 +12,15 @@ use uuid::Uuid;
 pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
-	async fn remote_grant(&mut self) -> Result<bool>;
-	async fn admit(&mut self) -> Result<()>;
-	async fn deliver_inputs(&mut self) -> Result<()>;
-	async fn task(&mut self) -> Result<Task>;
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task>;
+	async fn remote_grant(&mut self, outside: &mut crate::OutsideTx) -> Result<bool>;
+	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	async fn deliver_inputs(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
+	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;
+	async fn transition(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task>;
 	async fn finish_authority(&mut self, result: Result<TaskStatus>) -> Result<TaskStatus>;
 	async fn pause_authority(&mut self, failure: &AuthorityFailure) -> Result<()>;
 	/// End a stopped local Run and its Task under the claimed lease, which needs
@@ -36,10 +40,12 @@ pub trait TerminalRepository: Send + Sync {
 	/// Claim failure responsibility and retain the Visibility Epoch for delivery.
 	async fn claim_failure(
 		&self,
+		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>>;
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>>;
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()>;
-	async fn defer_inputs(&self, run: Uuid) -> Result<()>;
+	async fn pending_inputs(&self, outside: &mut crate::OutsideTx) -> Result<Option<RunMetadata>>;
+	async fn deliver_inputs(&self, outside: &mut crate::OutsideTx, run: &RunMetadata)
+	-> Result<()>;
+	async fn defer_inputs(&self, outside: &mut crate::OutsideTx, run: Uuid) -> Result<()>;
 }

@@ -42,6 +42,7 @@ struct Admission {
 
 /// Resolve the message destination from the live grant and its admission.
 async fn admit(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: &Admitted,
 	grant: Uuid,
@@ -53,9 +54,13 @@ async fn admit(
 			"this tool cannot deliver to another Node".into(),
 		));
 	}
-	use aidash_application::ports::authorization::source::grants::GrantRepository as _;
 	let node = admitted.sender.to_string();
-	let (mut access, description) = super::super::delivery_lease(f, &node, grant).await?;
+	let (mut access, description) =
+		crate::database::native::Open::lending(outside, async |outside| {
+			super::super::delivery_lease(outside, f, &node, grant).await
+		})
+		.await?
+		.split();
 	let agent = description.inspection.agent.clone();
 	let result: Result<Admission> = async {
 		let request =
@@ -83,12 +88,15 @@ async fn admit(
 			let thread = access.thread(task.thread_id).await?;
 			access.require(&thread, "message.create").await?;
 		}
-		let row = crate::bootstrap::peer_home_execution_repository(f)
-			.source_grant(grant, &node)
-			.await?
-			.ok_or(crate::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			))?;
+		let row = crate::apps::identity::repositories::remote_grants::persistence::source_grant_in(
+			&mut **access.tx,
+			grant,
+			&node,
+		)
+		.await?
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		let node_id = f
 			.config
 			.deployment
@@ -137,8 +145,13 @@ fn repository<'a>(
 }
 
 /// The description a staged delivery was opened with, from its record.
-async fn stored(f: &Federation, admitted: &Admitted, id: Uuid) -> Result<Option<Description>> {
-	transfer::incoming(f, &admitted.receiver.node, id).await
+async fn stored(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	admitted: &Admitted,
+	id: Uuid,
+) -> Result<Option<Description>> {
+	transfer::incoming(outside, f, &admitted.receiver.node, id).await
 }
 
 fn key(input_key: &str) -> Result<()> {
@@ -157,7 +170,15 @@ pub(crate) async fn prepare(
 ) -> Result<Value> {
 	key(&input.key)?;
 	let tool = input.purpose.tool();
-	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
+	let admission = admit(
+		outside,
+		&f,
+		&admitted,
+		input.grant_id,
+		input.admission_id,
+		tool,
+	)
+	.await?;
 	let bytes = deliveries::check_manifest(&input.purpose, &input.files)?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
@@ -168,7 +189,7 @@ pub(crate) async fn prepare(
 		&input.files,
 	);
 	let node = admitted.sender.to_string();
-	let description = match stored(&f, &admitted, id).await? {
+	let description = match stored(outside, &f, &admitted, id).await? {
 		Some(existing) => {
 			if existing.input_digest != digest {
 				return Err(crate::Error::Conflict(
@@ -213,6 +234,7 @@ pub(crate) async fn prepare(
 	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::prepare(
+		outside,
 		&repository,
 		&node,
 		Identity {
@@ -226,12 +248,14 @@ pub(crate) async fn prepare(
 
 /// Stage one chunk. The bytes of a chunk are checked against what the first request staged.
 pub(crate) async fn chunk(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryChunk,
 ) -> Result<Value> {
 	key(&input.key)?;
 	admit(
+		outside,
 		&f,
 		&admitted,
 		input.grant_id,
@@ -240,7 +264,7 @@ pub(crate) async fn chunk(
 	)
 	.await?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
-	let description = stored(&f, &admitted, id)
+	let description = stored(outside, &f, &admitted, id)
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	let digest = description.input_digest.clone();
@@ -248,6 +272,7 @@ pub(crate) async fn chunk(
 	let repository = repository(&f, &admitted, input.grant_id, description);
 	receiver::require_admission(&repository)?;
 	receiver::chunk(
+		outside,
 		&repository,
 		&node,
 		Chunk {
@@ -264,13 +289,22 @@ pub(crate) async fn chunk(
 
 /// Store a staged delivery. A repeat returns the receipt the first commit made.
 pub(crate) async fn commit(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: DeliveryOpen,
 ) -> Result<Value> {
 	key(&input.key)?;
 	let tool = input.purpose.tool();
-	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
+	let admission = admit(
+		outside,
+		&f,
+		&admitted,
+		input.grant_id,
+		input.admission_id,
+		tool,
+	)
+	.await?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
 		input.grant_id,
@@ -279,7 +313,7 @@ pub(crate) async fn commit(
 		&input.purpose,
 		&input.files,
 	);
-	let description = stored(&f, &admitted, id)
+	let description = stored(outside, &f, &admitted, id)
 		.await?
 		.ok_or_else(|| crate::Error::NotFound("transfer unavailable".into()))?;
 	if description.input_digest != digest {
@@ -295,12 +329,13 @@ pub(crate) async fn commit(
 		input_digest: digest,
 	};
 	if let Purpose::CompletionAttachments { message_id } = &input.purpose {
-		let staged = receiver::staged_parts(&repository, &node, identity.clone()).await?;
+		let staged = receiver::staged_parts(outside, &repository, &node, identity.clone()).await?;
 		let (description, files) = match staged {
 			receiver::Parts::Committed(view) => return Ok(view),
 			receiver::Parts::Ready { description, files } => (description, files),
 		};
 		let receipt = stage_completion(
+			outside,
 			&f,
 			&node,
 			&input,
@@ -310,7 +345,7 @@ pub(crate) async fn commit(
 			files,
 		)
 		.await?;
-		return receiver::settle(&repository, &node, identity, receipt)
+		return receiver::settle(outside, &repository, &node, identity, receipt)
 			.await
 			.map_err(Into::into);
 	}
@@ -324,11 +359,12 @@ pub(crate) async fn commit(
 		));
 	};
 	let (description, files) =
-		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
+		match receiver::staged_parts(outside, &repository, &node, identity.clone()).await? {
 			receiver::Parts::Committed(view) => return Ok(view),
 			receiver::Parts::Ready { description, files } => (description, files),
 		};
 	let receipt = post_message(
+		outside,
 		&f,
 		&node,
 		&input,
@@ -339,7 +375,7 @@ pub(crate) async fn commit(
 		files,
 	)
 	.await?;
-	receiver::settle(&repository, &node, identity, receipt)
+	receiver::settle(outside, &repository, &node, identity, receipt)
 		.await
 		.map_err(Into::into)
 }
@@ -350,6 +386,7 @@ pub(crate) async fn commit(
 /// finds the same attachments and the same message and posts nothing twice.
 #[allow(clippy::too_many_arguments)]
 async fn post_message(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	node: &str,
 	input: &DeliveryOpen,
@@ -361,8 +398,12 @@ async fn post_message(
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 	let id = description.transfer_id;
-	let (access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
-	let mut lease = crate::collaboration::access::Lease::from_access(access);
+	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+		super::super::delivery_lease(outside, f, node, input.grant_id).await
+	})
+	.await?
+	.split();
+	let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
 	let result: Result<Value> = async {
 		let thread = admission.thread;
 		let resource = lease.access_mut().thread(thread).await?;
@@ -498,10 +539,11 @@ async fn post_message(
 		}))
 	}
 	.await;
-	lease.finish(result).await
+	access.finish(result).await
 }
 
 async fn stage_completion(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	node: &str,
 	input: &DeliveryOpen,
@@ -512,7 +554,11 @@ async fn stage_completion(
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
 	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
-	let (mut access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
+	let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
+		super::super::delivery_lease(outside, f, node, input.grant_id).await
+	})
+	.await?
+	.split();
 	let result = async {
 		let resource = access.thread(admission.thread).await?;
 		access.require(&resource, "message.create").await?;

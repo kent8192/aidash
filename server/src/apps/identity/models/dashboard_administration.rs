@@ -198,12 +198,13 @@ impl DashboardRegistrationRequest {
 	/// Reads the identity's Mappings in every Tenant to decide whether an
 	/// approved request is still in force.
 	pub(crate) async fn submit(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		identity: Uuid,
 		tenant: Option<String>,
 	) -> Result<Registration> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityTenants);
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			// One identity lock serializes duplicate submissions without extending
 			// the original seven-day deadline.
 			let identities = crate::database::lock_order::query_optional(
@@ -292,9 +293,13 @@ impl DashboardRegistrationRequest {
 	/// One page of pending requests, newest first, with the groups each
 	/// Invitation proposed, which may be in any Tenant. An identity may wait
 	/// on every Tenant at once, so the queue is never loaded whole.
-	pub(crate) async fn pending(db: &Pool, offset: u64) -> Result<Vec<PendingRegistration>> {
+	pub(crate) async fn pending(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		offset: u64,
+	) -> Result<Vec<PendingRegistration>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			let now = database_time(tx).await?;
 			let pending = Self::objects()
 				.filter(Self::field_status().eq("pending"))
@@ -340,6 +345,7 @@ impl DashboardRegistrationRequest {
 	/// the subject that External Identity was previously mapped to.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn approve(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		input: Approval,
@@ -353,12 +359,12 @@ impl DashboardRegistrationRequest {
 		let exclusive = match actor.tenant_administrator() {
 			Some(administrator) => {
 				administrator
-					.may_change(db, tenant_administration::REGISTRATION_APPROVE)
+					.may_change(outside, db, tenant_administration::REGISTRATION_APPROVE)
 					.await?
 			}
 			None => true,
 		};
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			let administrator = actor.tenant_administrator();
 			// This read only names the rows to lock, which every check below
 			// needs before the administrator's own rows (ADR 0256).
@@ -690,6 +696,7 @@ impl DashboardRegistrationRequest {
 	/// Scope. Display retention, which depends on every Tenant's Mappings, runs
 	/// after the decision commits.
 	pub(crate) async fn reject(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		actor: &AdministrationActor,
@@ -701,7 +708,7 @@ impl DashboardRegistrationRequest {
 			None => TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration),
 		};
 		let (registration, identity) = db
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let administrator = actor.tenant_administrator();
 				let policy = match administrator {
 					Some(administrator) => Some(administrator.lock_policy(tx, false).await?),
@@ -783,7 +790,7 @@ impl DashboardRegistrationRequest {
 				Ok((row.contract(), identity))
 			})
 			.await?;
-		DashboardIdentity::enforce_identity_retention(db, identity, idle_seconds).await?;
+		DashboardIdentity::enforce_identity_retention(outside, db, identity, idle_seconds).await?;
 		Ok(registration)
 	}
 }
@@ -1116,12 +1123,13 @@ impl DashboardIdentity {
 	/// locking every mapped External Identity on each pass. `idle_seconds` follows
 	/// [`Self::clear_display_without_basis`].
 	pub(crate) async fn enforce_display_retention(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		idle_seconds: Option<i64>,
 	) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 		let candidates = db
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let now = database_time(tx).await?;
 				let mut authorized: BTreeSet<Uuid> = DashboardMapping::objects()
 					.filter(DashboardMapping::field_enabled().eq(true))
@@ -1168,7 +1176,7 @@ impl DashboardIdentity {
 			})
 			.await?;
 		for identity in candidates {
-			Self::enforce_identity_retention(db, identity, idle_seconds).await?;
+			Self::enforce_identity_retention(outside, db, identity, idle_seconds).await?;
 		}
 		Ok(())
 	}
@@ -1177,12 +1185,13 @@ impl DashboardIdentity {
 	/// Retention reads the identity's Mappings in every Tenant.
 	#[tracing::instrument(skip_all)]
 	pub(crate) async fn enforce_identity_retention(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		identity: Uuid,
 		idle_seconds: Option<i64>,
 	) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			let row = Self::objects()
 				.filter(Self::field_id().eq(identity))
 				.all_with_db(tx)
@@ -1244,12 +1253,13 @@ impl DashboardIdentity {
 
 	/// Performs a Deployment Administrator's Display Erasure, keeping the first erasure's trace.
 	pub(crate) async fn erase_display(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		actor: String,
 	) -> Result<IdentityView> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let mut locked = Self::lock_each(
 				tx,
 				std::iter::once((id, LockMode::Update)).chain(actor_identity(None, origin)),
@@ -1355,9 +1365,13 @@ impl DashboardMapping {
 	}
 
 	/// The Tenant of a Mapping, found in a read-only Deployment Scope.
-	pub(crate) async fn tenant_of(db: &Pool, id: Uuid) -> Result<Option<String>> {
+	pub(crate) async fn tenant_of(
+		outside: &mut aidash_application::OutsideTx,
+		db: &Pool,
+		id: Uuid,
+	) -> Result<Option<String>> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			Ok(Self::find(tx, id).await?.map(|mapping| mapping.tenant))
 		})
 		.await
@@ -1390,6 +1404,7 @@ impl DashboardMapping {
 	/// Administrator names only the Mapping, so a read-only lookup finds its
 	/// Tenant first, and the change rechecks it.
 	pub(crate) async fn disable(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		id: Uuid,
 		revision: i64,
@@ -1398,7 +1413,7 @@ impl DashboardMapping {
 	) -> Result<()> {
 		let tenant = match actor.tenant_administrator() {
 			Some(administrator) => administrator.tenant().to_owned(),
-			None => Self::tenant_of(db, id)
+			None => Self::tenant_of(outside, db, id)
 				.await?
 				.ok_or_else(|| Error::Conflict("mapping revision changed".into()))?,
 		};
@@ -1406,12 +1421,12 @@ impl DashboardMapping {
 		let exclusive = match actor.tenant_administrator() {
 			Some(administrator) => {
 				administrator
-					.may_change(db, tenant_administration::MAPPING_DISABLE)
+					.may_change(outside, db, tenant_administration::MAPPING_DISABLE)
 					.await?
 			}
 			None => true,
 		};
-		db.atomic(&scope, async |tx| {
+		db.atomic_with(outside, &scope, async |tx| {
 			let administrator = actor.tenant_administrator();
 			// A Tenant Administrator raises the flag of an Authority Change with
 			// its exclusive policy lock, which also serializes two administrators
@@ -1642,13 +1657,14 @@ impl DashboardDeploymentAdministratorGrant {
 	}
 
 	pub(crate) async fn change_enabled(
+		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
 		identity: Uuid,
 		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
-		db.atomic(&TenancyScope::NoTenant, async |tx| {
+		db.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let mut locked = DashboardIdentity::lock_each(
 				tx,
 				std::iter::once((identity, LockMode::Update)).chain(actor_identity(None, origin)),

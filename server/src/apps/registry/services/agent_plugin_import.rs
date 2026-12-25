@@ -271,6 +271,7 @@ pub async fn list_tools(
 				aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
 			{
 				match crate::apps::execution::repositories::mcp_connections::for_owner(
+					outside,
 					store,
 					&owner,
 					&resource,

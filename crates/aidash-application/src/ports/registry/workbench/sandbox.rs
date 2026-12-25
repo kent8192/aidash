@@ -80,7 +80,7 @@ pub trait SandboxRepository: Send + Sync {
 		work: SandboxScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// This is the original atomic payload purge and abandoned-active-slot cleanup.
-	async fn purge(&self) -> Result<u64>;
+	async fn purge(&self, outside: &mut crate::OutsideTx) -> Result<u64>;
 }
 
 pub async fn with_sandbox<'o, T: Send + 'static>(

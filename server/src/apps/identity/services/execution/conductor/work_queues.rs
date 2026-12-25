@@ -8853,6 +8853,7 @@ async fn prepare_node_deliveries(
 }
 
 async fn dispatch_node(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	creator: &Run,
 	card: Uuid,
@@ -8872,7 +8873,7 @@ async fn dispatch_node(
 		));
 	};
 	let metadata = creator.metadata();
-	let open = super::super::DeliveryGuard::begin(f, &metadata);
+	let open = super::super::DeliveryGuard::begin(outside, f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
 		let authority = guard
@@ -8880,6 +8881,7 @@ async fn dispatch_node(
 			.ok_or_else(|| Error::Internal("a dispatch guard holds no local authority".into()))?;
 		authority
 			.delegate_selected(
+				outside,
 				f,
 				creator,
 				task,
@@ -8888,30 +8890,34 @@ async fn dispatch_node(
 				model.as_ref(),
 			)
 			.await?;
-		// The peer call released the lease. Only acknowledge the same grant
+		// The peer call held no transaction. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
-		let mut slot = authority.access.write().await;
-		let access = slot.active_mut()?;
-		if teams::lock_open_root(access, card).await?
-			&& let Some(mut state) = super::saved(access, card).await?
-			&& let Some(PendingNode::Dispatch { task: id, .. }) =
-				state.runtime.pending_nodes.get(&key)
-			&& *id == task
-		{
-			deliveries::acknowledge_node(&mut state.runtime, &key, task);
-			state.persist_in(&mut **access.tx, card).await?;
-			state
-				.change(
-					&mut **access.tx,
-					JournalChange::NodeDelivery {
-						key,
-						delivery: None,
-					},
-					format!("queue-node-ack:{task}"),
-				)
-				.await?;
+		let mut phase = authority.phase(outside).await?;
+		let acknowledged = async {
+			let access: &mut Access = &mut phase;
+			if teams::lock_open_root(access, card).await?
+				&& let Some(mut state) = super::saved(access, card).await?
+				&& let Some(PendingNode::Dispatch { task: id, .. }) =
+					state.runtime.pending_nodes.get(&key)
+				&& *id == task
+			{
+				deliveries::acknowledge_node(&mut state.runtime, &key, task);
+				state.persist_in(&mut **access.tx, card).await?;
+				state
+					.change(
+						&mut **access.tx,
+						JournalChange::NodeDelivery {
+							key,
+							delivery: None,
+						},
+						format!("queue-node-ack:{task}"),
+					)
+					.await?;
+			}
+			Ok(())
 		}
-		Ok(())
+		.await;
+		phase.finish(acknowledged).await
 	}
 	.await;
 	guard.finish(result).await
@@ -9005,14 +9011,20 @@ async fn with_pass_access<T>(
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<Option<T>> {
 	let metadata = creator.metadata();
+	let Some(grant) = super::super::grant(outside, store, &metadata).await? else {
+		return Ok(None);
+	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		work,
 	)
@@ -9049,6 +9061,7 @@ async fn card_pass(
 			async {
 				for (key, delivery) in dispatches {
 					Box::pin(dispatch_node(
+						outside,
 						f,
 						&creator,
 						root_thread_id,
@@ -9098,7 +9111,7 @@ async fn subnode_pass_once(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<Option<(Run, BTreeMap<String, PendingNode>, bool)>> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let creator_run = match f.store.run(scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
@@ -9188,7 +9201,7 @@ async fn subnode_pass_once(
 		Ok(Some(dispatches)) => Ok(dispatches),
 		Err(error) => Err(error),
 	};
-	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
+	let dispatches = recipient::retire_bindings(outside, &f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
@@ -9310,6 +9323,7 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 /// Card locks are taken only here, never inside a Profile Coordinator change
 /// (ADR 0252 §6). A Run of its own is activated by the change that wakes it.
 pub(crate) async fn drain_external_agent_profile_wakes(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
@@ -9332,7 +9346,7 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let due = external_agent_profiles::due_profiles(tx.as_mut(), now, after, PAGE).await?;
 		tx.commit().await?;
 		let Some((due_at, id, _)) = due.last() else {
@@ -9342,14 +9356,14 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 		for (_, id, tenant) in due {
 			report(
 				id,
-				external_agent_profiles::tick(&f.store, &tenant, id, now).await,
+				external_agent_profiles::tick(outside, &f.store, &tenant, id, now).await,
 			);
 		}
 	}
 
 	let mut after = None;
 	loop {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let cards =
 			external_agent_profiles::list_ready_cards(tx.as_mut(), after.as_ref(), PAGE).await?;
 		tx.commit().await?;
@@ -9383,8 +9397,8 @@ async fn drain_card_profile_wakes(
 	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
+		let subnode = super::journal::read(&mut **tx, root_thread_id)
 			.await?
 			.and_then(|s| s.subnode);
 		let creator = match subnode {
@@ -9397,7 +9411,7 @@ async fn drain_card_profile_wakes(
 						.and_where(Expr::col("state").eq("active"))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?
 			}
 			None => None,
@@ -9406,7 +9420,7 @@ async fn drain_card_profile_wakes(
 		creator
 	};
 	let Some(creator_run_id) = creator else {
-		let mut tx = f.store.pool.begin(&scope).await?;
+		let mut tx = f.store.pool.begin_with(outside, &scope).await?;
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
@@ -9415,7 +9429,7 @@ async fn drain_card_profile_wakes(
 		tx.commit().await?;
 		return Ok(());
 	};
-	let creator_run = match f.store.run(&scope, creator_run_id).await {
+	let creator_run = match f.store.run(outside, &scope, creator_run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(e) => return Err(e),
@@ -9681,14 +9695,19 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 				evaluate_one(outside, f, &tenant, id, now).await?;
 			}
 			if !more {
-				for (id, tenant, sequence) in
-					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
+				for (id, tenant, sequence) in Box::pin(outbox::legacy_recovery_cards(
+					outside,
+					&f.store,
+					&scope,
+					&seen_cards,
+				))
+				.await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
+				Box::pin(drain_external_agent_profile_wakes(outside, f, now)).await?;
 				return Ok(());
 			}
 		}
@@ -9772,6 +9791,7 @@ async fn evaluate_card(
 	// An item that cannot settle must not stop the queue's pilot as well.
 	if gates {
 		Box::pin(pilot::verify_samples(
+			outside,
 			f,
 			&scope,
 			root_thread_id,

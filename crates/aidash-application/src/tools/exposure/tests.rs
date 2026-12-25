@@ -42,11 +42,17 @@ impl ToolOperations for Operations {
 		NODE.parse().unwrap()
 	}
 
-	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
+	async fn subnode_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &crate::subnodes::Command,
+	) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}
 	async fn subnode_create(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &crate::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
@@ -60,16 +66,23 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &Search,
 		_: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value> {
 		panic!("unexpected tool effect: discover")
 	}
-	async fn create_task(&self, _: &str, _: &NewTask) -> Result<Task> {
+	async fn create_task(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &NewTask,
+	) -> Result<Task> {
 		panic!("unexpected tool effect: create_task")
 	}
 	async fn assign(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		_: &str,
 		_: &str,
@@ -79,6 +92,7 @@ impl ToolOperations for Operations {
 	}
 	async fn delegate_with_key(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: Uuid,
 		_: &str,
@@ -87,29 +101,51 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: delegate")
 	}
-	async fn message(&self, _: &str, _: &str) -> Result<()> {
+	async fn message(&self, _outside: &mut crate::OutsideTx, _: &str, _: &str) -> Result<()> {
 		panic!("unexpected tool effect: message")
 	}
-	async fn observation(&self, _: usize, _: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: observation")
 	}
-	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
+	async fn read_record_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: read_record_chunk")
 	}
-	async fn human_request(&self, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> Result<HumanRequest> {
 		panic!("unexpected tool effect: human_request")
 	}
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		Ok(self.specifications.clone())
 	}
-	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
+	async fn intrinsic_subnode_specifications(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<BTreeMap<String, ToolSpec>> {
 		Ok(self.intrinsic.clone())
 	}
-	async fn direct_skills(&self) -> Result<Vec<DirectSkill>> {
+	async fn direct_skills(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<DirectSkill>> {
 		Ok(self.direct.clone())
 	}
 	async fn direct_skill_file(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		skill_id: Uuid,
 		digest: &str,
 		path: &str,

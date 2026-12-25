@@ -1,4 +1,7 @@
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::{Authorization, identity::SubjectIdentity},
@@ -63,7 +66,11 @@ impl TestEnv {
 				"resources": {"kinds": ["*"]}
 			}]
 		});
-		let current_revision = auth.snapshot("acme").await.unwrap().revision;
+		let current_revision =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap()
+				.revision;
 		auth.replace(
 			"acme",
 			current_revision,
@@ -72,14 +79,18 @@ impl TestEnv {
 		)
 		.await
 		.unwrap();
-		let alice_cred = auth
-			.issue_credential("acme", "alice", 3600, "fixture")
-			.await
-			.unwrap();
-		let bob_cred = auth
-			.issue_credential("acme", "bob", 3600, "fixture")
-			.await
-			.unwrap();
+		let alice_cred = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
+		let bob_cred = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "bob", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let alice = SubjectIdentity {
 			http_session: None,
 			tenant: "acme".into(),
@@ -122,7 +133,11 @@ impl TestEnv {
 		let auth = Authorization {
 			pool: self.store.pool.clone(),
 		};
-		let revision = auth.snapshot("acme").await.unwrap().revision;
+		let revision =
+			crate::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+				.await
+				.unwrap()
+				.revision;
 		auth.replace(
 			"acme",
 			revision,
@@ -195,7 +210,9 @@ impl TestEnv {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		self.store.run(&self.scope, run_id).await.unwrap()
+		test_root(async |outside| self.store.run(outside, &self.scope, run_id).await)
+			.await
+			.unwrap()
 	}
 
 	async fn create_area(&self, run: &Run, owner: &str) -> Uuid {

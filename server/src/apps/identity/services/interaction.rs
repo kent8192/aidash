@@ -434,15 +434,15 @@ pub async fn message_keyed(
 	let (run, existing_message) = preflight;
 	let home = crate::federation::Home::new(f.clone(), run.clone());
 	if existing_message.is_some() {
-		if let Err(error) = f.deliver_run_messages(&run).await {
+		if let Err(error) = f.deliver_run_messages(outside, &run).await {
 			tracing::warn!(run_id=%id, %error, "accepted scoped run message awaits home delivery");
 		}
 		f.notify.notify_waiters();
 		return Ok(());
 	}
 	let limit = async {
-		f.require_terminal_safe_delivery(&run).await?;
-		f.run_message_limit(&run).await
+		f.require_terminal_safe_delivery(outside, &run).await?;
+		f.run_message_limit(outside, &run).await
 	}
 	.await?;
 	// Fetch only after the authorized preflight. Import and the new admission
@@ -450,9 +450,9 @@ pub async fn message_keyed(
 	let history = if home.local() {
 		Vec::new()
 	} else {
-		f.historical_run_message_batch(&run).await?
+		f.historical_run_message_batch(outside, &run).await?
 	};
-	if !home.local() && !home.reserve_run_message(&key, content).await? {
+	if !home.local() && !home.reserve_run_message(outside, &key, content).await? {
 		return Err(Error::Conflict(
 			"remote home cannot reserve run messages during task termination".into(),
 		));
@@ -487,7 +487,7 @@ pub async fn message_keyed(
 	.await;
 	if let Err(error) = outcome {
 		if matches!(error, Error::Conflict(_))
-			&& f.recover_historical_run_message(&run, &key, content)
+			&& f.recover_historical_run_message(outside, &run, &key, content)
 				.await?
 		{
 			// Historical recovery is an accepted input, so keep its home fence.
@@ -495,17 +495,17 @@ pub async fn message_keyed(
 			if !home.local() {
 				match f
 					.store
-					.run_input_sequence(&identity.tenancy()?, id, &key, content)
+					.run_input_sequence(outside, &identity.tenancy()?, id, &key, content)
 					.await
 				{
 					Ok(_) => {
 						// The admission may have committed even if its client observed
 						// a late database error. Keep the fence and recover its sequence.
-						home.commit_run_message(&key, content).await?;
+						home.commit_run_message(outside, &key, content).await?;
 						return Ok(());
 					}
 					Err(Error::Conflict(_)) => {
-						home.release_run_messages(std::slice::from_ref(&key))
+						home.release_run_messages(outside, std::slice::from_ref(&key))
 							.await?;
 					}
 					Err(check_error) => return Err(check_error),
@@ -518,9 +518,9 @@ pub async fn message_keyed(
 	// through Federation::admit_run_message, so promote the home fence before
 	// treating later delivery as best effort.
 	if !home.local() {
-		home.commit_run_message(&key, content).await?;
+		home.commit_run_message(outside, &key, content).await?;
 	}
-	if let Err(error) = f.deliver_run_messages(&run).await {
+	if let Err(error) = f.deliver_run_messages(outside, &run).await {
 		tracing::warn!(run_id=%id, %error, "accepted scoped run message awaits home delivery");
 	}
 	f.notify.notify_waiters();
@@ -667,7 +667,7 @@ async fn answer_request(
 		AnswerPlan::Done(request) => request,
 		AnswerPlan::CheckHandover { run, response } => {
 			let root = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-				&f.store, &run,
+				outside, &f.store, &run,
 			)
 			.await?;
 			if root.is_none_or(|owner| {
@@ -824,6 +824,7 @@ async fn answer_request(
 				&f.store, service, &authority,
 			)
 			.put_setting(
+				outside,
 				id,
 				&identity.tenant,
 				&name,
@@ -849,6 +850,7 @@ async fn answer_request(
 			.is_some_and(|value| value.get("outcome").and_then(Value::as_str) == Some("saved"))
 		&& let Err(error) =
 			crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+				outside,
 				&f.store,
 				&identity.tenant,
 			)
@@ -1097,7 +1099,7 @@ async fn resumable_run(
 	let Some(run) = local else {
 		return Ok(Some((run_id, None)));
 	};
-	let proven = match super::execution::proof_for_run(&f.store, &run).await {
+	let proven = match super::execution::proof_for_run(outside, &f.store, &run).await {
 		Ok(Some(proof)) => {
 			let revision = proof.snapshot.revision;
 			proof.finish(Ok(())).await?;
@@ -1177,7 +1179,7 @@ pub(crate) async fn task_goal(
 	})
 	.await?;
 	if let Some(resend) = resend {
-		send_resume(f, identity, id, resend).await?;
+		send_resume(outside, f, identity, id, resend).await?;
 	}
 	if changed {
 		f.notify.notify_waiters();
@@ -1244,6 +1246,7 @@ async fn settled_run(access: &mut Access, task: Uuid) -> Result<Option<Uuid>> {
 /// answer that got lost is repeated by the next request, and a refusal ends the
 /// Task again as it was, because no attempt started.
 async fn send_resume(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task: Uuid,
@@ -1252,6 +1255,7 @@ async fn send_resume(
 	use aidash_domain::federation::execution::admission::RemoteExecutionControl;
 	let resume = resend.resume;
 	let sent = aidash_application::authorization::home::control(
+		outside,
 		&crate::bootstrap::home_execution_repository(
 			f,
 			super::identity::Actor::Subject(identity.clone()),
@@ -1276,7 +1280,11 @@ async fn send_resume(
 				| aidash_application::Error::Invalid(_)
 				| aidash_application::Error::NotFound(_)
 		) {
-		let mut tx = f.store.pool.begin(&identity.tenancy()?).await?;
+		let mut tx = f
+			.store
+			.pool
+			.begin_with(outside, &identity.tenancy()?)
+			.await?;
 		crate::apps::workspaces::repositories::goals::resume::withdraw_in(
 			tx.as_mut(),
 			&identity.tenant,

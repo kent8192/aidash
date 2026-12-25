@@ -303,13 +303,18 @@ impl Attempt {
 		Ok(())
 	}
 
-	pub(super) async fn retry(&mut self, store: &Store, scope: &TenancyScope) -> Result<()> {
+	pub(super) async fn retry(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		scope: &TenancyScope,
+	) -> Result<()> {
 		let next = Uuid::new_v4();
 		self.usage.attempt = next;
 		self.usage.lease = next;
 		store
 			.control_pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				let refused = UsageOutcome::Rejected {
 					class: "provider_refused".into(),
 				};
@@ -526,7 +531,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		let (mut attempt, charge) = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let node = crate::apps::identity::repositories::nodes::default_of(tx, &self.tenant)
 					.await?;
 				let owner = Attribution::node(self.tenant.clone(), node.name.to_string());
@@ -584,7 +589,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 			.await;
 		self.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				if finish_auxiliary(tx, &attempt, &result).await?
 					&& !matches!(usage, UsageOutcome::Rejected { .. })
 				{
@@ -607,12 +612,15 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 
 /// Recover auxiliary dispatches that outlived their provider deadline. Costs
 /// are posted only when a provider report arrives, including a late report.
-pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
+pub(crate) async fn recover_auxiliary(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	use aidash_application::tenancy::DeploymentScopeReason;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	store
 		.control_pool
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			let now = chrono::Utc::now();
 			let expired = Expr::col("recovery_after")
 				.lt(Expr::value(now))
