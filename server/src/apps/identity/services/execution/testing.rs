@@ -207,6 +207,23 @@ pub async fn delegate_external(
 }
 
 impl super::StepAuthority {
+	/// Run `work` as a step that calls tools does: its root starts first, and the
+	/// lease opens and ends inside that root. A root cannot start beside a lease.
+	async fn under_tool_lease<T>(
+		&self,
+		work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> Result<T>,
+	) -> Result<T> {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.0.take_back().await?;
+				let result = work(outside).await;
+				self.0.release().await?;
+				result
+			},
+		))
+		.await
+	}
+
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.
 	pub async fn task_plan_call(
@@ -222,18 +239,12 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		// The harness opens the execution lease again before dispatching a tool.
-		self.0.take_back().await?;
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(outside, f, run, operation, input, key)
+				.await
+		})
+		.await
 	}
 
 	/// Ask a person what became of tool call `call`, as the Conductor's
@@ -246,17 +257,12 @@ impl super::StepAuthority {
 		prompt: &str,
 		key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		self.0.take_back().await?;
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.ask_lost_call(outside, f, run, call, prompt, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.ask_lost_call(outside, f, run, call, prompt, key)
+				.await
+		})
+		.await
 	}
 
 	/// Run a team operation (`goal_propose`, `topology_check`,
@@ -291,17 +297,12 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.0.take_back().await?;
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(outside, f, run, operation, input, key)
+				.await
+		})
+		.await
 	}
 
 	/// Commit the same local handoff as the worker and lose just the volatile
@@ -445,24 +446,19 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		self.0.take_back().await?;
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
-					.conduct_from_tool(
-						outside,
-						f,
-						run,
-						"team_stop",
-						serde_json::json!({"reason":reason}),
-						key,
-					)
-					.await
-			}),
-		)
-		.await;
-		self.0.release().await?;
-		result
+		self.under_tool_lease(async |outside| {
+			self.0
+				.conduct_from_tool(
+					outside,
+					f,
+					run,
+					"team_stop",
+					serde_json::json!({"reason":reason}),
+					key,
+				)
+				.await
+		})
+		.await
 	}
 }
 

@@ -829,11 +829,17 @@ async fn batched_reads_share_the_working_area_row(
 	.await
 	.unwrap();
 	// Act: the batch runs while the shared lock is held.
-	let step = tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await;
+	// It runs on a task of its own: this one holds the lock (ADR 0224).
+	let step = tokio::time::timeout(
+		Duration::from_secs(20),
+		tokio::spawn(async move { worker.worker_once().await }),
+	)
+	.await;
 	reader.rollback().await.unwrap();
 	// Assert: batched reads never wait for an exclusive Working Area lock.
 	assert!(
 		step.expect("batched reads must not take an exclusive area lock")
+			.unwrap()
 			.unwrap()
 	);
 	let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
