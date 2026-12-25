@@ -303,7 +303,7 @@ impl Executor<'_> {
 				run,
 				guard,
 				&tools,
-				invocation.language,
+				(&call, &contract, invocation.language),
 				(header, page),
 			)
 			.await?;
@@ -364,7 +364,11 @@ impl Executor<'_> {
 		run: &Run,
 		guard: Option<&dyn ExecutionAuthority>,
 		tools: &Tools,
-		language: Language,
+		(call, contract, language): (
+			&aidash_domain::provider::ToolCall,
+			&aidash_domain::tool::ToolContract,
+			Language,
+		),
 		(header, page): (OperationHeader, CommandPage),
 	) -> Result<String> {
 		let mut text = page.output;
@@ -393,6 +397,11 @@ impl Executor<'_> {
 					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
 				None => {
+					// The host judges its own poll under the authority of the call
+					// that started the command, which a lease taken anew has forgotten.
+					if let Some(guard) = guard {
+						guard.tool(outside, call, contract).await?;
+					}
 					self.environment
 						.poll_operation(outside, run, language.poll_operation(), arguments)
 						.await?
