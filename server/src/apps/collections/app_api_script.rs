@@ -13,8 +13,7 @@ use super::aidash_data::audit_refusal;
 use super::repository::{WriteKey, request_keys::RequestKey};
 use crate::apps::identity::services::run_inputs::record_reads;
 use crate::apps::registry::services::script_calls::run_metadata;
-use crate::authorization::access::Access;
-use crate::authorization::identity::SubjectIdentity;
+use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppApiErrorCode, AppCallerKind, AppCallerScope};
@@ -90,13 +89,19 @@ pub(super) fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
 }
 
 /// The same caller and key always give the same ID, whoever else uses the key.
-fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -> Uuid {
+/// A subject is a name within its Tenant only.
+fn keyed_id(
+	kind: &str,
+	scope: &AppCallerScope,
+	(tenant, subject): (&str, &str),
+	parts: &[&str],
+) -> Uuid {
 	let caller = match (scope.invocation_id, scope.run_id) {
 		(Some(invocation), _) => format!("invocation:{invocation}"),
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => format!("subject:{subject}"),
 	};
-	id_of(kind, &caller, scope, parts)
+	id_of(kind, tenant, &caller, scope, parts)
 }
 
 /// The ID of the notice a key names. The key belongs to its recipient and to the
@@ -114,7 +119,7 @@ pub(super) fn notice_id(
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => "person".to_owned(),
 	};
-	Ok(id_of("notice", &sender, scope, &[tenant, recipient, key]))
+	Ok(id_of("notice", tenant, &sender, scope, &[recipient, key]))
 }
 
 fn check_key(key: &str) -> Result<()> {
@@ -126,7 +131,7 @@ fn check_key(key: &str) -> Result<()> {
 	Ok(())
 }
 
-fn id_of(kind: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uuid {
+fn id_of(kind: &str, tenant: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uuid {
 	// A person uses many apps, and each may pick the same key. One Placement
 	// keeps its keys when its app is updated.
 	let app = scope.app.as_ref().map_or("", |app| app.id.as_str());
@@ -137,7 +142,7 @@ fn id_of(kind: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uu
 		.map(|id| id.to_string())
 		.unwrap_or_default();
 	let mut name = vec![];
-	for part in ["aidash-app-api", kind, caller, app, &placement]
+	for part in ["aidash-app-api", tenant, kind, caller, app, &placement]
 		.iter()
 		.chain(parts)
 	{
@@ -152,7 +157,7 @@ fn id_of(kind: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uu
 fn request_key(
 	kind: &str,
 	scope: &AppCallerScope,
-	subject: &str,
+	identity: &SubjectIdentity,
 	target: &[&str],
 	key: &str,
 	request: &Value,
@@ -161,7 +166,12 @@ fn request_key(
 	let mut digest = Sha256Writer::new();
 	write_canonical_value(&mut digest, request)?;
 	Ok(RequestKey {
-		id: keyed_id(kind, scope, subject, &[target, &[key]].concat()),
+		id: keyed_id(
+			kind,
+			scope,
+			(&identity.tenant, &identity.subject),
+			&[target, &[key]].concat(),
+		),
 		digest: digest.finish_prefixed(),
 	})
 }
@@ -190,7 +200,7 @@ async fn record_child_read(access: &mut Access, scope: &AppCallerScope, child: U
 /// the caller asked for: the same key with another request is refused.
 pub(super) fn record_write_key(
 	scope: &AppCallerScope,
-	subject: &str,
+	identity: &SubjectIdentity,
 	operation: &str,
 	node: &str,
 	collection: Uuid,
@@ -201,7 +211,7 @@ pub(super) fn record_write_key(
 	let RequestKey { id, digest } = request_key(
 		"record",
 		scope,
-		subject,
+		identity,
 		&[operation, node.as_str(), &collection.to_string()],
 		key,
 		request,

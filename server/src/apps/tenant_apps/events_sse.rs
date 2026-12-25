@@ -13,20 +13,24 @@ use aidash_domain::app_api::AidashDataKind;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SelectStatement, TableRef,
+	TableRef,
 	types::{OrderExpr, WindowStatement},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// A row is written before its transaction commits, so each look goes back this
-/// far and leaves out what it already told.
-const LOOK_BACK_SECONDS: i64 = 30;
-const LOOK_BACK_EVENTS: i64 = 10_000;
-/// The newest rows one look reads of each Node's work, and of each Collection.
-/// The bound is for each of them, so a busy one never hides another's change.
+/// A version is dated before its transaction commits, so a look goes back this
+/// far. No transaction that writes a Record lives longer: PostgreSQL stops each
+/// of its few statements, waits for locks included, after five minutes.
+const LOOK_BACK_MINUTES: i64 = 15;
+/// The changes one look reads of each Collection, the newest ones. The bound is
+/// for each of them, so a busy one never hides another's change. A page that
+/// hears of these refetches the Collection anyway.
 const MAX_ROWS: i64 = 1_000;
+/// The versions remembered as told. One that is forgotten is told again, which
+/// costs a page one more look at its data.
+const MAX_TOLD: usize = 10_000;
 
 /// The data every event of a Node's work may have changed.
 const WORK: [AidashDataKind; 5] = [
@@ -39,12 +43,6 @@ const WORK: [AidashDataKind; 5] = [
 /// The data an authorization revision may have changed.
 const AUTHORITY: [AidashDataKind; 2] = [AidashDataKind::People, AidashDataKind::Settings];
 
-struct WorkRow {
-	sequence: i64,
-	node: Option<String>,
-}
-crate::native_record!(WorkRow { sequence, node });
-
 struct RecordRow {
 	id: Uuid,
 	node: String,
@@ -52,7 +50,6 @@ struct RecordRow {
 	record_id: Uuid,
 	version: i64,
 	change_kind: String,
-	changed_at: DateTime<Utc>,
 }
 crate::native_record!(RecordRow {
 	id,
@@ -60,8 +57,7 @@ crate::native_record!(RecordRow {
 	collection,
 	record_id,
 	version,
-	change_kind,
-	changed_at
+	change_kind
 });
 
 struct StampRow {
@@ -73,10 +69,15 @@ crate::native_record!(StampRow { node, stamp });
 /// Where one page's stream stands.
 #[derive(Debug, Default)]
 pub struct Position {
-	/// The newest event looked at; `None` before the first look.
+	/// The newest event looked at; `None` before the first look. Events get their
+	/// sequence as they commit, one transaction after another, so none ever
+	/// appears behind it.
 	sequence: Option<i64>,
-	told_events: BTreeSet<i64>,
-	told_records: BTreeMap<Uuid, DateTime<Utc>>,
+	/// The oldest transaction that still ran at the last look. Record versions
+	/// have no such sequence, but what was not visible then is not older.
+	running: Option<String>,
+	/// The versions told of that are not older either.
+	told_records: Vec<Uuid>,
 	/// Marks that grow or change with a Node's data, by kind and Node.
 	stamps: BTreeMap<(AidashDataKind, String), i64>,
 }
@@ -101,7 +102,7 @@ impl Position {
 		}
 		let mut changed: BTreeSet<(AidashDataKind, String)> = BTreeSet::new();
 		if WORK.iter().any(|kind| stream.declared_kinds.contains(kind)) {
-			for node in self.work(tx, stream, &nodes, now).await? {
+			for node in self.work(tx, stream, &nodes).await? {
 				changed.extend(WORK.map(|kind| (kind, node.clone())));
 			}
 		} else {
@@ -145,9 +146,8 @@ impl Position {
 		tx: &mut Transaction,
 		stream: &AppEventStream,
 		nodes: &[String],
-		now: DateTime<Utc>,
-	) -> Result<BTreeSet<String>> {
-		// Read before the rows: one committed in between is looked at now or next time.
+	) -> Result<Vec<String>> {
+		// Read before the rows: one committed in between is told of next time.
 		let newest: Option<i64> = native::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("MAX(sequence)"))
@@ -157,44 +157,24 @@ impl Position {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		// orm-query-exception: the ORM reads whole rows, and `data` of 1,000 events is large
-		let mut query = Query::select();
-		query
-			.columns(["sequence", "node"].map(Alias::new))
-			.expr_as(
-				Expr::row_number().over(WindowStatement {
-					partition_by: vec![Expr::col("node").into()],
-					order_by: vec![OrderExpr::new("sequence").order(Order::Desc)],
-					frame: None,
-				}),
-				Alias::new("place"),
-			)
-			.from(Alias::new("events"))
-			.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
-			.and_where(Expr::col("node").is_in(nodes.to_vec()))
-			.and_where(
-				Expr::col("created_at").gt(Expr::value(now - Duration::seconds(LOOK_BACK_SECONDS))),
-			);
-		if let Some(newest) = self.sequence {
-			query.and_where(Expr::col("sequence").gt(Expr::value(newest - LOOK_BACK_EVENTS)));
-		}
-		let rows: Vec<WorkRow> = native::query_as(&newest_of_each(query, &["sequence", "node"]))
-			.columns(&["sequence", "node"])
-			.fetch_all(&mut *tx)
-			.await?;
-		let mut changed = BTreeSet::new();
-		let mut told = BTreeSet::new();
-		for row in rows {
-			if !self.told_events.contains(&row.sequence)
-				&& let Some(node) = row.node
-			{
-				changed.insert(node);
-			}
-			told.insert(row.sequence);
-		}
-		self.told_events = told;
-		self.sequence = Some(self.sequence.unwrap_or(0).max(newest.unwrap_or(0)));
-		Ok(changed)
+		let newest = newest.unwrap_or(0);
+		let Some(last) = self.sequence.replace(newest).filter(|last| *last < newest) else {
+			return Ok(Vec::new());
+		};
+		native::query_scalar(
+			// orm-query-exception: the distinct Nodes only, `data` of each event is large
+			&Query::select()
+				.distinct()
+				.column(Alias::new("node"))
+				.from(Alias::new("events"))
+				.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+				.and_where(Expr::col("node").is_in(nodes.to_vec()))
+				.and_where(Expr::col("sequence").gt(Expr::value(last)))
+				.and_where(Expr::col("sequence").lte(Expr::value(newest)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await
 	}
 
 	async fn records(
@@ -204,22 +184,30 @@ impl Position {
 		nodes: &[String],
 		now: DateTime<Utc>,
 	) -> Result<Vec<AppNotice>> {
-		let since = now - Duration::seconds(LOOK_BACK_SECONDS);
+		// Read before the rows, so that it is not younger than what they miss.
+		let running: String = native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust(
+					"pg_snapshot_xmin(pg_current_snapshot())::xid::text",
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		let Some(last) = self.running.replace(running.clone()) else {
+			return Ok(Vec::new());
+		};
 		let version = |name: &'static str| Expr::col((Alias::new("v"), Alias::new(name)));
 		let collection = |name: &'static str| Expr::col((Alias::new("c"), Alias::new(name)));
+		// A savepoint writes under a younger ID than its transaction's own, so what
+		// is older than every transaction that ran then was committed then.
+		let since = |running: &str| Expr::cust(format!("age(v.xmin) <= age('{running}'::xid)"));
 		// Through its Collections, so the versions are found by their index.
 		let mut query = Query::select();
 		query
 			.columns(
-				[
-					"id",
-					"node",
-					"record_id",
-					"version",
-					"change_kind",
-					"changed_at",
-				]
-				.map(|name| (Alias::new("v"), Alias::new(name))),
+				["id", "node", "record_id", "version", "change_kind"]
+					.map(|name| (Alias::new("v"), Alias::new(name))),
 			)
 			.expr_as(collection("name"), Alias::new("collection"))
 			.expr_as(
@@ -242,38 +230,61 @@ impl Position {
 			)
 			.and_where(collection("tenant").eq(Expr::value(stream.tenant.as_str())))
 			.and_where(collection("node").is_in(nodes.to_vec()))
-			.and_where(version("changed_at").gt(Expr::value(since)));
-		const COLUMNS: [&str; 7] = [
+			.and_where(
+				version("changed_at").gt(Expr::value(now - Duration::minutes(LOOK_BACK_MINUTES))),
+			)
+			.and_where(since(&last));
+		if !self.told_records.is_empty() {
+			query.and_where(version("id").is_not_in(told(&self.told_records)));
+		}
+		const COLUMNS: [&str; 6] = [
 			"id",
 			"node",
 			"record_id",
 			"version",
 			"change_kind",
-			"changed_at",
 			"collection",
 		];
-		let rows: Vec<RecordRow> = native::query_as(&newest_of_each(query, &COLUMNS))
+		let newest = Query::select()
+			.columns(COLUMNS.map(Alias::new))
+			.from_subquery(query, Alias::new("ranked"))
+			.and_where(Expr::col("place").lte(Expr::value(MAX_ROWS)))
+			.order_by(Alias::new("place"), Order::Desc)
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<RecordRow> = native::query_as(&newest)
 			.columns(&COLUMNS)
 			.fetch_all(&mut *tx)
 			.await?;
-		self.told_records.retain(|_, at| *at > since);
-		let mut notices = Vec::new();
-		for row in rows {
-			if self.told_records.insert(row.id, row.changed_at).is_none() {
-				notices.push(AppNotice {
-					kind: None,
-					pointer: json!({
-						"node": row.node,
-						"collection": row.collection,
-						"record_id": row.record_id,
-						"version": row.version,
-						"change": row.change_kind,
-					}),
-				});
-			}
+		self.told_records.extend(rows.iter().map(|row| row.id));
+		if !self.told_records.is_empty() {
+			// Only these can show up again at the next look.
+			self.told_records = native::query_scalar(
+				&Query::select()
+					.expr(version("id"))
+					.from_as(Alias::new("collection_record_versions"), Alias::new("v"))
+					.and_where(version("tenant").eq(Expr::value(stream.tenant.as_str())))
+					.and_where(version("id").is_in(told(&self.told_records)))
+					.and_where(since(&running))
+					.order_by((Alias::new("v"), Alias::new("changed_at")), Order::Desc)
+					.limit(MAX_TOLD as u64)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut *tx)
+			.await?;
 		}
-		notices.reverse();
-		Ok(notices)
+		Ok(rows
+			.into_iter()
+			.map(|row| AppNotice {
+				kind: None,
+				pointer: json!({
+					"node": row.node,
+					"collection": row.collection,
+					"record_id": row.record_id,
+					"version": row.version,
+					"change": row.change_kind,
+				}),
+			})
+			.collect())
 	}
 
 	/// Those of `nodes` whose mark is another one than at the last look. A Node
@@ -295,14 +306,8 @@ impl Position {
 	}
 }
 
-/// The rows of `ranked` whose `place` is within [`MAX_ROWS`], newest first.
-fn newest_of_each(ranked: SelectStatement, columns: &[&'static str]) -> String {
-	Query::select()
-		.columns(columns.iter().map(|name| Alias::new(*name)))
-		.from_subquery(ranked, Alias::new("ranked"))
-		.and_where(Expr::col("place").lte(Expr::value(MAX_ROWS)))
-		.order_by(Alias::new("place"), Order::Asc)
-		.to_string(PostgresQueryBuilder)
+fn told(ids: &[Uuid]) -> Vec<Expr> {
+	ids.iter().copied().map(Expr::value).collect()
 }
 
 async fn stamps(tx: &mut Transaction, query: String) -> Result<BTreeMap<String, i64>> {

@@ -776,19 +776,44 @@ pub(super) async fn scoped<T>(
 	identity: &SubjectIdentity,
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> TenantAppsResult<T>,
 ) -> TenantAppsResult<T> {
+	locked(outside, f, identity, false, work).await
+}
+
+/// [`scoped`] for work that may take from an app what it reaches: it waits for
+/// the requests of apps that [`reach::confirm`] let through, and the later ones
+/// see its outcome. They hold the same policy lock shared until they commit.
+///
+/// [`reach::confirm`]: super::reach::confirm
+async fn scoped_narrowing<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> TenantAppsResult<T>,
+) -> TenantAppsResult<T> {
+	locked(outside, f, identity, true, work).await
+}
+
+async fn locked<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	exclusive: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> TenantAppsResult<T>,
+) -> TenantAppsResult<T> {
 	let mut refusal = None;
-	let done = Access::scoped(outside, &f.store, identity, async |access| {
-		match work(access).await {
-			Ok(value) => Ok(value),
-			Err(TenantAppsError::Server(error)) => Err(error),
-			Err(other) => {
-				let rolled_back = Error::Invalid(other.to_string());
-				refusal = Some(other);
-				Err(rolled_back)
+	let done =
+		Access::scoped_exclusive_mode(outside, &f.store, identity, exclusive, async |access| {
+			match work(access).await {
+				Ok(value) => Ok(value),
+				Err(TenantAppsError::Server(error)) => Err(error),
+				Err(other) => {
+					let rolled_back = Error::Invalid(other.to_string());
+					refusal = Some(other);
+					Err(rolled_back)
+				}
 			}
-		}
-	})
-	.await;
+		})
+		.await;
 	match refusal {
 		Some(refusal) => Err(refusal),
 		None => done.map_err(TenantAppsError::Server),
@@ -1099,7 +1124,7 @@ pub async fn withdraw_app_version(
 		.filter(|s| !s.is_empty())
 		.unwrap_or("Withdrawn by administrator")
 		.to_owned();
-	scoped(outside, f, identity, async |access| {
+	scoped_narrowing(outside, f, identity, async |access| {
 		let tenant = identity.tenant.clone();
 		let now = Utc::now();
 		repository::lock_app(&mut **access.tx, &tenant, app_id).await?;
@@ -1718,7 +1743,7 @@ pub async fn update_placement(
 	placement_id: Uuid,
 	input: UpdatePlacementRequest,
 ) -> TenantAppsResult<AppPlacementDto> {
-	scoped(outside, f, identity, async |access| {
+	scoped_narrowing(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let actor = access.identity.subject.clone();
 		let now = Utc::now();
@@ -1867,7 +1892,7 @@ pub async fn delete_placement(
 	identity: &SubjectIdentity,
 	placement_id: Uuid,
 ) -> TenantAppsResult<()> {
-	scoped(outside, f, identity, async |access| {
+	scoped_narrowing(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let actor = access.identity.subject.clone();
 		let now = Utc::now();

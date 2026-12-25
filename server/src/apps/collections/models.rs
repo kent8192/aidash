@@ -162,14 +162,9 @@ pub struct RecordVersionRow {
 	pub cause_event_id: Option<Uuid>,
 	#[field]
 	pub evidence: Json<Value>,
-	/// The digest of the whole request that wrote this version under an
-	/// idempotency key.
-	#[field(field_type = "text", null = true)]
-	pub write_digest: Option<String>,
 }
 
-/// A request an app or a script made under an idempotency key, for requests
-/// whose effect leaves no trace that outlives them (#1657).
+/// A request an app or a script made under an idempotency key (#1657).
 #[model(app_label = "workspaces", table_name = "app_request_keys")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppRequestKeyRow {

@@ -1496,7 +1496,6 @@ async fn insert_version_row(
 		.script_tool_version(meta.provenance.script_tool_version.clone())
 		.cause_event_id(meta.provenance.cause_event_id)
 		.evidence(Json(evidence_json))
-		.write_digest(meta.keyed.as_ref().map(|keyed| keyed.digest().to_owned()))
 		.finish();
 	RecordVersionRow::objects()
 		.insert_with_executor(tx, &row)
@@ -1811,7 +1810,6 @@ async fn apply_restore_in_tx(
 	rules: &[CollectionRule],
 	locked_collections: &BTreeMap<Uuid, CollectionRow>,
 ) -> CollectionsResult<DataChangeNotice> {
-	keyed::use_up_restore(&mut *tx, tenant, node, meta).await?;
 	if row.deleted_at.is_none() {
 		return Err(CollectionsError::invalid("record is not deleted"));
 	}
