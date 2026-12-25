@@ -125,6 +125,8 @@ pub struct Cluster {
 	/// The files staged for a Script tool, by their folder.
 	pub staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub example: Arc<Mutex<Example>>,
+	/// Hold the next example launcher before returning its outcome.
+	pub example_launch: Gate,
 	/// What the isolated launchers read, and the Pods they ran in.
 	pub examples: Arc<Mutex<Vec<Launched>>>,
 	task_pods: Arc<AtomicUsize>,
@@ -183,6 +185,7 @@ impl Cluster {
 		let pod = self.pods.lock().unwrap()[&r.pod].clone();
 		self.examples.lock().unwrap().push((pod, r.input));
 		let example = self.example.lock().unwrap().clone();
+		pass(&self.example_launch).await;
 		match example {
 			Example::Endless => {
 				tokio::time::sleep(r.deadline).await;
