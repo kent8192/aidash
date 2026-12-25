@@ -48,6 +48,17 @@ impl Operations {
 		let ctx = self.0.clone();
 		super::agent::output_beside_step(move |outside| work(ctx, outside)).await
 	}
+	/// Run `work`, which begins transactions of its own, without the step's lease.
+	async fn without_lease<T, E: From<crate::Error>>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> std::result::Result<T, E>,
+	) -> std::result::Result<T, E> {
+		match self.0.home.tool_authority() {
+			Some(authority) => authority.outside_transaction(outside, work).await?,
+			None => work(outside).await,
+		}
+	}
 }
 /// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
 /// keeps its reason, which the receipt says.
@@ -149,16 +160,19 @@ impl ToolOperations for Operations {
 		range: Option<(u64, u64)>,
 		key: &str,
 	) -> Result<Value> {
-		super::journal_query::execute(
-			&self.0.store,
-			outside,
-			&self.0.run,
-			&self.0.scope,
-			code,
-			target_run,
-			range,
-			key,
-		)
+		self.without_lease(outside, async |outside| {
+			super::journal_query::execute(
+				&self.0.store,
+				outside,
+				&self.0.run,
+				&self.0.scope,
+				code,
+				target_run,
+				range,
+				key,
+			)
+			.await
+		})
 		.await
 	}
 	async fn journal(
@@ -235,12 +249,15 @@ impl ToolOperations for Operations {
 		outside: &mut aidash_application::OutsideTx,
 		trigger: Uuid,
 	) -> Result<Value> {
-		crate::apps::workspaces::services::duty_events::book(
-			outside,
-			&self.0.store,
-			&self.0.run,
-			trigger,
-		)
+		self.without_lease(outside, async |outside| {
+			crate::apps::workspaces::services::duty_events::book(
+				outside,
+				&self.0.store,
+				&self.0.run,
+				trigger,
+			)
+			.await
+		})
 		.await
 		.map_err(Into::into)
 	}
@@ -252,47 +269,18 @@ impl ToolOperations for Operations {
 		operation: &str,
 		input: Value,
 	) -> Result<Value> {
-		if operation == "duty_notify" {
-			// An event leaves for another Node's Duty (#1013); it needs the
-			// Federation transport, not a Duty of this Node.
-			return crate::apps::workspaces::services::duty_events::notify(
-				outside,
-				&self.0.home.federation,
-				&self.0.run,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		if operation == "event_emit" {
-			return crate::apps::workspaces::services::duty_events::emit(
-				outside,
-				&self.0.home.federation,
-				&self.0.run,
-				key,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		if operation == "event_cancel" {
-			return crate::apps::workspaces::services::duty_events::cancel(
-				outside,
-				&self.0.home.federation,
-				&self.0.run,
-				input,
-			)
-			.await
-			.map_err(Into::into);
-		}
-		crate::apps::workspaces::services::duties::agent_tool(
-			outside,
-			&self.0.home.federation,
-			&self.0.run,
-			key,
-			operation,
-			input,
-		)
+		use crate::apps::workspaces::services::{duties, duty_events};
+		let (f, run) = (&self.0.home.federation, &self.0.run);
+		self.without_lease(outside, async |outside| {
+			match operation {
+				// An event leaves for another Node's Duty (#1013); it needs the
+				// Federation transport, not a Duty of this Node.
+				"duty_notify" => duty_events::notify(outside, f, run, input).await,
+				"event_emit" => duty_events::emit(outside, f, run, key, input).await,
+				"event_cancel" => duty_events::cancel(outside, f, run, input).await,
+				_ => duties::agent_tool(outside, f, run, key, operation, input).await,
+			}
+		})
 		.await
 		.map_err(Into::into)
 	}
@@ -603,12 +591,20 @@ impl ToolOperations for Operations {
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		let scope = self.0.home.tenancy(outside).await?;
-		self.0
-			.store
-			.record_outside_version(outside, &scope, &self.0.run, key, input)
-			.await
-			.map_err(Into::into)
+		let (store, run) = (&self.0.store, &self.0.run);
+		if self.0.home.tool_authority().is_none() {
+			let scope = self.0.home.tenancy(outside).await?;
+			return store
+				.record_outside_version(outside, &scope, run, key, input)
+				.await
+				.map_err(Into::into);
+		}
+		self.without_lease(outside, async |outside| {
+			crate::authorization::execution::note_outside_version(outside, store, run, key, input)
+				.await
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn message(
 		&self,

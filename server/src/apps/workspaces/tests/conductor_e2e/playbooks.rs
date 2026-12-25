@@ -1497,7 +1497,7 @@ async fn an_adapted_playbook_needs_reasons_for_omissions_before_finishing(
 	)
 	.await;
 	let run=scenario.advance_until(|run|run.context.events().filter(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{call,..} if call.name=="task_plan_apply")).count()==2).await;
-	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::GoalFeedback{notice: aidash_domain::agent_result::GoalNotice::ConductorRefused{findings}} if findings.contains("task_removed:report-team.main") && findings.contains("task_removed:report-team.check"))));
+	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::GoalFeedback{notice: aidash_domain::agent_result::GoalNotice::PlaybookReasonsOwed{keys,..}} if ["task_removed:report-team.main","task_removed:report-team.check"].iter().all(|owed|keys.iter().any(|key|key==owed)))));
 	assert!(run.context.events().any(|event|matches!(event,aidash_domain::context::ContextEvent::Tool{result,..} if result.to_string().contains("500"))));
 	let card = scenario.card().await;
 	let view = &card["task_plan"]["playbooks"];
