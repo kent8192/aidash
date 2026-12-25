@@ -1571,6 +1571,32 @@ impl WorkerAuthority {
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
 	) -> Result<Option<u64>> {
+		// The step's lease is a transaction, so the call gives it up while the files
+		// move; each phase proves the Run's authority in one of its own.
+		self.outside_transaction(self.send_files_to_home(
+			outside,
+			store,
+			run,
+			home,
+			key,
+			content,
+			paths,
+			descriptions,
+		))
+		.await?
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn send_files_to_home(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		run: &Run,
+		home: &Home,
+		key: &str,
+		content: &str,
+		paths: &[String],
+		descriptions: &std::collections::BTreeMap<String, String>,
+	) -> Result<Option<u64>> {
 		use sha2::{Digest, Sha256};
 		let receipt_key = {
 			let mut hash = Sha256::new();
@@ -1690,7 +1716,9 @@ impl WorkerAuthority {
 		};
 		// Admitted, streamed with no transaction open, then admitted again on
 		// the Run as it is now (#1168).
-		message_files::three_phases(
+		// The step's lease is a transaction, so the call gives it up for all of
+		// that, and each phase proves the Run's authority in one of its own.
+		self.outside_transaction(message_files::three_phases(
 			outside,
 			&mut message_files::Local {
 				worker: self,
@@ -1704,8 +1732,8 @@ impl WorkerAuthority {
 				receipt_digest,
 				agent: run.executor_subject(store.deployment.as_str()),
 			},
-		)
-		.await
+		))
+		.await?
 	}
 	pub(crate) async fn copy_thread_attachment(
 		&self,

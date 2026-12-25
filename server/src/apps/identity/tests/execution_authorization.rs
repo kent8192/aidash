@@ -8572,11 +8572,14 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// The member's worker has a task of its own, beside the one that holds the lock.
+	let worker = tokio::spawn(async move {
 		harness.worker_once().await.unwrap() || harness.worker_once().await.unwrap()
-	})
-	.await
-	.expect("member message must not wait for the creator worker's Run reference");
+	});
+	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), worker)
+		.await
+		.expect("member message must not wait for the creator worker's Run reference")
+		.unwrap();
 	creator_authority.rollback().await.unwrap();
 	assert!(leased, "member Run was never leased");
 	let inputs = f
