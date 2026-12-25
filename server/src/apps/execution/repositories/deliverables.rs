@@ -22,6 +22,73 @@ fn read_notes(row: &native::Row) -> Result<Notes> {
 		.unwrap_or_default())
 }
 
+/// Records `input` for the Run, once per `key`.
+pub(crate) async fn record(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &Run,
+	key: &str,
+	input: &OutsideVersion,
+) -> Result<()> {
+	input.validate()?;
+	let mut rows_query = Query::select();
+	rows_query
+		.columns(["id", "outside_versions"].map(Alias::new))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.order_by(Alias::new("id"), Order::Asc);
+	let rows = crate::database::lock_order::query_all(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.task_id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		rows_query,
+		None,
+		Some("id"),
+	)
+	.await?;
+	let mut total = 0;
+	let mut current = None;
+	for row in rows {
+		let notes = read_notes(&row)?;
+		total += notes.len();
+		if row.try_get::<Uuid>("id")? == run.id {
+			if let Some(previous) = notes.get(key) {
+				return if previous == input {
+					Ok(())
+				} else {
+					Err(Error::Conflict("Outside Version key reused".into()))
+				};
+			}
+			current = Some(notes);
+		}
+	}
+	if total >= MAX_OUTSIDE_VERSIONS {
+		return Err(Error::Invalid(
+			"A Task can record at most 64 Outside Versions".into(),
+		));
+	}
+	let mut notes = current.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
+	notes.insert(key.to_owned(), input.clone());
+	let value = serde_json::to_value(notes)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("outside_versions"), Expr::value(value))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
+	)
+	.await?;
+	Ok(())
+}
+
 impl Store {
 	pub(crate) async fn record_outside_version(
 		&self,
@@ -31,66 +98,9 @@ impl Store {
 		key: &str,
 		input: &OutsideVersion,
 	) -> Result<()> {
-		input.validate()?;
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
-				let mut rows_query = Query::select();
-				rows_query
-					.columns(["id", "outside_versions"].map(Alias::new))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-					.order_by(Alias::new("id"), Order::Asc);
-				let rows = crate::database::lock_order::query_all(
-					tx.as_mut(),
-					crate::database::lock_order::LockResource::TaskExecutions,
-					vec![crate::database::lock_order::LockKey::Uuid(run.task_id)],
-					crate::database::lock_order::LockMode::Update,
-					None,
-					rows_query,
-					None,
-					Some("id"),
-				)
-				.await?;
-				let mut total = 0;
-				let mut current = None;
-				for row in rows {
-					let notes = read_notes(&row)?;
-					total += notes.len();
-					if row.try_get::<Uuid>("id")? == run.id {
-						if let Some(previous) = notes.get(key) {
-							return if previous == input {
-								Ok(())
-							} else {
-								Err(Error::Conflict("Outside Version key reused".into()))
-							};
-						}
-						current = Some(notes);
-					}
-				}
-				if total >= MAX_OUTSIDE_VERSIONS {
-					return Err(Error::Invalid(
-						"A Task can record at most 64 Outside Versions".into(),
-					));
-				}
-				let mut notes = current.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotVisible,
-				))?;
-				notes.insert(key.to_owned(), input.clone());
-				let value = serde_json::to_value(notes)?;
-				crate::database::lock_order::execute_update_for_mode(
-					tx.as_mut(),
-					crate::database::lock_order::LockResource::TaskExecutions,
-					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-					crate::database::lock_order::LockMode::NoKeyUpdate,
-					false,
-					|update| {
-						update
-							.value_expr(Alias::new("outside_versions"), Expr::value(value))
-							.and_where(Expr::col("id").eq(Expr::value(run.id)));
-					},
-				)
-				.await?;
-				Ok(())
+				record(&mut **tx, run, key, input).await
 			})
 			.await
 	}
