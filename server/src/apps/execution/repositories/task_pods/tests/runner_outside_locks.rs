@@ -131,9 +131,14 @@ async fn barrier_runner(
 async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 	let other = rig.task().await;
 	let stint = rig.stint(other).await;
-	let job =
-		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, first_layer).await);
-	tokio::pin!(job);
+	// The outbox has a root of its own, so it runs on a task of its own.
+	let mut job = tokio::spawn({
+		let store = rig.store.clone();
+		async move {
+			test_root(async |outside| outbox::run_layer_now(outside, &store, first_layer).await)
+				.await
+		}
+	});
 	let concurrent = async {
 		timeout(CONCURRENT_TIMEOUT, gate.entered.notified())
 			.await
@@ -159,6 +164,7 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 	timeout(CONCURRENT_TIMEOUT, job)
 		.await
 		.expect("outbox completed after release")
+		.expect("the outbox task ran to its end")
 		.unwrap();
 }
 
