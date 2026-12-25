@@ -160,8 +160,6 @@ pub(crate) struct ActiveCommand {
 	invocation: Uuid,
 	node: NodeName,
 	tool: EntityRef,
-	/// The built-in app that brought the tool.
-	builtin_app: Option<EntityRef>,
 	subject: String,
 	task: Option<Uuid>,
 	duty: Option<Uuid>,
@@ -237,10 +235,6 @@ pub(crate) async fn active_command(
 			id: record.tool_id,
 			version: record.tool_version,
 		},
-		// A Marketplace app cannot use the prefix, and the Registry refuses
-		// `bundled_app` from an owner.
-		builtin_app: bundled_app
-			.filter(|app| app.id.starts_with(aidash_domain::apps::BUILTIN_APP_PREFIX)),
 		subject: record.caller_subject,
 		task: record.task_id,
 		duty: record.duty_id,
@@ -442,7 +436,7 @@ pub async fn admit_app_api(
 					subject: command.subject,
 					caller_kind: AppCallerKind::ScriptRun,
 					app_version_id: None,
-					app: command.builtin_app,
+					app: None,
 					placement: None,
 					placement_settings: Value::Null,
 					node: Some(command.node),

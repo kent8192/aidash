@@ -18,5 +18,6 @@ pub use core::*;
 pub mod marketplace_recalls;
 pub(crate) mod screen_calls;
 pub(crate) mod script_calls;
+pub mod script_data_flows;
 pub mod script_deps;
 pub mod script_tests;

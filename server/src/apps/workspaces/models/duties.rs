@@ -113,6 +113,9 @@ pub struct DutyRecord {
 	/// The exact Script tool versions an inline Router or Watcher may call.
 	#[field]
 	pub allowed_script_tools: Json<Value>,
+	/// The app Placement a person created it from, if they did. It may be gone.
+	#[field(null = true)]
+	pub app_placement_id: Option<Uuid>,
 }
 
 #[model(app_label = "workspaces", table_name = "duty_ticks")]

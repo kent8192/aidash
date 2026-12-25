@@ -51,7 +51,7 @@ Pass either `collection` (name) or `collection_id` (UUID), never both. Query fil
 
 The 8 read-only Aidash data kinds sit beside `records` under `aidash.data`:
 
-- `tasks(...)`, `runs(...)`, `duties(...)`, `decisions(...)`, `spend(...)` — All accept `*, node=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`.
+- `tasks(...)`, `runs(...)`, `duties(...)`, `decisions(...)`, `spend(...)` — All accept `*, node=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`. `tasks` also accepts `coverage="COMPLETE"`: every Task of the Tenant or a refusal (`script-tools.md`).
 - `drive(...)` — Accepts `*, node=None, version=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`.
 - `people(*, node=None, selection=<default>, client=None)` — Reads member display info and approved Agents (effect: `aidash:people`; does not accept `filter`, `limit`, or `offset`).
 - `drive_content(path, *, node=None, version=None, dest=None, client=None)` — Streams raw bytes from `GET /api/app/drive/content` (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`). Pass `dest` to stream directly to disk for files larger than 16 MiB.

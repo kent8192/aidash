@@ -12,6 +12,7 @@
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
 use super::aidash_models::AppNotificationRow;
+use super::data_flows::open_app_output;
 use super::service::{begin_app_access, open_app_access};
 use crate::{
 	Error, Result,
@@ -24,7 +25,10 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban, reports},
+		workspaces::{
+			models::Thread,
+			repositories::{duties as duty_repo, kanban, reports},
+		},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -35,8 +39,8 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
-		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
-		validate_notification_text,
+		AidashDataKind, AppCallerKind, AppCallerScope, DeclaredEffect, flows::FlowDestination,
+		validate_notification_link, validate_notification_text,
 	},
 	collections::{
 		DEFAULT_PAGE_LIMIT, EvidenceRef, FieldValueType, FilterExpr, SortDirection, SortSpec,
@@ -188,6 +192,8 @@ pub async fn record_drive_entry_read(
 pub struct AidashQueryParams {
 	pub include_total: bool,
 	pub include_items: bool,
+	/// Every Task of the Tenant or a refusal (`coverage: COMPLETE`).
+	pub complete: bool,
 	pub node: Option<String>,
 	pub filter: Option<FilterExpr>,
 	pub sort: Vec<SortSpec>,
@@ -582,6 +588,114 @@ async fn load_local_nodes(access: &mut Access) -> Result<Vec<LocalNodeInfo>> {
 	Ok(nodes)
 }
 
+/// Every local Node of the Tenant.
+pub(super) async fn local_nodes(access: &mut Access) -> Result<BTreeSet<NodeName>> {
+	Ok(load_local_nodes(access)
+		.await?
+		.into_iter()
+		.map(|node| node.name)
+		.collect())
+}
+
+/// Says that something is hidden or not approved, but neither what nor how much.
+fn not_everything() -> Error {
+	Error::Unprocessable(
+		"not every Task of the Tenant can be read here, so nothing about all of them is given"
+			.into(),
+	)
+}
+
+/// Refuses unless this person reads every Node, Thread and Task of the Tenant now.
+pub(super) async fn require_every_task(access: &mut Access) -> Result<()> {
+	for node in local_nodes(access).await? {
+		let resource = access.node_resource(&node).await?;
+		if !access.decide(&resource, NODE_READ).await? {
+			return Err(not_everything());
+		}
+	}
+	let tenant = access.identity.tenant.clone();
+	let found = Thread::objects()
+		.filter(Thread::field_tenant().eq(tenant.clone()))
+		.filter(Thread::field_deleted_at().is_null())
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(framework)?;
+	let mut threads = BTreeSet::new();
+	for thread in found {
+		if !access.allowed(thread.id, "thread.read").await? {
+			return Err(not_everything());
+		}
+		threads.insert(thread.id);
+	}
+	if threads.is_empty() {
+		return Ok(());
+	}
+	let tasks: Vec<Task> = crate::database::query_as(
+		&Query::select()
+			.expr(Expr::cust("*"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("thread_id").is_in(threads.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	for task in &tasks {
+		if !access.task_visible(task).await? {
+			return Err(not_everything());
+		}
+	}
+	Ok(())
+}
+
+/// Records one page of the list of every Task, for each Node it is about. The
+/// digest of the list tells pages of one unchanged list from pages of two.
+async fn record_task_page(
+	access: &mut Access,
+	run: Uuid,
+	nodes: &[LocalNodeInfo],
+	list: &[Uuid],
+	params: &AidashQueryParams,
+) -> Result<()> {
+	let total = list.len();
+	let from = params.offset.unwrap_or(0).min(total);
+	let to = if params.include_items {
+		let limit = params.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+		from.saturating_add(limit.min(MAX_METADATA_PAGE)).min(total)
+	} else {
+		from
+	};
+	let digest = aidash_domain::registry::rules::digest(&serde_json::to_value(list)?);
+	let tenant = access.identity.tenant.clone();
+	for node in nodes {
+		record_source(
+			access.tx.as_mut(),
+			&tenant,
+			run,
+			Some(node.name.as_str()),
+			AidashDataKind::Tasks.as_str(),
+			AppSource::TaskPage {
+				list: digest.clone(),
+				from,
+				to,
+				total,
+			},
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// The Nodes a read is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked<'a> {
+	/// Those the person can read and the caller reaches.
+	Readable,
+	One(&'a str),
+	/// All local Nodes, or a refusal.
+	Every,
+}
+
 async fn run_aidash_gate<T, Fut>(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -598,7 +712,11 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
-	run_aidash_gate_of(f, identity, scope, &[kind], requested_node, action).await
+	let asked = match requested_node {
+		Some(node) => Asked::One(node),
+		None => Asked::Readable,
+	};
+	run_aidash_gate_of(f, identity, scope, &[kind], asked, action).await
 }
 
 /// [`run_aidash_gate`] for a read that spans several kinds of data. The app must
@@ -608,7 +726,7 @@ async fn run_aidash_gate_of<T, Fut>(
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	kinds: &[AidashDataKind],
-	requested_node: Option<&str>,
+	asked: Asked<'_>,
 	action: Fut,
 ) -> Result<T>
 where
@@ -619,9 +737,9 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
-	let requested_parsed = match requested_node {
-		Some(raw) => Some(NodeName::parse(raw)?),
-		None => None,
+	let requested_parsed = match asked {
+		Asked::One(raw) => Some(NodeName::parse(raw)?),
+		Asked::Readable | Asked::Every => None,
 	};
 	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
@@ -656,8 +774,13 @@ where
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
+	let reads = |node: &NodeName| {
+		kinds
+			.iter()
+			.all(|kind| scope.reads_node(node, &DeclaredEffect::Aidash(*kind)))
+	};
 	if let Some(ref node) = requested_parsed
-		&& scope.require_node_read(node).is_err()
+		&& !reads(node)
 	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
@@ -683,10 +806,11 @@ where
 	}
 
 	let local_nodes = load_local_nodes(&mut access).await?;
+	let every = local_nodes.len();
 	let mut readable = Vec::new();
 	let mut denied_requested = false;
 	for node in local_nodes {
-		if !scope.reads_node(&node.name) {
+		if !reads(&node.name) {
 			continue;
 		}
 		if let Some(ref req) = requested_parsed
@@ -772,7 +896,12 @@ where
 		));
 	}
 
-	if let Some(run_id) = scope.run_id {
+	if asked == Asked::Every && readable.len() != every {
+		return access.finish(Err(not_everything())).await;
+	}
+
+	// A read of every Node records its pages itself.
+	if let Some(run_id) = scope.run_id.filter(|_| asked != Asked::Every) {
 		for node in &readable {
 			for kind in kinds {
 				record_run_aidash_read(
@@ -822,8 +951,16 @@ async fn thread_readable_memo(
 	Ok(allowed)
 }
 
+fn only_everything() -> Error {
+	Error::Invalid(
+		"coverage COMPLETE is about every Task of the Tenant and takes no node, filter or sort"
+			.into(),
+	)
+}
+
 /// Lists Tasks and Cards across readable in-scope local Nodes (`aidash:tasks`).
 /// Reuses exact `thread.read` + `task_visible` authority and `kanban::card_columns`.
+/// With `params.complete` it gives every Task of the Tenant or refuses (#1868 d17).
 pub async fn list_tasks(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -832,16 +969,25 @@ pub async fn list_tasks(
 ) -> Result<TypedPage<AidashTaskItem>> {
 	let run_id = scope.run_id;
 	let params = params.clone();
-	run_aidash_gate(
+	let asked = match params.node.as_deref() {
+		Some(_) if params.complete => return Err(only_everything()),
+		None if params.complete => Asked::Every,
+		Some(node) => Asked::One(node),
+		None => Asked::Readable,
+	};
+	if params.complete && (params.filter.is_some() || !params.sort.is_empty()) {
+		return Err(only_everything());
+	}
+	run_aidash_gate_of(
 		f,
 		identity,
 		scope,
-		AidashDataKind::Tasks,
-		params.node.as_deref(),
+		&[AidashDataKind::Tasks],
+		asked,
 		|access, readable| {
 			let params = params.clone();
 			Box::pin(async move {
-				if readable.is_empty() {
+				if readable.is_empty() && !params.complete {
 					return filter_sort_page(Vec::new(), &params);
 				}
 				let tenant = access.identity.tenant.clone();
@@ -849,19 +995,20 @@ pub async fn list_tasks(
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let thread_rows = native::query(
-					&Query::select()
-						.columns(["id", "node", "title", "card_number"].map(Alias::new))
-						.from(Alias::new("threads"))
-						.and_where(Expr::col("tenant").eq(tenant.clone()))
-						.and_where(Expr::col("deleted_at").is_null())
-						.and_where(
-							Expr::col("node").is_in(node_names.iter().cloned().map(Expr::value)),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_all(&mut **access.tx)
-				.await?;
+				let mut thread_query = Query::select();
+				thread_query
+					.columns(["id", "node", "title", "card_number"].map(Alias::new))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("deleted_at").is_null());
+				if !params.complete {
+					thread_query.and_where(
+						Expr::col("node").is_in(node_names.iter().cloned().map(Expr::value)),
+					);
+				}
+				let thread_rows = native::query(&thread_query.to_string(PostgresQueryBuilder))
+					.fetch_all(&mut **access.tx)
+					.await?;
 
 				#[derive(Clone)]
 				struct ThreadInfo {
@@ -874,6 +1021,9 @@ pub async fn list_tasks(
 				for row in thread_rows {
 					let id: Uuid = row.try_get("id")?;
 					if !thread_readable_memo(access, &mut thread_memo, id).await? {
+						if params.complete {
+							return Err(not_everything());
+						}
 						continue;
 					}
 					threads.insert(
@@ -886,6 +1036,9 @@ pub async fn list_tasks(
 					);
 				}
 				if threads.is_empty() {
+					if let Some(run) = run_id.filter(|_| params.complete) {
+						record_task_page(access, run, readable, &[], &params).await?;
+					}
 					return filter_sort_page(Vec::new(), &params);
 				}
 
@@ -927,6 +1080,9 @@ pub async fn list_tasks(
 						continue;
 					};
 					if !access.task_visible(&task).await? {
+						if params.complete {
+							return Err(not_everything());
+						}
 						continue;
 					}
 					let kanban_column = if task.parent_id.is_none()
@@ -956,6 +1112,10 @@ pub async fn list_tasks(
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),
 					});
+				}
+				if let Some(run) = run_id.filter(|_| params.complete) {
+					let list: Vec<Uuid> = items.iter().map(|item| item.id).collect();
+					record_task_page(access, run, readable, &list, &params).await?;
 				}
 				let (page, sources) = page_with_sources(items, &params, |item| {
 					(item.node.clone(), item.thread_id, item.id)
@@ -1209,7 +1369,7 @@ pub async fn work_report(
 		identity,
 		scope,
 		&[AidashDataKind::Tasks, AidashDataKind::Runs],
-		Some(node),
+		Asked::One(node),
 		|access, readable| {
 			Box::pin(async move {
 				let node = readable
@@ -2685,7 +2845,7 @@ async fn visible_budgets(
 async fn record_budget_reads(
 	access: &mut Access,
 	run: Uuid,
-	kind: AidashDataKind,
+	(kind, node): (AidashDataKind, Option<&str>),
 	ids: impl Iterator<Item = Uuid> + Send,
 ) -> Result<()> {
 	for id in ids {
@@ -2693,7 +2853,7 @@ async fn record_budget_reads(
 			access.tx.as_mut(),
 			&access.identity.tenant,
 			run,
-			None,
+			node,
 			kind.as_str(),
 			AppSource::Budget(id),
 		)
@@ -2702,8 +2862,26 @@ async fn record_budget_reads(
 	Ok(())
 }
 
-fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || scope.only_node_read().is_some()
+fn is_node_scoped(
+	scope: &AppCallerScope,
+	requested_node: Option<&str>,
+	kind: AidashDataKind,
+) -> bool {
+	requested_node.is_some() || scope.reads_one_node(&DeclaredEffect::Aidash(kind))
+}
+
+/// The Node that Budgets were read for, or none when they are the Tenant's.
+fn budget_node(
+	scope: &AppCallerScope,
+	requested_node: Option<&str>,
+	node_scoped: bool,
+) -> Option<String> {
+	requested_node.map(str::to_owned).or_else(|| {
+		scope
+			.only_node()
+			.filter(|_| node_scoped)
+			.map(ToString::to_string)
+	})
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2714,7 +2892,8 @@ pub async fn list_spend(
 	params: &AidashQueryParams,
 ) -> Result<TypedPage<AidashBudgetStandingItem>> {
 	let caller_run_id = scope.run_id;
-	let node_scoped = is_node_scoped(scope, params.node.as_deref());
+	let node_scoped = is_node_scoped(scope, params.node.as_deref(), AidashDataKind::Spend);
+	let budget_node = budget_node(scope, params.node.as_deref(), node_scoped);
 	let params = params.clone();
 	run_aidash_gate(
 		f,
@@ -2728,8 +2907,13 @@ pub async fn list_spend(
 				let items = visible_budgets(access, readable, node_scoped).await?;
 				let (page, sources) = page_with_sources(items, &params, |item| item.id)?;
 				if let Some(run) = caller_run_id {
-					record_budget_reads(access, run, AidashDataKind::Spend, sources.into_iter())
-						.await?;
+					record_budget_reads(
+						access,
+						run,
+						(AidashDataKind::Spend, budget_node.as_deref()),
+						sources.into_iter(),
+					)
+					.await?;
 				}
 				Ok(page)
 			})
@@ -2756,7 +2940,8 @@ pub async fn get_settings(
 ) -> Result<AidashSettingsResult> {
 	let locale = request_locale.map(str::to_owned);
 	let caller_run_id = scope.run_id;
-	let node_scoped = is_node_scoped(scope, requested_node);
+	let node_scoped = is_node_scoped(scope, requested_node, AidashDataKind::Settings);
+	let budget_node = budget_node(scope, requested_node, node_scoped);
 	run_aidash_gate(
 		f,
 		identity,
@@ -2864,7 +3049,7 @@ pub async fn get_settings(
 					record_budget_reads(
 						access,
 						run,
-						AidashDataKind::Settings,
+						(AidashDataKind::Settings, budget_node.as_deref()),
 						budgets.iter().map(|item| item.id),
 					)
 					.await?;
@@ -3025,7 +3210,13 @@ pub async fn send_notification(
 			super::app_api_script::notice_id(scope, &identity.tenant, &identity.subject, key)
 		})
 		.transpose()?;
-	let mut access = open_app_access(&f.store, identity, scope).await?;
+	let mut access = open_app_output(
+		&f.store,
+		identity,
+		scope,
+		Some(FlowDestination::RequesterBell),
+	)
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -3259,7 +3450,10 @@ pub async fn load_run_for_version(
 		else {
 			return Ok(None);
 		};
-		if scope.require_node_read(&run.node).is_err() {
+		if scope
+			.require_node_read(&run.node, &DeclaredEffect::Aidash(AidashDataKind::Runs))
+			.is_err()
+		{
 			return Ok(None);
 		}
 		let node_res = match access.node_resource(&run.node).await {
@@ -3381,7 +3575,10 @@ pub async fn load_evidence_drive_versions(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	if scope.require_node_read(&node_name).is_err() {
+	if scope
+		.require_node_read(&node_name, &DeclaredEffect::Aidash(AidashDataKind::Drive))
+		.is_err()
+	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
@@ -3449,7 +3646,7 @@ pub async fn load_evidence_drive_versions(
 			let Some(ids) = by_node.remove(source.as_str()) else {
 				continue;
 			};
-			if !scope.reads_node(&source) {
+			if !scope.reads_node(&source, &DeclaredEffect::Aidash(AidashDataKind::Drive)) {
 				continue;
 			}
 			let resource = match access.node_resource(&source).await {
@@ -3742,7 +3939,7 @@ pub(super) async fn sources_visible(
 			AppSource::HumanRequest(id) => {
 				requests.insert(id);
 			}
-			AppSource::Node => {}
+			AppSource::Node | AppSource::TaskPage { .. } => {}
 			AppSource::NodeAdminister => {
 				let Some(name) = node else {
 					return Ok(false);

@@ -160,6 +160,7 @@ resources! {
 	Registry = 1300 => "registry",
 	ScriptToolTests = 1302 => "script_tool_tests",
 	ScriptToolDependencies = 1304 => "script_tool_dependencies",
+	ScriptToolFlows = 1306 => "script_tool_flows",
 	RegistryRequests = 1310 => "registry_requests",
 	RegistryAgentModelRefs = 1320 => "registry_agent_model_refs",
 	RegistryAgentResourceRefs = 1330 => "registry_agent_resource_refs",

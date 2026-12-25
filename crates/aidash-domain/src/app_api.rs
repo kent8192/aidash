@@ -3,6 +3,7 @@
 
 pub mod effects;
 pub mod error_code;
+pub mod flows;
 pub mod scope;
 
 pub use effects::{AidashDataKind, DeclaredEffect, DeclaredEffects};

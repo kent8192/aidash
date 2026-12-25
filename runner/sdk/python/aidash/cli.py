@@ -135,6 +135,8 @@ def _build_parser() -> argparse.ArgumentParser:
         pk.add_argument("--limit", type=int)
         pk.add_argument("--offset", type=int)
         pk.add_argument("--selection")
+        if kind == "tasks":
+            pk.add_argument("--coverage", choices=("VISIBLE", "COMPLETE"))
 
     p_drive = data_sub.add_parser("drive")
     p_drive.add_argument("--node")
@@ -390,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "limit": args.limit,
                 "offset": args.offset,
             }
+            if args.kind == "tasks" and args.coverage is not None:
+                kwargs["coverage"] = args.coverage
             if args.kind == "drive" and args.version is not None:
                 kwargs["version"] = args.version
             if args.selection is not None:

@@ -4,6 +4,7 @@ use super::{
 	CommandCredential, completion::matches_schema, issue_command_credential,
 	revoke_invocation_credentials_in, settlement,
 };
+use crate::apps::collections::data_flows;
 use crate::apps::execution::repositories::stored_files::StoredBlob;
 use crate::apps::registry::repositories::script_tools::{
 	self, Dispatch, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
@@ -23,7 +24,7 @@ use aidash_application::script_tools::protocol::{
 };
 use aidash_application::script_tools::{ScriptOutcome, program, ready, run_command};
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::tool::script::ScriptReplay;
+use aidash_domain::{app_api::flows, nodes::NodeName, tool::script::ScriptReplay};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -339,6 +340,29 @@ struct Decided {
 	image_digest: Option<String>,
 }
 
+impl Decided {
+	/// The end of a call that read data from outside its Node. Its result and
+	/// error have no approved destination, so they may only say that it ended.
+	fn withheld(self) -> Self {
+		let told = self
+			.output
+			.as_ref()
+			.is_some_and(|output| !flows::says_nothing(output));
+		Self {
+			status: if told {
+				InvocationStatus::Failed
+			} else {
+				self.status
+			},
+			error: (told || self.error.is_some()).then(|| {
+				"the script read data from outside its Node, so what it returned is not kept".into()
+			}),
+			output: self.output.filter(|_| !told),
+			image_digest: self.image_digest,
+		}
+	}
+}
+
 fn decide(output_schema: &Value, outcome: &ScriptOutcome) -> Decided {
 	let failed = |status, error: String, image_digest: Option<String>| Decided {
 		status,
@@ -439,6 +463,18 @@ async fn record_end(
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			let crossed = match record.run_id {
+				Some(run) => {
+					let own = NodeName::parse(&record.node)?;
+					data_flows::crossed(&mut **tx, &record.tenant, &own, run).await?
+				}
+				None => false,
+			};
+			let decided = if crossed {
+				decided.clone().withheld()
+			} else {
+				decided.clone()
+			};
 			let ended = settlement::end(
 				&mut **tx,
 				&record.tenant,
@@ -479,6 +515,32 @@ mod tests {
 			image_digest: Some(format!("sha256:{}", "a".repeat(64))),
 			termination_confirmed: true,
 		})
+	}
+
+	#[rstest]
+	#[case::nothing(json!([]), InvocationStatus::Succeeded)]
+	#[case::acted(json!({"action":"act"}), InvocationStatus::Succeeded)]
+	#[case::told(json!({"total":1}), InvocationStatus::Failed)]
+	fn a_call_that_read_past_its_node_only_says_that_it_ended(
+		#[case] output: Value,
+		#[case] expected: InvocationStatus,
+	) {
+		let end = |output, error: Option<&str>| {
+			Decided {
+				status: InvocationStatus::Succeeded,
+				output,
+				error: error.map(str::to_owned),
+				image_digest: None,
+			}
+			.withheld()
+		};
+		let kept = end(Some(output.clone()), None);
+		assert_eq!(kept.status, expected);
+		let succeeded = expected == InvocationStatus::Succeeded;
+		assert_eq!(kept.output, succeeded.then_some(output));
+		assert_eq!(kept.error.is_none(), succeeded);
+		let failed = end(None, Some("17 Tasks are late")).error.unwrap();
+		assert!(!failed.contains("17"));
 	}
 
 	#[rstest]

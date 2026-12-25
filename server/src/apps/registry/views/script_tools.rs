@@ -9,6 +9,9 @@ use super::super::repositories::script_tools::{
 	list_dependencies, list_tests,
 };
 use super::super::services::script_calls::{self, script_config, script_runner};
+use super::super::services::script_data_flows::{
+	self, DecideDataFlowRequest, ScriptDataFlowsResponse,
+};
 use crate::authorization::{access::Access, catalog, identity::Actor};
 use crate::federation::Federation;
 use crate::http::json::Json;
@@ -18,7 +21,7 @@ use aidash_domain::nodes::NodeName;
 use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::script::{ScriptLanguage, ScriptReplay};
 use reinhardt::http::ViewResult;
-use reinhardt::{Path, Query, Response, StatusCode, get, post};
+use reinhardt::{Path, Query, Response, StatusCode, get, post, put};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -33,6 +36,14 @@ pub struct InvocationsQuery {
 	pub limit: Option<u64>,
 	#[serde(default)]
 	pub offset: u64,
+}
+
+/// Which Node's Runs the approvals are for.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct DataFlowsQuery {
+	/// The default Node when absent.
+	#[serde(default)]
+	pub node: Option<String>,
 }
 
 /// Request payload for directly running a Script tool version ("try it").
@@ -239,6 +250,65 @@ pub async fn invocations(
 						version,
 						invocations: records,
 					})
+				})
+				.await
+			},
+		))
+		.await
+	}
+	.await;
+	crate::http::json(result)
+}
+
+/// Returns the data flows a Script tool version declares, who reads each
+/// destination, and which sources are approved.
+#[get(
+	"/api/registry/{id}/{version}/script/data-flows",
+	name = "script-tool-data-flows",
+	auth = "protected"
+)]
+pub async fn data_flows(
+	#[inject] f: Federation,
+	#[inject] actor: Actor,
+	Path((id, version)): Path<(String, String)>,
+	Query(query): Query<DataFlowsQuery>,
+) -> ViewResult<Response> {
+	let result: Result<ScriptDataFlowsResponse> = async {
+		let identity = require_subject(actor)?;
+		let node = query.node.as_deref().map(NodeName::parse).transpose()?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					script_data_flows::list(access, EntityRef { id, version }, node.as_ref()).await
+				})
+				.await
+			},
+		))
+		.await
+	}
+	.await;
+	crate::http::json(result)
+}
+
+/// Approves or withdraws one source for one destination of a Script tool
+/// version. Only a Tenant Administrator may.
+#[put(
+	"/api/registry/{id}/{version}/script/data-flows",
+	name = "script-tool-data-flow-decide",
+	auth = "protected"
+)]
+pub async fn decide_data_flow(
+	#[inject] f: Federation,
+	#[inject] actor: Actor,
+	Path((id, version)): Path<(String, String)>,
+	Json(body): Json<DecideDataFlowRequest>,
+) -> ViewResult<Response> {
+	let result: Result<ScriptDataFlowsResponse> = async {
+		let identity = require_subject(actor)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					script_data_flows::decide(access, EntityRef { id, version }, body).await
 				})
 				.await
 			},
