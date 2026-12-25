@@ -212,12 +212,26 @@ pub struct AppEventStream {
 	pub allowed_nodes: Vec<aidash_domain::nodes::NodeName>,
 }
 
+impl AppEventStream {
+	/// Whether the viewer may be told `notice`.
+	pub fn admits(&self, notice: &AppNotice) -> bool {
+		let declared = notice
+			.kind
+			.map_or(self.records, |kind| self.declared_kinds.contains(&kind));
+		declared
+			&& notice.pointer["node"]
+				.as_str()
+				.is_some_and(|name| self.allowed_nodes.iter().any(|node| node.as_str() == name))
+	}
+}
+
 /// A pointer to something that changed (#1656 decision 6). It carries no values:
 /// the page refetches with the viewer's own authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppNotice {
 	/// The Aidash data kind that changed; `None` for a Record.
 	pub kind: Option<aidash_domain::app_api::AidashDataKind>,
+	/// Names the `node` of the change, and for a Record where in it.
 	pub pointer: serde_json::Value,
 }
 
