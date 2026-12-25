@@ -231,16 +231,20 @@ pub(crate) enum ThreadState {
 	Closed,
 }
 
+/// The condition on a `threads` row for a conducted Thread or one inside a Card.
+pub(crate) fn is_conducted() -> reinhardt::query::SimpleExpr {
+	Expr::col("conducted")
+		.eq(true)
+		.or(Expr::col("card_thread_id").is_not_null())
+}
+
 fn conducted_query(thread: Uuid) -> reinhardt::query::SelectStatement {
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	Query::select()
 		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.and_where(
-			Expr::col("conducted")
-				.eq(true)
-				.or(Expr::col("card_thread_id").is_not_null()),
-		)
+		.and_where(is_conducted())
 		.to_owned()
 }
 
@@ -251,8 +255,24 @@ async fn locked_row(
 	tx: &mut crate::database::native::Transaction,
 	thread: Uuid,
 ) -> Result<Option<crate::database::native::Row>> {
-	use crate::database::lock_order::{LockKey, LockMode, LockResource, late_in, query_optional};
-	let keys = vec![LockKey::Uuid(thread)];
+	use crate::database::lock_order::{
+		LockKey, LockMode, LockResource, is_held, late_in, query_optional,
+	};
+	let key = LockKey::Uuid(thread);
+	// A caller that shares a plain Thread has nothing to lock here, and asking
+	// for the stronger lock would be refused.
+	if is_held(tx, LockResource::Threads, &key, LockMode::Share)
+		&& !is_held(tx, LockResource::Threads, &key, LockMode::NoKeyUpdate)
+	{
+		let sql = conducted_query(thread).to_string(PostgresQueryBuilder);
+		let row = crate::database::native::query(&sql)
+			.fetch_optional(&mut **tx)
+			.await?;
+		if row.is_none() {
+			return Ok(None);
+		}
+	}
+	let keys = vec![key];
 	let behavior = late_in(&mut **tx, LockResource::Threads, &keys).await?;
 	query_optional(
 		&mut **tx,
