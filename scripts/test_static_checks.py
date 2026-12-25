@@ -4391,6 +4391,33 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
+
+
+class ScriptDescriptorTests(unittest.TestCase):
+    def check(self, sql):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.SCRIPT_TRANSPORT, """\
+pub enum ToolConfig {
+\tScript {
+\t\tsource: String,
+\t\t/// What it may send.
+\t\tdata_flows: Vec<Flow>,
+\t},
+}
+""")
+        tree.write("server/migrations/registry/sql/forward/0001_other.sql", "SELECT 'data_flows';")
+        tree.write("server/migrations/registry/sql/forward/0002_script.sql", sql)
+        return static_checks.check_script_descriptor(tree.commit().root)
+
+    def test_refuses_a_transport_key_the_registry_does_not_accept(self):
+        known = "SELECT 'integration.script@1', ARRAY['source'];"
+        errors = self.check(known)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("`data_flows`", errors[0])
+        self.assertEqual(self.check(known + " SELECT '{transport,data_flows}';"), [])
+
+
 class OrmQueryTests(unittest.TestCase):
     MODEL = textwrap.dedent(
         """\
