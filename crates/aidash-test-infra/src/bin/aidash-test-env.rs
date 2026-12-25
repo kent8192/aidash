@@ -1,4 +1,4 @@
-//! External container lifecycle CLI for `scripts/test-rust.sh` and CI shards (ADR 0263).
+//! External container lifecycle CLI for `scripts/test-rust.sh` and CI shards (ADR 0269).
 //!
 //! Usage:
 //!   aidash-test-env start --state-file <path> [--no-nats]

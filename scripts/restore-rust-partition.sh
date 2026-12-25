@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Restore a streamed Rust test partition archive, verifying BUILD_SHA and
 # SHA-256 checksums strictly without buffering the archive into RAM
-# (ADR 0263, ADR 0264).
+# (ADR 0269, ADR 0264).
 #
 # - Partial downloads, truncated/malformed manifests, checksum corruption, or
 #   SHA mismatches are always fatal.

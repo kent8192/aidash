@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Match hosted 4-vCPU concurrency; shared template databases eliminate CPU starvation (ADR 0263).
+# Match hosted 4-vCPU concurrency; shared template databases eliminate CPU starvation (ADR 0269).
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 # Local cleanup protocol fixtures authenticate through the normal runner resolver.
 # This non-secret token belongs only to the owned test process and its HTTP stub.
@@ -44,7 +44,7 @@ while (($#)); do
     *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
   esac
 done
-# Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0263).
+# Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0269).
 if "$coverage"; then
   export RUSTC_WRAPPER=
 fi
@@ -58,7 +58,7 @@ if [[ -n "$archive_mode" ]]; then
   archive="$PWD/rust-tests-$partition.tar.gz"
   # A queued job or failed-job rerun can outlive the producer's artifact.
   # Only allow rebuild fallback when explicitly authorized by
-  # restore-rust-partition.sh (or a rerun attempt) (ADR 0263, ADR 0264).
+  # restore-rust-partition.sh (or a rerun attempt) (ADR 0269, ADR 0264).
   if [[ "$archive_mode" == run-archive && ! -e "$archive" &&
         ( ${GITHUB_RUN_ATTEMPT:-1} -gt 1 || "${AIDASH_ALLOW_ARCHIVE_REBUILD:-0}" == 1 ) ]]; then
     echo "Archive expired. Rebuilding $partition for shard $shard with locked dependencies."
@@ -152,7 +152,7 @@ PY_PROFILE
 
   # Start one shared PostgreSQL (and NATS except for server-unit) container for
   # the entire partition run so every test binary reuses one container and one
-  # on-demand migrated template database (ADR 0263).
+  # on-demand migrated template database (ADR 0269).
   if [[ -z "${AIDASH_TEST_POSTGRES_URL:-}" ]]; then
     if [[ "$archive_mode" == run-archive ]]; then
       manifest_env=$(python3 - "$CARGO_TARGET_DIR/tests.json" <<'PY_ENV'

@@ -182,7 +182,7 @@ default = []
 commands-shell = ["reinhardt/commands-shell"]
 capability-runtime-tests = []
 
-# Consolidated partition integration binaries + four process-isolated targets (ADR 0263).
+# Consolidated partition integration binaries + four process-isolated targets (ADR 0269).
 # Application-owned test source files remain under `server/src/apps/.../tests/`.
 
 [[test]]
@@ -209,7 +209,7 @@ path = "tests/federation.rs"
 name = "knowledge_marketplace"
 path = "tests/knowledge_marketplace.rs"
 
-# Process-isolated integration targets that mutate process-global state (ADR 0263):
+# Process-isolated integration targets that mutate process-global state (ADR 0269):
 # - `authority_changes`: sets `AIDASH_POLICY_WAIT_SECONDS`
 # - `provider_credentials`: installs a `#[ctor::ctor]` global `tracing` subscriber
 # - `execution_pods`: sets `AIDASH_CAPABILITY_PROFILE`

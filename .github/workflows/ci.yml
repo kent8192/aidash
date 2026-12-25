@@ -408,7 +408,7 @@ jobs:
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
     runs-on: ubuntu-latest
     # Compiles aidash_server once and streams per-partition archives to keep
-    # peak disk bounded by a single partition's test binaries (ADR 0263, ADR 0264).
+    # peak disk bounded by a single partition's test binaries (ADR 0269, ADR 0264).
     timeout-minutes: 300
     env:
       CARGO_INCREMENTAL: "0"

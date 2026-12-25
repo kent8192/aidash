@@ -1,4 +1,4 @@
-//! Shared and isolated PostgreSQL + NATS test environments (ADR 0263).
+//! Shared and isolated PostgreSQL + NATS test environments (ADR 0269).
 use crate::nats::{CertifiedNats, certified_nats, shared_nats_url};
 use crate::postgres::{
 	CertifiedPostgres, PostgresFuture, postgres_container, shared_fast_postgres_url,
@@ -190,7 +190,7 @@ pub fn isolated_test_environment(
 
 static SHARED_ENVIRONMENT: OnceCell<Arc<TestEnvironment>> = OnceCell::const_new();
 
-/// Shared fast PostgreSQL + NATS test environment (ADR 0263).
+/// Shared fast PostgreSQL + NATS test environment (ADR 0269).
 ///
 /// Reuses externally injected `AIDASH_TEST_POSTGRES_URL` / `AIDASH_TEST_NATS_URL`
 /// when present; otherwise starts each service once per test process and removes

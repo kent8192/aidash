@@ -57,7 +57,7 @@ module_name_repetitions = "allow"
 debug = 1
 
 # Reduce test debuginfo and optimize heavy pure-compute test dependencies
-# without slowing cold builds across every crate (ADR 0263).
+# without slowing cold builds across every crate (ADR 0269).
 [profile.test.package."*"]
 debug = 0
 

@@ -3,7 +3,7 @@
 //! This crate intentionally does not depend on `aidash-server` so that
 //! `aidash-server` unit tests (`--lib`), `aidash-server-test-support`, and
 //! `enterprise/server` integration tests all share one implementation without
-//! cyclic `dev-dependencies` (ADR 0263).
+//! cyclic `dev-dependencies` (ADR 0269).
 
 pub mod default_scratch;
 pub mod environment;

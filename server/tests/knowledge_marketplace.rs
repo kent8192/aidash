@@ -1,4 +1,4 @@
-//! Consolidated integration test binary for the `knowledge-marketplace` partition (ADR 0263).
+//! Consolidated integration test binary for the `knowledge-marketplace` partition (ADR 0269).
 #![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods, clippy::duplicate_mod)]
 

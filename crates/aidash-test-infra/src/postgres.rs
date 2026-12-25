@@ -1,4 +1,4 @@
-//! PostgreSQL fixtures with the same extensions and mTLS roles as production (ADR 0263).
+//! PostgreSQL fixtures with the same extensions and mTLS roles as production (ADR 0269).
 pub use crate::workload_pki as pki;
 use reinhardt::query::QueryStatementBuilder as _;
 use reinhardt::test::testcontainers::{
@@ -590,7 +590,7 @@ static DB_REAPER: LazyLock<mpsc::Sender<(String, String)>> = LazyLock::new(|| {
 
 /// Queue a completed test database for asynchronous `DROP DATABASE` on a
 /// dedicated background thread so `tmpfs` PGDATA stays bounded across hundreds
-/// of tests on a shared container (ADR 0263).
+/// of tests on a shared container (ADR 0269).
 ///
 /// Uses non-force `DROP DATABASE` first and only escalates to `WITH (FORCE)`
 /// if every session on the database has been strictly idle for 60 seconds,

@@ -1,4 +1,4 @@
-//! Cached migration loading and on-demand `STRATEGY FILE_COPY` template databases (ADR 0263).
+//! Cached migration loading and on-demand `STRATEGY FILE_COPY` template databases (ADR 0269).
 use crate::postgres::{
 	FixtureDatabase, OWNER, PgroongaRecovery, SERVER, apply_migrations, database_admin_url,
 	flush_pgroonga, prepare_database, validate_database_name, with_login,
@@ -154,7 +154,7 @@ pub async fn ensure_template_database(admin_url: &str, cached: &CachedMigrations
 
 /// Ensure the template database for `roots` exists on `admin_url`, deferring
 /// `FilesystemSource::all_migrations()` (`syn` parsing) until the template is
-/// actually absent on the target PostgreSQL server (ADR 0263).
+/// actually absent on the target PostgreSQL server (ADR 0269).
 pub async fn ensure_template_database_for_roots(admin_url: &str, roots: &[PathBuf]) -> String {
 	let template = cached_template_name_for_roots(roots);
 	ensure_template_database_inner(admin_url, &template, None, Some(roots)).await;

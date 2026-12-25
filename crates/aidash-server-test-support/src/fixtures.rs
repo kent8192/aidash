@@ -1701,7 +1701,7 @@ pub fn native_process_args(_f: &Federation, mode: &str) -> Vec<String> {
 }
 
 /// Every migration of the installed build: Community's, then the build's own.
-/// Cached once per process per migration-root set (ADR 0263).
+/// Cached once per process per migration-root set (ADR 0269).
 pub async fn native_migrations() -> Vec<reinhardt::db::migrations::Migration> {
 	let roots = active_migration_roots();
 	crate::migrations::load_cached_migrations(&roots)
@@ -1838,7 +1838,7 @@ pub fn execution_database(
 		let roots = active_migration_roots();
 		let logins = if environment.is_isolated() {
 			// Isolated durable environments retain full migration execution directly on
-			// the dedicated container (ADR 0263).
+			// the dedicated container (ADR 0269).
 			let logins = environment
 				.bounded_setup(
 					format!("create the fixture database {database}"),
@@ -1868,7 +1868,7 @@ pub fn execution_database(
 			logins
 		} else {
 			// Ordinary tests clone an on-demand migrated template database with
-			// `STRATEGY FILE_COPY` (ADR 0263).
+			// `STRATEGY FILE_COPY` (ADR 0269).
 			environment
 				.bounded_setup(
 					format!("clone template database for {database}"),

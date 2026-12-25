@@ -44,7 +44,7 @@ module_name_repetitions = "allow"
 [profile.dev]
 debug = 1
 
-# Match the Community workspace test profile (ADR 0263).
+# Match the Community workspace test profile (ADR 0269).
 [profile.test.package."*"]
 debug = 0
 

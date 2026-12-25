@@ -1,4 +1,4 @@
-//! Shared integration test fixtures for `aidash-server` and `aidash-enterprise-server` (ADR 0263).
+//! Shared integration test fixtures for `aidash-server` and `aidash-enterprise-server` (ADR 0269).
 //!
 //! Consolidated into a workspace crate so the ten server integration binaries
 //! and Enterprise server tests compile and link fixtures once instead of via

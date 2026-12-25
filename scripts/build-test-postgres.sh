@@ -2,7 +2,7 @@
 # Build the disposable Testcontainers image without Compose's database init script.
 # In CI, workflows prebuild and load the image via `docker/build-push-action`
 # (which supplies GHA cache credentials automatically) and set
-# `AIDASH_TEST_POSTGRES_PREBUILT=1` (ADR 0263).
+# `AIDASH_TEST_POSTGRES_PREBUILT=1` (ADR 0269).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 image="aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"

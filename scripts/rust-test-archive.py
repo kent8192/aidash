@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, pack, extract, and execute Rust test archives (instrumented or plain; ADR 0263, ADR 0264)."""
+"""Build, pack, extract, and execute Rust test archives (instrumented or plain; ADR 0269, ADR 0264)."""
 
 import argparse
 import importlib.util

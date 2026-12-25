@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Admit and activate swap space on GitHub-hosted Linux runners so aidash_server
 # codegen does not trigger the host OOM killer or drop the runner agent
-# (ADR 0263, ADR 0264, #1865).
+# (ADR 0269, ADR 0264, #1865).
 #
 # Admission contract:
 # - Target usable swap:  AIDASH_CI_SWAP_GIB (default 16 GiB)

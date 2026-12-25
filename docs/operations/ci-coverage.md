@@ -43,7 +43,7 @@ Sixteen independent test jobs execute the locked Cargo targets across eight
 partitions: `foundation`, `server-unit` (library tests only; zero-test server
 binaries are not compiled as test harnesses), `identity`, `execution`,
 `persistence`, `collaboration`, `federation`, and `knowledge-marketplace` (see
-[ADR 0263](../adr/0263-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
+[ADR 0269](../adr/0269-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
 Integration tests are consolidated into six partition binaries under
 `server/tests/` plus four process-isolated binaries (`execution_pods`,
 `page_reading`, `provider_credentials`, `authority_changes`) that mutate
@@ -74,7 +74,7 @@ execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
 In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
-`CARGO_BUILD_JOBS=1`, `mold` linking, and runner swap per ADR 0263 and ADR 0264)
+`CARGO_BUILD_JOBS=1`, `mold` linking, and runner swap per ADR 0269 and ADR 0264)
 and streams each selected partition with `--build-archive --clean-test-binaries`,
 bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
 alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs

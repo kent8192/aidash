@@ -1,4 +1,4 @@
-//! Native migration database fixture backed by shared template cloning (ADR 0263).
+//! Native migration database fixture backed by shared template cloning (ADR 0269).
 pub use crate::postgres::{
 	self, ADMIN, OWNER, PostgresFuture, PostgresInstance, SERVER, admin_pool,
 	durable_postgres_container, owner_pool, postgres_container, wait_for_pgroonga, with_login,
@@ -290,7 +290,7 @@ async fn connect_fixture(
 	}
 }
 
-/// Fast isolated database cloned from the shared migrated template (ADR 0263).
+/// Fast isolated database cloned from the shared migrated template (ADR 0269).
 #[rstest::fixture]
 pub fn database(temp_dir: TempDir) -> DatabaseFuture {
 	async move {

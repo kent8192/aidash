@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Partition the actual Cargo test targets without omitting new targets (ADR 0263, ADR 0264)."""
+"""Partition the actual Cargo test targets without omitting new targets (ADR 0269, ADR 0264)."""
 
 import argparse
 from collections import deque
@@ -39,7 +39,7 @@ APP_TO_PARTITION = {
 }
 
 # Consolidated partition binaries under `server/tests/` plus the four
-# process-isolated binaries that mutate process-global state (ADR 0263).
+# process-isolated binaries that mutate process-global state (ADR 0269).
 CONSOLIDATED_SERVER_TESTS = {
     "identity": "identity",
     "execution": "execution",
@@ -83,7 +83,7 @@ def manifest_test_partitions(root=ROOT):
 
     Maps both the declared `[[test]]` path and, for consolidated `server/tests/*.rs`
     binaries, every included `server/src/apps/**` module file to its owning partition
-    so path-scoped CI (`ci_scope.py`, ADR 0264) works seamlessly with ADR 0263.
+    so path-scoped CI (`ci_scope.py`, ADR 0264) works seamlessly with ADR 0269.
     """
     resolved_root = Path(root).resolve()
     with (resolved_root / "server/Cargo.toml").open("rb") as manifest:
@@ -206,7 +206,7 @@ def inventory(metadata, root=ROOT):
                 partition = "server-unit"
             elif target["kind"] == ["bin"]:
                 # Server binaries carry zero unit tests; skip compiling extra
-                # test harnesses for them (ADR 0263). Application binaries needed
+                # test harnesses for them (ADR 0269). Application binaries needed
                 # via CARGO_BIN_EXE_* are still built by Cargo for integration tests.
                 continue
             elif target["kind"] == ["test"]:

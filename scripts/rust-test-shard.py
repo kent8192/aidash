@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one of two disjoint libtest shards through Cargo's target runner (ADR 0263)."""
+"""Run one of two disjoint libtest shards through Cargo's target runner (ADR 0269)."""
 
 import os
 from pathlib import Path

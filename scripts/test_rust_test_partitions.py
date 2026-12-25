@@ -1,4 +1,4 @@
-"""Verify partitioned execution, shared server builds, and cross-crate coverage (ADR 0263)."""
+"""Verify partitioned execution, shared server builds, and cross-crate coverage (ADR 0269)."""
 
 import hashlib
 import importlib.util

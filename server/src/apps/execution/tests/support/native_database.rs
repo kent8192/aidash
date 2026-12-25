@@ -1,4 +1,4 @@
-//! Unit-test (`--lib`) database fixture delegating container and template cloning to `aidash-test-infra` (ADR 0263).
+//! Unit-test (`--lib`) database fixture delegating container and template cloning to `aidash-test-infra` (ADR 0269).
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
@@ -282,7 +282,7 @@ fn active_migration_roots() -> Vec<PathBuf> {
 	crate::bootstrap::build::current().migration_roots(&community)
 }
 
-/// Fast isolated database cloned from the shared migrated template (ADR 0263).
+/// Fast isolated database cloned from the shared migrated template (ADR 0269).
 #[rstest::fixture]
 pub fn database(temp_dir: TempDir) -> DatabaseFuture {
 	async move {
