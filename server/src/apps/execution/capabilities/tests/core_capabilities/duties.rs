@@ -3,7 +3,7 @@
 //! access, the Duty's own Thread and the Agent tools.
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
-use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::apps::workspaces::services::duties::{Pass, pass};
 use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{DateTime, Duration as Span, Utc};
 use common::duty_tools::agent_tool;
@@ -140,6 +140,25 @@ async fn catch_up_writes_one_mark_at_the_first_missed_grid_tick(
 	assert!(recorded[1].3.is_some());
 }
 
+/// Two schedulers' passes at once, each on a task of its own as two Nodes run
+/// them: one task owns one root.
+async fn two_passes(
+	f: &Federation,
+	now: chrono::DateTime<Utc>,
+) -> (aidash_server::Result<Pass>, aidash_server::Result<Pass>) {
+	let other = tokio::spawn({
+		let f = f.clone();
+		async move {
+			aidash_server::database::test_root(async |outside| pass(outside, &f, now).await).await
+		}
+	});
+	let (other, own) = tokio::join!(
+		other,
+		aidash_server::database::test_root(async |outside| pass(outside, f, now).await)
+	);
+	(other.unwrap(), own)
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
@@ -156,20 +175,7 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	make_due(&c, id).await;
 	// Act: two replicas run their scheduler pass at the same moment.
 	let now = Utc::now();
-	let (first, second) = tokio::join!(
-		async {
-			tokio::spawn({
-				let f = c.f.clone();
-				async move {
-					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
-						.await
-				}
-			})
-			.await
-			.unwrap()
-		},
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
-	);
+	let (first, second) = two_passes(&c.f, now).await;
 	// Assert: the tick started exactly one Task, recorded once.
 	let started = first.unwrap().started.len() + second.unwrap().started.len();
 	assert_eq!(started, 1);
@@ -1439,20 +1445,7 @@ async fn a_duty_wakes_after_its_completion_delivery_was_interrupted(
 	assert!(ticks(&c, target).await.is_empty());
 	restore_event_delivery(owner).await;
 	let now = Utc::now();
-	let (left, right) = tokio::join!(
-		async {
-			tokio::spawn({
-				let f = c.f.clone();
-				async move {
-					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
-						.await
-				}
-			})
-			.await
-			.unwrap()
-		},
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
-	);
+	let (left, right) = two_passes(&c.f, now).await;
 	assert_eq!(left.unwrap().settled + right.unwrap().settled, 0);
 	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
 		.await
@@ -2269,20 +2262,7 @@ async fn a_watcher_delivers_events_after_its_delivery_was_interrupted(
 	assert!(ticks(&c, id).await.is_empty());
 	restore_event_delivery(owner).await;
 	let now = Utc::now();
-	let (left, right) = tokio::join!(
-		async {
-			tokio::spawn({
-				let f = c.f.clone();
-				async move {
-					aidash_server::database::test_root(async |outside| pass(outside, &f, now).await)
-						.await
-				}
-			})
-			.await
-			.unwrap()
-		},
-		aidash_server::database::test_root(async |outside| pass(outside, &c.f, now).await)
-	);
+	let (left, right) = two_passes(&c.f, now).await;
 	assert_eq!(
 		left.unwrap().scripts_settled + right.unwrap().scripts_settled,
 		0
@@ -3483,36 +3463,46 @@ async fn a_successor_discards_a_booking_already_in_flight(
 
 	// The booking insert must check its trigger foreign key. Hold that row
 	// until takeover either commits or waits for the booking transaction.
-	let mut blocker =
-		c.f.store
-			.pool
+	// The holder has a task of its own: this one goes on to serve a request.
+	let pool = c.f.store.pool.clone();
+	let (held, holding) = tokio::sync::oneshot::channel();
+	let (unlock, unlocked) = tokio::sync::oneshot::channel::<()>();
+	let blocker = tokio::spawn(async move {
+		let mut blocker = pool
 			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
-	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
-		&mut *blocker,
-		aidash_server::database::lock_order::LockResource::DutyTriggers,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(
-			trigger_id,
-		)],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("duty_triggers"))
-			.and_where(Expr::col("id").eq(Expr::value(trigger_id)))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
-	assert_eq!(locked, trigger_id);
-	let blocker_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
-		.scalar_one(&mut *blocker)
+		let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+			&mut *blocker,
+			aidash_server::database::lock_order::LockResource::DutyTriggers,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				trigger_id,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("duty_triggers"))
+				.and_where(Expr::col("id").eq(Expr::value(trigger_id)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
+		assert_eq!(locked, trigger_id);
+		let pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+			.scalar_one(&mut *blocker)
+			.await
+			.unwrap();
+		held.send(pid).unwrap();
+		unlocked.await.unwrap();
+		blocker.commit().await.unwrap();
+	});
+	let blocker_pid = holding.await.unwrap();
 	let (status, resumed) = {
-		let booking = common::duty_tools::book(&c.f.store, &run, trigger_id);
-		tokio::pin!(booking);
+		let mut booking = tokio::spawn({
+			let (store, run) = (c.f.store.clone(), run.clone());
+			async move { common::duty_tools::book(&store, &run, trigger_id).await }
+		});
 		let booking_pid = tokio::select! {
 			pid = super::lifecycle_tests::wait_for_blocked_connection(driver, blocker_pid) => pid,
 			result = &mut booking => panic!("booking completed before its trigger was unlocked: {result:?}"),
@@ -3524,8 +3514,9 @@ async fn a_successor_discards_a_booking_already_in_flight(
 			result = &mut resume => Some(result),
 			_ = super::lifecycle_tests::wait_for_blocked_connection(driver, booking_pid) => None,
 		};
-		blocker.commit().await.unwrap();
-		booking.await.unwrap();
+		unlock.send(()).unwrap();
+		blocker.await.unwrap();
+		booking.await.unwrap().unwrap();
 		match early {
 			Some(result) => result,
 			None => resume.await,
