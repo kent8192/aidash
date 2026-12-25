@@ -334,6 +334,10 @@ impl ToolOperations for Operations {
 		input: Value,
 	) -> Result<Value> {
 		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_domain::tool::{
+			outside::{Ended, OutsideRefusal},
+			script::ScriptReplay,
+		};
 		use script::command::{ScriptEnd, execute};
 		let authority = self.0.home.authority.as_ref().ok_or_else(|| {
 			aidash_application::Error::Invalid(
@@ -350,12 +354,27 @@ impl ToolOperations for Operations {
 			ScriptEnd::Succeeded(output) => Ok(aidash_domain::agent_result::outside_body(output)),
 			// The Agent reads why and may call again with another input.
 			ScriptEnd::Failed(reason) => Ok(json!({"is_error": true, "error": reason})),
+			ScriptEnd::Refused(words) => {
+				Ok(OutsideRefusal::ScriptNotStarted { words }.receipt(Ended::Refused))
+			}
 			// The harness then asks a person, as for any lost answer.
-			ScriptEnd::Uncertain(reason) => Err(aidash_application::Error::upstream(
+			ScriptEnd::Uncertain {
+				reason,
+				replay: ScriptReplay::Unsafe,
+			} => Err(aidash_application::Error::upstream(
 				aidash_application::upstream::Service::Runner,
 				"run Script tool",
 				reason,
 			)),
+			// The invocation keeps this answer, so a repeated step reads the same.
+			ScriptEnd::Uncertain {
+				reason: words,
+				replay: replay @ (ScriptReplay::ReadOnly | ScriptReplay::Idempotent),
+			} => Ok(OutsideRefusal::ScriptEndUnknown {
+				words,
+				read_only: replay.is_read_only(),
+			}
+			.receipt(Ended::Uncertain)),
 		}
 	}
 

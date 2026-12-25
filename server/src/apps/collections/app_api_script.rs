@@ -9,7 +9,13 @@ pub mod logs;
 pub mod model;
 pub mod tools;
 
-use super::repository::WriteKey;
+use super::repository::{WriteKey, request_keys::RequestKey};
+use crate::apps::identity::services::{
+	provenance::{Content, ContentKind},
+	run_inputs::record_reads,
+};
+use crate::apps::registry::services::script_calls::run_metadata;
+use crate::authorization::access::Access;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
@@ -71,6 +77,48 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 	Uuid::new_v5(&Uuid::NAMESPACE_OID, &name)
 }
 
+/// The key of a request that happens once for its caller and Node. The same key
+/// with another `request` is refused.
+fn request_key(
+	kind: &str,
+	scope: &AppCallerScope,
+	subject: &str,
+	target: &[&str],
+	key: &str,
+	request: &Value,
+) -> Result<RequestKey> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"an idempotency key must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	let mut digest = Sha256Writer::new();
+	write_canonical_value(&mut digest, request)?;
+	Ok(RequestKey {
+		id: keyed_id(kind, scope, subject, &[target, &[key]].concat()),
+		digest: digest.finish_prefixed(),
+	})
+}
+
+/// Makes what the Run `child` returned a source of the calling Run. Whoever
+/// loses access to what the child read then loses the caller's copy too.
+async fn record_child_read(access: &mut Access, scope: &AppCallerScope, child: Uuid) -> Result<()> {
+	let Some(reader) = scope.run_id.filter(|reader| *reader != child) else {
+		return Ok(());
+	};
+	let thread = run_metadata(access, child)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("Run {child}")))?
+		.thread_id;
+	record_reads(
+		access.tx.as_mut(),
+		reader,
+		thread,
+		&[Content::new(ContentKind::Run, child)],
+	)
+	.await
+}
+
 /// The key of a Record write. It belongs to one caller, operation, Node and
 /// Collection, like the keys of events and Agent requests. `request` is all that
 /// the caller asked for: the same key with another request is refused.
@@ -83,23 +131,16 @@ pub(super) fn record_write_key(
 	key: &str,
 	request: &Value,
 ) -> Result<WriteKey> {
-	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
-		return Err(Error::Invalid(
-			"idempotencyKey must be 1..=256 bytes without NUL".into(),
-		));
-	}
 	let node = node_of(scope, node)?;
-	let mut digest = Sha256Writer::new();
-	write_canonical_value(&mut digest, request)?;
-	Ok(WriteKey::new(
-		keyed_id(
-			"record",
-			scope,
-			subject,
-			&[operation, node.as_str(), &collection.to_string(), key],
-		),
-		digest.finish_prefixed(),
-	))
+	let RequestKey { id, digest } = request_key(
+		"record",
+		scope,
+		subject,
+		&[operation, node.as_str(), &collection.to_string()],
+		key,
+		request,
+	)?;
+	Ok(WriteKey::new(id, digest))
 }
 
 #[cfg(test)]

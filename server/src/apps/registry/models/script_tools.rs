@@ -137,6 +137,9 @@ pub struct ScriptToolAgentCallRow {
 	/// The Generation Policy and draft the call asked for.
 	#[field(field_type = "text", null = true)]
 	pub draft_digest: Option<String>,
+	/// All that was asked, so that a key names one request.
+	#[field(field_type = "text")]
+	pub request_digest: String,
 	#[field(null = true)]
 	pub output_schema: Option<Json<Value>>,
 	/// The key `agent.completed` carries for a detached call.

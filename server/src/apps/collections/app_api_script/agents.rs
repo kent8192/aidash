@@ -1,6 +1,6 @@
 //! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
 //! of the caller's Task. It is no Participant of the Card.
-use super::{keyed_id, node_of, refuse_inline};
+use super::{keyed_id, node_of, record_child_read, refuse_inline};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
 use crate::apps::execution::generation::models::GenerationRequest;
@@ -146,6 +146,21 @@ fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target
 	}
 }
 
+/// Names all that the caller asked for. The Agent is bound as the caller named
+/// it: a repeat gets the version that was the newest for the first request.
+fn request_digest(input: &ScriptAgentCallInput, event_key: Option<&str>) -> String {
+	digest(&json!({
+		"agent": input.agent,
+		"policy": input.policy_id,
+		"reason": input.reason,
+		"draft": input.draft.as_ref().map(|Json(draft)| draft),
+		"title": input.title,
+		"prompt": input.prompt,
+		"output_schema": input.output_schema.as_ref().map(|Json(schema)| schema),
+		"event_key": event_key,
+	}))
+}
+
 /// The Thread the Agent works in: the caller's own when it has a Run.
 async fn thread_of(
 	access: &mut Access,
@@ -244,15 +259,13 @@ async fn create(
 	if access.thread_node(thread).await? != *node {
 		return Err(Error::Invalid("the Thread belongs to another Node".into()));
 	}
+	let request_digest = request_digest(input, event_key.as_deref());
 	let draft_digest = match &target {
 		Target::Generated { digest, .. } => digest.clone(),
 		Target::Registry(_) => None,
 	};
 	if let Some(known) = script_tools::agent_call(&mut **access.tx, &tenant, task.id).await? {
-		if known.output_schema != output_schema
-			|| known.event_key != event_key
-			|| known.draft_digest != draft_digest
-		{
+		if known.request_digest != request_digest {
 			return Err(Error::Conflict(
 				"this idempotency_key was used for another Agent request".into(),
 			));
@@ -318,6 +331,7 @@ async fn create(
 		caller_task_id: scope.run_task_id,
 		caller_subject: subject,
 		draft_digest,
+		request_digest,
 		output_schema,
 		detached: event_key.is_some(),
 		event_key,
@@ -371,7 +385,7 @@ pub async fn run_agent(
 	let call = dispatch(f, identity, scope, &input, None).await?;
 	loop {
 		match progress(f, &call).await? {
-			Progress::Answered => return answered(f, identity, &call).await,
+			Progress::Answered => return answered(f, identity, scope, &call).await,
 			Progress::Ended(reason) => {
 				return Err(Error::Unprocessable(format!(
 					"the Agent's Task {} {reason}",
@@ -479,6 +493,7 @@ async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
 async fn answered(
 	f: &Federation,
 	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
 	call: &AgentCall,
 ) -> Result<ScriptAgentResultObject> {
 	let mut access = open_app_access(&f.store, identity).await?;
@@ -524,6 +539,7 @@ async fn answered(
 			));
 		}
 		let run = run_of_task(&mut access, task.id).await?;
+		record_child_read(&mut access, scope, run.id).await?;
 		let output =
 			answer(&message.content, call.output_schema.as_ref()).map_err(Error::Unprocessable)?;
 		Ok(ScriptAgentResultObject {
@@ -618,6 +634,22 @@ mod tests {
 		assert_eq!(digest("drafts", "Review."), digest("drafts", "Review."));
 		assert_ne!(digest("drafts", "Review."), digest("drafts", "Translate."));
 		assert_ne!(digest("drafts", "Review."), digest("other", "Review."));
+	}
+
+	#[rstest]
+	fn a_key_names_one_agent_or_policy() {
+		let of = |agent, policy| request_digest(&input(agent, policy, None), Some("done"));
+		let first = of(Some("writer@1.0.0"), None);
+		assert_eq!(first, of(Some("writer@1.0.0"), None));
+		for other in [
+			of(Some("writer@1.1.0"), None),
+			of(Some("reviewer@1.0.0"), None),
+			of(None, Some("writer@1.0.0")),
+			request_digest(&input(Some("writer@1.0.0"), None, None), Some("later")),
+		] {
+			assert_ne!(first, other);
+		}
+		assert_ne!(of(None, Some("drafts")), of(None, Some("reviews")));
 	}
 
 	#[rstest]

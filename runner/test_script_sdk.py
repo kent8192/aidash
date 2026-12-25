@@ -1167,6 +1167,7 @@ class ScriptSdkTest(unittest.TestCase):
             self.assertIsNone(aidash.tools.call("normalize-invoice@1.2.0", {"raw": "null"}))
             # A call that did not succeed is an error, never a value the script goes on with.
             for status, reason in (
+                ("refused", "the input does not match the tool's input schema"),
                 ("failed", "exit status 1"),
                 ("cancelled", None),
                 ("uncertain", None),

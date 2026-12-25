@@ -391,6 +391,26 @@ async fn reopen_call(tx: &mut dyn TransactionExecutor, call: Uuid) -> Result<()>
 	Ok(())
 }
 
+/// Whether an attempt of the logical call may still bring its answer.
+pub(crate) async fn is_open(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	call: Uuid,
+) -> Result<bool> {
+	let open: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("model_calls"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").eq(Expr::value(call)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	Ok(open.is_some())
+}
+
 pub(crate) async fn finish_auxiliary(
 	tx: &mut dyn TransactionExecutor,
 	attempt: &Attempt,

@@ -2221,9 +2221,11 @@ impl ExecutionEnvironment for Environment<'_> {
 			.map_err(Error::from)
 		{
 			Ok(ScriptEnd::Succeeded(output)) => Ok(output),
-			Ok(ScriptEnd::Failed(reason) | ScriptEnd::Uncertain(reason)) => {
-				Err(Error::Invalid(reason))
-			}
+			Ok(
+				ScriptEnd::Refused(reason)
+				| ScriptEnd::Failed(reason)
+				| ScriptEnd::Uncertain { reason, .. },
+			) => Err(Error::Invalid(reason)),
 			// The Pod could not be reached, so nothing ran and the step is retried.
 			Err(Error::ToolNotDelivered { message, .. }) => Err(Error::Unavailable(message)),
 			Err(error) => Err(error),

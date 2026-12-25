@@ -1305,6 +1305,23 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 		assert_eq!(outcome, "failed");
 		assert!(!payload_visible);
 	}
+
+	// Of two equal keyed writes at once, one tells each trigger once.
+	let insert = "mutation($n: String!, $data: JSON!, $key: String) { insertRecord(node: $n, collectionName: \"invoices\", data: $data, idempotencyKey: $key) { record { id version } } }";
+	let keyed = json!({ "n": node, "data": { "status": "paid" }, "key": "k" });
+	let (one, two) = tokio::join!(
+		env.graphql(&alice, insert, keyed.clone()),
+		env.graphql(&alice, insert, keyed)
+	);
+	assert!(one.get("errors").is_none(), "{one}");
+	assert_eq!(one, two);
+	let id = one["data"]["insertRecord"]["record"]["id"]
+		.as_str()
+		.unwrap();
+	let told = format!(
+		"SELECT count(*) FROM duty_events WHERE tenant = 'acme' AND payload->>'record_id' = '{id}'"
+	);
+	assert_eq!(env.count(&told).await, 2);
 }
 
 #[rstest]
@@ -1887,7 +1904,10 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 	let revived = env.graphql(&alice, &restore, revival.clone()).await;
 	assert_eq!(revived["data"]["restoreRecord"]["version"], 5, "{revived}");
 	assert_eq!(env.graphql(&alice, &delete, removal).await, removed);
-	assert_eq!(env.graphql(&alice, &restore, revival).await, revived);
+	assert_eq!(
+		env.graphql(&alice, &restore, revival.clone()).await,
+		revived
+	);
 	assert_eq!(env.count(versions).await, 6);
 
 	let operations = json!([
@@ -1916,6 +1936,25 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 		);
 	}
 	assert_eq!(env.count(versions).await, 8);
+
+	// Nor does an old restore bring back a Record that was deleted again, once
+	// retention has pruned the version it made.
+	let again = env
+		.graphql(
+			&alice,
+			&delete,
+			json!({ "n": node, "id": id, "v": 6, "key": "again" }),
+		)
+		.await;
+	assert_eq!(again["data"]["deleteRecord"]["version"], 7, "{again}");
+	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 5")
+		.bind(Uuid::parse_str(id.as_str().unwrap()).unwrap())
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let rewritten = env.count(versions).await;
+	conflicts(&env.graphql(&alice, &restore, revival).await);
+	assert_eq!(env.count(versions).await, rewritten);
 
 	// Once retention has pruned the first version, a repeat is refused.
 	sqlx::query("DELETE FROM collection_record_versions WHERE record_id = $1 AND version = 1")

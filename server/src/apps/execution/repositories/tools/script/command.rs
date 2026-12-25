@@ -41,9 +41,14 @@ const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ScriptEnd {
 	Succeeded(Value),
+	/// It never started, so nothing ran.
+	Refused(String),
 	Failed(String),
-	/// An `unsafe` script may have changed something, so nobody may repeat it.
-	Uncertain(String),
+	/// It was sent, and nobody knows how it ended.
+	Uncertain {
+		reason: String,
+		replay: ScriptReplay,
+	},
 }
 
 impl ScriptEnd {
@@ -60,8 +65,12 @@ impl ScriptEnd {
 			InvocationStatus::Succeeded => Some(Self::Succeeded(
 				record.output.clone().unwrap_or(Value::Null),
 			)),
+			InvocationStatus::Refused => Some(Self::Refused(reason())),
 			InvocationStatus::Failed | InvocationStatus::Cancelled => Some(Self::Failed(reason())),
-			InvocationStatus::Uncertain => Some(Self::Uncertain(reason())),
+			InvocationStatus::Uncertain => Some(Self::Uncertain {
+				reason: reason(),
+				replay: record.replay,
+			}),
 		}
 	}
 }
@@ -81,9 +90,12 @@ pub(crate) async fn execute(
 			record
 		}
 		StartInvocationOutcome::UncertainConflict(record) => {
-			return Ok(ScriptEnd::Uncertain(record.error.unwrap_or_else(|| {
-				"an earlier call may have changed something".into()
-			})));
+			return Ok(ScriptEnd::Uncertain {
+				replay: record.replay,
+				reason: record
+					.error
+					.unwrap_or_else(|| "an earlier call may have changed something".into()),
+			});
 		}
 	};
 	if let Some(end) = ScriptEnd::of(&record) {
@@ -104,7 +116,7 @@ pub(crate) async fn execute(
 	ready(outside, &admitted.pod).await?;
 	// From here the command may exist, so every way out ends in a settlement.
 	let outcome = dispatch(outside, store, run, &record, &admitted, artifacts).await?;
-	let end = decide(&admitted.config.output_schema, record.replay, &outcome);
+	let end = decide(&admitted.config.output_schema, &outcome);
 	settle(outside, store, &record, end).await
 }
 
@@ -132,7 +144,7 @@ async fn refuse(
 		store,
 		record,
 		Decided {
-			status: InvocationStatus::Failed,
+			status: InvocationStatus::Refused,
 			output: None,
 			error: Some(reason),
 			image_digest: None,
@@ -262,7 +274,7 @@ struct Decided {
 	image_digest: Option<String>,
 }
 
-fn decide(output_schema: &Value, replay: ScriptReplay, outcome: &ScriptOutcome) -> Decided {
+fn decide(output_schema: &Value, outcome: &ScriptOutcome) -> Decided {
 	let failed = |status, error: String, image_digest: Option<String>| Decided {
 		status,
 		output: None,
@@ -300,17 +312,13 @@ fn decide(output_schema: &Value, replay: ScriptReplay, outcome: &ScriptOutcome) 
 			receipt.image_digest.clone(),
 		),
 		ScriptOutcome::Refused(reason) => failed(
-			InvocationStatus::Failed,
+			InvocationStatus::Refused,
 			format!("the script did not start: {reason}"),
 			None,
 		),
-		// Only an unsafe script leaves something nobody may repeat.
+		// Whether it may be repeated is the replay class's to say, not the status's.
 		ScriptOutcome::Unknown(reason) => failed(
-			if replay == ScriptReplay::Unsafe {
-				InvocationStatus::Uncertain
-			} else {
-				InvocationStatus::Failed
-			},
+			InvocationStatus::Uncertain,
 			format!("how the script ended is not known: {reason}"),
 			None,
 		),
@@ -431,29 +439,18 @@ mod tests {
 		receipt(ScriptStatus::Cancelled, None, Some("stopped")),
 		InvocationStatus::Cancelled
 	)]
-	#[case::never_started(ScriptOutcome::Refused("full".into()), InvocationStatus::Failed)]
+	#[case::never_started(ScriptOutcome::Refused("full".into()), InvocationStatus::Refused)]
 	#[case::unknown(ScriptOutcome::Unknown("lost".into()), InvocationStatus::Uncertain)]
-	fn an_unsafe_call_succeeds_only_with_a_checked_output(
+	fn a_call_succeeds_only_with_a_checked_output(
 		#[case] outcome: ScriptOutcome,
 		#[case] expected: InvocationStatus,
 	) {
-		let decided = decide(&schema(), ScriptReplay::Unsafe, &outcome);
+		let decided = decide(&schema(), &outcome);
 		assert_eq!(decided.status, expected);
 		assert_eq!(
 			decided.output.is_some(),
 			expected == InvocationStatus::Succeeded
 		);
 		assert_eq!(decided.error.is_none(), decided.output.is_some());
-	}
-
-	#[rstest]
-	#[case(ScriptReplay::ReadOnly)]
-	#[case(ScriptReplay::Idempotent)]
-	fn a_lost_answer_of_a_repeatable_script_is_a_failure(#[case] replay: ScriptReplay) {
-		let outcome = ScriptOutcome::Unknown("lost".into());
-		assert_eq!(
-			decide(&schema(), replay, &outcome).status,
-			InvocationStatus::Failed
-		);
 	}
 }
