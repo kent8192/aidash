@@ -2,8 +2,6 @@
 //! ADR 0007, ADR 0031). The lifecycle fixtures also exercise the production
 //! OpenAI HTTP adapter against a local provider.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::{
 	Error, Result,
 	plan_connections::{
@@ -24,6 +22,8 @@ use aidash_server::{
 	config::OidcConfig,
 	federation::Federation,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;

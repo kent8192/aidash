@@ -272,7 +272,7 @@ jobs:
           AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
         run: |
           # Recheck the cross-database race when its fixture or blob writer changes.
-          if git diff --quiet HEAD^1 HEAD -- server/src/apps/execution/tests/support/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
+          if git diff --quiet HEAD^1 HEAD -- crates/aidash-server-test-support/src/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
             exit 0
           fi
           scripts/build-test-postgres.sh
@@ -282,7 +282,7 @@ jobs:
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           for attempt in {1..20}; do
             echo "Concurrent attachment copies, pass $attempt"
-            cargo test --locked --test execution_authorization subnode_end_waits_for_a_call_in_progress -- --test-threads=4
+            cargo test --locked --test identity execution_authorization::subnode_end_waits_for_a_call_in_progress -- --test-threads=4
           done
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
@@ -293,23 +293,7 @@ jobs:
   rust-tests:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
-    strategy:
-      fail-fast: false
-      matrix:
-        partition:
-          [
-            foundation,
-            server-unit,
-            identity,
-            execution,
-            persistence,
-            collaboration,
-            federation,
-            knowledge-marketplace,
-          ]
     uses: ./.github/workflows/rust-partition.yml
-    with:
-      partition: ${{ matrix.partition }}
   rust-coverage:
     name: Rust coverage upload
     needs: [scope, rust-tests]
@@ -377,9 +361,12 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
+      - uses: docker/setup-buildx-action@f87e5991a6d172054b4087a40e8e0b5a5461e7c # v4.4.1
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build
+        env:
+          AIDASH_DOCKER_GHA_CACHE: "1"
         run: |
           scripts/build-test-postgres.sh
           profile=$(mktemp -d)
@@ -387,7 +374,7 @@ jobs:
           export AIDASH_CAPABILITY_PROFILE="$profile/profile.json"
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
-          export RUST_TEST_THREADS=2 RUST_MIN_STACK=8388608
+          export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
           cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web

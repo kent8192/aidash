@@ -52,6 +52,8 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
+aidash-test-infra.workspace = true
+aidash-server-test-support.workspace = true
 aidash-broker = { workspace = true, features = ["test-support"] }
 # The Community server's test support needs the test-only ports (ADR 0006).
 aidash-application = { workspace = true, features = ["test-support"] }

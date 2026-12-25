@@ -4,12 +4,11 @@
 
 //! Signed token and fake tenant Admin API acceptance through the production router.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../server/src/apps/execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_enterprise_server::gcip::{Gcip, GcipConfig};
 use aidash_gcp::gcip::{AccessToken, AccountLookup, Services, TokenVerifier};
 use aidash_integrations::jwks::SigningKeys;
 use aidash_server::federation::Federation;
+use aidash_server_test_support::fixtures as common;
 use async_trait::async_trait;
 use chrono::Utc;
 use common::upstream_fixtures;

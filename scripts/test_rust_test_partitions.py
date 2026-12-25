@@ -1,4 +1,4 @@
-"""Verify partitioned execution and coverage of shared production dependencies."""
+"""Verify partitioned execution, shared server builds, and cross-crate coverage (ADR 0263)."""
 
 import importlib.util
 import json
@@ -18,9 +18,38 @@ SPEC.loader.exec_module(PARTITIONS)
 
 
 class RustPartitionCoverageTests(unittest.TestCase):
-    def test_peer_handoffs_run_alone_without_hiding_a_failure_or_skipping_other_cases(self):
+    def test_workspace_inventory_maps_consolidated_targets_without_server_bins(self):
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
+        ))
+        inv = PARTITIONS.inventory(metadata, ROOT)
+        self.assertEqual(
+            [item["target"] for item in inv["server-unit"]],
+            ["aidash_server"],
+        )
+        self.assertEqual(
+            sorted(item["target"] for item in inv["identity"]),
+            ["authority_changes", "identity", "provider_credentials"],
+        )
+        self.assertEqual(
+            sorted(item["target"] for item in inv["execution"]),
+            ["execution", "execution_pods", "page_reading"],
+        )
+        for part, expected in (
+            ("persistence", ["persistence"]),
+            ("collaboration", ["collaboration"]),
+            ("federation", ["federation"]),
+            ("knowledge-marketplace", ["knowledge_marketplace"]),
+        ):
+            self.assertEqual([item["target"] for item in inv[part]], expected)
+        foundation_args = PARTITIONS.command_arguments(metadata, inv, "foundation", coverage=True)
+        self.assertIn("--exclude", foundation_args)
+        self.assertIn("aidash-server", foundation_args)
+        self.assertIn("aidash-server-test-support", foundation_args)
+
+    def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
-            binary = Path(temporary) / "conducted_scenarios-1234"
+            binary = Path(temporary) / "collaboration-1234"
             binary.write_text("""#!/usr/bin/env python3
 import os, sys
 if "--list" in sys.argv:
@@ -28,30 +57,39 @@ if "--list" in sys.argv:
         "after", "before", "node_handoff_team::case_1", "node_handoff_team::case_2",
         "topology::a_named_node_seat_runs_the_receivers_visible_agent",
     ]:
-        print(f"scenarios::{case}: test")
+        print(f"conducted_scenarios::scenarios::{case}: test")
 else:
     assert sys.argv[1] == "--exact"
     print(os.environ["RUST_TEST_THREADS"], *sys.argv[2:])
-    if "scenarios::node_handoff_team::case_1" in sys.argv or "scenarios::before" in sys.argv:
+    if "conducted_scenarios::scenarios::node_handoff_team::case_1" in sys.argv or "conducted_scenarios::scenarios::before" in sys.argv:
         sys.exit(101)
 """)
             binary.chmod(0o755)
+            prefixes = (
+                "conducted_scenarios::scenarios::node_handoff_,"
+                "conducted_scenarios::scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
+            )
             for shard, ordinary in (("1", "after"), ("2", "before")):
                 completed = subprocess.run(
                     ["python3", ROOT / "scripts/rust-test-shard.py", binary],
-                    env={**os.environ, "RUST_TEST_THREADS": "2", "AIDASH_RUST_TEST_SHARD": shard},
+                    env={
+                        **os.environ,
+                        "RUST_TEST_THREADS": "4",
+                        "AIDASH_RUST_TEST_SHARD": shard,
+                        "AIDASH_SERIAL_TEST_PREFIXES": prefixes,
+                    },
                     text=True, capture_output=True, check=False,
                 )
                 self.assertEqual(completed.returncode, 101, completed.stderr)
-                peers = f"1 scenarios::node_handoff_team::case_{shard}"
+                peers = f"1 conducted_scenarios::scenarios::node_handoff_team::case_{shard}"
                 if shard == "1":
-                    peers += " scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
+                    peers += " conducted_scenarios::scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent"
                 self.assertEqual(completed.stdout.splitlines()[1:], [
                     peers,
-                    f"2 scenarios::{ordinary}",
+                    f"4 conducted_scenarios::scenarios::{ordinary}",
                 ])
 
-    def test_server_partition_records_dependency_hits_without_running_its_tests(self):
+    def test_server_partition_records_dependency_hits_and_shared_server_archives(self):
         # Arrange: the server exercises both branches of a production dependency.
         with tempfile.TemporaryDirectory(prefix="aidash-coverage-contract-", dir="/tmp") as temporary:
             root = Path(temporary).resolve() / "fixture with spaces"
@@ -79,20 +117,35 @@ mod tests {
 name = "aidash-server"
 version = "0.0.0"
 edition = "2024"
+[lib]
+name = "aidash_server"
+[[bin]]
+name = "aidash"
+path = "src/bin/aidash.rs"
+[[bin]]
+name = "manage"
+path = "src/bin/manage.rs"
 [dependencies]
 aidash-domain = { path = "../business" }
 [[test]]
-name = "authorization"
-path = "src/apps/identity/tests/authorization.rs"
+name = "identity"
+path = "tests/identity.rs"
 [[test]]
-name = "scoped_remote_execution"
-path = "src/apps/identity/tests/scoped_remote_execution.rs"
+name = "provider_credentials"
+path = "src/apps/identity/tests/provider_credentials.rs"
 """,
-                "server/src/main.rs": 'fn main() { println!("ready"); }\n',
-                "server/src/lib.rs": "pub fn permitted(value: u8) -> bool { aidash_domain::permitted(value) }\n",
-                "server/src/apps/identity/tests/scoped_remote_execution.rs": 'include!("authorization.rs");\n',
-                "server/src/apps/identity/tests/authorization.rs": """fn record(name: &str) {
-    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_aidash-server"))
+                "server/src/bin/aidash.rs": 'fn main() { println!("aidash"); }\n',
+                "server/src/bin/manage.rs": 'fn main() { println!("manage"); }\n',
+                "server/src/lib.rs": """pub fn permitted(value: u8) -> bool { aidash_domain::permitted(value) }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unit_smoke() { assert!(super::permitted(7)); }
+}
+""",
+                "server/src/apps/identity/tests/provider_credentials.rs": 'include!("../../../../tests/identity.rs");\n',
+                "server/tests/identity.rs": """fn record(name: &str) {
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_aidash"))
         .status().unwrap().success());
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().create(true).append(true)
@@ -128,16 +181,8 @@ mod parameterized {
 fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
 """,
             }
-            # Keep the real inventory contract: all eight partitions are nonempty.
-            # These targets are not selected by the identity partition under test.
-            for app, target in (
-                ("execution", "worker"),
-                ("execution", "migrations"),
-                ("workspaces", "collaboration"),
-                ("federation", "federation"),
-                ("knowledge", "knowledge"),
-            ):
-                source = f"src/apps/{app}/tests/{target}.rs"
+            for target in ("execution", "persistence", "collaboration", "federation", "knowledge_marketplace"):
+                source = f"tests/{target}.rs"
                 sources["server/Cargo.toml"] += (
                     f'\n[[test]]\nname = "{target}"\npath = "{source}"\n'
                 )
@@ -156,7 +201,7 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                 CARGO_BUILD_BUILD_DIR=str(root / "build"),
                 CARGO_INCREMENTAL="0",
                 RUSTC_WRAPPER="",
-                RUST_TEST_THREADS="2",
+                RUST_TEST_THREADS="4",
                 AIDASH_SHARD_TRACE=str(root / "unsharded.log"),
             )
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, env=env, check=True, capture_output=True)
@@ -165,7 +210,6 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             ))
             inventory = PARTITIONS.inventory(metadata, root)
             reports = {}
-            # Act: compare identical source and test inputs with the old and new selection.
             for mode in (False, True):
                 report = root / ("workspace.lcov" if mode else "package.lcov")
                 arguments = PARTITIONS.command_arguments(metadata, inventory, "identity", coverage=mode)
@@ -175,7 +219,6 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 reports[mode] = report.read_text()
-            # Assert: the dependency was omitted before and now has actual execution hits.
             dependency = "business/src/lib.rs"
             old_records = [record for record in reports[False].split("end_of_record") if dependency in record]
             new_records = [record for record in reports[True].split("end_of_record") if dependency in record]
@@ -185,77 +228,54 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             self.assertTrue(hits)
             self.assertTrue(all(count > 0 for count in hits))
 
-            # Act: use the real Cargo runner and coverage collector for both shards.
-            # The runner path has no spaces; the script and fixture paths may have them.
-            runner = Path(temporary) / "runner"
-            runner.write_text('#!/bin/sh\nexec python3 "$AIDASH_RUST_TEST_SHARD_RUNNER" "$@"\n')
-            runner.chmod(0o755)
-            host = subprocess.check_output(["rustc", "-vV"], text=True)
-            host = next(line.removeprefix("host: ") for line in host.splitlines() if line.startswith("host: "))
-            key = f"CARGO_TARGET_{host.upper().replace('-', '_')}_RUNNER"
-            env[key] = str(runner)
-            env["AIDASH_RUST_TEST_SHARD_RUNNER"] = str(ROOT / "scripts/rust-test-shard.py")
-            executed = []
-            shard_hits = []
-            for shard in PARTITIONS.SHARDS:
-                env["AIDASH_RUST_TEST_SHARD"] = str(shard)
-                trace = root / f"trace-{shard}.log"
-                env["AIDASH_SHARD_TRACE"] = str(trace)
-                report = root / f"shard-{shard}.lcov"
-                completed = subprocess.run(
-                    ["cargo", "llvm-cov", "--locked", *arguments, "--lcov", "--output-path", str(report)],
-                    cwd=root, env=env, capture_output=True, text=True, timeout=120,
-                )
-                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                executed.append(trace.read_text().splitlines())
-                records = [record for record in report.read_text().split("end_of_record") if dependency in record]
-                self.assertEqual(len(records), 1)
-                shard_hits.append({line.split(",")[0]: int(line.split(",")[1])
-                                   for line in records[0].splitlines() if line.startswith("DA:")})
-            # Assert: actual execution covers every ordinary case once, including
-            # prefix-overlapping names and parameterized identities. Both reports
-            # retain the exercised dependency; its panic unit test stays excluded.
-            cases = ["authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2"]
-            self.assertCountEqual(executed[0] + executed[1], [
-                f"{target} {threads} {case}"
-                for target, threads in (("authorization", 2), ("scoped_remote_execution", 1))
-                for case in cases
-            ])
-            self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
-            self.assertTrue(all(shard_hits[0][line] + shard_hits[1][line] > 0 for line in shard_hits[0]))
-
-            # Recreate a fresh checkout's target for each consumer of one build.
+            # Verify shared server build -> pack-partition -> shard run-archive flow.
             scripts = root / "scripts"
             scripts.mkdir()
             for name in ("test-rust.sh", "rust-test-partitions.py", "rust-test-shard.py", "rust-test-archive.py"):
                 shutil.copy(ROOT / "scripts" / name, scripts)
-            # This fixture has no database dependency.
             postgres = scripts / "build-test-postgres.sh"
             postgres.write_text("#!/bin/sh\nexit 0\n")
             postgres.chmod(0o755)
-            env.pop(key)
             env.pop("CARGO_BUILD_BUILD_DIR")
             shared = root / "shared"
             env["AIDASH_COVERAGE_TARGET_DIR"] = str(shared)
-            command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
-            subprocess.run([*command, "--build-archive"], cwd=root, env=env, check=True)
-            for attempt, shard in [(1, n) for n in PARTITIONS.SHARDS] + [(2, 1)]:
-                env["GITHUB_RUN_ATTEMPT"] = str(attempt)
-                if attempt == 2:
-                    (root / "rust-tests-identity.tar.gz").unlink()
-                    (root / "coverage" / "rust-identity-1.lcov").unlink()
+            env["CARGO_TARGET_DIR"] = str(shared)
+            env["CARGO_BUILD_BUILD_DIR"] = str(shared)
+            cov_env_sh = subprocess.check_output(["cargo", "llvm-cov", "show-env", "--sh"], cwd=root, env=env, text=True)
+            cov_env_json = subprocess.check_output(
+                ["bash", "-c", f'{cov_env_sh}\npython3 -c "import json, os; print(json.dumps(dict(os.environ)))"'],
+                cwd=root, env=env, text=True,
+            )
+            build_env = json.loads(cov_env_json)
+            index_file = root / "server-index.json"
+            subprocess.run(
+                ["python3", scripts / "rust-test-archive.py", "build-server-shared", str(index_file)],
+                cwd=root, env=build_env, check=True,
+            )
+            subprocess.run(
+                ["python3", scripts / "rust-test-archive.py", "pack-partition", str(index_file), "identity", str(root / "rust-tests-identity.tar.gz")],
+                cwd=root, env=build_env, check=True,
+            )
+            executed = []
+            for shard in PARTITIONS.SHARDS:
                 shutil.rmtree(shared)
-                trace = root / f"shared-{attempt}-{shard}.log"
-                env["AIDASH_SHARD_TRACE"] = str(trace)
-                subprocess.run([*command, "--run-archive", "--shard", str(shard)],
-                               cwd=root, env=env, check=True)
-                self.assertCountEqual(trace.read_text().splitlines(), executed[shard - 1])
+                trace = root / f"shared-{shard}.log"
+                run_env = {**env, "AIDASH_SHARD_TRACE": str(trace), "GITHUB_RUN_ATTEMPT": "1"}
+                subprocess.run(
+                    [scripts / "test-rust.sh", "--coverage", "--partition", "identity", "--run-archive", "--shard", str(shard)],
+                    cwd=root, env=run_env, check=True,
+                )
+                executed.append(trace.read_text().splitlines())
                 report = root / "coverage" / f"rust-identity-{shard}.lcov"
                 records = [r for r in report.read_text().split("end_of_record") if dependency in r]
                 self.assertEqual(len(records), 1)
-                self.assertEqual({line.split(",")[0]: int(line.split(",")[1])
-                                  for line in records[0].splitlines() if line.startswith("DA:")},
-                                 shard_hits[shard - 1])
+            cases = ["authorization", "authorization_extended", "parameterized::case_1", "parameterized::case_2"]
+            self.assertCountEqual(executed[0] + executed[1], [
+                f"{target} 4 {case}"
+                for target in ("identity", "provider_credentials")
+                for case in cases
+            ])
+            self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
 
 
 if __name__ == "__main__":

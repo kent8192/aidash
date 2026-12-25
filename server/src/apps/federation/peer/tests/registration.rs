@@ -1,10 +1,10 @@
 //! Node Registrations through native HTTP: pinning the other Deployment's key,
 //! replacing and disabling a registration, and its revision history.
+use super::peering;
 use crate::endpoint::{
 	EndpointFixture, browser_mapping, default_node, endpoint, tenant_member, tenant_root,
 	tenant_scope,
 };
-use crate::peering;
 use aidash_server::routes;
 use reinhardt::test::fixtures::server::test_server_guard;
 use rstest::rstest;

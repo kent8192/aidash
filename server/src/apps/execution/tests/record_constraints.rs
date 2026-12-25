@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 static ACME: std::sync::LazyLock<aidash_application::tenancy::TenancyScope> =
 	std::sync::LazyLock::new(|| aidash_application::tenancy::TenancyScope::tenant("acme").unwrap());

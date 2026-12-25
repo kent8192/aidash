@@ -2,10 +2,10 @@
 //! survive registry HTTP requests, persisted local overrides and the database
 //! constraints.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_domain::tenancy::TenantName;
 use aidash_server::apps::registry::models::Definition;

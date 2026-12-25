@@ -1,7 +1,7 @@
 //! Conducted admission, lifecycle and Card reads.
-use crate::{
-	channel_fixtures::request,
-	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
+use super::channel_fixtures::request;
+use crate::endpoint::{
+	EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token,
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
 use reinhardt::query::ExprTrait as _;

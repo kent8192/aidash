@@ -1,0 +1,96 @@
+[package]
+name = "aidash-server-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+aidash-application = { workspace = true, features = ["test-support"] }
+aidash-capability.workspace = true
+aidash-domain.workspace = true
+aidash-integrations = { workspace = true, features = [
+  "cloud-adapters",
+  "authentication",
+  "test-support",
+] }
+aidash-server = { path = "../../server" }
+aidash-test-infra.workspace = true
+async-nats = "0.46"
+async-stream = "0.3"
+async-trait.workspace = true
+base64 = "0.22"
+bytes = "1"
+chrono.workspace = true
+ctor = "0.6"
+flate2 = "1"
+futures-util.workspace = true
+http = "1"
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+  "gen-tonic-messages",
+  "metrics",
+  "trace",
+  "logs",
+] }
+prost = "0.14"
+rcgen = { version = "0.14", features = ["x509-parser"] }
+reinhardt = { workspace = true, features = [
+  "api-only",
+  "uuid",
+  "middleware-cors",
+  "database",
+  "db-postgres",
+  "auth",
+  "sessions",
+  "static-files",
+  "openapi",
+  "openapi-swagger-ui",
+  "browsable-api",
+  "websockets",
+  "cache",
+  "redis-backend",
+  "mail",
+  "tasks",
+  "conf",
+  "commands",
+  "client-router",
+  "api",
+  "commands-contract",
+  "graphql",
+  "test",
+  "testcontainers",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "form",
+  "json",
+  "rustls",
+] }
+rstest.workspace = true
+secrecy = { version = "0.10", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls-ring",
+  "postgres",
+  "migrate",
+  "json",
+  "uuid",
+  "chrono",
+] }
+tempfile = "3"
+tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26", features = ["ring"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid.workspace = true

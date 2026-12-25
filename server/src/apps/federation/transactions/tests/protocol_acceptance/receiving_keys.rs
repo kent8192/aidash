@@ -15,11 +15,11 @@ use aidash_capability::{
 	},
 };
 use aidash_domain::{nodes::DeploymentKeyId, tenancy::TenantName};
+#[allow(unused_imports)]
+use aidash_server_test_support::federation_clock;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use secrecy::ExposeSecret;
-#[path = "../../../../execution/tests/support/federation_clock.rs"]
-mod federation_clock;
 use federation_clock::Clock;
+use secrecy::ExposeSecret;
 
 fn request(
 	from: &Federation,

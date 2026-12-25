@@ -1,4 +1,3 @@
-#![recursion_limit = "256"] // Layout of nested remote execution test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
@@ -7,8 +6,8 @@ use reinhardt::ServerRouter as Router;
 use upstream_fixtures::reply;
 #[path = "scoped_remote_execution/command_refusals.rs"]
 mod command_refusals;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
@@ -21,10 +20,10 @@ mod previews;
 mod queue_deliveries;
 #[path = "scoped_remote_execution/receiver_material.rs"]
 mod receiver_material;
-#[path = "../../execution/tests/support/sender_schedule.rs"]
-mod sender_schedule;
-#[path = "../../execution/tests/support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::sender_schedule;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 #[path = "scoped_remote_execution/tool_discovery.rs"]
 mod tool_discovery;
 use aidash_server::{
@@ -9698,14 +9697,14 @@ mod scoped_peer_composition {
 		embedding_provider: BoxFuture<'static, EmbeddingProvider>,
 	) -> BoxFuture<'static, ScopedInfrastructure> {
 		async move {
-			let model = scoped_model.await;
+			let (model, source, receiver) = tokio::join!(scoped_model, source, receiver);
 			ScopedInfrastructure {
 				model_state: model.state,
 				model_server: model.server,
 				drop_reply,
 				peers,
-				source: source.await,
-				receiver: receiver.await,
+				source,
+				receiver,
 				embedding_provider,
 			}
 		}

@@ -3,8 +3,8 @@
 //! Journal reads, provider overflow recovery and reported usage
 //! (ADR 0010-staged, 0125, 0245).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{RunControl, context::recovery::Failure};
@@ -23,8 +23,8 @@ use std::{
 };
 use uuid::Uuid;
 
-#[path = "support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 
 #[path = "context_compaction/estimates.rs"]
 mod estimates;

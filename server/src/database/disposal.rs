@@ -1524,9 +1524,8 @@ fn _assert_scope_send<F: Future + Send>(future: F) -> impl Future<Output = F::Ou
 }
 
 #[cfg(test)]
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../apps/execution/tests/support/workload_pki.rs"]
-mod test_pki;
+#[allow(dead_code)]
+use aidash_test_infra::workload_pki as test_pki;
 
 #[cfg(test)]
 mod tests {

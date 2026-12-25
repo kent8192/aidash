@@ -1,7 +1,7 @@
 //! The Context Journal is authoritative; `runs.context` is its lossy projection.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::ports::execution::ExecutionStore;
 use aidash_application::ports::journal_export::JournalSource;
@@ -1061,8 +1061,8 @@ async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
 	cleanup(f, &url, &schema).await;
 }
 
-#[path = "support/late_subnode.rs"]
-mod late_subnode;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 
 async fn released(store: &Store, run: Uuid) -> bool {
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();

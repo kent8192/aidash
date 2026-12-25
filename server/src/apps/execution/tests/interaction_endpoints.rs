@@ -1,6 +1,6 @@
 //! Run control and human answers through the registered HTTP routes.
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::{assert_json, assert_json_rejection, subject};
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::models::HumanRequest;
 use aidash_server::apps::identity::models::AuthorizationExecution;

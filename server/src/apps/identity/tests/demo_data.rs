@@ -3,8 +3,6 @@
 //! migration Job runs it, so these tests also prove that the command works
 //! under `FORCE ROW LEVEL SECURITY` with that login.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
 use aidash_server::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCatalog, AuthorizationCatalogHistory, DemoDataLoad,
 	DemoReservation, DemoTenant, Node, Tenant,
@@ -12,6 +10,8 @@ use aidash_server::apps::identity::models::{
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::registry::Search;
 use aidash_server::store::Store;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use native_database::{DatabaseFixture, database};
 use reinhardt::db::orm::Model;
 use rstest::rstest;

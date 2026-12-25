@@ -1,10 +1,10 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! The dashboard read does not add SQL round trips for each Run in its window.
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 use serde_json::{Value, json};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
 
 // The SQL recorder follows the request future. Dispatch through the
 // production router directly so its queries run under that subscriber.

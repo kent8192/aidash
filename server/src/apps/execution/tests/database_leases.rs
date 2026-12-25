@@ -1,5 +1,5 @@
+use super::run_fixtures::{human_pending, pending as encode_pending, run};
 use crate::native_database::{DatabaseFixture, database};
-use crate::run_fixtures::{human_pending, pending as encode_pending, run};
 use aidash_server::{
 	apps::execution::models::{
 		HumanRequest, Run,
@@ -60,7 +60,7 @@ async fn concurrent_workers_skip_locked_rows_and_recover_expired_leases(
 		if index == 1 {
 			record.lease_owner = Some(Uuid::new_v4());
 		}
-		records.push(crate::run_fixtures::insert_run(&store.pool, &record).await);
+		records.push(super::run_fixtures::insert_run(&store.pool, &record).await);
 		if let Some(owner) = record.lease_owner {
 			expired_lease(&store, &record, owner, now - Duration::seconds(1)).await;
 		}
@@ -239,7 +239,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			updated_at: Utc::now() + Duration::seconds(index as i64),
 			..run.clone()
 		};
-		let saved = crate::run_fixtures::insert_run(&store.pool, &record).await;
+		let saved = super::run_fixtures::insert_run(&store.pool, &record).await;
 		if expected {
 			eligible.push((saved.updated_at, saved.id));
 		}
@@ -270,7 +270,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			updated_at: Utc::now() + Duration::seconds(20),
 			..run.clone()
 		};
-		let mut saved = crate::run_fixtures::insert_run(&store.pool, &record).await;
+		let mut saved = super::run_fixtures::insert_run(&store.pool, &record).await;
 		let request = HumanRequest::build()
 			.tenant("acme")
 			.id(request_id)
@@ -290,7 +290,7 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 		saved.phase = RunPhase::Waiting;
 		saved.control = control;
 		saved.pending = human_pending(request_id).into();
-		let saved = crate::run_fixtures::try_update_run(&store.pool, &saved)
+		let saved = super::run_fixtures::try_update_run(&store.pool, &saved)
 			.await
 			.unwrap();
 		if expected {
@@ -337,7 +337,7 @@ async fn fourth_lease_recovery_enters_failure_delivery_and_records_crash_loop(
 	// One claim-time recovery plus three Isolated Steps that each charged one.
 	run.pending.0["recovery"]["lease_recoveries"] = json!(6);
 	let mut db = database.lease.handle();
-	crate::run_fixtures::insert_run(&store.pool, &run).await;
+	super::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
@@ -386,7 +386,7 @@ async fn isolated_step_charge_is_lease_fenced_and_keeps_the_revision(
 	run.lease_owner = Some(Uuid::new_v4());
 	run.pending.0["recovery"]["lease_recoveries"] = json!(2);
 	let mut db = database.lease.handle();
-	crate::run_fixtures::insert_run(&store.pool, &run).await;
+	super::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	let token = Uuid::new_v4();
@@ -441,7 +441,7 @@ async fn a_worker_renews_its_own_expired_lease_until_another_takes_the_run(
 		record.id = Uuid::new_v4();
 		record.task_id = Uuid::new_v4();
 		record.lease_owner = Some(Uuid::new_v4());
-		leased.push(crate::run_fixtures::insert_run(&store.pool, &record).await);
+		leased.push(super::run_fixtures::insert_run(&store.pool, &record).await);
 		let owner = record.lease_owner.unwrap();
 		expired_lease(&store, &record, owner, Utc::now() - Duration::seconds(40)).await;
 	}
@@ -500,7 +500,7 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	.unwrap();
 	let mut db = database.lease.handle();
 	run.lease_owner = Some(Uuid::new_v4());
-	crate::run_fixtures::insert_run(&store.pool, &run).await;
+	super::run_fixtures::insert_run(&store.pool, &run).await;
 	let owner = run.lease_owner.unwrap();
 	expired_lease(&store, &run, owner, Utc::now() - Duration::seconds(1)).await;
 	let mut writer = database.begin_fixture().await;

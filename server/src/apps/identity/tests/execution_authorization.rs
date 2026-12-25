@@ -1,27 +1,26 @@
-#![recursion_limit = "256"] // Layout of nested execution authorization test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::catalog_wait;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
 mod issue_781_measure;
-#[path = "../../execution/tests/support/late_subnode.rs"]
-mod late_subnode;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 #[path = "execution_authorization/subnode_claims.rs"]
 mod subnode_claims;
 #[path = "execution_authorization/subnode_read_boundary.rs"]
 mod subnode_read_boundary;
-#[path = "../../execution/tests/support/tenant_openrouter.rs"]
-mod tenant_openrouter;
 use aidash_server::{
 	authorization::services::execution::StepAuthority, domain::qualified_agent, harness::Harness,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 
 use common::*;
 use serde_json::{Value, json};

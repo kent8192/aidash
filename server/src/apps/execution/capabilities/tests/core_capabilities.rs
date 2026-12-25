@@ -1,11 +1,10 @@
 // Nested futures of the Router and the Duty tests exceed the default query depth.
-#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
-#[path = "../../tests/support/late_subnode.rs"]
-mod late_subnode;
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 use common::upstream_fixtures;
 use common::{
 	bootstrap, cleanup, request, tus_metadata, tus_reference, tus_request, tus_upload,

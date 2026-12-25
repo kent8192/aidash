@@ -1,9 +1,8 @@
 //! #1671 E2E: cross-process Subnode Journal HybridCache reuse (API <-> Worker HTTP + Harness + Redis).
-#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::{cache::JournalCache, federation::Federation, harness::Harness};

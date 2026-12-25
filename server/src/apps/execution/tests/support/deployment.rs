@@ -1,8 +1,7 @@
 //! Use the shipped settings and migrations from an isolated deployment directory.
+pub use aidash_test_infra::process_authority as authority;
 use std::{fs, path::Path};
 use tokio::process::Command;
-#[path = "process_authority.rs"]
-pub(super) mod authority;
 
 pub fn deployment_command(database_url: &str, directory: &Path) -> Command {
 	deployment_command_excluding(database_url, directory, &[])

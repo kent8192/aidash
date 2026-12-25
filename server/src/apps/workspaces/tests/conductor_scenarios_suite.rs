@@ -1,16 +1,14 @@
-#![recursion_limit = "256"]
-//! Conductor scenarios and the authorized state Card read.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
 use serde_json::json;
 
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "conductor_scenarios.rs"]
 mod scenarios;
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 
 // Full Tenant fixture for the authorized dashboard projection.
 use crate::common as state_fixture;

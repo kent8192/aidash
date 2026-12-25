@@ -47,8 +47,18 @@ if not enterprise:
         if health.get('verified') is not True:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
-        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'core_capabilities'])
-    os.execvp('cargo', ['cargo','test','--locked','--features','capability-runtime-tests','--lib','--test','core_capabilities','--test','scoped_remote_execution','--test','migrations',*sys.argv[1:]])
+        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::'])
+    extra = sys.argv[1:]
+    for command in (
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--lib', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'identity', 'scoped_remote_execution::', *extra],
+        ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'persistence', 'migrations::', *extra],
+    ):
+        result = subprocess.run(command)
+        if result.returncode != 0:
+            raise SystemExit(result.returncode)
+    raise SystemExit(0)
 
 # This opt-in gate owns the initial controller. Never attach to somebody else's
 # listener or reuse a journal from an earlier acceptance attempt.

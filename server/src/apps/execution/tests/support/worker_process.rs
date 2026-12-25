@@ -12,14 +12,14 @@ use std::{
 };
 use tempfile::TempDir;
 
-use crate::common::{process_settings, settings_for};
+use aidash_server_test_support::fixtures::{self as common, process_settings, settings_for};
 
 pub type ConfigurationFuture =
 	Shared<BoxFuture<'static, (Federation, String, String, Option<std::path::PathBuf>)>>;
 
 #[fixture]
 pub fn worker_configuration(
-	#[from(crate::common::runtime)] runtime: crate::common::RuntimeFuture,
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) -> ConfigurationFuture {
 	async move {
 		let (runtime, url, schema) = runtime.await.parts();
@@ -50,7 +50,7 @@ pub fn worker_command(
 		settings.deployment.background_enabled = true;
 		settings.deployment.worker_count = 1;
 		// The process signs with the Deployment's own key.
-		crate::common::peering::configure_process(&mut settings, &runtime);
+		common::peering::configure_process(&mut settings, &runtime);
 		// A worker process must reach the same Keyless fixtures (ADR 0036).
 		settings.keyless_endpoints.permitted_private_origins =
 			runtime.store.keyless.permitted_origins();
@@ -175,7 +175,7 @@ impl WorkerProcess {
 		settings.deployment.background_enabled = true;
 		settings.deployment.worker_count = 1;
 		// The process signs with the Deployment's own key.
-		crate::common::peering::configure_process(&mut settings, runtime);
+		common::peering::configure_process(&mut settings, runtime);
 		// A worker process must reach the same Keyless fixtures (ADR 0036).
 		settings.keyless_endpoints.permitted_private_origins =
 			runtime.store.keyless.permitted_origins();

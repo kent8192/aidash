@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export RUSTC_WRAPPER=
-# Match hosted runner concurrency and bound shared service load on large hosts.
-export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
+# Match hosted 4-vCPU concurrency; shared template databases eliminate CPU starvation (ADR 0263).
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 # Local cleanup protocol fixtures authenticate through the normal runner resolver.
 # This non-secret token belongs only to the owned test process and its HTTP stub.
 export AIDASH_COMMAND_CLEANUP_TEST_TOKEN=aidash-command-cleanup-fixture
@@ -13,7 +12,15 @@ partition=all
 shard=
 capability_test_root=
 shard_runner=
+test_env_state=
+test_env_bin=
+test_env_profraw=
 cleanup() {
+  if [[ -n "$test_env_state" && -n "$test_env_bin" && -x "$test_env_bin" ]]; then
+    LLVM_PROFILE_FILE="${test_env_profraw:-/dev/null}" "$test_env_bin" stop --state-file "$test_env_state" || true
+  fi
+  [[ -z "$test_env_state" ]] || rm -f "$test_env_state"
+  [[ -z "$test_env_profraw" ]] || rm -f "$test_env_profraw"
   [[ -z "$capability_test_root" ]] || rm -rf "$capability_test_root"
   [[ -z "$shard_runner" ]] || rm -f "$shard_runner"
 }
@@ -27,6 +34,10 @@ while (($#)); do
     *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
   esac
 done
+# Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0263).
+if "$coverage"; then
+  export RUSTC_WRAPPER=
+fi
 if [[ -n "$archive_mode" ]]; then
   if ! "$coverage" || [[ "$partition" == all ]] ||
      [[ "$archive_mode" == build-archive && -n "$shard" ]] ||
@@ -54,7 +65,7 @@ else
   export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 fi
 if [[ "$partition" == server-unit ]]; then
-  # Bound concurrent code generation for the large server libtest and binaries.
+  # Bound concurrent code generation for the large server libtest.
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
   printf 'Server unit compiler jobs: %s\n' "$CARGO_BUILD_JOBS"
 fi
@@ -91,6 +102,9 @@ if [[ "$archive_mode" == build-archive ]]; then
   python3 scripts/rust-test-archive.py build "$archive" "${test_args[@]}"
   exit 0
 fi
+if [[ "$archive_mode" == run-archive ]]; then
+  python3 scripts/rust-test-archive.py extract "$archive"
+fi
 if [[ "$partition" != foundation ]]; then
   # Default file Tools and explicit Host packages need an admitted deployment.
   # This profile owns only disposable test storage and never enables a host runner.
@@ -113,6 +127,39 @@ PY_PROFILE
     export AIDASH_WORKER_SPOOL_MAX_BYTES="${AIDASH_WORKER_SPOOL_MAX_BYTES:-1073741824}"
   fi
   scripts/build-test-postgres.sh
+
+  # Start one shared PostgreSQL (and NATS except for server-unit) container for
+  # the entire partition run so every test binary reuses one container and one
+  # on-demand migrated template database (ADR 0263).
+  if [[ -z "${AIDASH_TEST_POSTGRES_URL:-}" ]]; then
+    if [[ "$archive_mode" == run-archive ]]; then
+      manifest_env=$(python3 - "$CARGO_TARGET_DIR/tests.json" <<'PY_ENV'
+import json, pathlib, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+print(data.get("test_env_bin") or "")
+PY_ENV
+)
+      if [[ -n "$manifest_env" && -x "$CARGO_TARGET_DIR/$manifest_env" ]]; then
+        test_env_bin="$CARGO_TARGET_DIR/$manifest_env"
+      fi
+    elif [[ -d crates/aidash-test-infra ]]; then
+      target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+      cargo build --locked -p aidash-test-infra --bin aidash-test-env
+      if [[ -x "$target_dir/debug/aidash-test-env" ]]; then
+        test_env_bin="$target_dir/debug/aidash-test-env"
+      fi
+    fi
+    if [[ -n "$test_env_bin" ]]; then
+      test_env_state=$(mktemp "${TMPDIR:-/tmp}/aidash-test-env.XXXXXX")
+      test_env_profraw=$(mktemp "${TMPDIR:-/tmp}/aidash-test-env-profraw.XXXXXX")
+      env_flags=(start --state-file "$test_env_state")
+      if [[ "$partition" == server-unit ]]; then
+        env_flags+=(--no-nats)
+      fi
+      env_exports=$(LLVM_PROFILE_FILE="$test_env_profraw" "$test_env_bin" "${env_flags[@]}")
+      eval "$env_exports"
+    fi
+  fi
 fi
 if "$coverage"; then
     mkdir -p coverage
@@ -121,7 +168,7 @@ if "$coverage"; then
     [[ "$partition" == all ]] || coverage_file="coverage/rust-$partition.lcov"
     [[ -z "$shard" ]] || coverage_file="${coverage_file%.lcov}-$shard.lcov"
     if [[ "$archive_mode" == run-archive ]]; then
-      python3 scripts/rust-test-archive.py run "$archive"
+      python3 scripts/rust-test-archive.py run-extracted
       test_args=(report)
     else
       test_args=(--locked "${test_args[@]}")

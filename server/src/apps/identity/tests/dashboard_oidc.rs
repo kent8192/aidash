@@ -1,11 +1,11 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::Method;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 async fn administrator_bearer(app: &common::TestApplication) -> String {
 	let f = app

@@ -1,6 +1,6 @@
 use super::*;
-#[path = "../support/isolated.rs"]
-mod isolated;
+#[allow(unused_imports)]
+use aidash_server_test_support::isolated;
 
 #[rstest::fixture]
 fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<Router> {

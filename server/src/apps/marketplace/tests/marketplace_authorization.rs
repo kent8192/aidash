@@ -1,17 +1,17 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
-use futures_util::FutureExt;
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_server::{
 	authorization::{Authorization, policy::PolicyBundle},
 	federation::Federation,
 	registry::{EntityRef, Entry},
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::catalog_wait;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::TestApplication as Router;
 use common::request;
+use futures_util::FutureExt;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use std::sync::Arc;

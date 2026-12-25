@@ -2,13 +2,13 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::federation::Federation;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 use reinhardt::query::QueryStatementBuilder as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/late_subnode.rs"]
-mod late_subnode;
 
 /// A Tenant with one local Run and one Run it executes for another Home.
 struct World {

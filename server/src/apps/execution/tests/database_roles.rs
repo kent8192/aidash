@@ -95,7 +95,7 @@ async fn memory_recovery_init_if_missing_accepts_the_migration_owner(
 	let directory = tempfile::tempdir().unwrap();
 	let home = directory.path().join("home");
 	std::fs::create_dir(&home).unwrap();
-	let mut command = crate::deployment::deployment_command(&f.owner_url, directory.path());
+	let mut command = super::deployment::deployment_command(&f.owner_url, directory.path());
 	command
 		.args(["memory-recovery", "init-if-missing", "--directory"])
 		.arg(&home);
@@ -151,7 +151,7 @@ async fn memory_recovery_init_if_missing_refuses_a_privileged_migration_login(
 	let directory = tempfile::tempdir().unwrap();
 	let home = directory.path().join("home");
 	std::fs::create_dir(&home).unwrap();
-	let mut command = crate::deployment::deployment_command(&f.owner_url, directory.path());
+	let mut command = super::deployment::deployment_command(&f.owner_url, directory.path());
 	command
 		.args(["memory-recovery", "init-if-missing", "--directory"])
 		.arg(&home);
@@ -479,7 +479,7 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 	let (_container, pool, _, admin_url) = postgres_container.await;
 	let directory = tempfile::tempdir().unwrap();
 	let run = |passwords: &[&str]| {
-		let mut cmd = crate::deployment::deployment_command(&admin_url, directory.path());
+		let mut cmd = super::deployment::deployment_command(&admin_url, directory.path());
 		cmd.args(["setup-roles", "--superuser-url", &admin_url])
 			.args(passwords);
 		cmd
@@ -549,7 +549,7 @@ async fn startup_roles_refuse_a_database_after_a_read_only_migration_plan(
 ) {
 	let (_container, pool, _, admin_url) = postgres_container.await;
 	let directory = tempfile::tempdir().unwrap();
-	let command = || crate::deployment::deployment_command(&admin_url, directory.path());
+	let command = || super::deployment::deployment_command(&admin_url, directory.path());
 	let plan = command()
 		.args(["migrate", "--plan"])
 		.output()

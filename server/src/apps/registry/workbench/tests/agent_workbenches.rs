@@ -1,14 +1,14 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures as upstream;
+use common::{cleanup, request};
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
-use upstream::reply;
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
-use common::{cleanup, request};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use upstream::reply;
 
 async fn finished_test(app: &common::TestApplication, token: &str, path: &str, id: &str) -> Value {
 	for _ in 0..100 {

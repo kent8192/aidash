@@ -8,10 +8,13 @@ mod gateway_row_locks;
 mod moved_channel;
 #[path = "../../../database/policy/assets.rs"]
 mod policy_assets;
-#[path = "support/settings.rs"]
-mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+#[allow(unused_imports)]
+use aidash_server_test_support::postgres;
+#[allow(unused_imports)]
+use aidash_server_test_support::settings;
 use deployment::{deployment_command, deployment_command_excluding};
+use postgres::postgres_container;
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
 	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, Migration,
@@ -23,9 +26,6 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::test::fixtures::temp_dir;
-#[path = "support/postgres.rs"]
-mod postgres;
-use postgres::postgres_container;
 
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};

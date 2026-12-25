@@ -2,15 +2,15 @@
 //! and PostgreSQL. A hold here stands in for a running step: a transaction that
 //! keeps the Tenant's policy row shared.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::identity::services::node_purge;
 use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
 use aidash_server::database::native::{Pool, Transaction};
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use endpoint_fixtures::{EndpointFixture, endpoint};
 use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use reinhardt::test::{APIClient, api_client_from_url};

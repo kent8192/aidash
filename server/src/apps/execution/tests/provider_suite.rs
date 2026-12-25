@@ -1,5 +1,4 @@
 //! Provider adapters use native HTTP server and client fixtures.
-#![recursion_limit = "256"] // Layout of nested agent_turns futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)]
 // Fixtures reach the database outside a tenancy scope.
 // The Run fixtures and the adapter fixtures each load the shared upstream
@@ -7,8 +6,8 @@
 #![allow(clippy::duplicate_mod)]
 #[path = "agent_turns.rs"]
 mod agent_turns;
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "provider_fixtures.rs"]
 mod provider_fixtures;
 #[path = "provider_responses.rs"]
@@ -21,5 +20,5 @@ mod provider_streams;
 mod provider_timeouts;
 #[path = "providers.rs"]
 mod providers;
-#[path = "support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;

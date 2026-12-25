@@ -2800,7 +2800,7 @@ async fn configurator_typed_tools_act_through_the_root_mapping(
 ) {
 	use aidash_server::tool::builtins;
 	let mut t = Team::new(runtime).await;
-	crate::personal_credentials::configure(&mut t.d.federation).await;
+	super::super::personal_credentials::configure(&mut t.d.federation).await;
 	t.d.app = common::application(t.d.federation.clone()).await;
 	let (status, refused) =
 		t.d.as_person(

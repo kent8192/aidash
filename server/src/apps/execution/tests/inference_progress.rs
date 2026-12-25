@@ -1,8 +1,8 @@
 //! Inference Attempts: one outcome per attempt, lease fencing and the
 //! replayable Run stream.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "inference_progress/stream.rs"]
 mod stream;
 #[path = "inference_progress/worker.rs"]

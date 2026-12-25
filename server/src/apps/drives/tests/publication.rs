@@ -1,5 +1,5 @@
 //! Reconcile from a receipt only while the same caller still has write authority.
-use crate::{
+use super::{
 	channel_attachments::tus_upload,
 	channel_fixtures::{ScopedChannel, request, scoped_channel},
 };

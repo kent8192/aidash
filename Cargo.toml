@@ -19,6 +19,8 @@ aidash-capability = { path = "crates/aidash-capability" }
 aidash-harness = { path = "crates/aidash-harness" }
 aidash-runtime = { path = "crates/aidash-runtime" }
 aidash-integrations = { path = "crates/aidash-integrations", default-features = false }
+aidash-test-infra = { path = "crates/aidash-test-infra" }
+aidash-server-test-support = { path = "crates/aidash-server-test-support" }
 reinhardt = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", package = "reinhardt-web", default-features = false }
 async-graphql = "7.2.1"
 async-trait = "0.1.89"
@@ -53,6 +55,32 @@ module_name_repetitions = "allow"
 
 [profile.dev]
 debug = 1
+
+# Reduce test debuginfo and optimize heavy pure-compute test dependencies
+# without slowing cold builds across every crate (ADR 0263).
+[profile.test.package."*"]
+debug = 0
+
+[profile.test.package.syn]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.ring]
+opt-level = 2
+
+[profile.test.package.aws-lc-rs]
+opt-level = 2
+
+[profile.test.package.rcgen]
+opt-level = 2
+
+[profile.test.package.flate2]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

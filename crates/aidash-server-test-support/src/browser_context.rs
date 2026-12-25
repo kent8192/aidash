@@ -151,7 +151,7 @@ impl BrowserMapping {
 		tenant: &str,
 		subject: &str,
 	) -> Self {
-		let credential = super::tenant_roots::issued_credential(&f.store, tenant, subject).await
+		let credential = crate::tenant_roots::issued_credential(&f.store, tenant, subject).await
 			["credential"]["id"]
 			.as_str()
 			.expect("the Mapping's credential id")

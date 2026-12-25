@@ -1,82 +1,38 @@
-use reinhardt::db::backends::DatabaseConnection as BackendConnection;
-// Some isolated test binaries use just this fixture and others use both.
-#[allow(clippy::duplicate_mod)]
-#[path = "default_scratch.rs"]
-mod default_scratch;
-
-use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
-use reinhardt::db::orm::connection::DatabaseConnectionLease;
-use reinhardt::query::QueryStatementBuilder as _;
-#[path = "postgres.rs"]
-pub(super) mod postgres;
+//! Unit-test (`--lib`) database fixture delegating container and template cloning to `aidash-test-infra` (ADR 0263).
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
-use postgres::PostgresFuture;
-#[allow(unused_imports)] // Only fault-injection suites change the schema.
-pub use postgres::{ADMIN, OWNER, SERVER, admin_pool, owner_pool, with_login};
-#[allow(unused_imports)]
-pub(super) use postgres::{PostgresInstance, postgres_container};
-pub type DatabaseFuture = Shared<BoxFuture<'static, DatabaseFixture>>;
+use reinhardt::db::backends::DatabaseConnection as BackendConnection;
+use reinhardt::db::orm::connection::DatabaseConnectionLease;
 use reinhardt::test::fixtures::temp_dir;
-
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// Trigger per-database crash recovery before a restarted Store uses PGroonga.
-/// PostgreSQL's TCP readiness does not start this worker; see
-/// https://pgroonga.github.io/reference/modules/pgroonga-crash-safer.html.
-pub(super) async fn wait_for_pgroonga(pool: &PgPool, timeout: Duration) -> Result<(), String> {
-	let probe = reinhardt::query::Query::select()
-		.expr(reinhardt::query::SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("pgroonga_command"),
-			vec![reinhardt::query::Expr::value("status").into()],
-		))
-		.to_string(reinhardt::query::PostgresQueryBuilder);
-	let mut last_error = None;
-	let result = tokio::time::timeout(timeout, async {
-		loop {
-			// A failed initialization poisons that backend. Detach before probing
-			// so even cancellation drops it rather than returning it to the pool.
-			let mut session = pool.acquire().await?.detach();
-			let result = sqlx::query(&probe).execute(&mut session).await;
-			drop(session);
-			match result {
-				Ok(_) => break Ok(()),
-				Err(sqlx::Error::Database(error))
-					if error.code().as_deref() == Some("57P03")
-						&& error
-							.message()
-							.contains("pgroonga_crash_safer is preparing") =>
-				{
-					last_error = Some(format!("SQLSTATE 57P03: {}", error.message()));
-					tokio::time::sleep(Duration::from_millis(100)).await;
-				}
-				Err(error) => break Err(error),
-			}
-		}
-	})
-	.await;
-	match result {
-		Ok(Ok(())) => Ok(()),
-		Ok(Err(error)) => Err(format!(
-			"fixture PGroonga readiness probe failed: {error:?}"
-		)),
-		Err(_) => Err(format!(
-			"fixture PGroonga did not become ready within {timeout:?}; last transient error: {}",
-			last_error
-				.as_deref()
-				.unwrap_or("none (probe did not complete)")
-		)),
+#[allow(unused_imports)]
+pub use aidash_test_infra::postgres::{
+	self, ADMIN, OWNER, PostgresFuture, PostgresInstance, SERVER, admin_pool,
+	durable_postgres_container, owner_pool, postgres_container, wait_for_pgroonga, with_login,
+};
+
+pub type DatabaseFuture = Shared<BoxFuture<'static, DatabaseFixture>>;
+
+struct DropDatabaseGuard {
+	admin_url: String,
+	database: String,
+}
+
+impl Drop for DropDatabaseGuard {
+	fn drop(&mut self) {
+		postgres::schedule_database_drop(self.admin_url.clone(), self.database.clone());
 	}
 }
 
 /// Give a fixture Thread a valid Scratch Space on the same Tenant and Node.
-#[allow(dead_code)] // This support module is shared by independently compiled suites.
+#[allow(dead_code)]
 pub async fn fixture_scratch_space(
 	pool: &PgPool,
 	tenant: &str,
@@ -98,24 +54,21 @@ pub async fn fixture_scratch_space(
 	id
 }
 
-/// A native migration graph on Reinhardt's disposable PostgreSQL fixture.
-#[allow(dead_code)] // Each integration binary consumes a different subset of the shared fixture.
+/// A native migration graph on a disposable PostgreSQL database.
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct DatabaseFixture {
 	pub lease: DatabaseConnectionLease,
-	/// The server role's connection, which row-level security binds.
 	pub connection: BackendConnection,
-	/// The owner's connection, for migrations and fixture-only DDL.
 	pub owner_connection: BackendConnection,
-	/// The server role's URL.
 	pub url: String,
-	/// The owner's URL, as a deployment's migration Job receives it.
 	pub owner_url: String,
 	pub recovery_directory: Arc<tempfile::TempDir>,
-	_container: Arc<postgres::CertifiedPostgres>,
+	_container: Option<Arc<postgres::CertifiedPostgres>>,
+	_drop_guard: Option<Arc<DropDatabaseGuard>>,
 }
 
-#[allow(dead_code)] // Shared by integration binaries without a crash test.
+#[allow(dead_code)]
 impl DatabaseFixture {
 	pub fn workload_directory(&self) -> PathBuf {
 		let url = reqwest::Url::parse(&self.url).unwrap();
@@ -126,10 +79,9 @@ impl DatabaseFixture {
 			.to_owned()
 	}
 
-	/// A pool on the server role, for code that opens scoped transactions.
-	pub async fn pool(&self) -> aidash_server::database::native::Pool {
-		aidash_server::database::native::Pool::from(
-			aidash_server::database::runtime::connect(&self.url, 4)
+	pub async fn pool(&self) -> crate::database::native::Pool {
+		crate::database::native::Pool::from(
+			crate::database::runtime::connect(&self.url, 4)
 				.await
 				.unwrap()
 				.into_postgres()
@@ -137,13 +89,11 @@ impl DatabaseFixture {
 		)
 	}
 
-	/// Run ORM `work` in the test-fixture Deployment Scope, for fixtures that
-	/// seed or inspect rows of tables with row-level policies.
 	pub async fn fixture<T>(
 		&self,
 		work: impl for<'t> AsyncFnOnce(
 			&'t mut reinhardt::db::orm::AtomicTransaction,
-		) -> aidash_server::Result<T>,
+		) -> crate::Result<T>,
 	) -> T {
 		self.server_pool()
 			.atomic(&aidash_application::tenancy::TEST_FIXTURE, work)
@@ -151,8 +101,6 @@ impl DatabaseFixture {
 			.unwrap()
 	}
 
-	/// Write the Tenant root record `name`, which every row of that Tenant
-	/// references, and return the Tenant's scope.
 	pub async fn tenant(&self, name: &str) -> aidash_application::tenancy::TenancyScope {
 		use reinhardt::query::{
 			Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -175,7 +123,7 @@ impl DatabaseFixture {
 			)
 			.to_string(PostgresQueryBuilder);
 		let mut tx = self.begin_fixture().await;
-		let inserted = aidash_server::database::native::query(&insert)
+		let inserted = crate::database::native::query(&insert)
 			.execute(&mut *tx)
 			.await
 			.unwrap()
@@ -218,7 +166,7 @@ impl DatabaseFixture {
 			.to_string(PostgresQueryBuilder);
 		if inserted == 1 {
 			for statement in [claim, default_node] {
-				aidash_server::database::native::query(&statement)
+				crate::database::native::query(&statement)
 					.execute(&mut *tx)
 					.await
 					.unwrap();
@@ -226,76 +174,59 @@ impl DatabaseFixture {
 		}
 		tx.commit().await.unwrap();
 		let pool = self.server_pool();
-		let mut fixture =
-			aidash_server::database::scope::begin_fixture_deployment(pool.fixture_driver())
-				.await
-				.unwrap();
-		default_scratch::seed(&mut fixture, name, &node).await;
+		let mut fixture = crate::database::scope::begin_fixture_deployment(pool.fixture_driver())
+			.await
+			.unwrap();
+		aidash_test_infra::default_scratch::seed(&mut fixture, name, &node).await;
 		fixture.commit().await.unwrap();
 		aidash_application::tenancy::TenancyScope::tenant(name).unwrap()
 	}
 
-	/// Begin a transaction in the test-fixture Deployment Scope.
-	pub async fn begin_fixture(&self) -> aidash_server::database::native::Transaction {
+	pub async fn begin_fixture(&self) -> crate::database::native::Transaction {
 		self.begin_in(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 	}
 
-	/// Begin a transaction in `scope`, as the server would for the same work.
 	pub async fn begin_in(
 		&self,
 		scope: &aidash_application::tenancy::TenancyScope,
-	) -> aidash_server::database::native::Transaction {
+	) -> crate::database::native::Transaction {
 		self.server_pool().begin(scope).await.unwrap()
 	}
 
-	fn server_pool(&self) -> aidash_server::database::native::Pool {
-		aidash_server::database::native::Pool::from(
-			self.connection.clone().into_postgres().unwrap(),
-		)
+	fn server_pool(&self) -> crate::database::native::Pool {
+		crate::database::native::Pool::from(self.connection.clone().into_postgres().unwrap())
 	}
 
-	/// Crash only this fixture's isolated server after committed writes.
-	pub async fn kill_and_restart(
-		&self,
-		store: &aidash_server::store::Store,
-	) -> aidash_server::store::Store {
+	pub async fn kill_and_restart(&self, store: &crate::store::Store) -> crate::store::Store {
+		let container = self
+			._container
+			.as_ref()
+			.expect("kill_and_restart requires durable_database");
 		let status = tokio::process::Command::new("docker")
-			.args(["kill", "--signal=KILL", self._container.container.id()])
+			.args(["kill", "--signal=KILL", container.container.id()])
 			.stdout(std::process::Stdio::null())
 			.status()
 			.await
 			.expect("kill this fixture PostgreSQL");
 		assert!(status.success());
-		self._container
+		container
 			.container
 			.start()
 			.await
 			.expect("restart this fixture PostgreSQL");
-		// Docker can assign a new published port when a container starts again.
-		// Reopen process-owned pools as an actual server restart would do.
 		store.pool.close().await;
 		store.control_pool.close().await;
-		let port = self
-			._container
-			.container
-			.get_host_port_ipv4(5432)
-			.await
-			.unwrap();
+		let port = container.container.get_host_port_ipv4(5432).await.unwrap();
 		let mut url = reqwest::Url::parse(&self.url).unwrap();
 		url.set_port(Some(port)).unwrap();
 		let url = url.to_string();
-		let pool = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		let pool = tokio::time::timeout(Duration::from_secs(30), async {
 			loop {
-				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
-					.max_connections(12)
-					.acquire_timeout(std::time::Duration::from_secs(1))
-					.connect(&url)
-					.await
-				{
-					break pool;
+				if let Ok(pool) = crate::database::runtime::connect(&url, 12).await {
+					break pool.into_postgres().unwrap();
 				}
-				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+				tokio::time::sleep(Duration::from_millis(50)).await;
 			}
 		})
 		.await
@@ -303,13 +234,12 @@ impl DatabaseFixture {
 		wait_for_pgroonga(&pool, Duration::from_secs(30))
 			.await
 			.unwrap_or_else(|error| panic!("{error}"));
-		let mut restarted = aidash_server::store::Store::from_pool(pool, store.deployment.clone())
+		let mut restarted = crate::store::Store::from_pool(pool, store.deployment.clone())
 			.await
 			.unwrap()
 			.with_cache_salt(store.cache_salt.clone());
-		// Deployment configuration survives a crash; only process state is lost.
 		restarted.keyless = store.keyless.clone();
-		aidash_server::semantic::services::memory_recovery::attach(
+		crate::semantic::services::memory_recovery::attach(
 			restarted,
 			self.recovery_directory.path().to_owned(),
 		)
@@ -318,8 +248,68 @@ impl DatabaseFixture {
 	}
 }
 
+async fn connect_fixture(
+	logins: postgres::FixtureDatabase,
+	temp_dir: TempDir,
+	container: Option<Arc<postgres::CertifiedPostgres>>,
+	drop_guard: Option<Arc<DropDatabaseGuard>>,
+) -> DatabaseFixture {
+	let owner = BackendConnection::connect_postgres_with_pool_size(&logins.owner_url, Some(4))
+		.await
+		.expect("connect Reinhardt to the isolated test database as its owner");
+	let connection = crate::database::runtime::connect(&logins.server_url, 12)
+		.await
+		.expect("connect Reinhardt to the isolated test database as the server");
+	let fixture_pool = crate::database::scope::test_fixture_driver(
+		std::str::FromStr::from_str(&logins.server_url).expect("the server URL parses"),
+		4,
+	);
+	let fixture_connection = crate::database::native::Pool::from(fixture_pool).connection();
+	DatabaseFixture {
+		lease: DatabaseConnectionLease::register(fixture_connection).unwrap(),
+		connection,
+		owner_connection: owner,
+		url: logins.server_url,
+		owner_url: logins.owner_url,
+		recovery_directory: Arc::new(temp_dir),
+		_container: container,
+		_drop_guard: drop_guard,
+	}
+}
+
+fn active_migration_roots() -> Vec<PathBuf> {
+	let community = PathBuf::from(crate::bootstrap::build::Build::COMMUNITY.manifest_dir);
+	crate::bootstrap::build::current().migration_roots(&community)
+}
+
+/// Fast isolated database cloned from the shared migrated template (ADR 0263).
 #[rstest::fixture]
-pub fn database(postgres_container: PostgresFuture, temp_dir: TempDir) -> DatabaseFuture {
+pub fn database(temp_dir: TempDir) -> DatabaseFuture {
+	async move {
+		let admin_url = postgres::shared_fast_postgres_url().await;
+		let roots = active_migration_roots();
+		let db_name = format!("native_{}", uuid::Uuid::new_v4().simple());
+		let logins = aidash_test_infra::migrations::provision_cloned_database(
+			&admin_url,
+			&roots,
+			&db_name,
+			postgres::PgroongaRecovery::Off,
+		)
+		.await;
+		let guard = Arc::new(DropDatabaseGuard {
+			admin_url,
+			database: db_name,
+		});
+		connect_fixture(logins, temp_dir, None, Some(guard)).await
+	}
+	.boxed()
+	.shared()
+}
+
+/// Durable isolated PostgreSQL container with full migration execution.
+#[allow(dead_code)]
+#[rstest::fixture]
+pub fn durable_database(postgres_container: PostgresFuture, temp_dir: TempDir) -> DatabaseFuture {
 	async move {
 		let (container, pool, _port, url) = postgres_container.await;
 		pool.close().await;
@@ -328,47 +318,10 @@ pub fn database(postgres_container: PostgresFuture, temp_dir: TempDir) -> Databa
 		let owner = BackendConnection::connect_postgres_with_pool_size(&logins.owner_url, Some(4))
 			.await
 			.expect("connect Reinhardt to the isolated test database as its owner");
-		// Community's migrations, then those of the build the test installed.
-		let community =
-			PathBuf::from(aidash_server::bootstrap::build::Build::COMMUNITY.manifest_dir);
-		let mut migrations = Vec::new();
-		for root in aidash_server::bootstrap::build::current().migration_roots(&community) {
-			migrations.extend(
-				FilesystemSource::new(root)
-					.all_migrations()
-					.await
-					.expect("load generated migration sources"),
-			);
-		}
-		postgres::apply_migrations(owner.clone(), &migrations).await;
-		let repeated =
-			reinhardt::db::migrations::executor::DatabaseMigrationExecutor::new(owner.clone())
-				.apply_migrations(&migrations)
-				.await
-				.expect("migrations are idempotent");
-		assert!(repeated.applied.is_empty());
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&logins.server_url, Some(12))
-				.await
-				.expect("connect Reinhardt to the isolated test database as the server");
-		// The lease is the fixture's own handle for seeding and inspecting rows of
-		// every Tenant, so its sessions hold the test-fixture Deployment Scope.
-		// The connection stays strict: server code under test opens its own scopes.
-		let fixture_pool = aidash_server::database::scope::test_fixture_driver(
-			std::str::FromStr::from_str(&logins.server_url).expect("the server URL parses"),
-			4,
-		);
-		let fixture_connection =
-			aidash_server::database::native::Pool::from(fixture_pool).connection();
-		DatabaseFixture {
-			lease: DatabaseConnectionLease::register(fixture_connection).unwrap(),
-			connection,
-			owner_connection: owner,
-			url: logins.server_url,
-			owner_url: logins.owner_url,
-			recovery_directory: Arc::new(temp_dir),
-			_container: Arc::new(container),
-		}
+		let roots = active_migration_roots();
+		let cached = aidash_test_infra::migrations::load_cached_migrations(&roots).await;
+		postgres::apply_migrations(owner, &cached.migrations).await;
+		connect_fixture(logins, temp_dir, Some(Arc::new(container)), None).await
 	}
 	.boxed()
 	.shared()

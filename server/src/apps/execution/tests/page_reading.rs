@@ -13,13 +13,13 @@ use aidash_server::{
 	authorization::Authorization, domain::Run, federation::Federation, harness::Harness,
 	registry::EntityRef,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::*;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Once};
 use uuid::Uuid;
-#[path = "support/fixtures.rs"]
-mod common;
 
 const PAGE_READING: &str = "aidash.research.page.fetch";
 const PAGE_TOOL: &str = "research_fetch";

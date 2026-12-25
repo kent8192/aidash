@@ -39,33 +39,44 @@ directory and run `python3 scripts/e2e-coverage-gate.py <directory>`.
 
 ## Partitioned execution
 
-Sixteen independent jobs execute the locked Cargo targets in eight fields: foundation, server unit
-and binaries, identity, execution, persistence, collaboration, federation, and
-knowledge/marketplace. `scripts/rust-test-partitions.py` inventories the actual
-thread; new integration targets are assigned by their owning application.
-Unsupported target kinds fail the inventory instead of silently losing coverage.
-Each field has two shards. Cargo's target runner lists each test binary, sorts its
-exact test names and selects alternating names for shards 1 and 2. This splits
-large unit-test binaries as well as integration targets without running each test
-in a separate process. Parameterized cases retain their full identities, and each
-selected binary keeps its ordinary shared service fixtures and concurrency.
-`scripts/test-rust.sh --coverage --partition NAME --shard 1` builds the extension-enabled
-PostgreSQL image when required and writes `coverage/rust-NAME-1.lcov`; shard 2
-writes the corresponding `-2.lcov`. Omitting `--shard` runs the complete field.
-Each shard first runs `scripts/free-ci-runner-disk.sh`, which removes preinstalled
-toolchains no Rust test uses. The instrumented target directory and the per-test
-PostgreSQL databases share the runner's root disk, and federation shards had run out
-of space inside the PostgreSQL container.
+Sixteen independent test jobs execute the locked Cargo targets across eight
+partitions: `foundation`, `server-unit` (library tests only; zero-test server
+binaries are not compiled as test harnesses), `identity`, `execution`,
+`persistence`, `collaboration`, `federation`, and `knowledge-marketplace` (see
+[ADR 0263](../adr/0263-rust-tests-use-template-databases-shared-containers-and-partition-binaries.md)).
+Integration tests are consolidated into six partition binaries under
+`server/tests/` plus four process-isolated binaries (`execution_pods`,
+`page_reading`, `provider_credentials`, `authority_changes`) that mutate
+process-global state. `scripts/rust-test-partitions.py` inventories the actual
+Cargo targets; unmapped targets fail the inventory instead of silently losing
+coverage.
+Each partition has two shards. Cargo's target runner lists each test binary,
+sorts its exact test names and selects alternating names for shards 1 and 2.
+This splits large unit-test and consolidated integration binaries without
+running each test in a separate process. Parameterized cases retain their full
+identities, and default concurrency is `RUST_TEST_THREADS=4`.
+`scripts/test-rust.sh --coverage --partition NAME --shard 1` prepares the
+extension-enabled PostgreSQL image (cached through Docker Buildx `type=gha` in
+CI), starts one shared PostgreSQL and NATS container pair via `aidash-test-env`
+for non-`foundation` partitions, injects their URLs so every test binary clones
+an on-demand migrated template database (`STRATEGY FILE_COPY`), and writes
+`coverage/rust-NAME-1.lcov`; shard 2 writes `-2.lcov`. Omitting `--shard` runs
+the complete partition.
+Each build and test job first runs `scripts/free-ci-runner-disk.sh`, which
+removes preinstalled toolchains no Rust test uses.
 
 The uploader waits for all sixteen jobs and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-In CI, each partition builds once with `--coverage --build-archive`. The build
-uses `cargo llvm-cov show-env` and Cargo's package selection with `test --no-run`.
-It archives the instrumented test executables, package working directories and
-application binaries used by `CARGO_BIN_EXE_*`. Both shards download that partition's
+In CI, instrumented compilation runs in two shared build jobs using `mold` for
+linking: `build-foundation` builds `crates/*` and uploads
+`rust-tests-foundation`, and `build-server` compiles `aidash_server` once with
+its library tests, the ten integration test binaries, required `CARGO_BIN_EXE_*`
+binaries (`aidash`, `manage`, `local-dev-db`), and `aidash-test-env`, uploading each server
+partition archive and deleting each `.tar.gz` immediately after upload to stay
+within runner disk limits. Both shards of a partition download that partition's
 archive from the same run. Each uses `--coverage --run-archive --shard N` at the
 same absolute workspace path with an empty coverage target, runs the usual
 shard selector and generates its own workspace report with `cargo llvm-cov report`.

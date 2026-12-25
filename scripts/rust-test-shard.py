@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one of two disjoint libtest shards through Cargo's target runner."""
+"""Run one of two disjoint libtest shards through Cargo's target runner (ADR 0263)."""
 
 import os
 from pathlib import Path
@@ -25,31 +25,28 @@ def main():
     print(f"Rust shard {shard}/2: {len(selected)}/{len(names)} tests in {Path(binary).name}", flush=True)
     if not selected:
         return 0
-    # Concurrent two-node fixtures can exhaust the 10-second peer timeout under coverage.
-    target = Path(binary).name.rsplit("-", 1)[0]
-    if target == "scoped_remote_execution":
-        os.environ["RUST_TEST_THREADS"] = "1"
-    if target == "conducted_scenarios":
-        # Peer fixtures can also starve unrelated single-node workers of their
-        # leases under coverage (run 49621960889). Keep the same shard and
-        # parallelism for the other cases, but never overlap them with a peer fixture.
-        peer_cases = (
-            "scenarios::node_handoff_",
-            "scenarios::topology::a_named_node_seat_runs_the_receivers_visible_agent",
-        )
-        peers = [name for name in selected if name.startswith(peer_cases)]
-        if peers:
+    # Optional opt-in serialization via comma-separated test-name prefixes when
+    # diagnosing contention without reintroducing blanket single-thread caps.
+    serial_prefixes = tuple(
+        prefix.strip()
+        for prefix in os.environ.get("AIDASH_SERIAL_TEST_PREFIXES", "").split(",")
+        if prefix.strip()
+    )
+    if serial_prefixes:
+        serial = [name for name in selected if name.startswith(serial_prefixes)]
+        if serial:
             result = subprocess.run(
-                [binary, *arguments, "--exact", *peers],
+                [binary, *arguments, "--exact", *serial],
                 env={**os.environ, "RUST_TEST_THREADS": "1"},
             )
-            others = [name for name in selected if name not in peers]
+            others = [name for name in selected if name not in serial]
             if not others:
                 return result.returncode
             remaining = subprocess.run([binary, *arguments, "--exact", *others])
             return result.returncode or remaining.returncode
     # Multiple exact libtest filters are ORed; parameterized cases retain their
-    # full names. Tests still share the normal binary-owned service fixtures.
+    # full names. Tests share the injected PostgreSQL/NATS containers and
+    # on-demand template databases at full shard concurrency.
     os.execv(binary, [binary, *arguments, "--exact", *selected])
 
 

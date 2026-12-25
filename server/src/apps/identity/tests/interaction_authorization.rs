@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;

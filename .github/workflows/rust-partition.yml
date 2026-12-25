@@ -1,10 +1,6 @@
-name: Rust partition
+name: Rust tests
 on:
   workflow_call:
-    inputs:
-      partition:
-        type: string
-        required: true
 permissions:
   contents: read
 env:
@@ -18,53 +14,191 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
 jobs:
-  build:
-    name: Build ${{ inputs.partition }}
+  build-foundation:
+    name: Build foundation
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free runner disk for instrumented builds and test databases
+      - name: Free runner disk for instrumented builds
         run: scripts/free-ci-runner-disk.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
-          shared-key: rust-coverage
-          key: ${{ inputs.partition }}
+          shared-key: rust-coverage-foundation
           workspaces: ". -> target/llvm-cov"
       - name: Install coverage tool
         run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
       - name: Verify cross-crate coverage collection
-        if: inputs.partition == 'foundation'
         run: python3 scripts/test_rust_test_partitions.py
       - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Build instrumented tests once for both shards
-        # The peak memory of the server's compiler is printed as it grows, so that a
-        # runner lost during the build still leaves it in the log (#1865).
-        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --partition '${{ inputs.partition }}' --build-archive
+      - name: Build instrumented foundation tests once for both shards
+        run: mold -run scripts/test-rust.sh --coverage --partition foundation --build-archive
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rust-tests-${{ inputs.partition }}
+          name: rust-tests-foundation
           path: |
-            rust-tests-${{ inputs.partition }}.tar.gz
+            rust-tests-foundation.tar.gz
             cargo-llvm-cov
           compression-level: 0
           retention-days: 1
           overwrite: true
           if-no-files-found: error
-  test:
-    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
-    needs: build
+
+  build-server:
+    name: Build server partitions
     runs-on: ubuntu-latest
-    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
-    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
-    # with every reported case passing, after #1789 serialized the two-node
-    # conducted_scenarios fixtures. Allow both the same budget.
-    timeout-minutes: ${{ (inputs.partition == 'identity' || inputs.partition == 'collaboration') && 270 || 180 }}
+    timeout-minutes: 180
+    env:
+      # Compile aidash_server once for all seven server partitions (ADR 0263).
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for instrumented builds
+        run: scripts/free-ci-runner-disk.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: rust-coverage-server
+          workspaces: ". -> target/llvm-cov"
+      - name: Install coverage tool
+        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
+      - name: Build aidash_server and all 10 integration binaries once
+        # The peak memory of the server's compiler is printed as it grows (#1865).
+        run: |
+          export CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR"
+          export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+          eval "$(cargo llvm-cov show-env --sh)"
+          mold -run scripts/measure-server-rustc.py \
+            python3 scripts/rust-test-archive.py build-server-shared server-build-index.json
+      - name: Pack server-unit archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json server-unit rust-tests-server-unit.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-server-unit
+          path: |
+            rust-tests-server-unit.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-server-unit.tar.gz
+      - name: Pack identity archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json identity rust-tests-identity.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-identity
+          path: |
+            rust-tests-identity.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-identity.tar.gz
+      - name: Pack execution archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json execution rust-tests-execution.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-execution
+          path: |
+            rust-tests-execution.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-execution.tar.gz
+      - name: Pack persistence archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json persistence rust-tests-persistence.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-persistence
+          path: |
+            rust-tests-persistence.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-persistence.tar.gz
+      - name: Pack collaboration archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json collaboration rust-tests-collaboration.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-collaboration
+          path: |
+            rust-tests-collaboration.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-collaboration.tar.gz
+      - name: Pack federation archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json federation rust-tests-federation.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-federation
+          path: |
+            rust-tests-federation.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-federation.tar.gz
+      - name: Pack knowledge-marketplace archive
+        run: |
+          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
+            python3 scripts/rust-test-archive.py pack-partition server-build-index.json knowledge-marketplace rust-tests-knowledge-marketplace.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-knowledge-marketplace
+          path: |
+            rust-tests-knowledge-marketplace.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+      - run: rm -f rust-tests-knowledge-marketplace.tar.gz
+
+  test-foundation:
+    name: Rust tests (foundation, ${{ matrix.shard }}/2)
+    needs: build-foundation
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -73,18 +207,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free runner disk for instrumented builds and test databases
+      - name: Free runner disk
         run: scripts/free-ci-runner-disk.sh
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          # An exact pattern permits zero matches after expiry. A named download
-          # fails before the shard can recover. Transfer errors remain fatal.
-          pattern: rust-tests-${{ inputs.partition }}
+          pattern: rust-tests-foundation
           path: ${{ runner.temp }}/rust-partition
       - name: Restore the matching coverage tool and test archive
         run: |
           if [[ ! -e "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" &&
-                ! -e "$RUNNER_TEMP/rust-partition/rust-tests-${{ inputs.partition }}.tar.gz" &&
+                ! -e "$RUNNER_TEMP/rust-partition/rust-tests-foundation.tar.gz" &&
                 "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
             scripts/install-ci-protoc.sh
             command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
@@ -92,11 +224,61 @@ jobs:
           fi
           install -m 755 "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" "$HOME/.cargo/bin/cargo-llvm-cov"
           mv "$RUNNER_TEMP"/rust-partition/*.tar.gz .
-      - name: Test the selected partition with disposable services and collect LCOV
-        # A retry whose archive expired builds here.
-        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --run-archive --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
+      - name: Test foundation shard and collect LCOV
+        run: scripts/test-rust.sh --coverage --run-archive --partition foundation --shard '${{ matrix.shard }}'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rust-coverage-${{ inputs.partition }}-${{ matrix.shard }}
-          path: coverage/rust-${{ inputs.partition }}-${{ matrix.shard }}.lcov
+          name: rust-coverage-foundation-${{ matrix.shard }}
+          path: coverage/rust-foundation-${{ matrix.shard }}.lcov
+          if-no-files-found: error
+
+  test-server:
+    name: Rust tests (${{ matrix.partition }}, ${{ matrix.shard }}/2)
+    needs: build-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      AIDASH_DOCKER_GHA_CACHE: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        partition:
+          [
+            server-unit,
+            identity,
+            execution,
+            persistence,
+            collaboration,
+            federation,
+            knowledge-marketplace,
+          ]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for test databases
+        run: scripts/free-ci-runner-disk.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d172054b4087a40e8e0b5a5461e7c # v4.4.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: rust-tests-${{ matrix.partition }}
+          path: ${{ runner.temp }}/rust-partition
+      - name: Restore the matching coverage tool and test archive
+        run: |
+          if [[ ! -e "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" &&
+                ! -e "$RUNNER_TEMP/rust-partition/rust-tests-${{ matrix.partition }}.tar.gz" &&
+                "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+            scripts/install-ci-protoc.sh
+            command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
+            exit 0
+          fi
+          install -m 755 "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" "$HOME/.cargo/bin/cargo-llvm-cov"
+          mv "$RUNNER_TEMP"/rust-partition/*.tar.gz .
+      - name: Test the selected partition with shared disposable services and collect LCOV
+        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --run-archive --partition '${{ matrix.partition }}' --shard '${{ matrix.shard }}'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-coverage-${{ matrix.partition }}-${{ matrix.shard }}
+          path: coverage/rust-${{ matrix.partition }}-${{ matrix.shard }}.lcov
           if-no-files-found: error

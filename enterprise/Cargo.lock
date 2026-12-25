@@ -240,6 +240,8 @@ dependencies = [
  "aidash-gcp",
  "aidash-integrations",
  "aidash-server",
+ "aidash-server-test-support",
+ "aidash-test-infra",
  "async-nats",
  "async-trait",
  "axum",
@@ -525,6 +527,68 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "aidash-server-test-support"
+version = "0.1.0"
+dependencies = [
+ "aidash-application",
+ "aidash-capability",
+ "aidash-domain",
+ "aidash-integrations",
+ "aidash-server",
+ "aidash-test-infra",
+ "async-nats",
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "ctor 0.6.3",
+ "flate2",
+ "futures-util",
+ "http 1.5.0",
+ "opentelemetry-proto",
+ "prost",
+ "rcgen",
+ "reinhardt-web",
+ "reqwest 0.13.5",
+ "rstest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "aidash-test-infra"
+version = "0.1.0"
+dependencies = [
+ "aidash-domain",
+ "async-nats",
+ "ctor 0.6.3",
+ "futures-util",
+ "rcgen",
+ "reinhardt-web",
+ "reqwest 0.13.5",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
 ]
 
 [[package]]

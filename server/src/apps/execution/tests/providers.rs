@@ -1,6 +1,6 @@
-use crate::provider_fixtures::fixture_provider;
-use crate::provider_fixtures::upstream_fixtures;
-use crate::provider_fixtures::{CompletionFixture, completion_server, unavailable_server};
+use super::provider_fixtures::fixture_provider;
+use super::provider_fixtures::upstream_fixtures;
+use super::provider_fixtures::{CompletionFixture, completion_server, unavailable_server};
 use aidash_application::ports::NoProgress;
 use aidash_server::{
 	provider::{ContentPart, ModelRequest, ToolSpec},

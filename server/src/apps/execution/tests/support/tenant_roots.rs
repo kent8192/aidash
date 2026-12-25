@@ -3,10 +3,7 @@
 //! Tenant needs before its first policy, as the API's creation steps would.
 use aidash_server::federation::Federation;
 
-// Some isolated test binaries use just this fixture and others use both.
-#[allow(clippy::duplicate_mod)]
-#[path = "default_scratch.rs"]
-mod default_scratch;
+use aidash_test_infra::default_scratch;
 
 /// The default Node name fixtures give `tenant`. It is derived from the Tenant
 /// name so a test can name the Node's address before the Tenant exists.
