@@ -311,7 +311,10 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 			},
 		))
 		.await;
-	assert_eq!(tool_result.unwrap(), json!({"ok":true}));
+	assert_eq!(
+		tool_result.unwrap(),
+		aidash_domain::agent_result::outside_body(json!({"ok":true}))
+	);
 	connection.invalidate(&owner, &resource).await.unwrap();
 	let refused = client
 		.get("http://services.aidash.internal/fixture/service")

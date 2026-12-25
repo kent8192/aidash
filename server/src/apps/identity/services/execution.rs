@@ -6479,7 +6479,18 @@ impl Guard {
 			contract,
 		)
 		.await
-		.map_err(Into::into)
+		.map_err(Error::from)?;
+		// The call works under this lease, which lends only the definitions it read
+		// itself. One that was taken again after a wait has not read the Run's own
+		// Agent. A refusal is left to the call, because not every tool needs it.
+		let mut slot = self.access.write().await;
+		let Ok(access) = slot.active_mut() else {
+			return Ok(());
+		};
+		match WorkerAuthority::remember_file_catalog(access, &self.run, None).await {
+			Err(Error::ForbiddenBecause(_)) => Ok(()),
+			remembered => remembered,
+		}
 	}
 
 	pub async fn finish(self, result: Result<()>) -> Result<()> {

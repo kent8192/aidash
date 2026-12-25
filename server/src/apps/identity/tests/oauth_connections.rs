@@ -289,7 +289,11 @@ async fn refresh_invalidation_and_disconnection_exclude_each_other(
 ) {
 	use aidash_application::oauth_connections::ClaimOutcome;
 	let id = row.id;
-	let revision = async || repository.list(owner).await.unwrap()[0].revision;
+	// The person has another connection, and the list has no order.
+	let revision = async || {
+		let rows = repository.list(owner).await.unwrap();
+		rows.iter().find(|row| row.id == id).unwrap().revision
+	};
 	row.state = aidash_domain::oauth_connections::ConnectionState::Active;
 	row.pinned_version = format!("{}/versions/1", row.secret_resource);
 	row.revision = 2;
