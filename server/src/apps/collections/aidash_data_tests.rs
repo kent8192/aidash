@@ -787,27 +787,20 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	.await
 	.unwrap();
 
-	let run_token = scope_token::mint(
-		&env.federation,
-		&AppTokenClaims {
-			tenant: tenant.into(),
-			subject: "bob".into(),
-			caller_kind: AppCallerKind::ScriptRun,
-			app_version_id: None,
-			app: None,
-			placement: None,
-			placement_settings: json!({}),
-			node: Some(NodeName::parse(&alpha).unwrap()),
-			declared_effects: all_aidash_effects(),
-			run_id: Some(run_beta.id),
-			run_task_id: Some(run_beta.task_id),
-			duty_id: None,
-			script_tool_version: Some("tool@1".into()),
-			invocation_id: Some(Uuid::now_v7()),
-			exp: future_exp(),
-		},
-	)
-	.unwrap();
+	// A tool of the Tenant's own reaches its Run's Node and no other.
+	let walled = script_token(&env, &bob, &run_beta, &alpha, None);
+	let read_beta = "query($n: String!) { drive(node: $n) { total } }";
+	let (_, refused) = graphql_token(&env, &walled, read_beta, json!({"n": beta})).await;
+	assert!(refused["errors"].is_array(), "{refused}");
+	assert_eq!(
+		env.count(&format!(
+			"SELECT count(*) FROM app_run_reads WHERE run_id='{}'",
+			run_beta.id
+		))
+		.await,
+		0
+	);
+	let run_token = script_token(&env, &bob, &run_beta, &alpha, Some(reports_app()));
 	let (_st, read_res) = graphql_token(
 		&env,
 		&run_token,
@@ -1493,6 +1486,25 @@ async fn board_placement(
 }
 
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
+	script_token(env, owner, run, run.node.as_str(), None)
+}
+
+fn reports_app() -> aidash_domain::registry::EntityRef {
+	aidash_domain::registry::EntityRef {
+		id: "aidash.reports".into(),
+		version: "1.0.0".into(),
+	}
+}
+
+/// The token of a Script tool's command in `node`. `app` is the built-in app
+/// that brought the tool.
+fn script_token(
+	env: &TestEnv,
+	owner: &BrowserPerson,
+	run: &aidash_domain::Run,
+	node: &str,
+	app: Option<aidash_domain::registry::EntityRef>,
+) -> String {
 	scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1500,10 +1512,10 @@ fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::R
 			subject: owner.identity.subject.clone(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
-			app: None,
+			app,
 			placement: None,
 			placement_settings: json!({}),
-			node: Some(run.node.clone()),
+			node: Some(NodeName::parse(node).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run.id),
 			run_task_id: Some(run.task_id),
@@ -1633,7 +1645,13 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 		("decisions", "query { decisions { items { id } } }"),
 	] {
 		let (_, run) = env.seed_run(tenant, &node, &alice).await;
-		let token = script_run_token(&env, &alice, &run);
+		if kind == "spend" {
+			// The Tenant's own Budget is none of one Node's business.
+			let walled = script_run_token(&env, &alice, &run);
+			let (_, result) = graphql_token(&env, &walled, query, json!({})).await;
+			assert_eq!(result["data"][kind]["items"], json!([]), "{result}");
+		}
+		let token = script_token(&env, &alice, &run, node.as_str(), Some(reports_app()));
 		let (_, result) = graphql_token(&env, &token, query, json!({})).await;
 		let field = if kind == "settings" {
 			"budgets"
@@ -1913,7 +1931,10 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let script = script_run_token(&env, &alice, &consumer);
+	let walled = script_run_token(&env, &alice, &consumer);
+	let (_, refused) = graphql_token(&env, &walled, query, json!({"node":alpha})).await;
+	assert!(refused["errors"].is_array(), "{refused}");
+	let script = script_token(&env, &alice, &consumer, &beta, Some(reports_app()));
 	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
 	assert!(report["errors"].is_null(), "{report}");
 	assert_eq!(
