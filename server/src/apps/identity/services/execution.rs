@@ -1898,6 +1898,8 @@ impl WorkerAuthority {
 		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
 		use aidash_domain::registry::rules::validate_path;
 
+		use crate::apps::identity::repositories::visibility::records::hides_record;
+
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
 		let remote_attachment = home.download_confirmed_attachment(attachment_id).await?;
 		let mut outer = self.access.write().await;
@@ -1931,7 +1933,7 @@ impl WorkerAuthority {
 				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
 					return match attachment_source(access, run, shared, attachment_id).await {
 						Ok(_) => Ok(first),
-						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+						Err(error) if hides_record(&error) => {
 							Ok(withheld_attachment_copy(&key.to_string()))
 						}
 						Err(error) => Err(error),
@@ -2012,7 +2014,7 @@ impl WorkerAuthority {
 						access.audit = audit;
 						match readable {
 							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
+							Err(error) if hides_record(&error) => {
 								return Ok(copy_would_disclose());
 							}
 							Err(error) => return Err(error),

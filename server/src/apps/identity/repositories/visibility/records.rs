@@ -98,6 +98,23 @@ pub(crate) fn creator_thread_boundary() -> crate::Error {
 	crate::Error::ToolRefused(TeamToolRefusal::RecordInCreatorThread.refused())
 }
 
+/// Whether `error` is an answer to a reader who may not see the record, or for
+/// whom it does not exist: a tool's read explains that with a refusal of its own.
+pub(crate) fn hides_record(error: &crate::Error) -> bool {
+	use aidash_domain::{coordination::Refusal, tool::ReceiptRefusal};
+	match error {
+		crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_) => true,
+		crate::Error::ToolRefused(refusal) => matches!(
+			**refusal,
+			ReceiptRefusal::Coordination(Refusal::TeamTool(
+				TeamToolRefusal::RecordOutsideThread { .. }
+					| TeamToolRefusal::RecordInCreatorThread
+			))
+		),
+		_ => false,
+	}
+}
+
 #[async_trait]
 impl ThreadRecordScope for Reads<'_> {
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
@@ -522,5 +539,29 @@ impl ChildSummaryScope for Reads<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A tool that answers a hidden record with a refusal of its own must know every
+	/// form the read answers in, and must not take another refusal for one.
+	#[rstest::rstest]
+	#[case::missing(crate::Error::NotFound("Message".into()), true)]
+	#[case::not_visible(
+		crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		true
+	)]
+	#[case::outside_thread(wrong_thread("attachment", Uuid::nil()), true)]
+	#[case::creator_thread(creator_thread_boundary(), true)]
+	#[case::another_refusal(
+		crate::Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()),
+		false
+	)]
+	#[case::fault(crate::Error::Internal("a broken read".into()), false)]
+	fn hidden_records_are_recognised(#[case] error: crate::Error, #[case] hidden: bool) {
+		assert_eq!(hides_record(&error), hidden, "{error}");
 	}
 }
