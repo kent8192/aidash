@@ -84,6 +84,15 @@ async fn sync_receipt_references(
 }
 
 pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Record> {
+	locked(access, id, kind, None).await
+}
+
+async fn locked(
+	access: &mut Access,
+	id: Uuid,
+	kind: &str,
+	behavior: Option<crate::database::lock_order::NonBlocking>,
+) -> Result<Record> {
 	// Shared reads such as batched skill_list calls must not exclude each other.
 	let mode = if access.shared_area {
 		crate::database::lock_order::LockMode::Share
@@ -100,7 +109,7 @@ pub(crate) async fn get(access: &mut Access, id: Uuid, kind: &str) -> Result<Rec
 		crate::database::lock_order::LockResource::CoreRecords,
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		mode,
-		None,
+		behavior,
 		query,
 		None,
 	)
@@ -122,7 +131,8 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(kind)))
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	crate::database::lock_order::query_all(
+	// The caller may hold another record already, such as the Agent's own.
+	crate::database::lock_order::late::query_all(
 		access.tx.as_mut(),
 		crate::database::lock_order::LockResource::CoreRecords,
 		sorted
@@ -131,9 +141,7 @@ pub(crate) async fn get_many(access: &mut Access, ids: &[Uuid], kind: &str) -> R
 			.map(crate::database::lock_order::LockKey::Uuid)
 			.collect(),
 		crate::database::lock_order::LockMode::Share,
-		None,
 		query,
-		None,
 		None,
 	)
 	.await?
@@ -228,7 +236,15 @@ pub(crate) async fn insert(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	let record = get(access, id, kind).await?;
+	// Nobody else sees the new row yet, so its lock never waits, whatever the
+	// caller already holds (ADR 0256).
+	let key = [crate::database::lock_order::LockKey::Uuid(id)];
+	let behavior = crate::database::lock_order::late(
+		&mut access.tx,
+		crate::database::lock_order::LockResource::CoreRecords,
+		&key,
+	);
+	let record = locked(access, id, kind, behavior).await?;
 	sync_receipt_references(access.tx.native_mut(), &record).await?;
 	Ok(record)
 }

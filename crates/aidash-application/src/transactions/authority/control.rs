@@ -387,6 +387,9 @@ pub async fn manage(
 			Box::new(move |scope| {
 				Box::pin(async move {
 					scope.audit(action_owned != "transaction.read");
+					if action_owned == "transaction.abort" {
+						scope.hold(state_id).await?;
+					}
 					source_checks(
 						scope.authority(),
 						&manifest,

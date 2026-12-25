@@ -339,12 +339,19 @@ pub(super) async fn manifest(
 /// a cancelled outcome the Runner keeps, never as an untyped 404.
 pub(super) fn cancel_body(data: &Value) -> Result<Value> {
 	Ok(json!(CancelDocumentJob {
-		instance: serde_json::from_value(data["instance"].clone())?,
-		job: serde_json::from_value(data["document_job"].clone())?,
+		instance: serde_json::from_value(data["instance"].clone()).map_err(|_| Error::Internal(
+			"stored extraction holds an unreadable instance".into()
+		))?,
+		job: serde_json::from_value(data["document_job"].clone()).map_err(|_| Error::Internal(
+			"stored extraction holds an unreadable document_job".into()
+		))?,
 	}))
 }
 pub(super) fn verify(op: Uuid, reply: Value) -> Result<Value> {
-	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
+	// `Error::Json` would tell the Agent that its own input is unreadable.
+	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone()).map_err(|error| {
+		Error::Internal(format!("one-shot Runner receipt is unreadable: {error}"))
+	})?;
 	if receipt.operation_id != op
 		|| receipt.profile != IsolatedProfile::Document
 		|| receipt.acknowledged

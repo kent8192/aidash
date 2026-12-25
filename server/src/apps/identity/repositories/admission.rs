@@ -632,6 +632,7 @@ pub(crate) async fn persist_grant_in(
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::db::orm::execution::convert_values;
 	// Acquire in strict ADR 0256 order: AuthorizationThreads (1570) -> Tasks (1690) -> TaskExecutions (1720).
+	// A handover by a Run holds that Run and its Subnode already, so it takes these late.
 	for (resource, key, id) in [
 		(
 			LockResource::AuthorizationThreads,
@@ -653,14 +654,12 @@ pub(crate) async fn persist_grant_in(
 		if matches!(resource, LockResource::TaskExecutions) {
 			query.and_where(Expr::col("task_id").eq(Expr::value(grant.task_id)));
 		}
-		if lock_order::query_optional(
+		if lock_order::late::query_optional(
 			tx,
 			resource,
 			vec![LockKey::Uuid(id)],
 			LockMode::KeyShare,
-			None,
 			query,
-			None,
 		)
 		.await?
 		.is_none()

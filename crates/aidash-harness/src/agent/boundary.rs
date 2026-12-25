@@ -91,6 +91,7 @@ impl Outcome {
 	/// The envelope this outcome is recorded as, typed by the tool that returned it.
 	/// `after_dispatch` says that an earlier attempt reached the tool, so that a refusal
 	/// of this one cannot say that nothing ran.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) fn envelope(
 		&self,
 		tool: &dyn ExecutionTool,
