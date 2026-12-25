@@ -104,8 +104,8 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 }
 
 /// Acquires the per-Tenant retained-bytes quota lock when a `retained_bytes`
-/// ceiling is configured. Every Duty the caller tells is locked before it
-/// (ADR 0256).
+/// ceiling is configured. The caller holds every receiving Duty already, since
+/// Duties rank before the quota (ADR 0256).
 pub(crate) async fn lock_retained_quota_if_capped(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1104,31 +1104,53 @@ pub(crate) struct Delivered {
 	pub wake: Vec<Uuid>,
 }
 
-/// Records `event` for every Duty that listens. A Duty gets no event it caused
-/// itself unless its trigger allows that, and a chain that grew too long is
-/// recorded as skipped. The sender's authority is checked before this.
+/// Locks the live Duties among `subscribers`, in their `duty_id` order, so that
+/// `seq` follows the commit order per Duty and `latest_per_key` cannot race. The
+/// Tenant's quota and the events themselves come after (ADR 0256).
+pub(crate) async fn lock_receivers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	subscribers: Vec<TopicSubscriber>,
+) -> Result<Vec<(TopicSubscriber, aidash_domain::duties::Duty)>> {
+	let mut receivers = Vec::with_capacity(subscribers.len());
+	for sub in subscribers {
+		if let Some(duty) = super::duties::load(&mut *tx, tenant, sub.duty_id, true).await? {
+			receivers.push((sub, duty));
+		}
+	}
+	Ok(receivers)
+}
+
+/// Records `event` for every Duty that listens. The sender's authority is
+/// checked before this.
 pub(crate) async fn deliver_topic(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	event: &TopicEvent<'_>,
 	cause: &EventCause,
 ) -> Result<Delivered> {
+	let mut subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
+	subscribers.retain(|sub| cause.cause_duty_id != Some(sub.duty_id) || sub.allow_own_events);
+	let receivers = lock_receivers(tx, tenant, subscribers).await?;
+	deliver_to(tx, tenant, receivers, event, cause).await
+}
+
+/// Records `event` for Duties that are locked already. A Duty gets no event it
+/// caused itself unless its trigger allows that, and a chain that grew too long
+/// is recorded as skipped.
+pub(crate) async fn deliver_to(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	receivers: Vec<(TopicSubscriber, aidash_domain::duties::Duty)>,
+	event: &TopicEvent<'_>,
+	cause: &EventCause,
+) -> Result<Delivered> {
 	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let mut delivered = Delivered::default();
-	let subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
-	// Lock receiving Duties in duty_id order so seq follows commit order per
-	// Duty and latest_per_key cannot race. All of them come before the first
-	// event, whose storage check locks the Tenant's quota.
-	let mut receiving = Vec::new();
-	for sub in subscribers {
+	for (sub, duty) in receivers {
 		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 			continue;
 		}
-		if let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? {
-			receiving.push((sub.trigger_id, duty));
-		}
-	}
-	for (trigger_id, duty) in receiving {
 		delivered.receivers += 1;
 		if has_event_id(tx, tenant, duty.id, event.event_id).await? {
 			continue;
@@ -1136,7 +1158,7 @@ pub(crate) async fn deliver_topic(
 		let row = DutyEvent {
 			id: Uuid::now_v7(),
 			duty_id: duty.id,
-			trigger_id,
+			trigger_id: sub.trigger_id,
 			seq: 0,
 			source: event.source,
 			topic: Some(event.topic.to_owned()),
@@ -1596,22 +1618,8 @@ pub(crate) async fn upsert_delayed_event(
 	)
 	.await?;
 	if limits.retained_bytes.is_some() {
-		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
-			tx, tenant,
-		)
-		.await?;
-	}
-	let mut existing_query = Query::select();
-	existing_query
-		.column(Alias::new("payload_bytes"))
-		.from(Alias::new("duty_delayed_events"))
-		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("node").eq(node.to_owned()))
-		.and_where(Expr::col("topic").eq(topic.to_owned()))
-		.and_where(Expr::col("event_key").eq(event_key.to_owned()))
-		.limit(1);
-	let existing_bytes: i64 = if limits.retained_bytes.is_some() {
-		crate::database::lock_order::scalar_optional(
+		// The event ranks before the quota (ADR 0256).
+		crate::database::lock_order::scalar_optional::<i64>(
 			&mut *tx,
 			crate::database::lock_order::LockResource::DutyDelayedEvents,
 			vec![crate::database::lock_order::LockKey::Text(format!(
@@ -1619,15 +1627,35 @@ pub(crate) async fn upsert_delayed_event(
 			))],
 			crate::database::lock_order::LockMode::Update,
 			None,
-			existing_query,
+			// orm-query-exception: the row is locked, which Model::objects() cannot do.
+			Query::select()
+				.column(Alias::new("payload_bytes"))
+				.from(Alias::new("duty_delayed_events"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(node.to_owned()))
+				.and_where(Expr::col("topic").eq(topic.to_owned()))
+				.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+				.limit(1)
+				.to_owned(),
 		)
-		.await?
-	} else {
-		native::query_scalar::<i64>(&existing_query.to_string(PostgresQueryBuilder))
-			.scalar_optional(&mut *tx)
-			.await?
+		.await?;
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
 	}
-	.unwrap_or(0);
+	// Read under the quota lock: a first event of this key may have been written
+	// while this one waited for it.
+	let existing_bytes = DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_node().eq(node.to_owned()))
+		.filter(DutyDelayedEventRecord::field_topic().eq(topic.to_owned()))
+		.filter(DutyDelayedEventRecord::field_event_key().eq(event_key.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map_or(0, |row| row.payload_bytes);
 	let delta = new_bytes - existing_bytes;
 	if let Some(limit) = limits.retained_bytes
 		&& delta > 0
@@ -1760,6 +1788,22 @@ pub(crate) async fn due_delayed_events(
 		.columns(&["tenant", "id", "deliver_at"])
 		.fetch_all(pool.in_scope(&scope))
 		.await
+}
+
+/// The Node and topic of one Delayed Event, read without a lock.
+pub(crate) async fn delayed_event_topic(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<(String, String)>> {
+	Ok(DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| (row.node, row.topic)))
 }
 
 /// Claims and removes one due `DutyDelayedEventRecord` inside its Tenant tx so
@@ -2665,12 +2709,21 @@ pub(crate) async fn fanout_observation(
 		.order_by(Alias::new("run_id"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	// Delivering the event may have started work already, which ranks later
+	// (ADR 0256). A busy wait then undoes this pass, and the next one tries again.
+	let all = [crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		&all,
+	)
+	.await?;
 	let waits = crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::DutyPlanWaits,
-		vec![crate::database::lock_order::LockKey::All],
+		all.into(),
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		query,
 		None,
 		None,
