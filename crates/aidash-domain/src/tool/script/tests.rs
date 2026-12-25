@@ -50,6 +50,16 @@ fn script_replay_matches_contract_strings(
 	assert_eq!(serde_json::to_value(replay).unwrap(), json!(raw));
 }
 
+#[rstest]
+#[case::null(json!({"name": "one", "input": {}, "expected_output": null}), Some(json!(null)))]
+#[case::missing(json!({"name": "one", "input": {}, "expected_error": "boom"}), None)]
+fn an_example_may_expect_null(#[case] raw: Value, #[case] expected: Option<Value>) {
+	let example: ScriptExampleTest = serde_json::from_value(raw.clone()).unwrap();
+	example.validate().unwrap();
+	assert_eq!(example.expected_output, expected);
+	assert_eq!(serde_json::to_value(&example).unwrap(), raw);
+}
+
 #[test]
 fn bundled_effects_reject_external_and_agent_only() {
 	let allowed = DeclaredEffects::new([
