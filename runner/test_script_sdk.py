@@ -1763,11 +1763,17 @@ class SkillRouterTests(unittest.TestCase):
             action = self.decide(mismatch)
             self.assertEqual(action["action"], "task")
             self.assertEqual(action["key"], "INV-42")
-            self.assertEqual(action["conductor"]["goal"], self.router["GOAL"])
+            goal = action["conductor"]["goal"]
+            self.assertTrue(goal.startswith(self.router["GOAL"]))
             # The same result may come again; it is still one try.
             for _ in range(2):
                 self.decide(
-                    {"key": "INV-42", "task_id": f"t{attempt}", "status": "completed"},
+                    {
+                        "key": "INV-42",
+                        "task_id": f"t{attempt}",
+                        "goal": goal,
+                        "status": "completed",
+                    },
                     "conductor_result",
                 )
         self.assertEqual(self.decide(mismatch), {"action": "act"})
@@ -1789,8 +1795,24 @@ class SkillRouterTests(unittest.TestCase):
 
     def test_a_result_after_the_item_is_fine_counts_no_try(self) -> None:
         self.record["data"]["state"] = "fine"
-        self.decide({"key": "INV-42", "task_id": "t1"}, "conductor_result")
+        self.decide({"key": "INV-42", "task_id": "t1", "goal": None}, "conductor_result")
         self.assertNotIn("tried", self.record["data"])
+
+    def test_a_result_of_an_earlier_episode_counts_no_try(self) -> None:
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        earlier = self.decide(mismatch)["conductor"]["goal"]
+        self.record["data"].update({"episode": 2, "tried": []})
+        for attempt in range(3):
+            self.decide(
+                {"key": "INV-42", "task_id": f"t{attempt}", "goal": earlier}, "conductor_result"
+            )
+        self.assertEqual(self.record["data"]["tried"], [])
+        current = self.decide({**mismatch, "episode": 2})
+        self.assertEqual(current["action"], "task")
+        # A Goal somebody edited still counts, so the tries cannot go on for ever.
+        for task, goal in (("t3", current["conductor"]["goal"]), ("t4", "Edited by a person.")):
+            self.decide({"key": "INV-42", "task_id": task, "goal": goal}, "conductor_result")
+        self.assertEqual(self.record["data"]["tried"], ["t3", "t4"])
 
 
 if __name__ == "__main__":
