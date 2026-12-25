@@ -45,3 +45,27 @@ pub async fn book(store: &Store, run: &Run, trigger: Uuid) -> Result<Value> {
 	}))
 	.await
 }
+
+/// `deliverable_note`, which the step also runs without its lease.
+pub async fn note(store: &Store, run: &Run, key: &str, item: &str) -> Result<()> {
+	let input = aidash_domain::deliverable::OutsideVersion {
+		system: "tracker".into(),
+		item: item.into(),
+		version: "1".into(),
+		url: None,
+	};
+	run_owner(run_root(async |outside| {
+		aidash_server::authorization::services::execution::note_outside_version(
+			outside, store, run, key, &input,
+		)
+		.await
+	}))
+	.await
+}
+
+pub async fn notify(f: &Federation, run: &Run, input: Value) -> Result<Value> {
+	run_owner(run_root(async |outside| {
+		duty_events::notify(outside, f, run, input).await
+	}))
+	.await
+}
