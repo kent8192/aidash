@@ -123,6 +123,26 @@ class Cluster:
         self.kubectl("apply", "-f", "-", data=documents[0])
 
 
+def withdraw_within_minute(cluster, named, pods):
+    before = pods()
+    assert len(before) == 1, before
+    asked = time.monotonic()
+    reply = cluster.post("/v3/app-pods/stop", named)
+    ending = reply["ending"]
+    assert type(ending) is int and 0 <= ending <= len(before), reply
+    remaining = pods()
+    # Zero means the Runner confirmed deletion within its reply budget, not
+    # that it asked to stop no Pods. A pending deletion may finish later.
+    assert ending != 0 or not remaining, (reply, remaining)
+    while remaining:
+        assert time.monotonic() - asked < 60, (reply, remaining)
+        time.sleep(1)
+        remaining = pods()
+    elapsed = time.monotonic() - asked
+    assert elapsed < 60, (reply, elapsed)
+    return elapsed
+
+
 def main():
     cluster = Cluster(Path(sys.argv[1]).resolve())
     cluster.policy()
@@ -157,14 +177,10 @@ def main():
 
     # A withdrawn version is gone within a minute (#1658 d13).
     named = {field: key[field] for field in ("tenant", "app", "version")}
-    asked = time.monotonic()
-    assert cluster.post("/v3/app-pods/stop", named)["ending"] == 1
-    while pods():
-        assert time.monotonic() - asked < 60, "the withdrawn app still runs"
-        time.sleep(1)
+    ended = withdraw_within_minute(cluster, named, pods)
     cluster.kubectl("-n", GATEWAYS, "delete", "pod", "preview", "stranger", "--wait=false")
     print(json.dumps({"cold_seconds": round(cold, 1), "reopened_seconds": round(again, 1),
-                      "ended_seconds": round(time.monotonic() - asked, 1)}))
+                      "ended_seconds": round(ended, 1)}))
 
 
 if __name__ == "__main__":
