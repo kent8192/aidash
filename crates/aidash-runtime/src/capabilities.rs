@@ -26,6 +26,7 @@ pub async fn execution_loop(
 		passes
 			.run(processing::sweep(outside, repository, runner, &mut cursor))
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())
@@ -46,6 +47,7 @@ pub async fn read_recheck_loop(
 		{
 			tracing::warn!(%error, "read recheck pass pending");
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(Duration::from_secs(1), stopping.changed()).await;
 	}
 }

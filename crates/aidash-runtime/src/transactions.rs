@@ -15,14 +15,19 @@ pub async fn run_coordinator(
 ) -> Result<()> {
 	let mut group = TaskGroup::new();
 	group.spawn_root(outside, move |child| {
-		Box::pin(async move { recover(child, active, false).await })
+		Box::pin(async move { (recover(child, active, false).await, child.is_usable()) })
 	});
 	group.spawn_root(outside, move |child| {
-		Box::pin(async move { recover(child, aborted, true).await })
+		Box::pin(async move { (recover(child, aborted, true).await, child.is_usable()) })
 	});
 	let outcome = group.join_first().await;
 	outcome.apply_refusal_note();
-	outcome.value
+	let (ended, usable) = outcome.value;
+	if !usable {
+		// The caller starts both loops over.
+		outside.poison("transaction recovery");
+	}
+	ended
 }
 
 async fn recover(outside: &mut OutsideTx, coordinator: Coordinator, aborted: bool) -> Result<()> {
@@ -40,6 +45,7 @@ async fn recover(outside: &mut OutsideTx, coordinator: Coordinator, aborted: boo
 	loop {
 		// A failed pass keeps the transaction decisions it could not act on.
 		passes.run(coordinator.recover_kind(outside, aborted)).await;
+		outside.require_disposed("the next pass")?;
 		passes.wait().await;
 	}
 }
@@ -50,6 +56,7 @@ pub async fn run_participant(outside: &mut OutsideTx, participant: Participant) 
 	loop {
 		// A failed pass keeps the barriers it could not release.
 		passes.run(participant.recover_once(outside)).await;
+		outside.require_disposed("the next pass")?;
 		passes.wait().await;
 	}
 }

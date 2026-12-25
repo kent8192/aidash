@@ -198,40 +198,46 @@ pub(crate) async fn wait_for_inference_interruption(
 	id: Uuid,
 	included_input_seq: i64,
 ) -> Result<InferenceInterruption> {
-	let store = store.clone();
-	let scope = scope.clone();
-	crate::database::provider_io::try_isolated_root(move |outside| {
-		Box::pin(async move {
-			loop {
-				// Polled beside the step: it must not swallow the step's one Stale
-				// report (ADR 0153) or count against the step task's open
-				// transactions (ADR 0224, #1967).
-				match crate::database::visibility::exempt(inference_interruption(
-					outside,
-					&store,
-					&scope,
-					id,
-					included_input_seq,
-				))
-				.await
-				{
-					Ok(Some(interruption)) => return Ok(interruption),
-					Ok(None) => {}
-					Err(error) => {
-						tracing::warn!(
-							run_id = %id,
-							tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
-							%error,
-							"inference interruption poll failed; retrying"
-						)
+	loop {
+		let (store, scope) = (store.clone(), scope.clone());
+		let seen = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				// Another token goes on once this one refuses further work.
+				while outside.is_usable() {
+					// Polled beside the step: it must not swallow the step's one Stale
+					// report (ADR 0153) or count against the step task's open
+					// transactions (ADR 0224, #1967).
+					match crate::database::visibility::exempt(inference_interruption(
+						outside,
+						&store,
+						&scope,
+						id,
+						included_input_seq,
+					))
+					.await
+					{
+						Ok(Some(interruption)) => return Some(interruption),
+						Ok(None) => {}
+						Err(error) => {
+							tracing::warn!(
+								run_id = %id,
+								tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
+								%error,
+								"inference interruption poll failed; retrying"
+							)
+						}
 					}
+					tokio::time::sleep(INTERRUPTION_POLL).await;
 				}
-				tokio::time::sleep(INTERRUPTION_POLL).await;
-			}
+				None
+			})
 		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		if let Some(interruption) = seen {
+			return Ok(interruption);
+		}
+	}
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);

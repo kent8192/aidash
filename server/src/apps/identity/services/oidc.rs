@@ -184,14 +184,15 @@ pub async fn refresh_active(
 ) -> Result<()> {
 	let authority = std::sync::Arc::new(crate::bootstrap::dashboard_authority(&f));
 	let pool_size = f.store.pool.usage().max as usize;
-	crate::database::provider_io::try_isolated_root(move |child| {
+	crate::database::provider_io::run_service("dashboard session refresh", move |outside| {
+		let (authority, stopping) = (authority.clone(), stopping.clone());
 		Box::pin(async move {
-			aidash_runtime::dashboard::refresh_active(child, authority, stopping, pool_size).await
+			aidash_runtime::dashboard::refresh_active(outside, authority, stopping, pool_size)
+				.await
+				.map_err(Into::into)
 		})
 	})
 	.await
-	.map_err(|_| Error::Unavailable("OIDC refresh draining".into()))?
-	.map_err(Into::into)
 }
 
 /// Enforces display retention while dashboard sign-in is not configured.
@@ -216,6 +217,9 @@ pub async fn enforce_display_retention(
 		if let Some(error) = pass {
 			tracing::warn!(%error, "display retention pass failed; retrying after interval");
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		if tokio::time::timeout(std::time::Duration::from_secs(60), stopping.changed())
 			.await
 			.is_ok() && *stopping.borrow()
