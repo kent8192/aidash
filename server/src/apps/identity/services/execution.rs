@@ -3774,6 +3774,28 @@ impl WorkerAuthority {
 		reopen_slot(outer, store, Some(run)).await
 	}
 
+	/// The host's own look at an operation a call of this Run started. The Run
+	/// need not hold a tool for it, so no call has read its definition under the
+	/// lease, and work under a lease may use only what the lease itself read.
+	pub(crate) async fn host_poll(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		run: &Run,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		let remembered = {
+			let mut outer = self.access.write().await;
+			Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await
+		};
+		if let Err(error) = remembered {
+			return blocked("", error);
+		}
+		self.core_tool(outside, store, run, name, input, "", false)
+			.await
+	}
+
 	/// A refreshed outer lease must remember the current Catalog entries before
 	/// its inner tool transaction may use them.
 	async fn remember_file_catalog(

@@ -2191,15 +2191,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.map_err(Into::into);
 		}
 		authority
-			.core_tool(
-				outside,
-				&self.federation.store,
-				run,
-				operation,
-				input,
-				"",
-				false,
-			)
+			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
 	}

@@ -397,8 +397,8 @@ impl Executor<'_> {
 					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
 				None => {
-					// The host judges its own poll under the authority of the call
-					// that started the command, which a lease taken anew has forgotten.
+					// The Agent holds no tool for this look, so the call that started
+					// the command answers for it.
 					if let Some(guard) = guard {
 						guard.tool(call, contract).await?;
 					}
