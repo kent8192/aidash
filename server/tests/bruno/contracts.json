@@ -82846,6 +82846,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -83166,6 +83177,17 @@
                     "properties": {
                       "kind": {
                         "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
                         "type": "string"
                       }
                     },
@@ -83518,6 +83540,17 @@
                     "properties": {
                       "kind": {
                         "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "A Thread whose team names this Duty sent the team's result (#1659, ADR\n0264). The document that names the Duty sets it up, never the trigger API.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["thread_result"],
                         "type": "string"
                       }
                     },
