@@ -1935,8 +1935,8 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
 	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
-	/// A repeat with the same `idempotencyKey` sends nothing and returns the first notice. The
-	/// key belongs to the person and to the Duty or app that sends.
+	/// A repeat with the same `idempotencyKey` sends nothing and returns the ID and time of the
+	/// first notice. The key belongs to the person and to the Duty or app that sends.
 	async fn notify(
 		&self,
 		ctx: &Context<'_>,

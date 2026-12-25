@@ -1099,7 +1099,7 @@ export const agent = {
 
 /**
  * Send a notice to the acting person's bell (`notify` Declared Effect). A repeat
- * with the same `idempotencyKey` sends nothing and returns the first notice. The
+ * with the same `idempotencyKey` sends nothing and returns the first notice's ID. The
  * key belongs to the person and the Duty, so another firing may repeat it.
  */
 export async function notify(

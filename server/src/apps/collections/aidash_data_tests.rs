@@ -1304,7 +1304,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	// Two at once under one key, and a later one that says something else, ring once.
 	let keyed = |title: &str| {
 		format!(
-			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id title }} }}"#
+			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id title createdAt }} }}"#
 		)
 	};
 	let first = keyed("First");
@@ -1315,7 +1315,13 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	let (_, late) = graphql_token(&env, &script_notify_token, &keyed("Second"), json!({})).await;
 	assert_eq!(one["data"]["notify"]["title"], "First", "{one}");
 	assert_eq!(one, two);
-	assert_eq!(one, late);
+	assert_eq!(late["data"]["notify"]["id"], one["data"]["notify"]["id"]);
+	assert_eq!(
+		late["data"]["notify"]["createdAt"],
+		one["data"]["notify"]["createdAt"]
+	);
+	// Another Run may have written the first one, so its words are not told.
+	assert_eq!(late["data"]["notify"]["title"], "Second", "{late}");
 
 	let alice_notes = env
 		.graphql(
