@@ -1783,7 +1783,7 @@ class SkillRouterTests(unittest.TestCase):
     def test_an_observation_that_waited_starts_no_work_for_what_changed_since(self) -> None:
         waited = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
         for changed in (
-            {"state": "fine", "tried": [], "told": False},
+            {"state": "fine"},
             {"state": "mismatch", "error": "the source did not answer"},
             {"state": "mismatch", "error": None, "episode": 2},
         ):
@@ -1801,18 +1801,40 @@ class SkillRouterTests(unittest.TestCase):
     def test_a_result_of_an_earlier_episode_counts_no_try(self) -> None:
         mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
         earlier = self.decide(mismatch)["conductor"]["goal"]
-        self.record["data"].update({"episode": 2, "tried": []})
+        self.record["data"]["episode"] = 2
         for attempt in range(3):
             self.decide(
                 {"key": "INV-42", "task_id": f"t{attempt}", "goal": earlier}, "conductor_result"
             )
-        self.assertEqual(self.record["data"]["tried"], [])
+        self.assertNotIn("tried", self.record["data"])
         current = self.decide({**mismatch, "episode": 2})
         self.assertEqual(current["action"], "task")
         # A Goal somebody edited still counts, so the tries cannot go on for ever.
         for task, goal in (("t3", current["conductor"]["goal"]), ("t4", "Edited by a person.")):
             self.decide({"key": "INV-42", "task_id": task, "goal": goal}, "conductor_result")
-        self.assertEqual(self.record["data"]["tried"], ["t3", "t4"])
+        self.assertEqual(self.record["data"]["tried"], {"episode": 2, "tasks": ["t3", "t4"]})
+
+    def test_another_expected_value_starts_with_three_tries_and_a_new_notice(self) -> None:
+        # The item never became fine: the check only counted the episode up.
+        started = 0
+        for episode in (1, 2):
+            self.record["data"]["episode"] = episode
+            mismatch = {"item": "INV-42", "episode": episode, "expected": 100 * episode}
+            for _ in range(3):
+                action = self.decide(mismatch)
+                self.assertEqual(action["action"], "task")
+                started += 1
+                self.decide(
+                    {
+                        "key": "INV-42",
+                        "task_id": f"t{started}",
+                        "goal": action["conductor"]["goal"],
+                    },
+                    "conductor_result",
+                )
+            for _ in range(2):
+                self.assertEqual(self.decide(mismatch), {"action": "act"})
+            self.assertEqual(len(self.notices), episode)
 
 
 if __name__ == "__main__":
