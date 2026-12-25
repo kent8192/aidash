@@ -195,6 +195,8 @@ resources! {
 	DutyTriggers = 1600 => "duty_triggers",
 	DutyEvents = 1610 => "duty_events",
 	DutyDeliveries = 1615 => "duty_deliveries",
+	// An event whose row does not exist yet has only its key to wait for.
+	AdvisoryDutyDelayedEvent = 1618 => "@duty_delayed_event hash(tenant:node:topic:key,1656)",
 	DutyDelayedEvents = 1620 => "duty_delayed_events",
 	DutyWebhookSecretDeletions = 1630 => "duty_webhook_secret_deletions",
 	DutyBookings = 1640 => "duty_bookings",
