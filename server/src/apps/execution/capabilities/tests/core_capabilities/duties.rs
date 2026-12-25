@@ -2324,9 +2324,25 @@ async fn an_event_from_another_node_of_the_tenant_wakes_a_duty(
 	// `duty_notify` sends the same way from a Run of the sibling Node, as the
 	// person at the root of the Run's chain.
 	let mut run = admit(&c).await;
+	let agent = |home: &str| aidash_domain::agent_subject(home, &run.agent_id, &run.agent_version);
+	let (here, there) = (agent(&run.home_node), agent(&sending));
+	let mut policy = c.policy.clone();
+	policy["subjects"][&there] = policy["subjects"][&here].clone();
+	policy["subjects"][&there]["node"] = json!(sibling);
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	// The grant names the Agent of the Node the Run is on.
+	sqlx::query(
+		"UPDATE authorization_execution SET subject_chain = array_replace(subject_chain, $2, $3) WHERE run_id = $1",
+	)
+	.bind(run.id)
+	.bind(&here)
+	.bind(&there)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	run.node = sibling.clone();
 	run.home_node = sending.clone();
-	let sent = aidash_server::apps::workspaces::services::duty_events::notify(
+	let sent = common::duty_tools::notify(
 		&c.f,
 		&run,
 		json!({"node_id": duty_node, "trigger_id": trigger, "payload": {"from": "an agent"}}),
@@ -6566,6 +6582,8 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 
+	// With a storage limit set, every receiving Duty is locked before the quota (#2269).
+	intake_fixtures::set_retained_bytes_limit(&c, Some(1 << 40)).await;
 	// Emit twice with the same (run.id, call_key) -> shared event_id, exactly 1 row per subscriber.
 	let first = common::duty_tools::emit(
 		&c.f,
@@ -6651,6 +6669,22 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	.await
 	.unwrap();
 	assert_eq!(unreceived["receivers"], 0);
+
+	// Room for one subscriber's copy but not for both: neither receives it.
+	let payload = json!({"note": "x".repeat(400)});
+	let (used, reserved) = intake_fixtures::quota_usage(&c).await.unwrap_or((0, 0));
+	let kept = used + reserved + intake_fixtures::total_retained_bytes(&c).await;
+	intake_fixtures::set_retained_bytes_limit(&c, Some(kept + 600)).await;
+	let over = common::duty_tools::emit(
+		&c.f,
+		&run,
+		"call-over-limit",
+		json!({"topic": "builds", "payload": payload}),
+	)
+	.await;
+	assert!(over.is_err(), "{over:?}");
+	assert_eq!(events_of(&c, duty_a).await.len(), 1);
+	assert_eq!(events_of(&c, duty_b).await.len(), 2);
 	c.close().await;
 }
 

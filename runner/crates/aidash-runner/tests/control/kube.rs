@@ -71,6 +71,10 @@ pub enum Example {
 	Lost,
 }
 
+/// How a program ends, made when it runs.
+pub type Ending = fn() -> Execution;
+/// A Pod and what the launcher in it read.
+type Launched = (Pod, Vec<u8>);
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -106,7 +110,7 @@ pub struct Cluster {
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
 	/// How the next document programs end instead of succeeding.
-	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
+	pub document_failure: Arc<Mutex<Option<Ending>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -122,7 +126,7 @@ pub struct Cluster {
 	pub staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 	pub example: Arc<Mutex<Example>>,
 	/// What the isolated launchers read, and the Pods they ran in.
-	pub examples: Arc<Mutex<Vec<(Pod, Vec<u8>)>>>,
+	pub examples: Arc<Mutex<Vec<Launched>>>,
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
@@ -378,7 +382,11 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}],"initContainerStatuses":[{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}]})).unwrap());
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}]})).unwrap());
+	// Kubernetes reports only the containers a Pod has.
+	if pod.spec.iter().any(|s| s.init_containers.is_some()) {
+		pod.status.get_or_insert_default().init_container_statuses = Some(serde_json::from_value(json!([{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}])).unwrap());
+	}
 	pod
 }
 /// A deleted Pod that a finalizer still holds: its containers have ended.
