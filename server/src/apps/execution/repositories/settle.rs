@@ -740,6 +740,9 @@ async fn run_turn(
 	let mut awaiting_slot = SetAside::resume(card, QueueKind::Judge);
 	let mut undeliverable = SetAside::resume(card, QueueKind::Intervention);
 	loop {
+		if !outside.is_usable() {
+			break;
+		}
 		let now = Instant::now();
 		let kind = match scheduler.pick_next(now) {
 			NextAction::Run(kind) => kind,
@@ -776,6 +779,9 @@ async fn run_turn(
 						clear_slow_waiting(card, kind);
 					}
 					Err(error) => {
+						if !outside.is_usable() {
+							break;
+						}
 						let transient = retryable(&error);
 						match selected {
 							Some(attempt) => {
@@ -784,14 +790,14 @@ async fn run_turn(
 								)
 								.await
 								{
-									Ok(true) => {
+									Ok(true) if outside.is_usable() => {
 										if let Err(error) =
 											give_up(outside, store, scope, card, attempt).await
 										{
 											tracing::warn!(%card, %error, "ending a Run whose Card would not settle failed");
 										}
 									}
-									Ok(false) => {}
+									Ok(_) => {}
 									Err(record) => {
 										tracing::warn!(%card, error = %record, "recording a Settle failure failed");
 									}
@@ -832,6 +838,9 @@ async fn run_turn(
 						clear_slow_waiting(card, kind);
 					}
 					Err(error) => {
+						if !outside.is_usable() {
+							break;
+						}
 						let transient = retryable(&error);
 						if let Some(effect_id) = attempted
 							&& let Err(record) = effect_failed(
@@ -987,6 +996,9 @@ async fn run_turn(
 						// It is tried again after the requests behind it, so it
 						// keeps neither them nor the ones before it from their turn.
 						awaiting_slot.failed(request_id);
+						if !outside.is_usable() {
+							break;
+						}
 						let transient = retryable(&error);
 						match judge_failed(
 							outside, store, scope, request_id, delivery, &error, transient,
@@ -2113,6 +2125,9 @@ async fn settle_and_dispatch(
 	threads.sort_unstable();
 	threads.dedup();
 	for thread in threads {
+		if !outside.is_usable() {
+			break;
+		}
 		if let Err(error) =
 			crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 				outside, federation, scope, thread,
