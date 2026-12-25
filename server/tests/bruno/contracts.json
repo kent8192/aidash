@@ -94598,7 +94598,7 @@
     "method": "GET",
     "name": "script-tool-invocations",
     "path": "/api/registry/{id}/{version}/script/invocations",
-    "query_parameters": ["limit", "offset"],
+    "query_parameters": ["invocation", "limit", "offset"],
     "responses": {
       "200": {
         "definitions": {
