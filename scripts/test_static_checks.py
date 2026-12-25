@@ -23,7 +23,24 @@ def migration(app, name, *dependencies, state_only=False, trailing_comma=False):
     return "pub(super) fn migration() -> Migration {\n" + "\n".join(lines) + "\n}\n"
 
 
-MIGRATIONS_TEST = textwrap.dedent(
+MIGRATIONS_TEST_STRUCTURAL = textwrap.dedent(
+    """\
+    assert_eq!(app_heads("execution").len(), 1);
+    assert!(
+        migrations
+            .iter()
+            .filter(|migration| migration.state_only)
+            .count()
+            >= 1
+    );
+    let generated = FilesystemSource::new(path)
+        .get_migration("execution", &expected_probe)
+        .await
+        .unwrap();
+    """
+)
+
+MIGRATIONS_TEST_PINNED = textwrap.dedent(
     """\
     assert_eq!(head("execution"), ["{head}"]);
     assert_eq!(
@@ -37,13 +54,6 @@ MIGRATIONS_TEST = textwrap.dedent(
         .get_migration("execution", "{probe}_policy_probe")
         .await
         .unwrap();
-    assert_eq!(
-        generated.dependencies,
-        vec![(
-            "execution".to_owned(),
-            "{parent}".to_owned()
-        )]
-    );
     """
 )
 
@@ -1238,18 +1248,15 @@ fn b(cases: &[u8]) {
 
 
 class MigrationTests(unittest.TestCase):
-    def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
+    def tree(self, test_source=MIGRATIONS_TEST_STRUCTURAL):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a"))
         tree.write(
-            "server/migrations/execution/0002_b.rs",
-            migration("execution", "0002_b", ("execution", "0001_a"), state_only=True, trailing_comma=True),
+            "server/migrations/execution/0002_b_state.rs",
+            migration("execution", "0002_b_state", ("execution", "0001_a"), state_only=True, trailing_comma=True),
         )
-        tree.write(
-            "server/src/apps/execution/tests/migrations.rs",
-            MIGRATIONS_TEST.format(head=head, count=count, probe=probe, parent=parent),
-        )
+        tree.write("server/src/apps/execution/tests/migrations.rs", test_source)
         return tree
 
     def test_a_consistent_history_passes(self):
@@ -1270,8 +1277,8 @@ class MigrationTests(unittest.TestCase):
                 referenced_columns: vec!["name".into()],
             },
         }"""
-        tree.write("server/migrations/execution/0002_b.rs", migration(
-            "execution", "0002_b", ("execution", "0001_a"), state_only=True
+        tree.write("server/migrations/execution/0002_b_state.rs", migration(
+            "execution", "0002_b_state", ("execution", "0001_a"), state_only=True
         ) + key)
         source = migration("execution", "0001_a") + table
         path = "server/migrations/execution/0001_a.rs"
@@ -1315,7 +1322,7 @@ class MigrationTests(unittest.TestCase):
         tree = self.tree()
         tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))
         errors = static_checks.check_migrations(tree.root)
-        self.assertTrue(any("execution has 2 heads (0002_b, 0002_c)" in error for error in errors), errors)
+        self.assertTrue(any("execution has 2 heads (0002_b_state, 0002_c)" in error for error in errors), errors)
 
     def test_a_cross_app_dependency_consumes_a_head(self):
         tree = self.tree()
@@ -1328,11 +1335,7 @@ class MigrationTests(unittest.TestCase):
         )
         tree.write(
             "server/migrations/execution/0003_d.rs",
-            migration("execution", "0003_d", ("execution", "0002_b"), ("identity", "0001_x")),
-        )
-        tree.write(
-            "server/src/apps/execution/tests/migrations.rs",
-            MIGRATIONS_TEST.format(head="0003_d", count=1, probe="0004", parent="0003_d"),
+            migration("execution", "0003_d", ("execution", "0002_b_state"), ("identity", "0001_x")),
         )
         self.assertEqual(static_checks.check_migrations(tree.root), [])
 
@@ -1344,28 +1347,68 @@ class MigrationTests(unittest.TestCase):
 
     def test_a_file_must_match_its_declared_name(self):
         tree = self.tree()
-        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_other", ("execution", "0002_b")))
+        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_other", ("execution", "0002_b_state")))
         errors = static_checks.check_migrations(tree.root)
         self.assertTrue(any("declares execution/0003_other" in error for error in errors), errors)
 
     def test_a_cycle_is_reported(self):
         tree = self.tree()
-        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a", ("execution", "0002_b")))
+        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a", ("execution", "0002_b_state")))
         errors = static_checks.check_migrations(tree.root)
         self.assertTrue(any(error.startswith("migration dependency cycle") for error in errors), errors)
 
-    def test_a_stale_state_only_count_fails(self):
-        errors = static_checks.check_migrations(self.tree(count=2).root)
-        self.assertTrue(any("pins 2 state-only migrations, but 1 files" in error for error in errors), errors)
+    def test_global_literal_pins_in_migrations_test_are_rejected(self):
+        pinned = MIGRATIONS_TEST_PINNED.format(head="0002_b_state", count=1, probe="0003") + (
+            '\nlet _ = "migrations/marketplace/0014_reversible_probe.rs";\n'
+        )
+        errors = static_checks.check_migrations(self.tree(test_source=pinned).root)
+        self.assertTrue(any('do not pin literal head("execution")' in e for e in errors), errors)
+        self.assertTrue(any("do not pin an exact state_only count (1)" in e for e in errors), errors)
+        self.assertTrue(any("do not hardcode 0003_policy_probe" in e for e in errors), errors)
+        self.assertTrue(any("do not hardcode 0014_reversible_probe" in e for e in errors), errors)
 
-    def test_a_stale_pinned_head_fails(self):
-        errors = static_checks.check_migrations(self.tree(head="0001_a").root)
-        self.assertTrue(any('head("execution") pins 0001_a' in error for error in errors), errors)
+    def test_duplicate_adr_numbers_are_rejected(self):
+        tree = self.tree()
+        tree.write("docs/adr/0263-a.md", "# A\n")
+        tree.write("docs/adr/0264-b.md", "# B\n")
+        self.assertEqual(static_checks.check_adr_numbers(tree.root), [])
+        tree.write("docs/adr/0263-collision.md", "# Collision\n")
+        errors = static_checks.check_adr_numbers(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("duplicate ADR number 0263", errors[0])
 
-    def test_the_policy_probe_follows_the_execution_head(self):
-        errors = static_checks.check_migrations(self.tree(probe="0002", parent="0001_a").root)
-        self.assertTrue(any("it must be 0003_policy_probe" in error for error in errors), errors)
-        self.assertTrue(any("it must depend on the execution head 0002_b" in error for error in errors), errors)
+    def test_state_only_migrations_enforce_naming(self):
+        tree = self.tree()
+        tree.write(
+            "server/migrations/execution/0003_surprise.rs",
+            migration("execution", "0003_surprise", ("execution", "0002_b_state"), state_only=True),
+        )
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("must end with _state, _merge, _relation, _relations" in e for e in errors), errors)
+
+    def test_state_only_migrations_reject_real_run_sql(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_bad_state.rs"
+        source = migration("execution", "0003_bad_state", ("execution", "0002_b_state"), state_only=True)
+        for operation in ("Operation::RunSQL", "Operation :: RunSQL", "Operation /* comment */ :: RunSQL"):
+            with self.subTest(operation=operation):
+                run_sql = f'.add_operation({operation} {{ sql: "SELECT 1".into(), reverse_sql: None }})'
+                tree.write(path, source.replace("\n}", f"\n{run_sql}\n}}"))
+                self.assertEqual(static_checks.check_migrations(tree.root), [
+                    f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0265)"
+                ])
+
+    def test_state_only_migrations_ignore_run_sql_in_comments_and_strings(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_safe_state.rs"
+        source = migration("execution", "0003_safe_state", ("execution", "0002_b_state"), state_only=True)
+        tree.write(path, source.replace(
+            "\n}",
+            '\n// Operation::RunSQL\n/* nested /* Operation::RunSQL */ comment */\n'
+            '.add_operation(Operation::CreateTable { name: "Operation::RunSQL".into(), columns: vec![], '
+            'constraints: vec![], without_rowid: None, interleave_in_parent: None, partition: None })\n}',
+        ))
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
 
     def test_migration_sql_rejects_double_slash_comments(self):
         tree = self.tree()
