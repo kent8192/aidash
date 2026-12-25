@@ -5,8 +5,12 @@
 //! locks it holds. Joining a child ends its future, not its transaction: the
 //! rollback of a cancelled transaction reaches the database later. The lease
 //! therefore has to outlast that rollback, whoever ends the lease and however.
-use super::drain::{self, DisposalHold};
-use std::{any::Any, future::Future, sync::Arc};
+use super::drain::{self, DisposalHold, WeakHold};
+use std::{
+	any::Any,
+	future::Future,
+	sync::{Arc, Weak},
+};
 use tokio::sync::watch;
 
 /// How many transactions under the lease are ending now. The owner of the lease
@@ -119,26 +123,62 @@ pub fn current_shared_lease() -> Option<SharedLease> {
 /// lease again opens it here. As the child's own, the transaction would keep
 /// the child's drain barrier closed after the child, and keep alive the very
 /// lease that holds it, which could then never end.
+///
+/// It only names the task. A Run's stdio session keeps the authority of the
+/// step that used it last (ADR 0073), so an owner can outlive its task. Were it
+/// to hold the task's barrier, that step would never finish draining.
 #[derive(Clone)]
 pub struct TransactionOwner {
-	lease: Option<SharedLease>,
-	hold: Option<DisposalHold>,
+	lease: Option<WeakLease>,
+	hold: Option<WeakHold>,
 }
+
+#[derive(Clone)]
+struct WeakLease {
+	uses: LeaseUse,
+	owner: Weak<dyn Any + Send + Sync>,
+}
+
+/// What surrounded the owner's task, held only while its work is opened.
+type Surroundings = (Option<SharedLease>, Option<DisposalHold>);
 
 impl TransactionOwner {
 	/// The current task as the owner.
 	pub fn current() -> Self {
 		Self {
-			lease: current_shared_lease(),
-			hold: drain::current_disposal_hold(),
+			lease: current_shared_lease().map(|lease| WeakLease {
+				uses: lease.uses,
+				owner: Arc::downgrade(&lease.owner),
+			}),
+			hold: drain::current_disposal_hold().map(|hold| hold.downgrade()),
 		}
+	}
+
+	/// `None` once the owner's task has ended.
+	fn surroundings(&self) -> Option<Surroundings> {
+		let lease = match &self.lease {
+			Some(lease) => Some(SharedLease::new(lease.uses.clone(), lease.owner.upgrade()?)),
+			None => None,
+		};
+		let hold = match &self.hold {
+			Some(hold) => Some(hold.upgrade()?),
+			None => None,
+		};
+		Some((lease, hold))
+	}
+
+	/// Whether the owner's task has ended. What is opened for it then belongs to
+	/// the task that opens it.
+	pub fn has_ended(&self) -> bool {
+		self.surroundings().is_none()
 	}
 
 	/// Run `work`, whose transactions belong to this owner.
 	pub async fn open<F: Future>(&self, work: F) -> F::Output {
-		CURRENT
-			.scope(self.lease.clone(), drain::held_by(self.hold.clone(), work))
-			.await
+		match self.surroundings() {
+			Some((lease, hold)) => CURRENT.scope(lease, drain::held_by(hold, work)).await,
+			None => work.await,
+		}
 	}
 }
 

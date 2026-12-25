@@ -2,7 +2,7 @@
 use std::{
 	collections::HashMap,
 	sync::{
-		Arc, Mutex,
+		Arc, Mutex, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
 };
@@ -219,6 +219,37 @@ impl DisposalHold {
 	/// same supervisor preserves ancestor barriers across nested bridges.
 	pub(super) fn inherited_parent(&self) -> Option<DisposalHold> {
 		self._parent.as_deref().cloned()
+	}
+
+	/// The same hold, which does not keep the barrier closed by itself.
+	pub(super) fn downgrade(&self) -> WeakHold {
+		WeakHold {
+			inner: Arc::downgrade(&self._inner),
+			parent: self
+				._parent
+				.as_deref()
+				.map(|parent| Box::new(parent.downgrade())),
+		}
+	}
+}
+
+/// A [`DisposalHold`] that names its task without holding it.
+#[derive(Clone)]
+pub(super) struct WeakHold {
+	inner: Weak<LeaseInner>,
+	parent: Option<Box<WeakHold>>,
+}
+
+impl WeakHold {
+	/// `None` once the last holder of the task's lease is gone.
+	pub(super) fn upgrade(&self) -> Option<DisposalHold> {
+		Some(DisposalHold {
+			_inner: self.inner.upgrade()?,
+			_parent: match &self.parent {
+				Some(parent) => Some(Box::new(parent.upgrade()?)),
+				None => None,
+			},
+		})
 	}
 }
 
