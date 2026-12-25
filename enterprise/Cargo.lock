@@ -338,6 +338,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "hayro",
  "hmac 0.12.1",
