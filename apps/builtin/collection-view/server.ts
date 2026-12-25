@@ -7,7 +7,11 @@
 
 import { CollectionApi } from "./api/client.ts";
 import { formatErrorDetails } from "./domain/model.ts";
-import { AppApiClient, type AppApiClientOptions } from "./lib/app_api.ts";
+import {
+  AppApiClient,
+  AppApiError,
+  type AppApiClientOptions,
+} from "./lib/app_api.ts";
 import { Router } from "./lib/router.ts";
 import { registerRoutes, type AppDeps } from "./routes/index.ts";
 import { renderAlertBanner, renderConflictBanner } from "./views/components.ts";
@@ -17,10 +21,15 @@ export function createHandler(
 ): (request: Request) => Promise<Response> {
   const deps: AppDeps = { api: new CollectionApi(new AppApiClient(options)) };
   const router = new Router<AppDeps>({
-    renderError: (message, _status, code, details) =>
+    renderError: (message, _status, code, { error }) =>
       code === "VERSION_CONFLICT"
         ? renderConflictBanner(message)
-        : renderAlertBanner(message, formatErrorDetails(details)),
+        : renderAlertBanner(
+            message,
+            formatErrorDetails(
+              error instanceof AppApiError ? error.details : undefined,
+            ),
+          ),
   });
   registerRoutes(router);
   return (request) => router.handle(request, deps);

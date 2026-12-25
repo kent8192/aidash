@@ -30,12 +30,12 @@ interface RegisteredRoute<TDeps> {
   handler: RouteHandler<TDeps>;
 }
 
-/** Renders a refusal. `details` is what the App API added to it. */
+/** Renders a refusal. `error` is what a handler threw, if one did. */
 export type ErrorRenderer = (
   message: string,
   status: number,
   code: string,
-  details?: unknown,
+  context: { request: Request; error?: unknown },
 ) => SafeHtml;
 
 export interface RouterOptions {
@@ -101,6 +101,7 @@ export class Router<TDeps = unknown> {
           "Missing viewer authentication token.",
           401,
           "UNAUTHORIZED",
+          { request },
         ),
         401,
       );
@@ -128,6 +129,7 @@ export class Router<TDeps = unknown> {
               "Malformed URL path parameter.",
               400,
               "INVALID_PATH",
+              { request },
             ),
             400,
           );
@@ -143,7 +145,7 @@ export class Router<TDeps = unknown> {
           deps,
         });
       } catch (err) {
-        return this.#handleError(err, viewerToken ?? "");
+        return this.#handleError(err, request, viewerToken ?? "");
       }
     }
 
@@ -154,6 +156,7 @@ export class Router<TDeps = unknown> {
           `Method ${method} is not allowed for ${url.pathname}.`,
           405,
           "METHOD_NOT_ALLOWED",
+          { request },
         ),
         405,
         { allow },
@@ -161,23 +164,29 @@ export class Router<TDeps = unknown> {
     }
 
     return htmlResponse(
-      this.#renderError("Route not found.", 404, "NOT_FOUND"),
+      this.#renderError("Route not found.", 404, "NOT_FOUND", { request }),
       404,
     );
   }
 
-  #handleError(err: unknown, viewerToken: string): Response {
+  #handleError(err: unknown, request: Request, viewerToken: string): Response {
+    const context = { request, error: err };
     if (err instanceof AppApiError) {
       const safeMsg = sanitizeMessage(err.message, viewerToken);
       return htmlResponse(
-        this.#renderError(safeMsg, err.status, err.code, err.details),
+        this.#renderError(safeMsg, err.status, err.code, context),
         err.status,
       );
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     const safeMsg = sanitizeMessage(rawMsg, viewerToken);
     return htmlResponse(
-      this.#renderError(safeMsg || "Internal app error.", 500, "INTERNAL"),
+      this.#renderError(
+        safeMsg || "Internal app error.",
+        500,
+        "INTERNAL",
+        context,
+      ),
       500,
     );
   }
