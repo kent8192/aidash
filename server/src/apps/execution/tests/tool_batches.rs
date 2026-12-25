@@ -961,7 +961,7 @@ async fn lock_batch_row(
 /// The policy revision, read on a task of its own: the worker's root is live on
 /// the test's.
 async fn current_revision(store: &aidash_server::store::Store) -> i64 {
-	let policy = Authorization {
+	let policy = aidash_server::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
 	tokio::spawn(async move {
