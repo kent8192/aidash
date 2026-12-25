@@ -67,7 +67,7 @@ Declared Effect: agent:<name|policy>
 
 Declared Effect: notify (no recipient parameter)
 
-  notify(title, body, link?)
+  notify(title, body, link?, { idempotencyKey? }?)
 `,
   me: `aidash.me — Inspect acting Tenant and subject
 

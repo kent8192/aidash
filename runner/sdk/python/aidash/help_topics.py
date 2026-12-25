@@ -111,10 +111,10 @@ Declared Effect: notify
 There is no recipient parameter; notifications always go to the acting person's bell.
 
 Python:
-  aidash.notify(title, body, link=None)
+  aidash.notify(title, body, link=None, *, idempotency_key=None)
 
 CLI:
-  aidash notify --title TEXT --body TEXT [--link URL]
+  aidash notify --title TEXT --body TEXT [--link URL] [--idempotency-key KEY]
 """,
     "me": """aidash me — Inspect acting Tenant and subject
 
@@ -179,7 +179,7 @@ OVERVIEW = """aidash — Script SDK CLI and reference (#1657)
 Usage:
   aidash help [topic]
   aidash me
-  aidash notify --title TEXT --body TEXT [--link URL]
+  aidash notify --title TEXT --body TEXT [--link URL] [--idempotency-key KEY]
   aidash data records <query|get|versions|aggregate|insert|update|delete|restore|batch> ...
   aidash data <tasks|runs|drive|drive-content|people|duties|decisions|spend|settings> ...
   aidash events <send|send-later|cancel> ...

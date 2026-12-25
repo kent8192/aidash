@@ -56,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument("--title", required=True)
     p_notify.add_argument("--body", required=True)
     p_notify.add_argument("--link")
+    p_notify.add_argument("--idempotency-key")
 
     p_data = sub.add_parser("data", help="Access Records and read-only Aidash data")
     data_sub = p_data.add_subparsers(dest="kind", required=True)
@@ -253,7 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(fetch_me())
             return 0
         if args.command == "notify":
-            _print_json(send_notify(args.title, args.body, link=args.link))
+            _print_json(send_notify(args.title, args.body, link=args.link, idempotency_key=args.idempotency_key))
             return 0
         if args.command == "log":
             fields = _load_json_arg(args.data) if args.data is not None else None

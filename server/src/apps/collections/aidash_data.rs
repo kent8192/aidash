@@ -2917,7 +2917,75 @@ pub(crate) async fn insert_notification(
 	Ok(())
 }
 
+/// Puts `row` in its recipient's bell unless its key did so before. Of two at
+/// once the second waits for the first. Returns the notice that is in the bell.
+async fn insert_notification_once(
+	tx: &mut dyn TransactionExecutor,
+	row: AppNotificationRow,
+) -> Result<AppNotificationRow> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("app_notifications"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"recipient",
+				"node",
+				"title",
+				"body",
+				"link",
+				"source_kind",
+				"app_version_id",
+				"placement_id",
+				"run_id",
+				"duty_id",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			IntoValue::into_value(row.id),
+			IntoValue::into_value(row.tenant.clone()),
+			IntoValue::into_value(row.recipient.clone()),
+			IntoValue::into_value(row.node.clone()),
+			IntoValue::into_value(row.title.clone()),
+			IntoValue::into_value(row.body.clone()),
+			IntoValue::into_value(row.link.clone()),
+			IntoValue::into_value(row.source_kind.clone()),
+			IntoValue::into_value(row.app_version_id),
+			IntoValue::into_value(row.placement_id),
+			IntoValue::into_value(row.run_id),
+			IntoValue::into_value(row.duty_id),
+			IntoValue::into_value(row.created_at),
+		])
+		.on_conflict(
+			OnConflict::columns([Alias::new("id")])
+				.do_nothing()
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	let sent = tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?
+		.rows_affected;
+	if sent == 1 {
+		return Ok(row);
+	}
+	AppNotificationRow::objects()
+		.filter(AppNotificationRow::field_tenant().eq(row.tenant))
+		.filter(AppNotificationRow::field_recipient().eq(row.recipient))
+		.filter(AppNotificationRow::field_id().eq(row.id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))
+}
+
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
+/// A repeat with the same key sends nothing and returns the first notice,
+/// whatever it says now.
 pub async fn send_notification(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -2925,6 +2993,7 @@ pub async fn send_notification(
 	title: &str,
 	body: &str,
 	link: Option<&str>,
+	idempotency_key: Option<&str>,
 ) -> Result<AppNotificationView> {
 	let trimmed_title = title.trim();
 	validate_notification_text(trimmed_title, body)?;
@@ -2932,6 +3001,11 @@ pub async fn send_notification(
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
+	let keyed = idempotency_key
+		.map(|key| {
+			super::app_api_script::notice_id(scope, &identity.tenant, &identity.subject, key)
+		})
+		.transpose()?;
 	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
@@ -2957,7 +3031,7 @@ pub async fn send_notification(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	let id = Uuid::now_v7();
+	let id = keyed.unwrap_or_else(Uuid::now_v7);
 	let now = Utc::now();
 	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
@@ -2982,18 +3056,22 @@ pub async fn send_notification(
 		created_at: now,
 		read_at: None,
 	};
-	let result = insert_notification(&mut **access.tx, &row)
-		.await
-		.map(|()| AppNotificationView {
-			id: row.id,
-			node: row.node,
-			title: row.title,
-			body: row.body,
-			link: row.link,
-			source_kind: row.source_kind,
-			created_at: row.created_at,
-			read_at: row.read_at,
-		});
+	let result = match keyed {
+		Some(_) => insert_notification_once(&mut **access.tx, row).await,
+		None => insert_notification(&mut **access.tx, &row)
+			.await
+			.map(|()| row),
+	}
+	.map(|row| AppNotificationView {
+		id: row.id,
+		node: row.node,
+		title: row.title,
+		body: row.body,
+		link: row.link,
+		source_kind: row.source_kind,
+		created_at: row.created_at,
+		read_at: row.read_at,
+	});
 	access.finish(result).await
 }
 

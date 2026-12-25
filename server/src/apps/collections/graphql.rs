@@ -1935,12 +1935,15 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
 	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
+	/// A repeat with the same `idempotencyKey` sends nothing and returns the first notice. The
+	/// key belongs to the person and to the Duty or app that sends.
 	async fn notify(
 		&self,
 		ctx: &Context<'_>,
 		title: String,
 		body: String,
 		link: Option<String>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<AppNotificationObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let notice = aidash_data::send_notification(
@@ -1950,6 +1953,7 @@ impl MutationRoot {
 			&title,
 			&body,
 			link.as_deref(),
+			idempotency_key.as_deref(),
 		)
 		.await
 		.map_err(app_api_script::gql_error)?;

@@ -74,6 +74,26 @@ fn a_key_belongs_to_its_caller_and_its_target() {
 }
 
 #[rstest]
+fn a_notices_key_belongs_to_its_recipient_and_its_duty() {
+	let call = |duty, invocation| AppCallerScope {
+		duty_id: Some(Uuid::from_u128(duty)),
+		invocation_id: Some(Uuid::from_u128(invocation)),
+		run_id: Some(Uuid::from_u128(invocation)),
+		..script(&["notify"])
+	};
+	let id = |scope: &AppCallerScope, tenant, recipient| {
+		notice_id(scope, tenant, recipient, "k").unwrap()
+	};
+	let first = id(&call(1, 1), "acme", "alice");
+
+	assert_eq!(first, id(&call(1, 2), "acme", "alice"));
+	assert_ne!(first, id(&call(2, 1), "acme", "alice"));
+	assert_ne!(first, id(&call(1, 1), "acme", "bob"));
+	assert_ne!(first, id(&call(1, 1), "beta", "alice"));
+	assert!(notice_id(&call(1, 1), "acme", "alice", " ").is_err());
+}
+
+#[rstest]
 fn a_viewers_key_belongs_to_one_app_and_one_placement() {
 	let screen = |app: &str, version: &str, placement| AppCallerScope {
 		app: Some(aidash_domain::registry::EntityRef {
