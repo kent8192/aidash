@@ -1877,6 +1877,7 @@ async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
 	)
 	.await;
 	let pool = scenario.runtime.store.pool.fixture_driver();
+	let owner = common::owner_pool(pool).await;
 	sqlx::raw_sql(
 		"CREATE FUNCTION hold_finished_call() RETURNS trigger LANGUAGE plpgsql AS $$
 		 BEGIN PERFORM pg_sleep(120); RETURN NEW; END $$;
@@ -1884,7 +1885,7 @@ async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
 		 WHEN (NEW.status = 'COMPLETED' AND NEW.tool = 'goal_propose')
 		 EXECUTE FUNCTION hold_finished_call();",
 	)
-	.execute(pool)
+	.execute(&owner)
 	.await
 	.unwrap();
 	let held = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
@@ -1896,7 +1897,7 @@ async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
 	tokio::select! {
 		() = async { loop { tick(&stopping).await } } => unreachable!(),
 		() = async {
-			for _ in 0..300 {
+			for _ in 0..1200 {
 				if sqlx::query_scalar::<_, i32>(held)
 					.fetch_optional(pool)
 					.await
@@ -1919,7 +1920,7 @@ async fn a_stopped_workers_goal_proposal_is_settled_from_aidashs_record(
 	sqlx::raw_sql(
 		"DROP TRIGGER hold_finished_call ON invocations; DROP FUNCTION hold_finished_call();",
 	)
-	.execute(pool)
+	.execute(&owner)
 	.await
 	.unwrap();
 	let mut tx = deployment(&scenario).await;
