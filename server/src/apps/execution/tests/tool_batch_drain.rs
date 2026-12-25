@@ -763,19 +763,25 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 	let policy = crate::authorization::Authorization { pool: pool.clone() };
 	let before = policy.snapshot("acme").await.unwrap();
 	let withdrawn = denying(&before.bundle, "thread.read");
-	let (begun, give_up, changed) = (Notify::new(), Notify::new(), Notify::new());
+	let (begun, give_up, changed) = (
+		Arc::new(Notify::new()),
+		Arc::new(Notify::new()),
+		Arc::new(Notify::new()),
+	);
+	let (step_begun, step_give_up, step_changed) =
+		(begun.clone(), give_up.clone(), changed.clone());
 
 	// A flow of its own: the transactions opened beside the step are not the step's.
 	let step = held::flow(provider_io::run_owner(provider_io::run_root(
 		async |outside| {
 			let guard = Guard::begin(&f, &leased).await.unwrap();
 			assert_eq!(guard.transaction_active().await, calls);
-			begun.notify_one();
+			step_begun.notify_one();
 			let refused = if calls {
-				give_up.notified().await;
+				step_give_up.notified().await;
 				let error = guard
 					.authority()
-					.outside_transaction(changed.notified())
+					.outside_transaction(step_changed.notified())
 					.await
 					.expect_err("a call cannot take back an authority that was withdrawn");
 				assert!(
@@ -784,7 +790,7 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 				);
 				error
 			} else {
-				changed.notified().await;
+				step_changed.notified().await;
 				let Err(error) = guard.authority().phase(outside).await else {
 					panic!("a phase must not open with an authority that was withdrawn")
 				};
@@ -798,9 +804,10 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 				.expect_err("the step ends with the refusal");
 		},
 	)));
-	let withdrawal = async {
+	let before_revision = before.revision;
+	let withdrawal = tokio::spawn(async move {
 		begun.notified().await;
-		let mut change = Box::pin(policy.replace("acme", before.revision, withdrawn, "admin"));
+		let mut change = Box::pin(policy.replace("acme", before_revision, withdrawn, "admin"));
 		if calls {
 			timeout(Duration::from_secs(5), async {
 				loop {
@@ -819,7 +826,7 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 			.expect("the withdrawal must announce itself while it waits");
 			assert_eq!(
 				policy.snapshot("acme").await.unwrap().revision,
-				before.revision
+				before_revision
 			);
 			give_up.notify_one();
 		}
@@ -827,11 +834,12 @@ async fn a_withdrawal_waits_for_a_running_call_only_and_the_step_is_refused_afte
 			.await
 			.expect("nothing may hold the withdrawal back now")
 			.unwrap();
-		assert_eq!(after.revision, before.revision + 1);
+		assert_eq!(after.revision, before_revision + 1);
 		changed.notify_one();
-	};
+	});
 	timeout(Duration::from_secs(30), async {
-		tokio::join!(step, withdrawal)
+		let ((), joined) = tokio::join!(step, withdrawal);
+		joined.unwrap();
 	})
 	.await
 	.expect("the step and the withdrawal must both finish");
