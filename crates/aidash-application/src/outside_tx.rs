@@ -472,7 +472,8 @@ impl OutsideTx {
 			stage: Default::default(),
 		};
 		token.assert_current_task("OutsideTx root");
-		work(&mut token).await
+		// The wrappers of a root would each store this future again inline.
+		Box::pin(work(&mut token)).await
 	}
 
 	/// Refuse `operation` with a value when an earlier operation on this root
@@ -954,6 +955,21 @@ mod tracking {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Every `async fn` between a root and its spawn stores its argument more
+	/// than once, so a root that held its work inline grew at each of them.
+	#[test]
+	fn a_root_stays_small_whatever_its_work_holds() {
+		let root = OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |_outside| {
+				let held = std::hint::black_box([0_u8; 64 * 1024]);
+				tokio::task::yield_now().await;
+				std::hint::black_box(&held);
+			},
+		));
+		assert!(size_of_val(&root) < 4 * 1024, "{}", size_of_val(&root));
+	}
 
 	/// A guard dropped by an early return leaves its cleanup under way. The
 	/// token stays usable, and its next operation starts after that cleanup.
