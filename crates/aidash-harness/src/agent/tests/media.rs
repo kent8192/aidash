@@ -389,7 +389,7 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 	let mut context = Context::default();
 	read(&mut context, attachment(2));
 	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
-	use aidash_domain::coordination::TeamToolRefusal;
+	use aidash_domain::coordination::team::TeamToolRefusal;
 	let missing: [Resolver; 4] = [
 		|_| {
 			Err(Error::ForbiddenBecause(

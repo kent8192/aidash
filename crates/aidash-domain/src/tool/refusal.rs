@@ -184,7 +184,7 @@ impl ReceiptRefusal {
 	/// Whether a read refused to show a record of a Thread that the reader does not reach.
 	/// A caller that leaves such a record out reads this like a record that does not exist.
 	pub fn hides_record(&self) -> bool {
-		use crate::coordination::{Refusal as Coordination, TeamToolRefusal};
+		use crate::coordination::{Refusal as Coordination, team::TeamToolRefusal};
 		matches!(
 			self,
 			Self::Coordination(Coordination::TeamTool(
