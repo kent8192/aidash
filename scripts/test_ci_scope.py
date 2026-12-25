@@ -480,6 +480,51 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(gcp["mode"], "scoped")
         self.assertEqual(set(json.loads(gcp["required_jobs"])), {"lint", "licensing", "rust-lint", "gcp-infrastructure"})
 
+    def test_browser_time_zone_fixture_runs_domain_foundation_tests(self):
+        root = Path(__file__).resolve().parents[1]
+        consumer = root / "crates/aidash-domain/src/setting_requests/tests.rs"
+        fixture = "web/src/collaboration/setting-time-zones.txt"
+        self.assertIn('include_str!("../../../../' + fixture + '")', consumer.read_text())
+
+        # Exercise the workflow entry point with a real Git diff changing exactly
+        # the fixture included by the domain test, not a mocked path list.
+        git_cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.check_call([*git_cmd, "init", "-q"], cwd=repo)
+            target = repo / fixture
+            target.parent.mkdir(parents=True)
+            target.write_bytes((root / fixture).read_bytes())
+            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "base"], cwd=repo)
+            base = subprocess.check_output([*git_cmd, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            with target.open("a") as file:
+                file.write("Invalid/TimeZone\n")
+            subprocess.check_call([*git_cmd, "add", "-A"], cwd=repo)
+            subprocess.check_call([*git_cmd, "commit", "-q", "-m", "edit"], cwd=repo)
+            head = subprocess.check_output([*git_cmd, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            self.assertEqual(ci_scope.detect_changed_files(base, head, cwd=repo), [fixture])
+            output = subprocess.check_output(
+                [sys.executable, root / "scripts/ci_scope.py", "--github-output", ""],
+                env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge",
+                     "GITHUB_BASE_REF": "develop/0.1.0", "PR_DRAFT": "false", "PR_ACTION": "synchronize",
+                     "PR_BASE_SHA": base, "PR_HEAD_SHA": head},
+                cwd=repo, text=True,
+            )
+
+        scope = dict(line.split("=", 1) for line in output.splitlines())
+        self.assertEqual(scope["mode"], "scoped")
+        self.assertEqual(scope["rust_partitions_csv"], ",foundation,")
+        self.assertEqual(json.loads(scope["rust_partitions"]), ["foundation"])
+        self.assertEqual(scope["run_build_rust_tests"], "true")
+        self.assertEqual(scope["run_rust_tests"], "true")
+        self.assertEqual(scope["with_coverage"], "false")
+        self.assertEqual(
+            set(json.loads(scope["required_jobs"])),
+            {"lint", "licensing", "rust-lint", "build-server-release", "build-rust-tests",
+             "rust-tests", "collaboration-ui", "browser", "enterprise-web"},
+        )
+
     def test_shared_core_or_missing_file_list_fails_closed_to_full(self):
         for files in (
             None,

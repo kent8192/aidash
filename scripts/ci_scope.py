@@ -338,6 +338,12 @@ def compute_scope(
         if path.startswith("web/"):
             # enterprise/web builds ../../web/src with Enterprise slot overrides.
             jobs.update({"collaboration-ui", "browser", "enterprise-web"})
+            # The browser timezone fixture is also included directly by
+            # crates/aidash-domain/src/setting_requests/tests.rs. Keep the
+            # domain's parity check reachable when the fixture alone changes.
+            if path == "web/src/collaboration/setting-time-zones.txt":
+                jobs.update({"rust-lint", "build-rust-tests", "rust-tests"})
+                partitions.add("foundation")
             continue
         if path.startswith("runner/"):
             jobs.update({"runner-rust", "isolated-runner", "infrastructure-tests"})
