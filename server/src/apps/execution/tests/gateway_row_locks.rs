@@ -211,6 +211,53 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		"42501",
 	)
 	.await;
+	// A Preview gateway apart from the server opens apps and tells their pages
+	// what changed (#1658 d9, d21), and reads no content for that.
+	for (statement, granted) in [
+		("SELECT * FROM app_placements WHERE false", true),
+		("SELECT * FROM app_serving_versions WHERE false", true),
+		// It lets a new version answer once its Pod runs, and chooses none.
+		(
+			"UPDATE app_serving_versions SET pod_status = 'running' WHERE false",
+			true,
+		),
+		(
+			"UPDATE app_serving_versions SET version = '2.0.0' WHERE false",
+			false,
+		),
+		(
+			"SELECT tenant, node, sequence, created_at FROM events WHERE false",
+			true,
+		),
+		(
+			"SELECT tenant, revision FROM authorization_revisions WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, name FROM collections WHERE false",
+			true,
+		),
+		(
+			"SELECT id, tenant, node, collection_id, record_id, version, change_kind, changed_at FROM collection_record_versions WHERE false",
+			true,
+		),
+		("SELECT * FROM events WHERE false", false),
+		(
+			"SELECT * FROM collection_record_versions WHERE false",
+			false,
+		),
+		("DELETE FROM app_placements WHERE false", false),
+	] {
+		if granted {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(&preview)
+				.await
+				.unwrap();
+			tx.execute(statement).await.unwrap();
+			tx.rollback().await.unwrap();
+		} else {
+			refused(&preview, "deployment", statement, "42501").await;
+		}
+	}
 	let server = PgPool::connect(&db.server_url).await.unwrap();
 	let read_column = |table: &str, field: &str| {
 		Query::select()

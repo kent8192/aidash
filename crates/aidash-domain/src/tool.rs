@@ -108,6 +108,9 @@ pub enum ToolConfig {
 		dependencies: Vec<script::ScriptDependency>,
 		#[serde(default, skip_serializing_if = "Vec::is_empty")]
 		declared_effects: Vec<String>,
+		/// What it may send past its Node once approved (#1657 d7).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		data_flows: Vec<crate::app_api::flows::DeclaredFlow>,
 		replay: script::ScriptReplay,
 		input_schema: serde_json::Value,
 		output_schema: serde_json::Value,

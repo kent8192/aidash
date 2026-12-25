@@ -135,7 +135,16 @@ mod tests {
 				&& binding["target"]["version"]
 					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION
 		}));
-		for tool in super::super::COLLECTION_TOOLS {
+		for tool in super::super::COLLECTION_TOOLS
+			.iter()
+			.chain(aidash_domain::apps::APP_TOOLS.iter())
+		{
+			assert!(
+				bindings
+					.iter()
+					.any(|binding| binding["alias"] == *tool && binding["kind"] == "tool"),
+				"{tool}"
+			);
 			assert!(guidance.contains(tool), "{tool}");
 		}
 		// The fallback is last: the guide asks for a key only after the browser failed.

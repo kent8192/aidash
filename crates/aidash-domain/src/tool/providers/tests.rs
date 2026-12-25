@@ -238,6 +238,7 @@ fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() 
 				source: "print('{}')".into(),
 				dependencies: vec![],
 				declared_effects: vec![],
+				data_flows: vec![],
 				replay,
 				input_schema: json!({"type":"object"}),
 				output_schema: json!({"type":"object"}),
@@ -273,5 +274,35 @@ fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() 
 				})
 				.is_err()
 		);
+	}
+}
+
+#[test]
+fn app_configurator_tools_map_to_core_apps_provider() {
+	for &operation in crate::apps::APP_TOOLS {
+		assert_eq!(core_provider(operation), Some("core.apps@1"), "{operation}");
+		assert_eq!(tier(operation), Some(ToolTier::Builtin), "{operation}");
+		let descriptor = core_descriptor("aidash://node-a", operation).unwrap();
+		assert_eq!(descriptor.provider, "core.apps@1", "{operation}");
+		assert_eq!(descriptor.default_alias, operation, "{operation}");
+		assert!(descriptor.lifecycle.is_none(), "{operation}");
+		let contract = descriptor
+			.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
+			.unwrap();
+		assert_eq!(contract.reach, ToolReach::Never, "{operation}");
+		if matches!(operation, "app_find" | "app_scaffold" | "app_validate") {
+			assert_eq!(
+				contract.behavior.effect,
+				ToolEffect::ReadOnly,
+				"{operation}"
+			);
+			assert!(!contract.behavior.tool_call_approval, "{operation}");
+		} else {
+			assert!(
+				matches!(contract.behavior.effect, ToolEffect::Unsafe(_)),
+				"{operation}"
+			);
+			assert!(contract.behavior.tool_call_approval, "{operation}");
+		}
 	}
 }

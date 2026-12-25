@@ -56,9 +56,44 @@ async fn authorize_create(
 /// What a Script tool version brings to its registration: the packages fetched
 /// for it, stored already, and what its examples answered. The objects keep the
 /// packages from collection until the version that names them is committed.
-struct ScriptGate {
+pub(crate) struct ScriptGate {
 	bundles: Vec<(super::script_deps::Bundle, SealedObject)>,
 	report: super::script_tests::ExampleTestReport,
+}
+
+/// Fetches the packages a Script tool version locks and runs its examples with
+/// them. It takes minutes and reaches other services, so the caller has checked
+/// that this person may register the version.
+pub(crate) async fn test_script_version(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	version: &EntityRef,
+	config: &aidash_domain::tool::script::ScriptToolConfig,
+) -> Result<ScriptGate> {
+	crate::http::waiting::admit(tenant)?;
+	let locks = super::script_deps::validate_dependencies(config.language, &config.dependencies)?;
+	let bundles =
+		super::script_deps::fetch_bundles(outside, &*crate::bootstrap::script_packages(), locks)
+			.await?;
+	let artifacts: Vec<_> = bundles
+		.iter()
+		.flat_map(|bundle| bundle.artifacts.iter().cloned())
+		.collect();
+	let report = super::script_tests::run_example_tests(
+		outside,
+		&crate::bootstrap::runner_transport(store),
+		config,
+		&artifacts,
+		super::script_tests::Subject {
+			tenant,
+			tool_id: &version.id,
+			tool_version: &version.version,
+		},
+	)
+	.await?;
+	let bundles = store_bundles(outside, store, tenant, bundles).await?;
+	Ok(ScriptGate { bundles, report })
 }
 
 /// Stores the dependency bundles with no transaction open (ADR 0234).
@@ -93,7 +128,7 @@ async fn store_bundles(
 
 /// Records the dependency bundles and test receipts of a version registered in
 /// this transaction.
-async fn record_script_version(
+pub(crate) async fn record_script_version(
 	access: &mut Access,
 	version: &EntityRef,
 	gate: &mut ScriptGate,
@@ -327,36 +362,14 @@ impl RegistryManagement {
 				{
 					f.registry.validation().validate_in(&entry, true)?;
 					authorize_create(outside, &f.store, &identity, &entry).await?;
-					crate::http::waiting::admit(&identity.tenant)?;
-					let locks = super::script_deps::validate_dependencies(
-						config.language,
-						&config.dependencies,
-					)?;
-					let bundles = super::script_deps::fetch_bundles(
-						outside,
-						&*crate::bootstrap::script_packages(),
-						locks,
+					let version = EntityRef {
+						id: entry.id.clone(),
+						version: entry.version.clone(),
+					};
+					Some(
+						test_script_version(outside, &f.store, &identity.tenant, &version, &config)
+							.await?,
 					)
-					.await?;
-					let artifacts: Vec<_> = bundles
-						.iter()
-						.flat_map(|bundle| bundle.artifacts.iter().cloned())
-						.collect();
-					let report = super::script_tests::run_example_tests(
-						outside,
-						&crate::bootstrap::runner_transport(&f.store),
-						&config,
-						&artifacts,
-						super::script_tests::Subject {
-							tenant: &identity.tenant,
-							tool_id: &entry.id,
-							tool_version: &entry.version,
-						},
-					)
-					.await?;
-					let bundles =
-						store_bundles(outside, &f.store, &identity.tenant, bundles).await?;
-					Some(ScriptGate { bundles, report })
 				} else {
 					None
 				};

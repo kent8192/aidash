@@ -145,6 +145,36 @@ pub fn route(name: &str) -> Option<Route> {
 			"/api/tenants/{tenant}/nodes/{node}/registrations",
 			"Register another Node, or update its Peer Mapping.",
 		),
+		"app_find" => (
+			"GET",
+			"/api/tenant-apps",
+			"Find Tenant Apps: `apps` are built in or in this Tenant's Registry, `listings` are Marketplace Listings it can take in.",
+		),
+		"app_request" => (
+			"POST",
+			"/api/tenant-apps/install",
+			"Request approval of a Tenant App version. Pass `listing` from `app_find` to take a Marketplace app into the Registry first.",
+		),
+		"app_place" => (
+			"POST",
+			"/api/app-placements",
+			"Create, update, or remove an App Placement after validating its settings schema.",
+		),
+		"app_scaffold" => (
+			"GET",
+			"/api/tenant-apps",
+			"Generate a starter Tenant App package: `template` starts from apps/template (needs `slug`), `existing` forks a built-in or installed app (needs `slug` and `from_app_id`), `upstream` merges the newer original into the customized app `app_id`.",
+		),
+		"app_validate" => (
+			"POST",
+			"/api/tenant-apps/install",
+			"Validate a Tenant App manifest, package files, CDN SRI pinning, bundled tools, settings schema, and modular template conventions.",
+		),
+		"app_register" => (
+			"POST",
+			"/api/tenant-apps/install",
+			"Register a validated new or customized Tenant App version in the Tenant Registry (requires human approval and Serving Version selection before serving).",
+		),
 		"agent_create" | "agent_plugin_add" | "skill_add" => (
 			"POST",
 			"/api/workbench/drafts",
@@ -164,6 +194,7 @@ fn inputs(name: &str) -> Value {
 	let integer = json!({"type":"integer"});
 	let strings = json!({"type":"array","items":string});
 	let object = json!({"type":"object"});
+	let agents = json!({"type":"object","additionalProperties":string,"description":"For an app that leaves Agents open: each place id with the Agent it asks, `<id>` or `<id>@<version>`."});
 	let mut schemas = schemars::SchemaGenerator::default();
 	let approval = || {
 		json!({
@@ -235,11 +266,11 @@ fn inputs(name: &str) -> Value {
 			return json!(schemars::schema_for!(aidash_domain::registry::Entry));
 		}
 		"catalog_review_approve" => (
-			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings}),
+			json!({"node":string,"entry":schemas.subschema_for::<aidash_domain::registry::EntityRef>(),"scope":{"enum":["node","deployment"]},"root_groups":strings,"agents":agents}),
 			vec!["node", "entry"],
 		),
 		"catalog_approve" => (
-			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"}}),
+			json!({"node":string,"entry":{"type":"object","properties":{"id":string,"version":string},"required":["id","version"]},"expected_revision":integer,"scope":{"enum":["node","deployment"]},"enabled":{"type":"boolean"},"groups":strings,"restriction":object,"expected_node_revisions":object,"carry_over":{"type":"boolean"},"provider_warning_acknowledged":{"type":"boolean"},"agents":agents}),
 			vec!["node", "entry", "expected_revision", "scope"],
 		),
 		"provider_binding_set" => (
@@ -289,6 +320,59 @@ fn inputs(name: &str) -> Value {
 		"generation_policy_set" => (
 			json!({"id":string,"expected_revision":integer,"spec":schemas.subschema_for::<aidash_domain::generation::policy::Spec>()}),
 			vec!["id", "expected_revision", "spec"],
+		),
+		"app_find" => (
+			json!({"query":string,"source":{"type":"string","enum":["builtin","marketplace"]}}),
+			vec![],
+		),
+		"app_request" => (
+			json!({"app_id":string,"version":string,"node":string,"reason":string,"listing":string}),
+			vec!["app_id", "version", "node"],
+		),
+		"app_place" => (
+			json!({
+				"action":{"type":"string","enum":["create","update","remove"]},
+				"app_id":string,
+				"scope":{"type":"string","enum":["node","tenant"]},
+				"node":string,
+				"allowed_nodes":{"type":"array","items":string},
+				"placement_id":string,
+				"name":string,
+				"settings":{"type":"object"},
+				"viewer_restriction":{"type":["object","null"]},
+				"expected_revision":integer
+			}),
+			vec!["action"],
+		),
+		"app_scaffold" => (
+			json!({
+				"source":{"type":"string","enum":["template","existing","upstream"]},
+				"slug":string,
+				"app_id":string,
+				"name":string,
+				"description":string,
+				"version":string,
+				"from_app_id":string,
+				"from_version":string
+			}),
+			vec![],
+		),
+		"app_validate" => (
+			json!({
+				"manifest":object,
+				"files":{"type":"object","additionalProperties":string}
+			}),
+			vec!["manifest", "files"],
+		),
+		"app_register" => (
+			json!({
+				"manifest":object,
+				"files":{"type":"object","additionalProperties":string},
+				"customized_from":string,
+				"request_approval_node":string,
+				"reason":string
+			}),
+			vec!["manifest", "files"],
 		),
 		_ => unreachable!("undeclared Configurator operation"),
 	};

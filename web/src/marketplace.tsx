@@ -1,3 +1,4 @@
+import { takeInAppListing } from "./tenant-apps/api";
 import { EntryConnections } from "./connections/install";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -388,6 +389,8 @@ export function ScopedMarketplace({
     view && isDutyTemplate(view.summary.kind)
       ? templateOf(view.manifest)
       : undefined;
+  // An app joins the Tenant's apps and waits for its own approval (#1658 d34).
+  const isApp = String(view?.summary.kind) === "app";
   const recalled = view?.recall;
   const publishingPlaybook = chosenSource?.kind === "playbook";
   const publicationPlaybook = publishingPlaybook
@@ -590,6 +593,8 @@ export function ScopedMarketplace({
               )}
               {dutyTemplate ? (
                 <DutyTemplateDetail template={dutyTemplate} />
+              ) : isApp ? (
+                <Hint>{copy.appInstallHelp}</Hint>
               ) : (
                 <Hint>{copy.dependencies}</Hint>
               )}
@@ -599,15 +604,25 @@ export function ScopedMarketplace({
               {view.summary.actions.includes("install") && (
                 <div className="grid gap-1">
                   <Button
-                    disabled={Boolean(recalled)}
+                    disabled={Boolean(recalled) || (isApp && busy)}
                     onClick={() =>
-                      dutyTemplate
-                        ? setInstallingDuty(true)
-                        : setInstalling(true)
+                      isApp
+                        ? void run(async () => {
+                            await takeInAppListing(
+                              view.summary.key,
+                              view.summary.digest,
+                            );
+                            await cache.invalidateQueries({
+                              queryKey: ["tenant-apps"],
+                            });
+                          }, copy.appInstalled)
+                        : dutyTemplate
+                          ? setInstallingDuty(true)
+                          : setInstalling(true)
                     }
                   >
                     <ShieldCheck aria-hidden />
-                    {copy.reviewInstall}
+                    {isApp ? copy.installApp : copy.reviewInstall}
                   </Button>
                   {recalled && (
                     <Hint>
@@ -1258,25 +1273,25 @@ export function MarketplaceAdministration() {
           />
         )}
       </Panel>
-      <MarketplacePlaybookPackages />
+      <MarketplaceRecallPackages />
     </div>
   );
 }
 
-/** The Deployment Administrator's Playbook package pages and their Recall. */
-function MarketplacePlaybookPackages() {
+/** The packages a Deployment Administrator can recall: Playbooks and apps. */
+function MarketplaceRecallPackages() {
   const { locale, local } = useI18n();
   const copy = marketplaceCopy[locale];
   const [selected, setSelected] = useState<string>();
   const [recalling, setRecalling] = useState(false);
   const [message, setMessage] = useState("");
   const packages = useQuery({
-    queryKey: ["marketplace", "playbook-packages"],
+    queryKey: ["marketplace", "recall-packages"],
     queryFn: () => marketplaceBrowse({ q: "", limit: 50 }),
     retry: false,
   });
   const detail = useQuery({
-    queryKey: ["marketplace", "playbook-package", selected],
+    queryKey: ["marketplace", "recall-package", selected],
     queryFn: () => marketplaceDetail(selected!),
     enabled: !!selected,
     retry: false,
@@ -1288,8 +1303,9 @@ function MarketplacePlaybookPackages() {
     view && String(view.summary.kind) === "playbook"
       ? editablePlaybook(view.manifest?.entity?.config)
       : null;
-  const rows = (packages.data ?? []).filter(
-    (item: { kind?: string }) => String(item.kind) === "playbook",
+  const isApp = String(view?.summary.kind) === "app";
+  const rows = (packages.data ?? []).filter((item: { kind?: string }) =>
+    ["playbook", "app"].includes(String(item.kind)),
   );
   return (
     <Panel title={copy.recallPackages}>
@@ -1351,7 +1367,7 @@ function MarketplacePlaybookPackages() {
               <strong>{copy.recalled}</strong> · {recall.reason} ·{" "}
               {recalledOn(recall.recalled_at, locale)}
             </p>
-          ) : playbook ? (
+          ) : playbook || isApp ? (
             <div>
               <Button onClick={() => setRecalling(true)}>{copy.recall}</Button>
             </div>
@@ -1379,9 +1395,10 @@ function MarketplacePlaybookPackages() {
             </div>
           )}
           {detail.isError && <Alert>{copy.unavailable}</Alert>}
-          {playbook && (
+          {(playbook || isApp) && (
             <RecallDialog
               packageKey={selected}
+              confirm={isApp ? copy.recallAppConfirm : copy.recallConfirm}
               open={recalling}
               onClose={() => setRecalling(false)}
               onRecalled={() => {
@@ -1396,14 +1413,16 @@ function MarketplacePlaybookPackages() {
   );
 }
 
-/** Ask for a reason, confirm, and recall one Playbook version everywhere. */
+/** Ask for a reason, confirm, and recall one version everywhere. */
 function RecallDialog({
   packageKey,
+  confirm,
   open,
   onClose,
   onRecalled,
 }: {
   packageKey: string;
+  confirm: string;
   open: boolean;
   onClose: () => void;
   onRecalled: () => void;
@@ -1426,9 +1445,7 @@ function RecallDialog({
       <DialogContent className="max-w-xl" closeLabel={copy.close}>
         <DialogHeader>
           <DialogTitle>{copy.recall}</DialogTitle>
-          <DialogDescription className="text-xs">
-            {copy.recallConfirm}
-          </DialogDescription>
+          <DialogDescription className="text-xs">{confirm}</DialogDescription>
         </DialogHeader>
         <Field label={copy.recallReason}>
           <Textarea

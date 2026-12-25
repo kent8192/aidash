@@ -196,6 +196,14 @@ readOnly: true
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}
 
+{{- define "aidash.runnerCallers" -}}
+{{- $callers := list "server" "worker" "migration" -}}
+{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
+{{- $callers = append $callers "preview" -}}
+{{- end -}}
+{{- toJson $callers -}}
+{{- end -}}
+
 {{- /* A gateway that signs or checks App API tokens gets their key and no other
 entry of the server's Secret. */ -}}
 {{- define "aidash.appApiKeyEnv" -}}

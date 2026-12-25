@@ -72,6 +72,14 @@ jobs:
       - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        if: steps.scope.outputs.mode == 'full'
+        with:
+          # The version the App Pod image runs.
+          deno-version: 2.9.8
+      - name: Test the shipped apps and run the examples of their Script tools
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 scripts/test_apps.py
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope

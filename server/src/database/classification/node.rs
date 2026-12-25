@@ -167,6 +167,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "collection_record_versions"
 		| "collection_unique_values"
 		| "script_tool_invocations"
+		| "script_tool_flows"
 		| "script_tool_agent_calls" => Node("node"),
 		"app_notifications" => Subject("recipient"),
 		"app_run_reads" => Link("run_id", Run),
@@ -333,6 +334,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "tenants"
 		| "memory_learning_discovery"
 		| "semantic_vector_collections"
+		| "marketplace_app_packages"
 		| "marketplace_audiences"
 		| "marketplace_consents"
 		| "marketplace_installations"
@@ -394,7 +396,16 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// Script tool dependency locks and example test receipts belong to the
 		// Tenant's Registry definition version, not to any Node (#1657).
 		| "script_tool_dependencies"
-		| "script_tool_tests" => Shared,
+		| "script_tool_tests"
+		// Tenant App serving versions, placements (node is nullable for Tenant
+		// Placements), audit rows, pins, recent-open markers, and one person's
+		// trials (#1658).
+		| "app_serving_versions"
+		| "app_placements"
+		| "app_placement_changes"
+		| "app_pins"
+		| "app_recent_opens"
+		| "app_trials" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables

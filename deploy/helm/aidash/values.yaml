@@ -321,6 +321,10 @@ execution:
       snapshotHarnesses: []
       # How long a clone may take to bind, or a copy to finish.
       snapshotWaitSeconds: 120
+    # Apps run in App Pods of this image (runner/app_pod/Dockerfile). Without it
+    # they are listed but do not open. Needs pods.enabled and egress.enabled.
+    appPods:
+      image: ""
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

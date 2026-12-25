@@ -162,6 +162,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 		Error::Invalid("preview.domain is required for the preview-gateway role".into())
 	})?;
 	crate::telemetry::initialize();
+	crate::apps::collections::scope_token::warn_without_dedicated_key();
 	let coordinator = ShutdownCoordinator::new(Duration::from_secs(20));
 	let mut stopped = coordinator.subscribe();
 	let pool = crate::database::runtime::connect_preview(&config.database_url).await?;
@@ -274,15 +275,20 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	let mut stopped = coordinator.subscribe();
 	let mut tasks = aidash_runtime::Supervisor::new(Duration::from_secs(20));
 	let stopping = tasks.stop_receiver();
-	tasks.spawn_service("egress gateway", super::runtime_task(gateway.run(stopping)));
+	tasks.spawn_service(
+		"egress gateway",
+		super::runtime_task(|| gateway.run(stopping)),
+	);
 	tasks.spawn_service(
 		"metrics",
-		super::runtime_task(crate::apps::execution::services::metrics::run(
-			None,
-			None,
-			coordinator.clone(),
-			vec![("egress", store.pool.clone())],
-		)),
+		super::runtime_task(|| {
+			crate::apps::execution::services::metrics::run(
+				None,
+				None,
+				coordinator.clone(),
+				vec![("egress", store.pool.clone())],
+			)
+		}),
 	);
 	tasks
 		.run_with_shutdown(

@@ -14,7 +14,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_domain::{
-	app_api::{AidashDataKind, AppCallerScope},
+	app_api::{AidashDataKind, AppCallerScope, DeclaredEffect},
 	nodes::NodeName,
 };
 use bytes::Bytes;
@@ -55,7 +55,7 @@ pub async fn drive_content(
 			.get::<AppCallerScope>()
 			.unwrap_or_else(AppCallerScope::browser_session);
 		let node_name = NodeName::parse(&input.node)?;
-		let mut access = open_app_access(&f.store, &identity).await?;
+		let mut access = open_app_access(&f.store, &identity, &scope).await?;
 		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
 		let policy_revision = access.snapshot.revision;
@@ -81,7 +81,10 @@ pub async fn drive_content(
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		if scope.require_node(&node_name).is_err() {
+		if scope
+			.require_node_read(&node_name, &DeclaredEffect::Aidash(AidashDataKind::Drive))
+			.is_err()
+		{
 			let _ = access
 				.finish::<()>(Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotGranted,

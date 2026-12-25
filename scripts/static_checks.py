@@ -2623,6 +2623,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
     ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
     ("server/src/apps/knowledge/services/service.rs", "search"): 1,
@@ -2637,9 +2638,15 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app_events"): 1,
+    ("server/src/apps/tenant_apps/tools.rs", "execute"): 1,
+    ("server/src/apps/tenant_apps/views.rs", "rooted"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "data_flows"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "decide_data_flow"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
     ("server/src/bootstrap.rs", "start"): 7,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
@@ -6170,6 +6177,213 @@ def check_registry_policies(root):
         if (name, finding) not in found
     ]
     return errors
+TENANT_APP_TEMPLATE_REQUIRED_FILES = (
+    "app.json",
+    "server.ts",
+    "lib/html.ts",
+    "lib/htmx.ts",
+    "lib/page.ts",
+    "lib/router.ts",
+    "lib/app_api.ts",
+    "lib/forms.ts",
+    "lib/format.ts",
+    "api/queries.ts",
+    "api/client.ts",
+    "domain/model.ts",
+    "views/components.ts",
+    "views/main.ts",
+    "views/drawers.ts",
+    "routes/index.ts",
+    "routes/views.ts",
+    "routes/actions.ts",
+    "static/index.html",
+    "static/styles.css",
+    "tests/lib_test.ts",
+    "tests/server_test.ts",
+)
+
+# The helpers a built-in app copies from the template. They are the same bytes in
+# every app, so that a fix to one of them reaches all. An app's own helpers live beside.
+SHARED_TENANT_APP_LIBS = (
+    "html.ts", "htmx.ts", "page.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
+)
+MAX_TENANT_APP_SERVER_LINES = 400
+
+
+def check_tenant_apps(root):
+    errors = []
+    template_dir = root / "apps" / "template"
+    if not template_dir.is_dir():
+        errors.append("apps/template: missing Tenant App template directory")
+    else:
+        for rel in TENANT_APP_TEMPLATE_REQUIRED_FILES:
+            if not (template_dir / rel).is_file():
+                errors.append(f"apps/template/{rel}: missing required template file")
+
+    app_dirs = []
+    if template_dir.is_dir():
+        app_dirs.append(("template", template_dir))
+    builtin_root = root / "apps" / "builtin"
+    if builtin_root.is_dir():
+        for entry in sorted(builtin_root.iterdir()):
+            if entry.is_dir() and (entry / "app.json").is_file():
+                app_dirs.append((entry.name, entry))
+
+    for _, app_dir in app_dirs:
+        rel_dir = app_dir.relative_to(root).as_posix()
+        for path in sorted(app_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: GraphQL files are forbidden in Tenant App packages"
+                )
+        server_path = app_dir / "server.ts"
+        if not server_path.is_file():
+            errors.append(f"{rel_dir}/server.ts: missing entrypoint")
+        else:
+            line_count = len(server_path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_TENANT_APP_SERVER_LINES:
+                errors.append(
+                    f"{rel_dir}/server.ts: {line_count} lines exceeds limit {MAX_TENANT_APP_SERVER_LINES}; split routes/views/api/lib following apps/template/"
+                )
+        for required_subdir in ("lib", "views", "routes", "static"):
+            if not (app_dir / required_subdir).is_dir():
+                errors.append(
+                    f"{rel_dir}/{required_subdir}: missing required modular directory (scaffold from apps/template/ via scripts/new-app.sh)"
+                )
+        for required_util in ("lib/html.ts", "lib/router.ts"):
+            if not (app_dir / required_util).is_file():
+                errors.append(
+                    f"{rel_dir}/{required_util}: missing required template utility (use auto-escaping html and URLPattern Router)"
+                )
+        for shared in SHARED_TENANT_APP_LIBS:
+            copy, original = app_dir / "lib" / shared, template_dir / "lib" / shared
+            if (
+                copy.is_file()
+                and original.is_file()
+                and copy.read_bytes() != original.read_bytes()
+            ):
+                errors.append(
+                    f"{rel_dir}/lib/{shared}: differs from apps/template/lib/{shared}; change the template and copy it"
+                )
+    return errors
+
+
+SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
+
+
+# This is a deliberately narrow static recognizer, not a SQL interpreter.
+# Pin the executable token shapes of the two known migrations (including the
+# backup/delegation statements). Only the real 0137 rejection guard's array may
+# vary. A change to the validator's control flow must update this checker.
+SCRIPT_DESCRIPTOR_BASE = "0137_script_tools_descriptor.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0141_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
+SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
+_SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
+_SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
+_SCRIPT_GUARD = re.compile(
+    r"\bOR \( transport - ARRAY \[ ((?:'[a-z_]+' , )*'[a-z_]+') \] : : text \[ \] \) < > '\{\}' : : jsonb\b"
+)
+
+
+def _descriptor_sql_tokens(sql):
+    """Preserve literals and executable tokens; discard actual SQL comments.
+
+    Recurse into dollar-quoted PL/pgSQL bodies, whose comments are SQL too.
+    Quoted values remain indivisible, so an arbitrary SELECT or literal cannot
+    masquerade as the rejection guard.
+    """
+    tokens = []
+    i = 0
+    while i < len(sql):
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = len(sql) if end < 0 else end + 1
+        elif sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth:
+                if i >= len(sql):
+                    raise ValueError("unterminated SQL comment")
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            match = _SQL_TOKEN.match(sql, i)
+            if match is None:
+                raise ValueError("unknown SQL token")
+            token = match[0]
+            i = match.end()
+            if _SQL_DOLLAR_TAG.fullmatch(token):
+                end = sql.find(token, i)
+                if end < 0:
+                    raise ValueError("unterminated SQL body")
+                tokens.extend([token, *_descriptor_sql_tokens(sql[i:end]), token])
+                i = end + len(token)
+            elif token in {"'", '"'}:
+                raise ValueError("unterminated SQL quote")
+            else:
+                tokens.append(token)
+    return tokens
+
+
+def _descriptor_shape(tokens):
+    return hashlib.sha256(tokens.encode()).hexdigest()
+
+
+def check_script_descriptor(root):
+    """Check keys accepted by the current, recognized Script validator chain."""
+    path = root / SCRIPT_TRANSPORT
+    source = path.read_text(encoding="utf-8") if path.is_file() else ""
+    variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
+    if variant is None:
+        return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
+    known = set()
+    failures = []
+    forward = root / "server/migrations/registry/sql/forward"
+    for sql in sorted(forward.glob("*.sql")):
+        if sql.name < SCRIPT_DESCRIPTOR_BASE:
+            continue
+        try:
+            tokens = " ".join(_descriptor_sql_tokens(sql.read_text(encoding="utf-8")))
+        except ValueError as error:
+            failures.append(f"{sql.name}: cannot recognize descriptor SQL: {error}")
+            continue
+        if sql.name == SCRIPT_DESCRIPTOR_BASE:
+            guards = list(_SCRIPT_GUARD.finditer(tokens))
+            if len(guards) == 1:
+                guard = guards[0]
+                shape = tokens[:guard.start(1)] + "<allowed_keys>" + tokens[guard.end(1):]
+                if _descriptor_shape(shape) == SCRIPT_DESCRIPTOR_BASE_SHAPE:
+                    known = set(re.findall(r"'([a-z_]+)'", guard[1]))
+                    continue
+            failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
+        elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
+            if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
+                # 0141 checks that data_flows is an array, strips that key, and
+                # delegates to a backup of the preceding validator.
+                known.add("data_flows")
+            else:
+                failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
+        elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
+            # Later changes to the validator or opaque dynamic SQL may override
+            # or bypass the checked chain. Do not credit any older allowlist.
+            failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
+    return failures + [
+        f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
+        f" the Script transport key `{field}`"
+        for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
+        if field not in known
+    ]
+
+
 ORM_QUERY_BASELINE = "scripts/orm_query_baseline.json"
 ORM_QUERY_START = re.compile(r"\bQuery::(select|insert|update|delete)\s*\(\s*\)")
 ORM_MODEL_ATTRIBUTE = re.compile(r"#\[\s*(?:reinhardt::)?model\s*\(")
@@ -6702,7 +6916,9 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "tenant-apps": check_tenant_apps,
     "registry-policies": check_registry_policies,
+    "script-descriptor": check_script_descriptor,
 }
 
 

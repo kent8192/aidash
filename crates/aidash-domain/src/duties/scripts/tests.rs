@@ -34,9 +34,48 @@ fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] v
 	let watcher = Watcher {
 		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds,
+		cron: None,
 		while_busy: super::super::events::WhileBusy::Skip,
 	};
 	assert_eq!(watcher.validate().is_ok(), valid);
+}
+
+/// The next clock time that is at least the gap away; without one, the gap.
+#[rstest]
+#[case(None, "2026-12-23T01:15:00Z")]
+#[case(Some(("0 3 * * *", "Asia/Tokyo")), "2026-12-23T18:00:00Z")]
+#[case(Some(("5 * * * *", "UTC")), "2026-12-23T02:05:00Z")]
+#[case(Some(("15 * * * *", "UTC")), "2026-12-23T01:15:00Z")]
+fn a_watcher_runs_at_clock_times(#[case] cron: Option<(&str, &str)>, #[case] next: &str) {
+	let watcher = Watcher {
+		script: None,
+		every_seconds: 900,
+		cron: cron.map(|(expression, time_zone)| WatcherCron {
+			expression: expression.into(),
+			time_zone: time_zone.into(),
+		}),
+		while_busy: super::super::events::WhileBusy::Skip,
+	};
+	watcher.validate().unwrap();
+	assert_eq!(
+		watcher
+			.next_after("2026-12-23T01:00:00Z".parse().unwrap())
+			.unwrap(),
+		Some(next.parse().unwrap())
+	);
+}
+
+#[rstest]
+#[case("0 3 * *", "UTC")]
+#[case("0 3 31 2 *", "UTC")]
+#[case("0 3 * * *", "Mars/Base")]
+fn a_watcher_refuses_a_clock_time_that_never_comes(#[case] expression: &str, #[case] zone: &str) {
+	let watcher: Watcher = serde_json::from_value(json!({
+		"every_seconds": 900,
+		"cron": {"expression": expression, "time_zone": zone},
+	}))
+	.unwrap();
+	assert!(watcher.validate().is_err());
 }
 
 #[rstest]
@@ -44,6 +83,7 @@ fn a_watcher_refuses_latest_per_key() {
 	let watcher = Watcher {
 		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds: 60,
+		cron: None,
 		while_busy: super::super::events::WhileBusy::LatestPerKey,
 	};
 	assert!(watcher.validate().is_err());

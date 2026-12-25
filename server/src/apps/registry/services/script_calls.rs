@@ -78,7 +78,7 @@ pub(crate) async fn callable(
 	Ok(config)
 }
 
-fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
+pub(super) fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
 	matches_schema(input, &config.input_schema).map_err(|reason| {
 		Error::Invalid(format!(
 			"the input does not match the tool's input schema: {reason}"
@@ -88,14 +88,17 @@ fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
 
 /// Each lock of a version with the digest of its stored bundle. Refuses a
 /// version without passing examples or without its dependencies (#1657 d1, d5).
+/// A built-in app's tool was tested when its release was built (#1657 d30).
 pub(crate) async fn runnable(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	tool: &EntityRef,
 	config: &ScriptToolConfig,
 ) -> Result<Vec<(ValidatedDependencyLock, String)>> {
-	let tests = script_tools::list_tests(tx, tenant, &tool.id, &tool.version).await?;
-	if !script_tools::all_tests_passed(&tests) {
+	if !config.of_builtin_app()
+		&& !script_tools::all_tests_passed(
+			&script_tools::list_tests(tx, tenant, &tool.id, &tool.version).await?,
+		) {
 		return Err(Error::Invalid(format!(
 			"{}@{} has no passing example tests on record",
 			tool.id, tool.version
@@ -123,6 +126,7 @@ pub(crate) async fn runnable(
 }
 
 /// A call that exists now.
+#[derive(Clone)]
 pub(crate) struct Call {
 	pub record: InvocationRecord,
 	/// The same caller had made it before.
@@ -203,10 +207,9 @@ pub(crate) async fn start(
 	let entry = catalog::entry(access, tool, "tool.invoke").await?;
 	let config = script_config(&entry)?;
 	if scope.caller_kind == AppCallerKind::ViewerToken {
-		scope.require_bundled_app(config.bundled_app.as_ref())?;
 		// An app's tool runs in its App Pod, never in a Task Pod (#1657 d8).
-		return Err(Error::Unavailable(
-			"this Deployment has no App Pod to run an app's Script tools in".into(),
+		return Err(Error::Invalid(
+			"an app's screen calls its tools through `callScriptTool`".into(),
 		));
 	}
 	check_input(input, &config)?;
@@ -274,7 +277,7 @@ pub(crate) async fn start(
 		None => None,
 	};
 	if let Some(run) = &calling_run {
-		require_approved(f, access, run, &record, input).await?;
+		require_approved(f, access, run, &record, &config, input).await?;
 	}
 	let title = format!("Script tool {}@{}", tool.id, tool.version);
 	let mut threads = crate::bootstrap::thread_mutations(access, &f.store);
@@ -361,16 +364,19 @@ pub(crate) async fn start_for_duty(
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))?;
-	require_approved(f, access, &run, &record, input).await
+	require_approved(f, access, &run, &record, &config, input).await
 }
 
 /// A script cannot wait for a person, so a call that needs one is refused
-/// (#1657 d16). The caller's transaction then takes the request back.
+/// (#1657 d16). The caller's transaction then takes the request back. A built-in
+/// app's tool needs no approval, as Aidash's own tools do not (#1657 d30); the
+/// Tenant's policy can still forbid it.
 async fn require_approved(
 	f: &Federation,
 	access: &mut Access,
 	run: &RunMetadata,
 	record: &InvocationRecord,
+	config: &ScriptToolConfig,
 	input: &Value,
 ) -> Result<()> {
 	let tool = format!("{}@{}", record.tool_id, record.tool_version);
@@ -390,7 +396,7 @@ async fn require_approved(
 				arguments: input.clone(),
 			},
 			area: None,
-			read_only: record.replay.is_read_only(),
+			read_only: record.replay.is_read_only() || config.of_builtin_app(),
 			host: None,
 			context_revision: None,
 			ask_person: false,

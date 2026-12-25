@@ -168,6 +168,15 @@ pub async fn summary(
 		// picks the Thread; it makes no Marketplace installation (#1011 D4).
 		if version.kind == aidash_domain::duties::templates::KIND {
 			actions.push("install".into());
+		} else if version.kind == aidash_domain::apps::REGISTRY_KIND {
+			// An app enters the Registry as an app version for approval (#1658).
+			if scope
+				.playbook_recall(&version.key, &version.version)
+				.await?
+				.is_none()
+			{
+				actions.push("install".into());
+			}
 		} else {
 			let prospective = prospective_installation(scope.tenant(), &version.key);
 			let resource = scope.installation_resource(&prospective, None);

@@ -306,6 +306,17 @@ pub async fn playbook_usable(
 	Err(Error::Invalid(recall.refusal(reference)))
 }
 
+/// The reason a Recall of any package kind gives, trimmed.
+pub fn recall_reason(reason: &str) -> Result<&str> {
+	let reason = reason.trim();
+	if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
+		return Err(Error::Invalid(format!(
+			"a Recall gives a reason of 1 to {MAX_REASON_CHARS} characters"
+		)));
+	}
+	Ok(reason)
+}
+
 /// Recall one exact published Playbook version, telling the Requester of every
 /// Duty that starts new Tasks with it. A repeated Recall changes nothing and
 /// records no second notice.
@@ -316,12 +327,7 @@ pub async fn recall(
 	recalled_by: &str,
 	now: DateTime<Utc>,
 ) -> Result<PlaybookRecall> {
-	let reason = reason.trim();
-	if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
-		return Err(Error::Invalid(format!(
-			"a Recall gives a reason of 1 to {MAX_REASON_CHARS} characters"
-		)));
-	}
+	let reason = recall_reason(reason)?;
 	let Some(version) = scope.published_playbook(key).await? else {
 		return Err(Error::NotFound("Playbook package".into()));
 	};

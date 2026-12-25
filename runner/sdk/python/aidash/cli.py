@@ -56,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument("--title", required=True)
     p_notify.add_argument("--body", required=True)
     p_notify.add_argument("--link")
+    p_notify.add_argument("--idempotency-key")
 
     p_data = sub.add_parser("data", help="Access Records and read-only Aidash data")
     data_sub = p_data.add_subparsers(dest="kind", required=True)
@@ -134,6 +135,8 @@ def _build_parser() -> argparse.ArgumentParser:
         pk.add_argument("--limit", type=int)
         pk.add_argument("--offset", type=int)
         pk.add_argument("--selection")
+        if kind == "tasks":
+            pk.add_argument("--coverage", choices=("VISIBLE", "COMPLETE"))
 
     p_drive = data_sub.add_parser("drive")
     p_drive.add_argument("--node")
@@ -253,7 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(fetch_me())
             return 0
         if args.command == "notify":
-            _print_json(send_notify(args.title, args.body, link=args.link))
+            _print_json(send_notify(args.title, args.body, link=args.link, idempotency_key=args.idempotency_key))
             return 0
         if args.command == "log":
             fields = _load_json_arg(args.data) if args.data is not None else None
@@ -389,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "limit": args.limit,
                 "offset": args.offset,
             }
+            if args.kind == "tasks" and args.coverage is not None:
+                kwargs["coverage"] = args.coverage
             if args.kind == "drive" and args.version is not None:
                 kwargs["version"] = args.version
             if args.selection is not None:

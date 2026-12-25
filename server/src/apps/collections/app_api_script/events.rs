@@ -1,7 +1,7 @@
 //! `emitEvent` and `cancelEvent` (#1656, #1657 d12).
-use super::{node_of, refuse_inline, request_key};
+use super::{UNDECLARED, audited, node_of, refuse_inline, request_key};
+use crate::apps::collections::data_flows::open_app_output;
 use crate::apps::collections::repository::request_keys::{self, Claim};
-use crate::apps::collections::service::open_app_access;
 use crate::apps::registry::repositories::script_tools::hold_running;
 use crate::apps::workspaces::repositories::duty_events::{
 	self as repository, Delivered, EventCause, StorageCheck, TopicEvent,
@@ -10,7 +10,7 @@ use crate::apps::workspaces::services::duty_events::after_topic;
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{AppCallerScope, flows::FlowDestination};
 use aidash_domain::duties::events::{
 	EventSource, MAX_EVENT_BYTES, MAX_TOPIC_BYTES, normalize_event_key,
 };
@@ -47,19 +47,9 @@ pub struct Emission {
 	pub deliver_at: Option<DateTime<Utc>>,
 }
 
-/// An event wakes Duties, so a script that declared no effect sends none.
-pub(super) fn require_effects(scope: &AppCallerScope) -> Result<()> {
+pub(super) fn require_declared(scope: &AppCallerScope) -> Result<()> {
 	refuse_inline(scope, "send or cancel events")?;
-	if scope
-		.declared_effects
-		.as_ref()
-		.is_some_and(|effects| effects.is_empty())
-	{
-		return Err(Error::Invalid(
-			"a pure Script tool may not send or cancel events".into(),
-		));
-	}
-	Ok(())
+	scope.require_events_emit().map_err(|_| UNDECLARED)
 }
 
 async fn admit(access: &mut Access, scope: &AppCallerScope, node: &NodeName) -> Result<()> {
@@ -95,7 +85,8 @@ pub async fn emit_event(
 	node: &str,
 	event: Emission,
 ) -> Result<EmitEventResultObject> {
-	require_effects(scope)?;
+	let declared = require_declared(scope);
+	audited(f, identity, scope, ("events:emit", node), declared).await?;
 	let topic = topic_of(&event.topic)?;
 	let key = normalize_event_key(event.key.as_deref())?;
 	if serde_json::to_vec(&event.payload)?.len() > MAX_EVENT_BYTES {
@@ -132,7 +123,10 @@ pub async fn emit_event(
 	let event_id = once.as_ref().map_or_else(Uuid::now_v7, |once| once.id);
 	let tenant = &identity.tenant;
 	let now = Utc::now();
-	let mut access = open_app_access(&f.store, identity).await?;
+	let to = FlowDestination::Topic {
+		topic: topic.to_owned(),
+	};
+	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
 	let result: Result<(Option<DateTime<Utc>>, Option<Delivered>)> = async {
 		admit(&mut access, scope, &node).await?;
 		if let Some(once) = &once
@@ -233,12 +227,16 @@ pub async fn cancel_event(
 	topic: &str,
 	key: &str,
 ) -> Result<CancelEventResultObject> {
-	require_effects(scope)?;
+	let declared = require_declared(scope);
+	audited(f, identity, scope, ("events:emit", node), declared).await?;
 	let topic = topic_of(topic)?;
 	let key = normalize_event_key(Some(key))?
 		.ok_or_else(|| Error::Invalid("cancelEvent requires a non-empty key".into()))?;
 	let node = node_of(scope, node)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let to = FlowDestination::Topic {
+		topic: topic.to_owned(),
+	};
+	let mut access = open_app_output(&f.store, identity, scope, Some(to)).await?;
 	let result = async {
 		admit(&mut access, scope, &node).await?;
 		repository::cancel_delayed_event(

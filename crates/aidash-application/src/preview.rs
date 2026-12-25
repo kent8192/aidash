@@ -135,6 +135,114 @@ pub struct Proxy {
 	pub screen_token: Option<String>,
 }
 
+/// Ticket issuance facts for a Tenant App Placement origin (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppTicket {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub tenant: String,
+	pub subject: String,
+	pub credential_id: Uuid,
+	pub origin: String,
+	pub digest: String,
+	pub expires_at: DateTime<Utc>,
+}
+
+/// A static asset served directly by the Preview gateway without waking an App Pod (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStaticAsset {
+	pub placement_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	pub media_type: String,
+	pub bytes: Vec<u8>,
+}
+
+/// Resolution result for a Tenant App Placement gateway request (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppProxyTarget {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub app_version_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	pub upstream: AppUpstream,
+	pub read_only: bool,
+}
+
+/// What answers a request to an app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppUpstream {
+	/// A file under `static/`, which needs no Pod (#1658 d16).
+	Static(AppStaticAsset),
+	Pod {
+		/// `<pod address>:<port>`; only the Preview gateway reaches it.
+		address: String,
+		/// Lasts 60 s and is read-only for GET and HEAD. The browser never gets it.
+		viewer_token: String,
+	},
+	/// The Pod is on its way (#1658 d19).
+	Starting,
+	/// No node has room for it now.
+	NoRoom,
+	/// The app does not start.
+	Failed,
+}
+
+/// Authorized subscription target for the gateway-hosted `/_aidash/events` SSE stream (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEventStream {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub app_version_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	pub subject: String,
+	/// Whether the version may read Records, and so hears of their changes.
+	pub records: bool,
+	/// Declared Aidash data kinds (#1866 d12) the viewer may receive pointer-only notices for.
+	pub declared_kinds: Vec<aidash_domain::app_api::AidashDataKind>,
+	/// Readable local Nodes after applying Placement scope narrowing.
+	pub allowed_nodes: Vec<aidash_domain::nodes::NodeName>,
+}
+
+impl AppEventStream {
+	/// Whether the viewer may be told `notice`.
+	pub fn admits(&self, notice: &AppNotice) -> bool {
+		let declared = notice
+			.kind
+			.map_or(self.records, |kind| self.declared_kinds.contains(&kind));
+		declared
+			&& notice.pointer["node"]
+				.as_str()
+				.is_some_and(|name| self.allowed_nodes.iter().any(|node| node.as_str() == name))
+	}
+}
+
+/// A pointer to something that changed (#1656 decision 6). It carries no values:
+/// the page refetches with the viewer's own authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppNotice {
+	/// The Aidash data kind that changed; `None` for a Record.
+	pub kind: Option<aidash_domain::app_api::AidashDataKind>,
+	/// Names the `node` of the change, and for a Record where in it.
+	pub pointer: serde_json::Value,
+}
+
+/// What an open app page is told about while its viewer may still look.
+#[async_trait]
+pub trait AppChangeFeed: Send {
+	/// The changes since the last call. It fails once the viewer may no longer
+	/// look, which ends the stream.
+	async fn next(&mut self) -> Result<Vec<AppNotice>>;
+}
+
 /// The gateway's authority: exchange a ticket once, then recheck every request.
 #[async_trait]
 pub trait Authority: Send + Sync {
@@ -145,6 +253,38 @@ pub trait Authority: Send + Sync {
 	/// probes authority without extending the idle deadline.
 	/// It stops the preview when authority is gone.
 	async fn live(&self, host: &str, cookie: &str, activity: bool) -> Result<Option<Proxy>>;
+	/// A Tenant App Placement request: recheck viewer authority on every request,
+	/// mint a 60 s Viewer Token (read-only for GET/HEAD), and return either a
+	/// `static/` asset or the App Pod upstream to proxy to (#1658).
+	async fn app(
+		&self,
+		_host: &str,
+		_cookie: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<Option<AppProxyTarget>> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	/// Authorize a `/_aidash/events` SSE subscription for a Tenant App Placement
+	/// without waking its App Pod (#1658).
+	async fn app_events(&self, _host: &str, _cookie: &str) -> Result<Option<AppEventStream>> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
+	/// The changes to forward on an authorized event stream, from now on.
+	async fn app_changes(
+		&self,
+		_host: &str,
+		_cookie: &str,
+		_stream: &AppEventStream,
+	) -> Result<Box<dyn AppChangeFeed>> {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
+	}
 	/// Adds the bytes actually sent to the viewing session's record.
 	async fn served(&self, tenant: &str, session: Uuid, bytes: u64) -> Result<()>;
 }

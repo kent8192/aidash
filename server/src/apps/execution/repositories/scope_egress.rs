@@ -1140,7 +1140,13 @@ impl EgressScopes for CallerTask {
 	async fn app_api_active(&self, credential: &str) -> aidash_application::Result<()> {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				super::tools::script::app_api_active(outside, &self.store, credential).await
+				super::tools::script::app_api_active(
+					outside,
+					&self.store,
+					&self.app_api_signing_key,
+					credential,
+				)
+				.await
 			},
 		))
 		.await

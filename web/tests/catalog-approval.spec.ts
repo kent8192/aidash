@@ -1096,6 +1096,87 @@ test("the Review shows the whole closure and approves local items and activation
   await expect(review).toContainText("Ready to use on this Node.");
 });
 
+test("an app is approved only after its empty Agent place is filled in", async ({
+  page,
+}) => {
+  const { decisions } = await reviewDashboard(page, {
+    actions: ["catalog.approve"],
+    review: () =>
+      reviewBody([
+        reviewItem("writer", "app", "approvable", {
+          app: {
+            effects: ["records:read", "events:emit"],
+            nodes: ["sales"],
+            agents: [
+              { id: "pay", purpose: "Pays the invoice", kept: "payer" },
+              { id: "check", purpose: "Checks the invoice" },
+            ],
+            builtin_agents: ["aidash.general-assistant"],
+            tools: [
+              {
+                name: "send",
+                description: "Sends the invoice",
+                effects: ["notify"],
+              },
+            ],
+          },
+        }),
+      ]),
+    answer: () => ({ json: { bindings: [], installations: [] } }),
+  });
+  await page.route(
+    (url) => url.pathname === "/api/authorization/acme/catalog",
+    (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({
+            json: [
+              {
+                entry_id: "checker",
+                entry_version: "1.0.0",
+                enabled: true,
+                revision: 1,
+              },
+            ],
+          })
+        : route.fallback(),
+  );
+  await page.route(
+    (url) =>
+      url.pathname === "/api/registry" &&
+      url.searchParams.get("kind") === "agent",
+    (route) =>
+      route.fulfill({
+        json: [
+          entry("checker", "agent"),
+          entry("aidash.general-assistant", "agent"),
+          entry("unapproved", "agent"),
+        ],
+      }),
+  );
+  const review = await openReview(page);
+  await expect(review).toContainText("sales");
+  await expect(review).toContainText("send");
+  await expect(
+    review.getByRole("region", { name: "Agents the app asks" }),
+  ).toContainText("payer");
+  const submit = review.getByRole("button", { name: /Approve selected/ });
+  await expect(submit).toBeDisabled();
+  const choice = review.getByLabel("Agent for “Checks the invoice”");
+  // A built-in Agent needs no approval of its own; any other does.
+  await expect(choice.getByRole("option")).toContainText([
+    /./,
+    "aidash.general-assistant",
+    "checker",
+  ]);
+  await expect(choice.getByRole("option")).toHaveCount(3);
+  await choice.selectOption("checker");
+  await submit.click();
+  await expect.poll(() => decisions.length).toBe(1);
+  expect(decisions[0].body.items).toMatchObject([
+    { reference: ref("writer"), agents: { check: "checker" } },
+  ]);
+});
+
 test("a dependency review retains the chosen groups for a new root agent", async ({
   page,
 }) => {

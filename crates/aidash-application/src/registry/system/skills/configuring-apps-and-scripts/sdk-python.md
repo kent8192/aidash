@@ -29,7 +29,7 @@ aidash.notify("Run finished", "Summary is ready.", link="/nodes/main/apps/report
 - `aidash.me(*, client=None)` — Returns the acting Tenant and subject.
 - `aidash.log.{debug,info,warn,error}(message, **fields)` — Emits structured JSON to **stderr** so stdout stays pure JSON.
 - `aidash.log.write(level, message, *, fields=None, client=None)` — Records a line in the log of the running Script tool call via GraphQL `writeLog(input: WriteLogInput!)` returning `{recorded, timestamp}`. `level` is `debug`, `info`, `warn`, or `error`; `message` is 1..=8192 UTF-8 bytes without NUL, and `fields` at most 8 KiB of JSON. One call keeps 1,000 lines or 1 MiB; after that `recorded` is `false`.
-- `aidash.notify(title, body, link=None, *, client=None)` — Sends a notice to the acting person's bell. There is no recipient parameter. Requires Declared Effect `notify`.
+- `aidash.notify(title, body, link=None, *, idempotency_key=None, client=None)` — Sends a notice to the acting person's bell. There is no recipient parameter. A repeat with the same key sends nothing; the key belongs to the person and the Duty. Requires Declared Effect `notify`.
 
 ## `aidash.data`
 
@@ -51,7 +51,7 @@ Pass either `collection` (name) or `collection_id` (UUID), never both. Query fil
 
 The 8 read-only Aidash data kinds sit beside `records` under `aidash.data`:
 
-- `tasks(...)`, `runs(...)`, `duties(...)`, `decisions(...)`, `spend(...)` — All accept `*, node=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`.
+- `tasks(...)`, `runs(...)`, `duties(...)`, `decisions(...)`, `spend(...)` — All accept `*, node=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`. `tasks` also accepts `coverage="COMPLETE"`: every Task of the Tenant or a refusal (`script-tools.md`).
 - `drive(...)` — Accepts `*, node=None, version=None, filter=None, sort=None, limit=None, offset=None, selection=<default>, client=None`.
 - `people(*, node=None, selection=<default>, client=None)` — Reads member display info and approved Agents (effect: `aidash:people`; does not accept `filter`, `limit`, or `offset`).
 - `drive_content(path, *, node=None, version=None, dest=None, client=None)` — Streams raw bytes from `GET /api/app/drive/content` (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`). Pass `dest` to stream directly to disk for files larger than 16 MiB.

@@ -12,6 +12,7 @@ import {
   RouterProvider,
   useLocation,
   useNavigate,
+  useRouter,
 } from "@tanstack/react-router";
 import {
   QueryClient,
@@ -122,6 +123,22 @@ import {
 } from "./theme";
 import { PlanConnectionBanner } from "./plan-connections";
 import { AppShell } from "./shell/app-shell";
+import {
+  listAppPlacements,
+  pinAppPlacement,
+  unpinAppPlacement,
+  warmAppPlacements,
+} from "./tenant-apps/api";
+import { tenantAppsCopy } from "./tenant-apps/copy";
+import { TenantAppHost } from "./tenant-apps/host";
+import {
+  buildAppPath,
+  buildOpenTargetRoute,
+  isPlacementAccessibleInNode,
+  normalizeAppSubPath,
+  withAppQuery,
+  type AppPlacement,
+} from "./tenant-apps/model";
 import { AuthCard } from "./shell/auth-card";
 import { Alert, Loading } from "./components/patterns";
 import { authCopy, shellCopy } from "./shell/copy";
@@ -405,6 +422,7 @@ function Dashboard({
   const copy = collaborationCopy[locale];
   const location = useLocation();
   const navigate = useNavigate();
+  const router = useRouter();
   const route = resolveLocation(location.pathname, location.searchStr);
   const client = useQueryClient();
   const [authLoading, setAuthLoading] = useState(true);
@@ -647,6 +665,7 @@ function Dashboard({
       settings?: SettingsSection;
     } = {},
   ) => {
+    if (section === "apps") return;
     setSelection(null);
     void navigate({
       to: "/$section",
@@ -662,6 +681,62 @@ function Dashboard({
             : undefined,
       },
     });
+  };
+  const appRouteNode = route.app?.node;
+  const appRouteSynced = useRef<string | null>(null);
+  useEffect(() => {
+    if (!appRouteNode) {
+      appRouteSynced.current = null;
+      return;
+    }
+    if (
+      appRouteSynced.current !== appRouteNode &&
+      remembered.nodes.some((item) => item.name === appRouteNode)
+    ) {
+      appRouteSynced.current = appRouteNode;
+      if (remembered.selected?.name !== appRouteNode)
+        remembered.select(appRouteNode);
+    }
+  }, [appRouteNode, remembered]);
+  const activeAppNode = appRouteNode ?? current?.name ?? "";
+  const appPlacements = useQuery({
+    queryKey: ["app-placements", activeAppNode],
+    queryFn: ({ signal }) =>
+      listAppPlacements(activeAppNode || undefined, signal),
+    enabled:
+      connected &&
+      !administratorContext &&
+      (!nodes.pending || Boolean(appRouteNode)),
+    retry: false,
+  });
+  const warmedNode = useRef<string | null>(null);
+  useEffect(() => {
+    if (!connected || administratorContext || !activeAppNode) return;
+    const key = `${context ?? ""}:${activeAppNode}`;
+    if (warmedNode.current === key) return;
+    warmedNode.current = key;
+    void warmAppPlacements(activeAppNode).catch(() => undefined);
+  }, [connected, administratorContext, context, activeAppNode]);
+  const openAppPlacement = (placement: AppPlacement) => {
+    const targetNode =
+      placement.scope === "node"
+        ? (placement.node ?? current?.name ?? "")
+        : (current?.name ?? placement.allowed_nodes[0] ?? "");
+    if (!targetNode) return;
+    setSelection(null);
+    void navigate({
+      to: "/nodes/$node/apps/$placementId",
+      params: { node: targetNode, placementId: placement.id },
+      search: {},
+    });
+  };
+  const toggleAppPin = async (placement: AppPlacement) => {
+    if (placement.pinned) await unpinAppPlacement(placement.id);
+    else await pinAppPlacement(placement.id);
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["app-placements"] }),
+      client.invalidateQueries({ queryKey: ["tenant-apps"] }),
+    ]);
   };
   useEffect(() => {
     let cancelled = false;
@@ -872,6 +947,8 @@ function Dashboard({
               "provider-credentials",
               "provider-credential-bindings",
               "scratch-space",
+              "tenant-apps",
+              "app-placements",
             ]) {
               refresher.refresh(key);
             }
@@ -1169,7 +1246,7 @@ function Dashboard({
     // An approval is decided in the decision queue, where its card lives.
     if (target.kind === "approval") return setQueueOpen(true);
     if (target.kind === "administration")
-      return window.location.assign("/trust?view=authorization");
+      return window.location.assign(target.link ?? "/trust?view=authorization");
     // An App API notice opens its validated relative link inside the dashboard (#1866 d13).
     if (target.kind === "app") {
       const link = target.link;
@@ -1329,6 +1406,26 @@ function Dashboard({
               : open({ kind: "thread" })
           }
           theme={theme}
+          apps={
+            !administratorContext
+              ? {
+                  node: activeAppNode,
+                  placements: appPlacements.data ?? [],
+                  activePlacementId:
+                    route.section === "apps"
+                      ? route.app?.placementId
+                      : undefined,
+                  onOpenPlacement: openAppPlacement,
+                  onTogglePin: toggleAppPin,
+                  onMenuOpen: () => {
+                    if (activeAppNode)
+                      void warmAppPlacements(activeAppNode).catch(
+                        () => undefined,
+                      );
+                  },
+                }
+              : undefined
+          }
           account={{
             name:
               session.data?.access.kind === "subject"
@@ -1360,6 +1457,12 @@ function Dashboard({
               nodes.select(name);
               // The open Thread belongs to the Node being left.
               if (route.section !== "kanban" && thread && thread.node !== name)
+                go("collaboration", { channel: "" });
+              if (
+                route.section === "apps" &&
+                route.app &&
+                route.app.node !== name
+              )
                 go("collaboration", { channel: "" });
             },
             setLocale,
@@ -1426,7 +1529,8 @@ function Dashboard({
               {administratorContext &&
                 (route.section === "collaboration" ||
                   route.section === "kanban" ||
-                  route.section === "creator") && <AdministratorTenantNotice />}
+                  route.section === "creator" ||
+                  route.section === "apps") && <AdministratorTenantNotice />}
               {!administratorContext &&
                 route.section === "collaboration" &&
                 (thread ? (
@@ -1515,6 +1619,106 @@ function Dashboard({
                     }
                   />
                 )}
+              {!administratorContext &&
+                route.section === "apps" &&
+                route.app &&
+                (() => {
+                  const targetApp = route.app;
+                  const placement = appPlacements.data?.find(
+                    (item) => item.id === targetApp.placementId,
+                  );
+                  if (appPlacements.isPending) {
+                    return (
+                      <Loading className="flex flex-1 items-center justify-center">
+                        {copy.processing}
+                      </Loading>
+                    );
+                  }
+                  if (appPlacements.isError) {
+                    return (
+                      <div className="p-6">
+                        <Alert
+                          retry={() => void appPlacements.refetch()}
+                          retryLabel={copy.retry}
+                        >
+                          {tenantAppsCopy[locale].genericError}
+                        </Alert>
+                      </div>
+                    );
+                  }
+                  if (!placement) {
+                    return (
+                      <div className="p-6">
+                        <Alert>{tenantAppsCopy[locale].notFound}</Alert>
+                      </div>
+                    );
+                  }
+                  if (!isPlacementAccessibleInNode(placement, targetApp.node)) {
+                    return (
+                      <div className="p-6">
+                        <Alert>{tenantAppsCopy[locale].accessDenied}</Alert>
+                      </div>
+                    );
+                  }
+                  const querySubPath = withAppQuery(
+                    targetApp.subPath,
+                    location.searchStr,
+                  );
+                  return (
+                    <TenantAppHost
+                      placement={placement}
+                      node={targetApp.node}
+                      subPath={querySubPath}
+                      theme={theme}
+                      locale={locale}
+                      onNavigate={(subPath) => {
+                        const normalized = normalizeAppSubPath(subPath);
+                        if (!normalized) return;
+                        router.history.push(
+                          buildAppPath(
+                            targetApp.node,
+                            targetApp.placementId,
+                            normalized,
+                          ),
+                        );
+                      }}
+                      onOpenTarget={(message) => {
+                        const target = new URL(
+                          buildOpenTargetRoute(
+                            message,
+                            targetApp.node,
+                            data.access.kind === "subject"
+                              ? data.access.tenant
+                              : "",
+                          ),
+                          window.location.origin,
+                        );
+                        const section =
+                          target.pathname === "/settings"
+                            ? "settings"
+                            : "collaboration";
+                        void navigate({
+                          to: "/$section",
+                          params: { section },
+                          search: {
+                            node: target.searchParams.get("node") ?? undefined,
+                            channel:
+                              target.searchParams.get("channel") ?? undefined,
+                            focus:
+                              target.searchParams.get("focus") ?? undefined,
+                            view: target.searchParams.get("view") ?? undefined,
+                            tenant:
+                              target.searchParams.get("tenant") ?? undefined,
+                            request:
+                              target.searchParams.get("request") ?? undefined,
+                            duty: target.searchParams.get("duty") ?? undefined,
+                          },
+                        });
+                      }}
+                      onBack={() => go("collaboration", { channel: "" })}
+                    />
+                  );
+                })()}
               {route.section === "settings" && (
                 <Suspense
                   fallback={
@@ -1530,6 +1734,8 @@ function Dashboard({
                     integration={route.integration}
                     channel={currentChannel}
                     focus={route.focus}
+                    onOpenPlacement={openAppPlacement}
+                    theme={theme}
                   />
                 </Suspense>
               )}
@@ -1603,6 +1809,14 @@ const sectionRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/$section",
 });
+const appRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/nodes/$node/apps/$placementId",
+});
+const appSubPathRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/nodes/$node/apps/$placementId/$",
+});
 // Provider Authorization reports its outcome once in the callback redirect;
 // keep it past search validation for the Provider connections section. When
 // OpenRouter still holds a key Aidash does not store (a failure after it issued
@@ -1645,7 +1859,12 @@ if (providerAuthorizationOutcome) {
   window.history.replaceState(window.history.state, "", url);
 }
 const router = createRouter({
-  routeTree: rootRoute.addChildren([indexRoute, sectionRoute]),
+  routeTree: rootRoute.addChildren([
+    indexRoute,
+    sectionRoute,
+    appRoute,
+    appSubPathRoute,
+  ]),
   parseSearch: parseQuery,
   stringifySearch: stringifyQuery,
 });

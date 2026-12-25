@@ -155,6 +155,9 @@ impl AccessBoundary {
 				));
 			}
 			let (identity, scope) = crate::apps::collections::scope_token::verify(runtime, token)?;
+			let scope =
+				crate::apps::tenant_apps::reach::current_scope(&runtime.store, &identity, scope)
+					.await?;
 			request.extensions.insert(scope);
 			app_token = true;
 			Actor::Subject(identity)

@@ -25,7 +25,7 @@ use aidash_domain::{
 		scripts::{self, Program, Role, RouterAction},
 	},
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -213,16 +213,11 @@ async fn watch(
 			let Some(duty) = repository::claim_watcher(lease.tx(), tenant, id, now).await? else {
 				return Ok(None);
 			};
-			let Some((watcher, every_seconds)) = duty.definition.watcher_program() else {
+			let Some((program, watcher)) = duty.definition.watcher_program() else {
 				return Ok(None);
 			};
-			repository::advance_watcher(
-				lease.tx(),
-				tenant,
-				duty.id,
-				Some(now + Duration::seconds(every_seconds)),
-			)
-			.await?;
+			repository::advance_watcher(lease.tx(), tenant, duty.id, watcher.next_after(now)?)
+				.await?;
 			if repository::watching(lease.tx(), tenant, duty.id).await? {
 				return Ok(None);
 			}
@@ -231,7 +226,7 @@ async fn watch(
 				&mut lease,
 				&duty,
 				(Role::Watcher, None),
-				(watcher, None),
+				(program, None),
 				now,
 			)
 			.await
@@ -267,16 +262,10 @@ async fn watcher_failed(
 			let Some(duty) = duty_repository::load(tx, tenant, id, true).await? else {
 				return Ok(());
 			};
-			let Some((_, every_seconds)) = duty.definition.watcher_program() else {
+			let Some((_, watcher)) = duty.definition.watcher_program() else {
 				return Ok(());
 			};
-			repository::advance_watcher(
-				tx,
-				tenant,
-				id,
-				Some(now + Duration::seconds(every_seconds)),
-			)
-			.await?;
+			repository::advance_watcher(tx, tenant, id, watcher.next_after(now)?).await?;
 			let event = script_event(
 				&duty,
 				now,

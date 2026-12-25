@@ -502,6 +502,7 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "semantic_vectors", TenantOwned),
 	// marketplace
 	// what the Marketplace offers
+	table("marketplace", "marketplace_app_packages", DeploymentWide),
 	table("marketplace", "marketplace_audiences", DeploymentWide),
 	table("marketplace", "marketplace_consents", DeploymentWide),
 	table("marketplace", "marketplace_installations", TenantOwned),
@@ -536,6 +537,7 @@ pub const TABLES: &[Table] = &[
 	table("registry", "registry_requests", TenantOwned),
 	table("registry", "script_tool_dependencies", TenantOwned),
 	table("registry", "script_tool_tests", TenantOwned),
+	table("registry", "script_tool_flows", TenantOwned),
 	table("registry", "script_tool_invocations", TenantOwned),
 	table("registry", "script_tool_agent_calls", TenantOwned),
 	// reinhardt
@@ -548,6 +550,12 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "channel_attachments", TenantOwned),
 	table("workspaces", "channel_message_context", TenantOwned),
 	table("workspaces", "collections", TenantOwned),
+	table("workspaces", "app_serving_versions", TenantOwned),
+	table("workspaces", "app_placements", TenantOwned),
+	table("workspaces", "app_placement_changes", TenantOwned),
+	table("workspaces", "app_pins", TenantOwned),
+	table("workspaces", "app_recent_opens", TenantOwned),
+	table("workspaces", "app_trials", TenantOwned),
 	table("workspaces", "collection_rules", TenantOwned),
 	table("workspaces", "app_request_keys", TenantOwned),
 	table("workspaces", "collection_records", TenantOwned),

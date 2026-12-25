@@ -1,6 +1,8 @@
 //! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
 //! of the caller's Task. It is no Participant of the Card.
-use super::{node_of, record_child_read, refuse_inline, request_key};
+use super::{
+	UNDECLARED, audited, keyed_id, node_of, record_child_read, refuse_inline, request_key,
+};
 use crate::apps::collections::repository::request_keys;
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
@@ -11,6 +13,7 @@ use crate::apps::execution::repositories::tools::script::{
 };
 use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
 use crate::apps::registry::services::script_calls::run_metadata;
+use crate::apps::tenant_apps::agents::agent_of_place;
 use crate::apps::workspaces::models::Task as TaskRecord;
 use crate::authorization::{
 	access::Access, catalog, execution::delegate_in, identity::SubjectIdentity,
@@ -41,6 +44,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
 
+const ONE_TARGET: &str = "specify exactly one of 'agent', 'place' or 'policy_id'";
 const POLL: Duration = Duration::from_millis(250);
 /// How often stopping is tried again while a worker holds the Agent's Run.
 const STOP_ATTEMPTS: u32 = 20;
@@ -52,6 +56,9 @@ pub struct ScriptAgentCallInput {
 	/// Registry Agent `<id>` or `<id>@<version>`. An ID alone means the newest
 	/// version the Node approves.
 	pub agent: Option<String>,
+	/// The place in the calling app that asks, as its manifest names it. Its
+	/// Agent is the one the app names or its approver chose (#1658 d46).
+	pub place: Option<String>,
 	/// Generation Policy id when requesting a Generated Agent (#1657 d19).
 	pub policy_id: Option<String>,
 	/// Why a Generated Agent is needed.
@@ -64,7 +71,8 @@ pub struct ScriptAgentCallInput {
 	pub output_schema: Option<Json<Value>>,
 	/// Key `agent.completed` carries. Only for `startAgent`, which needs it.
 	pub event_key: Option<String>,
-	/// The Thread to work in when the caller has no Run of its own.
+	/// The Thread to work in when the caller has no Run of its own. Without one,
+	/// a new Thread opens for the viewer.
 	pub thread_id: Option<ID>,
 	pub idempotency_key: Option<String>,
 }
@@ -90,9 +98,7 @@ pub(super) fn require_declared(scope: &AppCallerScope, target: &str) -> Result<(
 		.as_ref()
 		.is_some_and(|effects| !effects.allows_agent(target))
 	{
-		return Err(Error::Invalid(format!(
-			"declared effect 'agent:{target}' is required"
-		)));
+		return Err(UNDECLARED);
 	}
 	Ok(())
 }
@@ -141,9 +147,7 @@ fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target
 				draft,
 			})
 		}
-		_ => Err(Error::Invalid(
-			"specify exactly one of 'agent' or 'policy_id'".into(),
-		)),
+		_ => Err(Error::Invalid(ONE_TARGET.into())),
 	}
 }
 
@@ -174,19 +178,52 @@ fn description(prompt: &str, output_schema: Option<&Value>) -> String {
 	}
 }
 
-/// The Thread the Agent works in: the caller's own when it has a Run.
+/// The Thread the Agent works in: the caller's own when it has a Run. A screen
+/// has none, so without a named Thread one opens in `node` for the viewer
+/// (#1658 decision 22); the same idempotency key finds it again.
 async fn thread_of(
+	f: &Federation,
 	access: &mut Access,
 	scope: &AppCallerScope,
-	asked: Option<&ID>,
+	input: &ScriptAgentCallInput,
+	node: &NodeName,
 ) -> Result<Uuid> {
-	let asked = asked
+	let asked = input
+		.thread_id
+		.as_ref()
 		.map(|raw| Uuid::parse_str(raw.as_str()))
 		.transpose()
 		.map_err(|_| Error::Invalid("invalid thread_id UUID".into()))?;
 	let Some(run) = scope.run_id else {
-		return asked
-			.ok_or_else(|| Error::Invalid("a caller without a Run must give a thread_id".into()));
+		if let Some(asked) = asked {
+			return Ok(asked);
+		}
+		let tenant = access.identity.tenant.clone();
+		let subject = access.identity.subject.clone();
+		let id = match input.idempotency_key.as_deref() {
+			Some(key) => {
+				let id = keyed_id(
+					"agent-thread",
+					scope,
+					(&tenant, &subject),
+					&[node.as_str(), key],
+				);
+				match access.thread(id).await {
+					Ok(_) => return Ok(id),
+					Err(Error::NotFound(_)) => id,
+					Err(error) => return Err(error),
+				}
+			}
+			None => Uuid::new_v4(),
+		};
+		mutations::create(
+			&mut crate::bootstrap::thread_mutations(access, &f.store),
+			id,
+			&input.title,
+			Some(node),
+		)
+		.await?;
+		return Ok(id);
 	};
 	let own = run_metadata(access, run)
 		.await?
@@ -206,9 +243,20 @@ async fn dispatch(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
-	input: &ScriptAgentCallInput,
+	mut input: ScriptAgentCallInput,
 	event_key: Option<String>,
 ) -> Result<AgentCall> {
+	if let Some(place) = input.place.take() {
+		if input.agent.is_some() || input.policy_id.is_some() {
+			return Err(Error::Invalid(ONE_TARGET.into()));
+		}
+		input.agent = Some(agent_of_place(&f.store, identity, scope, &place).await?);
+	}
+	let input = &input;
+	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
+		let declared = require_declared(scope, asked);
+		audited(f, identity, scope, ("agent", &input.node), declared).await?;
+	}
 	let target = target(scope, input)?;
 	let node = node_of(scope, &input.node)?;
 	let output_schema = input
@@ -219,7 +267,7 @@ async fn dispatch(
 		jsonschema::validator_for(schema)
 			.map_err(|error| Error::Invalid(format!("invalid output_schema: {error}")))?;
 	}
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let call = create(
 		f,
 		&mut access,
@@ -271,7 +319,7 @@ async fn create(
 		request_keys::claim(&mut **access.tx, &tenant, node.as_str(), once).await?;
 	}
 	let key = once.map(|once| once.id.to_string());
-	let thread = thread_of(access, scope, input.thread_id.as_ref()).await?;
+	let thread = thread_of(f, access, scope, input, node).await?;
 	let task = mutations::create_task(
 		&mut crate::bootstrap::thread_mutations(access, &f.store),
 		thread,
@@ -383,7 +431,7 @@ pub async fn start_agent(
 	let event_key = normalize_event_key(input.event_key.as_deref())?.ok_or_else(|| {
 		Error::Invalid("startAgent requires a non-empty event_key for agent.completed".into())
 	})?;
-	let call = dispatch(f, identity, scope, &input, Some(event_key)).await?;
+	let call = dispatch(f, identity, scope, input, Some(event_key)).await?;
 	Ok(ScriptAgentResultObject {
 		task_id: call.task_id.into(),
 		run_id: call.run_id.map(Into::into),
@@ -412,7 +460,7 @@ pub async fn run_agent(
 	}
 	crate::http::waiting::admit(&identity.tenant)?;
 	let deadline = tokio::time::Instant::now() + timeout;
-	let call = dispatch(f, identity, scope, &input, None).await?;
+	let call = dispatch(f, identity, scope, input, None).await?;
 	loop {
 		match progress(f, &call).await? {
 			Progress::Answered => return answered(f, identity, scope, &call).await,
@@ -526,7 +574,7 @@ async fn answered(
 	scope: &AppCallerScope,
 	call: &AgentCall,
 ) -> Result<ScriptAgentResultObject> {
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let result = async {
 		let task = TaskRecord::objects()
 			.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))
@@ -625,6 +673,7 @@ mod tests {
 		ScriptAgentCallInput {
 			node: "default".into(),
 			agent: agent.map(str::to_owned),
+			place: None,
 			policy_id: policy.map(str::to_owned),
 			reason: None,
 			draft: draft.map(Json),

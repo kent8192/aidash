@@ -3,6 +3,7 @@ import { OriginalReferences } from "../capabilities/configuration";
 import { ScratchSpacesSettings } from "../scratch-spaces";
 import { SafetyStopPanel } from "./safety-stop";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
   Boxes,
@@ -11,6 +12,7 @@ import {
   ChevronRight,
   Container,
   KeyRound,
+  LayoutGrid,
   Library,
   Plus,
   Search,
@@ -71,6 +73,28 @@ import { ProviderCredentialsPage } from "../provider-credentials";
 import { RecordView } from "../record-view";
 import { DutiesPanel } from "../duties";
 import { SemanticPage } from "../semantic";
+import { TenantAppsAdminPage } from "../tenant-apps/admin-page";
+import {
+  createAppPlacement,
+  deleteAppPlacement,
+  installMarketplaceAppFile,
+  publishAppVersion,
+  listPlacementAudit,
+  listTenantApps,
+  openAppTrial,
+  selectServingVersion,
+  setAppAlwaysOn,
+  updateAppPlacement,
+  withdrawAppVersion,
+} from "../tenant-apps/api";
+import { tenantAppsCopy } from "../tenant-apps/copy";
+import {
+  buildOpenTargetRoute,
+  type AppPlacement,
+  type PlacementAuditEntry,
+} from "../tenant-apps/model";
+import { AppTrial } from "../tenant-apps/trial";
+import type { Theme } from "../theme";
 import type { State } from "../types";
 import { Badge, Empty, Panel, useEntityName, useI18n } from "../ui";
 import { collaborationCopy } from "./copy";
@@ -99,6 +123,7 @@ const sectionIcons: Partial<Record<SettingsSection, LucideIcon>> = {
   approvals: ShieldCheck,
   schedules: CalendarClock,
   siteSignins: LogIn,
+  apps: LayoutGrid,
 };
 
 const listCopy = {
@@ -119,7 +144,13 @@ const listCopy = {
 function useSectionLabel() {
   const { t, locale } = useI18n();
   return (section: SettingsSection) =>
-    section === "node" ? (locale === "ja-JP" ? "一般" : "General") : t(section);
+    section === "node"
+      ? locale === "ja-JP"
+        ? "一般"
+        : "General"
+      : section === "apps"
+        ? tenantAppsCopy[locale].apps
+        : t(section);
 }
 
 function SettingsFrame({
@@ -533,6 +564,164 @@ function TenantRegistry({
   );
 }
 
+function TenantAppsSection({
+  data,
+  node,
+  availableNodes,
+  onOpenPlacement,
+  theme,
+}: {
+  data: State;
+  node: string;
+  availableNodes: readonly string[];
+  onOpenPlacement?: (placement: AppPlacement) => void;
+  theme: Theme;
+}) {
+  const { locale } = useI18n();
+  const copy = tenantAppsCopy[locale];
+  const client = useQueryClient();
+  const { can, assignable } = useTenantActions(data.access);
+  const [trial, setTrial] = useState<{
+    placement: AppPlacement;
+    approved: boolean;
+  } | null>(null);
+  const appsQuery = useQuery({
+    queryKey: ["tenant-apps", node],
+    queryFn: ({ signal }) => listTenantApps(node || undefined, signal),
+    retry: false,
+  });
+  const placements = (appsQuery.data ?? []).flatMap((app) => app.placements);
+  const auditQueries = useQueries({
+    queries: placements.map((placement) => ({
+      queryKey: ["app-placement-audit", placement.id],
+      queryFn: ({ signal }) => listPlacementAudit(placement.id, signal),
+      staleTime: 30_000,
+      retry: false,
+    })),
+  });
+  const auditByPlacement: Record<string, readonly PlacementAuditEntry[]> = {};
+  placements.forEach((placement, index) => {
+    const entries = auditQueries[index]?.data;
+    if (entries) auditByPlacement[placement.id] = entries;
+  });
+  const invalidateApps = async (placementId?: string) => {
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["tenant-apps"] }),
+      client.invalidateQueries({ queryKey: ["app-placements"] }),
+      ...(placementId
+        ? [
+            client.invalidateQueries({
+              queryKey: ["app-placement-audit", placementId],
+            }),
+          ]
+        : []),
+    ]);
+  };
+  if (appsQuery.isError) {
+    return (
+      <Alert retry={() => void appsQuery.refetch()} retryLabel={copy.retry}>
+        {copy.genericError}
+      </Alert>
+    );
+  }
+  if (appsQuery.isPending) return <Loading />;
+  if (trial)
+    return (
+      <AppTrial
+        placement={trial.placement}
+        approved={trial.approved}
+        node={node}
+        theme={theme}
+        serve={async () => {
+          await selectServingVersion(
+            trial.placement.app_id,
+            trial.placement.serving_version ?? "",
+          );
+          await invalidateApps();
+          setTrial(null);
+        }}
+        onOpenTarget={(message) => {
+          window.open(
+            buildOpenTargetRoute(
+              message,
+              node,
+              data.access.kind === "subject" ? data.access.tenant : "",
+            ),
+            "_blank",
+            "noopener",
+          );
+        }}
+        onClose={() => setTrial(null)}
+      />
+    );
+  const canInstall = can("marketplace.install") && can("registry.create");
+  return (
+    <TenantAppsAdminPage
+      apps={appsQuery.data}
+      node={node}
+      availableNodes={availableNodes}
+      assignableGroups={assignable}
+      canManageTenantPlacements={can("policy.update")}
+      auditByPlacement={auditByPlacement}
+      onSelectServingVersion={async (appId, version) => {
+        await selectServingVersion(appId, version);
+        await invalidateApps();
+      }}
+      onToggleAlwaysOn={async (appId, alwaysOn) => {
+        await setAppAlwaysOn(appId, alwaysOn);
+        await invalidateApps();
+      }}
+      onWithdrawVersion={async (appId, version, reason) => {
+        await withdrawAppVersion(appId, version, reason);
+        await invalidateApps();
+      }}
+      onTryVersion={async (app, version, input) => {
+        const placement = await openAppTrial(app.id, version.version, input);
+        setTrial({ placement, approved: version.approved });
+      }}
+      onPublishVersion={async (appId, version, input) => {
+        await publishAppVersion(appId, version, input);
+        await client.invalidateQueries({ queryKey: ["marketplace"] });
+      }}
+      onCreatePlacement={async (values) => {
+        await createAppPlacement({
+          app_id: values.app_id,
+          scope: values.scope,
+          node: values.node,
+          allowed_nodes: values.allowed_nodes,
+          name: values.name,
+          settings: values.settings,
+          viewer_restriction: values.viewer_restriction,
+        });
+        await invalidateApps();
+      }}
+      onUpdatePlacement={async (placementId, values) => {
+        await updateAppPlacement(placementId, {
+          name: values.name,
+          allowed_nodes: values.allowed_nodes,
+          settings: values.settings,
+          viewer_restriction: values.viewer_restriction,
+          expected_revision: values.expected_revision,
+        });
+        await invalidateApps(placementId);
+      }}
+      onDeletePlacement={async (placementId) => {
+        await deleteAppPlacement(placementId);
+        await invalidateApps(placementId);
+      }}
+      onOpenPlacement={(placement) => onOpenPlacement?.(placement)}
+      onInstallFile={
+        canInstall
+          ? async (file) => {
+              await installMarketplaceAppFile(file);
+              await invalidateApps();
+            }
+          : undefined
+      }
+    />
+  );
+}
+
 export function Configuration({
   data,
   section,
@@ -542,6 +731,8 @@ export function Configuration({
   integration,
   channel,
   focus,
+  onOpenPlacement,
+  theme,
 }: {
   data: State;
   section: SettingsSection;
@@ -551,6 +742,8 @@ export function Configuration({
   integration?: IntegratedView;
   channel?: string;
   focus?: string;
+  onOpenPlacement?: (placement: AppPlacement) => void;
+  theme: Theme;
 }) {
   const { t, locale } = useI18n();
   const { can } = useTenantActions(data.access);
@@ -742,6 +935,15 @@ export function Configuration({
             ) : (
               <Notice role="status">{approvalCopy[locale].personalOnly}</Notice>
             ))}
+          {section === "apps" && data.access.kind === "subject" && (
+            <TenantAppsSection
+              data={data}
+              node={selectedNode?.name ?? ""}
+              availableNodes={nodeSelection.nodes.map((item) => item.name)}
+              onOpenPlacement={onOpenPlacement}
+              theme={theme}
+            />
+          )}
           {section === "node" && (
             <>
               {admin && (

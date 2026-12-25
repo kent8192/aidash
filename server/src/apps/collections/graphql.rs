@@ -27,12 +27,13 @@ use super::repository::{
 use super::service::{self, CallContext, RecordsCaller, open_app_access};
 use crate::{
 	Error,
+	apps::tenant_apps::agents::{AppAgentObject, app_agents},
 	authorization::identity::{Actor, SubjectIdentity},
 	federation::Federation,
 	store::Store,
 };
 use aidash_application::collections::RecordWriteOp;
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope, DeclaredEffect};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
@@ -59,37 +60,12 @@ pub struct GraphqlContext {
 	pub request_locale: Option<String>,
 }
 
-fn map_app_error(err: Error) -> async_graphql::Error {
-	let code = match err {
-		Error::ForbiddenBecause(_) => "FORBIDDEN",
-		Error::Unauthorized => "UNAUTHORIZED",
-		Error::NotFound(_) => "NOT_FOUND",
-		Error::Conflict(_) => "CONFLICT",
-		Error::Invalid(_) => "INVALID",
-		_ => "INTERNAL",
-	};
-	async_graphql::Error::new(err.to_string()).extend_with(|_, e| {
-		e.set("code", code);
-	})
-}
-
 async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
-	let policy_revision = match open_app_access(&gql.store, &gql.identity).await {
-		Ok(access) => {
-			let rev = access.snapshot.revision;
-			let _ = access.finish(Ok(())).await;
-			rev
-		}
-		Err(_) => 0,
-	};
-	aidash_data::audit_denial(
+	aidash_data::audit_refusal(
 		&gql.store,
-		&gql.identity.tenant,
-		policy_revision,
-		&gql.identity.subject,
+		&gql.identity,
 		gql.scope.app_version_id,
-		kind,
-		node,
+		(kind, node),
 		reason,
 	)
 	.await;
@@ -101,19 +77,28 @@ async fn enforce_records_read<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_read().is_err() {
 		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
-	if gql.scope.require_node(&node_name).is_err() {
+	if gql
+		.scope
+		.require_node_read(&node_name, &DeclaredEffect::RecordsRead)
+		.is_err()
+	{
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
-	Ok(RecordsCaller::app(&gql.identity, &gql.call_context, true))
+	Ok(RecordsCaller::app(
+		&gql.identity,
+		&gql.call_context,
+		Some(&gql.scope),
+		true,
+	))
 }
 
 async fn enforce_records_write<'a>(
@@ -123,7 +108,7 @@ async fn enforce_records_write<'a>(
 ) -> async_graphql::Result<RecordsCaller<'a>> {
 	if gql.scope.require_records_write().is_err() {
 		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
@@ -131,7 +116,7 @@ async fn enforce_records_write<'a>(
 		.map_err(|err| invalid_error(err.to_string()))?;
 	if gql.scope.require_node(&node_name).is_err() {
 		audit_records_denial(gql, "records:write", node, "placement_scope").await;
-		return Err(map_app_error(Error::ForbiddenBecause(
+		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		)));
 	}
@@ -152,7 +137,12 @@ async fn enforce_records_write<'a>(
 	if reads_existing {
 		enforce_records_read(gql, node).await
 	} else {
-		Ok(RecordsCaller::app(&gql.identity, &gql.call_context, false))
+		Ok(RecordsCaller::app(
+			&gql.identity,
+			&gql.call_context,
+			Some(&gql.scope),
+			false,
+		))
 	}
 }
 
@@ -177,7 +167,7 @@ fn write_context(
 			)
 		})
 		.transpose()
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 	Ok(CallContext {
 		write_key,
 		..gql.call_context.clone()
@@ -223,6 +213,7 @@ fn parse_aidash_params(
 	Ok(AidashQueryParams {
 		include_total: ctx.look_ahead().field("total").exists(),
 		include_items: ctx.look_ahead().field("items").exists(),
+		complete: false,
 		node,
 		filter: parse_filter(filter)?,
 		sort: parse_sort_specs(sort)?,
@@ -810,6 +801,15 @@ pub struct AppNotificationObject {
 	pub read_at: Option<String>,
 }
 
+/// Which notice `notify` left in the bell. `deduplicated` when its key had sent
+/// that one before; what it says is not told again.
+#[derive(Debug, Clone, SimpleObject)]
+pub struct NoticeReceiptObject {
+	pub id: ID,
+	pub created_at: String,
+	pub deduplicated: bool,
+}
+
 impl From<AppNotificationView> for AppNotificationObject {
 	fn from(view: AppNotificationView) -> Self {
 		Self {
@@ -842,11 +842,13 @@ fn invalid_error(message: impl Into<String>) -> async_graphql::Error {
 }
 
 fn map_error(err: CollectionsError) -> async_graphql::Error {
-	let message = err.to_string();
-	let code = match err.code() {
-		Some(code) => code.as_str(),
-		None => "INTERNAL",
+	let code = err.code();
+	let err = match err {
+		CollectionsError::Server(err) if code.is_none() => return app_api_script::gql_error(err),
+		err => err,
 	};
+	let message = err.to_string();
+	let code = code.map_or(AppApiErrorCode::Internal.as_str(), |code| code.as_str());
 	let details = err.details().cloned();
 	async_graphql::Error::new(message).extend_with(|_, e| {
 		e.set("code", code);
@@ -1035,6 +1037,17 @@ pub enum RuleKindGql {
 	Required,
 	Type,
 	Reference,
+}
+
+/// Which Tasks a list is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Enum)]
+#[graphql(name = "TaskCoverage")]
+pub enum TaskCoverageGql {
+	/// Those the viewer can read.
+	#[default]
+	Visible,
+	/// Every Task of the Tenant. Refused when one of them cannot be read.
+	Complete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
@@ -1312,7 +1325,7 @@ impl RecordVersionObject {
 		let value =
 			aidash_data::load_run_for_version(&gql.federation, &gql.identity, &gql.scope, run_id)
 				.await
-				.map_err(map_app_error)?;
+				.map_err(app_api_script::gql_error)?;
 		Ok(value.map(Into::into))
 	}
 
@@ -1330,7 +1343,7 @@ impl RecordVersionObject {
 			&self.parsed_evidence,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(items.into_iter().map(Into::into).collect())
 	}
 }
@@ -1407,6 +1420,14 @@ impl From<BatchOpOutcome> for BatchOpOutcomeObject {
 	}
 }
 
+#[derive(Debug, Clone, SimpleObject)]
+pub struct PlacementSettingsObject {
+	pub placement_id: Option<ID>,
+	pub node: Option<String>,
+	pub name: String,
+	pub settings: Json<Value>,
+}
+
 pub struct QueryRoot;
 
 #[Object]
@@ -1419,9 +1440,62 @@ impl QueryRoot {
 		})
 	}
 
-	async fn placement_settings(&self, ctx: &Context<'_>) -> async_graphql::Result<Json<Value>> {
+	async fn placement_settings(
+		&self,
+		ctx: &Context<'_>,
+	) -> async_graphql::Result<Option<PlacementSettingsObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		Ok(Json(gql.scope.placement_settings.clone()))
+		let Some(placement) = gql.scope.placement.as_ref() else {
+			return Ok(None);
+		};
+		if let Some(placement_id) = placement.placement_id() {
+			let mut access = open_app_access(&gql.store, &gql.identity, &gql.scope)
+				.await
+				.map_err(app_api_script::gql_error)?;
+			let spec = crate::apps::tenant_apps::trials::spec_of_place(
+				&mut **access.tx,
+				&gql.identity.tenant,
+				&gql.identity.subject,
+				placement_id,
+			)
+			.await;
+			let spec = access
+				.finish(spec)
+				.await
+				.map_err(app_api_script::gql_error)?;
+			return Ok(spec.map(|spec| PlacementSettingsObject {
+				placement_id: Some(ID(spec.id.to_string())),
+				node: spec.node.map(|node| node.to_string()),
+				name: spec.name,
+				settings: Json(spec.settings),
+			}));
+		}
+		let node = match placement {
+			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),
+			aidash_domain::app_api::PlacementScope::Tenant { .. } => None,
+		};
+		Ok(Some(PlacementSettingsObject {
+			placement_id: placement.placement_id().map(|id| ID(id.to_string())),
+			node,
+			name: String::new(),
+			settings: Json(gql.scope.placement_settings.clone()),
+		}))
+	}
+
+	/// The Agents the calling app asks, and whether this person can use each on
+	/// `node`. A button of an unavailable one is disabled (#1658 d46).
+	async fn app_agents(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Vec<AppAgentObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let listed = async {
+			let node = app_api_script::node_of(&gql.scope, &node)?;
+			app_agents(&gql.store, &gql.identity, &gql.scope, &node).await
+		}
+		.await;
+		listed.map_err(app_api_script::gql_error)
 	}
 
 	async fn tasks(
@@ -1432,12 +1506,14 @@ impl QueryRoot {
 		sort: Option<Vec<SortSpecInput>>,
 		limit: Option<i32>,
 		offset: Option<i32>,
+		#[graphql(default)] coverage: TaskCoverageGql,
 	) -> async_graphql::Result<AidashTaskPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		let mut params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		params.complete = coverage == TaskCoverageGql::Complete;
 		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashTaskPageObject::from(page))
 	}
 
@@ -1454,7 +1530,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_runs(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashRunPageObject::from(page))
 	}
 
@@ -1469,7 +1545,7 @@ impl QueryRoot {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let report = aidash_data::work_report(&gql.federation, &gql.identity, &gql.scope, &node)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(Json(report))
 	}
 
@@ -1499,7 +1575,7 @@ impl QueryRoot {
 			},
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashDriveObject::from(value))
 	}
 
@@ -1522,7 +1598,7 @@ impl QueryRoot {
 			ctx.look_ahead().field("agents").exists(),
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashPeopleObject::from(value))
 	}
 
@@ -1549,7 +1625,7 @@ impl QueryRoot {
 			parse_non_negative(firing_offset, "firingOffset")?,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashDutyPageObject::from(page))
 	}
 
@@ -1566,7 +1642,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_decisions(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashDecisionPageObject::from(page))
 	}
 
@@ -1583,7 +1659,7 @@ impl QueryRoot {
 		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_spend(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
-			.map_err(map_app_error)?;
+			.map_err(app_api_script::gql_error)?;
 		Ok(AidashSpendPageObject::from(page))
 	}
 
@@ -1605,7 +1681,7 @@ impl QueryRoot {
 			},
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(AidashSettingsObject::from(value))
 	}
 
@@ -1623,7 +1699,7 @@ impl QueryRoot {
 			parsed_limit,
 		)
 		.await
-		.map_err(map_app_error)?;
+		.map_err(app_api_script::gql_error)?;
 		Ok(items.into_iter().map(AppNotificationObject::from).collect())
 	}
 
@@ -1886,25 +1962,33 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
 	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
+	/// A repeat with the same `idempotencyKey` sends nothing and returns the ID and time of the
+	/// first notice. The key belongs to the person and to the Duty or app that sends.
 	async fn notify(
 		&self,
 		ctx: &Context<'_>,
 		title: String,
 		body: String,
 		link: Option<String>,
-	) -> async_graphql::Result<AppNotificationObject> {
+		idempotency_key: Option<String>,
+	) -> async_graphql::Result<NoticeReceiptObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let notice = aidash_data::send_notification(
+		let receipt = aidash_data::send_notification(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
 			&title,
 			&body,
 			link.as_deref(),
+			idempotency_key.as_deref(),
 		)
 		.await
-		.map_err(map_app_error)?;
-		Ok(AppNotificationObject::from(notice))
+		.map_err(app_api_script::gql_error)?;
+		Ok(NoticeReceiptObject {
+			id: ID(receipt.id.to_string()),
+			created_at: receipt.created_at.to_rfc3339(),
+			deduplicated: receipt.deduplicated,
+		})
 	}
 
 	/// Marks one of the acting person's notifications as read.
@@ -1917,7 +2001,7 @@ impl MutationRoot {
 		let notice_id = parse_uuid(&id, "id")?;
 		aidash_data::mark_notification_read(&gql.federation, &gql.identity, &gql.scope, notice_id)
 			.await
-			.map_err(map_app_error)
+			.map_err(app_api_script::gql_error)
 	}
 
 	async fn create_collection(
@@ -2546,7 +2630,7 @@ pub async fn graphql(
 				"data": null,
 				"errors": [{
 					"message": format!("failed to serialize GraphQL response: {err}"),
-					"extensions": { "code": "INTERNAL" }
+					"extensions": { "code": AppApiErrorCode::Internal.as_str() }
 				}]
 			});
 			return Ok(Response::ok()

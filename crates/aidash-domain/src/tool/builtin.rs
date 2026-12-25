@@ -182,6 +182,12 @@ builtin_tools! {
 		AgentCreate = "agent_create",
 		GenerationPolicySet = "generation_policy_set",
 		NodeRegistration = "node_registration",
+		AppFind = "app_find",
+		AppRequest = "app_request",
+		AppPlace = "app_place",
+		AppScaffold = "app_scaffold",
+		AppValidate = "app_validate",
+		AppRegister = "app_register",
 		ExternalAgentDelegate = "external_agent_delegate",
 		BrowserNavigate = "browser_navigate",
 		BrowserNavigateBack = "browser_navigate_back",
@@ -248,6 +254,9 @@ impl BuiltinTool {
 			| Self::QueueWaveRead
 			| Self::AidashApiCatalog
 			| Self::TenantOverview
+			| Self::AppFind
+			| Self::AppScaffold
+			| Self::AppValidate
 			| Self::BrowserSnapshot
 			| Self::BrowserWaitFor
 			| Self::BrowserTakeScreenshot => ToolEffect::ReadOnly,
@@ -325,7 +334,11 @@ impl BuiltinTool {
 			| Self::CollectionRuleSet
 			| Self::NodeCreate
 			| Self::NodeDelete
+			// `app_find` shows neither an Approval Request nor a Placement.
+			| Self::AppRequest
+			| Self::AppPlace
 			| Self::WebRequest => ToolEffect::Unsafe(Settles::Person),
+			Self::AppRegister => ToolEffect::Unsafe(Settles::Reading(BuiltinTool::AppFind)),
 			Self::DutyCreate | Self::DutyUpdate | Self::DutyDelete => {
 				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList))
 			}

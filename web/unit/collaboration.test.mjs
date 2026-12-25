@@ -104,6 +104,7 @@ test("undocumented views open their existing contextual owner", () => {
     "approvals",
     "schedules",
     "siteSignins",
+    "apps",
   ]);
 });
 test("legacy conversation and threads routes lead to collaboration", () => {

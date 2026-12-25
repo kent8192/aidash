@@ -598,6 +598,7 @@ fn a_definition_checks_its_router_and_watcher() {
 			source: "echo '[]'".into(),
 		}),
 		every_seconds: 30,
+		cron: None,
 		while_busy: events::WhileBusy::Skip,
 	});
 	assert!(definition.validate(at("2026-11-19T00:00:00Z")).is_err());
@@ -698,7 +699,9 @@ fn naming_a_script_tool_replaces_inline_code_and_back() {
 		Some(scripts::Program::Tool("route@1.0.0"))
 	);
 	assert_eq!(
-		named.watcher_program(),
+		named
+			.watcher_program()
+			.map(|(program, watcher)| (program, watcher.every_seconds)),
 		Some((scripts::Program::Tool("poll@1.0.0"), 300))
 	);
 	assert_eq!(

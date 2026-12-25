@@ -48,6 +48,7 @@ fn openapi_for(offering: aidash_domain::offering::Offering) -> Result<OpenApiSch
 	apps::drives::views::openapi(&mut contracts, &mut document)?;
 	apps::uploads::views::openapi(&mut contracts, &mut document)?;
 	apps::collections::openapi::register(&mut contracts, &mut document)?;
+	apps::tenant_apps::openapi::register(&mut contracts, &mut document)?;
 	apps::execution::capabilities::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::workspaces::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::execution::generation::serializers::openapi::register(&mut contracts, &mut document)?;

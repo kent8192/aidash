@@ -152,7 +152,7 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 		.filter(|(reference, digest)| actual.get(*reference) != Some(*digest))
 		.map(|(reference, _)| (reference, actual.get(reference)))
 		.collect();
-	assert!(changed.is_empty(), "{changed:?}");
+	assert!(changed.is_empty(), "{changed:#?}");
 	for entry in pinned_declarations(&validation, NODE).unwrap() {
 		let reference = format!("{}@{}", entry.id, entry.version);
 		if expected.contains_key(&reference) {
@@ -865,7 +865,7 @@ async fn discovery_pins_survive_fresh_seed_upgrade_and_restart() {
 			writer.insert_definition(&pins[0]).await.unwrap();
 		}
 		for _ in 0..2 {
-			seed(&mut writer, &validation, NODE).await.unwrap();
+			seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 			for (version, node, skill) in [
 				("1.1.0", false, false),
 				("1.2.0", true, false),
@@ -894,9 +894,9 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 	for entry in &original {
 		writer.insert_definition(entry).await.unwrap();
 	}
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let mut fresh = Writer::default();
-	seed(&mut fresh, &validation, NODE).await.unwrap();
+	seed(&mut fresh, &validation, NODE, &[]).await.unwrap();
 	for id in aidash_domain::registry::bindings::builtin_skills::IDS {
 		let upgraded = writer.definition(id, "1.0.0").await.unwrap();
 		assert_eq!(upgraded, fresh.definition(id, "1.0.0").await.unwrap());
@@ -946,7 +946,7 @@ async fn the_seeded_conductor_fits_its_eager_schemas_in_a_128k_model() {
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	// The production Binding catalog supplies these canonical definitions
 	// outside the Tenant's seeded Registry.
 	for entry in aidash_domain::registry::bindings::memory_defaults::definitions().unwrap() {
@@ -1022,7 +1022,7 @@ async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_defa
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let agent: Entry = serde_json::from_value(json!({
 		"id":"author", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Author"}, "description":{"en":"Write Skills"},
@@ -1103,7 +1103,7 @@ async fn seeding_preserves_the_pinned_task_outcome_declaration() {
 	let saved = saved_task_outcome();
 	let mut writer = Writer::default();
 	writer.insert_definition(&saved).await.unwrap();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(
 		writer.definition(&saved.id, &saved.version).await.unwrap(),
 		saved
@@ -1159,7 +1159,7 @@ async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 	let mut writer = Writer::default();
 	writer.insert_definition(&stale).await.unwrap();
 
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 
 	assert_eq!(
 		writer
@@ -1181,7 +1181,7 @@ async fn seeding_installs_and_repairs_legacy_agent_discovery() {
 		.unwrap()
 		.unwrap();
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(
 		writer
 			.definition(&reference.id, &reference.version)
@@ -1193,7 +1193,7 @@ async fn seeding_installs_and_repairs_legacy_agent_discovery() {
 	let mut old = expected.clone();
 	old.description.insert("en".into(), "Another build".into());
 	writer.insert_definition(&old).await.unwrap();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let saved = writer
 		.definition(&reference.id, &reference.version)
 		.await
@@ -1210,7 +1210,7 @@ async fn seeding_replaces_an_old_file_reader_variant_with_the_builds() {
 	let mut writer = Writer::default();
 	writer.insert_definition(&variant).await.unwrap();
 
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 
 	assert_eq!(
 		writer
@@ -1284,7 +1284,7 @@ async fn seeding_restores_the_pinned_playbook_related_tool_declarations(#[case] 
 		writer.insert_definition(&saved).await.unwrap();
 		duty_tools.push(saved);
 	}
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 
 	assert_eq!(
 		writer
@@ -1311,7 +1311,7 @@ async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 	for entry in &original {
 		writer.insert_definition(entry).await.unwrap();
 	}
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let current = entries(&validation, NODE).unwrap();
 	for entry in original {
 		assert_eq!(
@@ -1333,7 +1333,7 @@ async fn seeding_an_existing_registry_preserves_old_workspace_declarations() {
 async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let seeded = writer.entries.len();
 	let embedding = tenant_default_embedding().unwrap();
 	assert_eq!(
@@ -1359,7 +1359,7 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 		source
 	);
 	assert!(seeded > entries(&validation, NODE).unwrap().len());
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(writer.entries.len(), seeded);
 	// Another document under the same identity is replaced by the build's.
 	let mut changed = embedding.clone();
@@ -1367,7 +1367,7 @@ async fn seeding_adds_the_default_embedding_to_every_registry_and_repeats_safely
 	writer
 		.entries
 		.insert((changed.id.clone(), changed.version.clone()), changed);
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(
 		writer
 			.definition(&embedding.id, &embedding.version)
@@ -1410,7 +1410,7 @@ async fn preinstalled_office_skills_stay_out_of_the_system_catalog() {
 		reject_owner_definition(&entry).unwrap();
 		writer.entries.remove(&(id.into(), "1.0.0".into()));
 	}
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert!(
 		!writer
 			.entries
@@ -1436,7 +1436,7 @@ async fn seeding_keeps_the_original_workspace_read_and_adds_a_new_version() {
 	writer
 		.entries
 		.insert((old.id.clone(), old.version.clone()), old.clone());
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(
 		writer.definition(&old.id, &old.version).await.unwrap(),
 		*old
@@ -1477,7 +1477,7 @@ impl CoreToolCatalog for PackageContracts {
 async fn offered_packages_pin_current_and_legacy_versions_without_granting_approval() {
 	let runner = DefinitionValidation::new(Arc::new(PackageContracts("core.")));
 	let mut writer = Writer::default();
-	seed(&mut writer, &runner, NODE).await.unwrap();
+	seed(&mut writer, &runner, NODE, &[]).await.unwrap();
 	let pinned = pinned_declarations(&runner, NODE)
 		.unwrap()
 		.collect::<Vec<_>>();
@@ -1529,8 +1529,8 @@ async fn page_reading_2_0_0_leaves_the_earlier_bundle_bytes_alone() {
 	writer
 		.entries
 		.insert((old.id.clone(), old.version.clone()), old.clone());
-	seed(&mut writer, &validation, NODE).await.unwrap();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	assert_eq!(writer.entries[&(old.id.clone(), "1.1.0".into())], old);
 	let current = &writer.entries[&(old.id.clone(), packages::PAGE_READING_VERSION.into())];
 	assert_eq!(current.config["members"].as_array().unwrap().len(), 1);
@@ -1858,8 +1858,8 @@ fn migration_keeps_the_prior_conductors_input_room_for_graph_edits() {
 async fn topology_migration_tools_bump_to_1_3_0_and_preserve_prior_pinned_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 
 	for id in ["aidash.topology_check", "aidash.topology_apply"] {
 		let current = writer.definition(id, "1.3.0").await.unwrap();
@@ -1939,8 +1939,8 @@ async fn each_builtin_agent_is_seeded_and_canonical() {
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	for id in agents::IDS {
 		let entry = writer.definition(id, agents::VERSION).await.unwrap();
 		assert!(is_builtin(&entry), "{id}");
@@ -1982,7 +1982,7 @@ async fn script_runner_is_seeded_model_less_and_binds_only_sandbox_interpreters(
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
-	seed(&mut writer, &validation, NODE).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
 	let entry = writer
 		.definition(agents::SCRIPT_RUNNER_ID, agents::SCRIPT_RUNNER_VERSION)
 		.await
@@ -2011,4 +2011,70 @@ async fn script_runner_is_seeded_model_less_and_binds_only_sandbox_interpreters(
 	let mut changed = entry;
 	changed.config["instructions"] = json!("Different instructions");
 	assert!(!is_builtin(&changed));
+}
+
+/// The bundled tools of a built-in app `aidash.board` at `version`.
+fn app_tools(version: &str) -> Vec<Entry> {
+	let manifest: aidash_domain::apps::AppManifest = serde_json::from_value(json!({
+		"schema_version": 1, "id": "aidash.board", "version": version, "name": "Board",
+		"source": "builtin", "entry": "server.ts", "settings_schema": {"type": "object"},
+		"bundled_tools": [{
+			"name": "count-rows", "runtime": "python", "entry": "tools/count.py",
+			"declared_effects": ["records:write"],
+			"examples": [{"name": "refuses", "input": {}, "expected_error": "node"}],
+		}],
+	}))
+	.unwrap();
+	crate::apps::bundled_tool_entries(&manifest, NODE, |path| {
+		(path == "tools/count.py").then(|| "raise SystemExit('node')".into())
+	})
+	.unwrap()
+}
+
+#[tokio::test]
+async fn built_in_app_tools_are_seeded_and_need_no_approval() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE, &app_tools("1.0.0"))
+		.await
+		.unwrap();
+	seed(&mut writer, &validation, NODE, &app_tools("1.1.0"))
+		.await
+		.unwrap();
+	// A Duty pins the earlier release's version, so it stays.
+	for version in ["1.0.0", "1.1.0"] {
+		let stored = writer
+			.definition("aidash.board.count-rows", version)
+			.await
+			.unwrap();
+		validation.validate_in(&stored, false).unwrap();
+		assert!(approval_exempt(&stored));
+		assert!(can_admit_without_catalog_approval(&stored));
+		assert!(may_have_implicit_approval(&EntityRef::from(&stored)));
+		assert!(reject_owner_definition(&stored).is_err());
+	}
+}
+
+#[tokio::test]
+async fn only_a_built_in_apps_own_tool_is_exempt() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let tool = app_tools("1.0.0").remove(0);
+	let mut other_app = tool.clone();
+	other_app.config["transport"]["bundled_app"]["id"] = json!("aidash.other");
+	let mut other_version = tool.clone();
+	other_version.config["transport"]["bundled_app"]["version"] = json!("2.0.0");
+	let mut unbundled = tool.clone();
+	unbundled.config["transport"]
+		.as_object_mut()
+		.unwrap()
+		.remove("bundled_app");
+	let mut marketplace = tool;
+	marketplace.id = "acme.board.count-rows".into();
+	marketplace.config["transport"]["bundled_app"]["id"] = json!("acme.board");
+	for entry in [other_app, other_version, unbundled, marketplace.clone()] {
+		assert!(!is_builtin_app_tool(&entry), "{}", entry.config);
+		let refused = seed(&mut Writer::default(), &validation, NODE, &[entry]).await;
+		assert!(refused.is_err());
+	}
+	assert!(reject_owner_definition(&marketplace).is_err());
 }

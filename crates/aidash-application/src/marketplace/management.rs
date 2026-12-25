@@ -11,6 +11,8 @@ use serde_json::json;
 
 pub struct BrowseQuery {
 	pub q: String,
+	/// Only packages of this kind.
+	pub kind: Option<String>,
 	pub offset: usize,
 	pub limit: usize,
 }
@@ -42,6 +44,13 @@ pub async fn browse(
 		let exhausted = candidates.len() < 64;
 		for (key, candidate) in candidates {
 			cursor = key;
+			if input
+				.kind
+				.as_ref()
+				.is_some_and(|kind| *kind != candidate.kind)
+			{
+				continue;
+			}
 			let result = async {
 				scope
 					.require(&scope.package_resource(&candidate), "marketplace.browse")

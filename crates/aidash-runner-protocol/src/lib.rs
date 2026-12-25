@@ -370,6 +370,7 @@ pub struct CommandRefusal {
 	pub status: Option<String>,
 }
 
+pub mod app_pod;
 pub mod canonical;
 pub mod control;
 pub mod isolated;

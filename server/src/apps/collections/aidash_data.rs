@@ -11,7 +11,9 @@
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
-use super::service::open_app_access;
+use super::aidash_models::AppNotificationRow;
+use super::data_flows::open_app_output;
+use super::service::{begin_app_access, open_app_access};
 use crate::{
 	Error, Result,
 	apps::{
@@ -23,7 +25,10 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban, reports},
+		workspaces::{
+			models::Thread,
+			repositories::{duties as duty_repo, kanban, reports},
+		},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -34,8 +39,8 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
-		AidashDataKind, AppCallerKind, AppCallerScope, validate_notification_link,
-		validate_notification_text,
+		AidashDataKind, AppCallerKind, AppCallerScope, DeclaredEffect, flows::FlowDestination,
+		validate_notification_link, validate_notification_text,
 	},
 	collections::{
 		DEFAULT_PAGE_LIMIT, EvidenceRef, FieldValueType, FilterExpr, SortDirection, SortSpec,
@@ -54,9 +59,9 @@ use aidash_domain::{
 	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -109,6 +114,35 @@ pub async fn audit_denial(
 		.await;
 }
 
+/// [`audit_denial`] under the policy revision that holds now.
+pub async fn audit_refusal(
+	store: &Store,
+	identity: &SubjectIdentity,
+	app_version_id: Option<Uuid>,
+	(kind, node): (&str, &str),
+	reason: &str,
+) {
+	let policy_revision = match begin_app_access(store, identity).await {
+		Ok(access) => {
+			let revision = access.snapshot.revision;
+			let _ = access.finish(Ok(())).await;
+			revision
+		}
+		Err(_) => 0,
+	};
+	audit_denial(
+		store,
+		&identity.tenant,
+		policy_revision,
+		&identity.subject,
+		app_version_id,
+		kind,
+		node,
+		reason,
+	)
+	.await;
+}
+
 /// Records a Drive entry read dependency in `drive_run_reads` (projected as
 /// `"drive_file"` by `AuthorizationRunRead::for_run`) so single-file privacy
 /// or producer withdrawal hides the calling Run's outputs (#1866 d4, d14).
@@ -158,6 +192,8 @@ pub async fn record_drive_entry_read(
 pub struct AidashQueryParams {
 	pub include_total: bool,
 	pub include_items: bool,
+	/// Every Task of the Tenant or a refusal (`coverage: COMPLETE`).
+	pub complete: bool,
 	pub node: Option<String>,
 	pub filter: Option<FilterExpr>,
 	pub sort: Vec<SortSpec>,
@@ -552,6 +588,114 @@ async fn load_local_nodes(access: &mut Access) -> Result<Vec<LocalNodeInfo>> {
 	Ok(nodes)
 }
 
+/// Every local Node of the Tenant.
+pub(super) async fn local_nodes(access: &mut Access) -> Result<BTreeSet<NodeName>> {
+	Ok(load_local_nodes(access)
+		.await?
+		.into_iter()
+		.map(|node| node.name)
+		.collect())
+}
+
+/// Says that something is hidden or not approved, but neither what nor how much.
+fn not_everything() -> Error {
+	Error::Unprocessable(
+		"not every Task of the Tenant can be read here, so nothing about all of them is given"
+			.into(),
+	)
+}
+
+/// Refuses unless this person reads every Node, Thread and Task of the Tenant now.
+pub(super) async fn require_every_task(access: &mut Access) -> Result<()> {
+	for node in local_nodes(access).await? {
+		let resource = access.node_resource(&node).await?;
+		if !access.decide(&resource, NODE_READ).await? {
+			return Err(not_everything());
+		}
+	}
+	let tenant = access.identity.tenant.clone();
+	let found = Thread::objects()
+		.filter(Thread::field_tenant().eq(tenant.clone()))
+		.filter(Thread::field_deleted_at().is_null())
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(framework)?;
+	let mut threads = BTreeSet::new();
+	for thread in found {
+		if !access.allowed(thread.id, "thread.read").await? {
+			return Err(not_everything());
+		}
+		threads.insert(thread.id);
+	}
+	if threads.is_empty() {
+		return Ok(());
+	}
+	let tasks: Vec<Task> = crate::database::query_as(
+		&Query::select()
+			.expr(Expr::cust("*"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("thread_id").is_in(threads.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	for task in &tasks {
+		if !access.task_visible(task).await? {
+			return Err(not_everything());
+		}
+	}
+	Ok(())
+}
+
+/// Records one page of the list of every Task, for each Node it is about. The
+/// digest of the list tells pages of one unchanged list from pages of two.
+async fn record_task_page(
+	access: &mut Access,
+	run: Uuid,
+	nodes: &[LocalNodeInfo],
+	list: &[Uuid],
+	params: &AidashQueryParams,
+) -> Result<()> {
+	let total = list.len();
+	let from = params.offset.unwrap_or(0).min(total);
+	let to = if params.include_items {
+		let limit = params.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+		from.saturating_add(limit.min(MAX_METADATA_PAGE)).min(total)
+	} else {
+		from
+	};
+	let digest = aidash_domain::registry::rules::digest(&serde_json::to_value(list)?);
+	let tenant = access.identity.tenant.clone();
+	for node in nodes {
+		record_source(
+			access.tx.as_mut(),
+			&tenant,
+			run,
+			Some(node.name.as_str()),
+			AidashDataKind::Tasks.as_str(),
+			AppSource::TaskPage {
+				list: digest.clone(),
+				from,
+				to,
+				total,
+			},
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// The Nodes a read is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked<'a> {
+	/// Those the person can read and the caller reaches.
+	Readable,
+	One(&'a str),
+	/// All local Nodes, or a refusal.
+	Every,
+}
+
 async fn run_aidash_gate<T, Fut>(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -568,7 +712,11 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
-	run_aidash_gate_of(f, identity, scope, &[kind], requested_node, action).await
+	let asked = match requested_node {
+		Some(node) => Asked::One(node),
+		None => Asked::Readable,
+	};
+	run_aidash_gate_of(f, identity, scope, &[kind], asked, action).await
 }
 
 /// [`run_aidash_gate`] for a read that spans several kinds of data. The app must
@@ -578,7 +726,7 @@ async fn run_aidash_gate_of<T, Fut>(
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	kinds: &[AidashDataKind],
-	requested_node: Option<&str>,
+	asked: Asked<'_>,
 	action: Fut,
 ) -> Result<T>
 where
@@ -589,11 +737,11 @@ where
 			Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
 		> + Send,
 {
-	let requested_parsed = match requested_node {
-		Some(raw) => Some(NodeName::parse(raw)?),
-		None => None,
+	let requested_parsed = match asked {
+		Asked::One(raw) => Some(NodeName::parse(raw)?),
+		Asked::Readable | Asked::Every => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -626,8 +774,13 @@ where
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
+	let reads = |node: &NodeName| {
+		kinds
+			.iter()
+			.all(|kind| scope.reads_node(node, &DeclaredEffect::Aidash(*kind)))
+	};
 	if let Some(ref node) = requested_parsed
-		&& scope.require_node(node).is_err()
+		&& !reads(node)
 	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
@@ -653,10 +806,11 @@ where
 	}
 
 	let local_nodes = load_local_nodes(&mut access).await?;
+	let every = local_nodes.len();
 	let mut readable = Vec::new();
 	let mut denied_requested = false;
 	for node in local_nodes {
-		if !scope.allows_node(&node.name) {
+		if !reads(&node.name) {
 			continue;
 		}
 		if let Some(ref req) = requested_parsed
@@ -742,7 +896,12 @@ where
 		));
 	}
 
-	if let Some(run_id) = scope.run_id {
+	if asked == Asked::Every && readable.len() != every {
+		return access.finish(Err(not_everything())).await;
+	}
+
+	// A read of every Node records its pages itself.
+	if let Some(run_id) = scope.run_id.filter(|_| asked != Asked::Every) {
 		for node in &readable {
 			for kind in kinds {
 				record_run_aidash_read(
@@ -792,8 +951,16 @@ async fn thread_readable_memo(
 	Ok(allowed)
 }
 
+fn only_everything() -> Error {
+	Error::Invalid(
+		"coverage COMPLETE is about every Task of the Tenant and takes no node, filter or sort"
+			.into(),
+	)
+}
+
 /// Lists Tasks and Cards across readable in-scope local Nodes (`aidash:tasks`).
 /// Reuses exact `thread.read` + `task_visible` authority and `kanban::card_columns`.
+/// With `params.complete` it gives every Task of the Tenant or refuses (#1868 d17).
 pub async fn list_tasks(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -802,16 +969,25 @@ pub async fn list_tasks(
 ) -> Result<TypedPage<AidashTaskItem>> {
 	let run_id = scope.run_id;
 	let params = params.clone();
-	run_aidash_gate(
+	let asked = match params.node.as_deref() {
+		Some(_) if params.complete => return Err(only_everything()),
+		None if params.complete => Asked::Every,
+		Some(node) => Asked::One(node),
+		None => Asked::Readable,
+	};
+	if params.complete && (params.filter.is_some() || !params.sort.is_empty()) {
+		return Err(only_everything());
+	}
+	run_aidash_gate_of(
 		f,
 		identity,
 		scope,
-		AidashDataKind::Tasks,
-		params.node.as_deref(),
+		&[AidashDataKind::Tasks],
+		asked,
 		|access, readable| {
 			let params = params.clone();
 			Box::pin(async move {
-				if readable.is_empty() {
+				if readable.is_empty() && !params.complete {
 					return filter_sort_page(Vec::new(), &params);
 				}
 				let tenant = access.identity.tenant.clone();
@@ -819,19 +995,20 @@ pub async fn list_tasks(
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let thread_rows = native::query(
-					&Query::select()
-						.columns(["id", "node", "title", "card_number"].map(Alias::new))
-						.from(Alias::new("threads"))
-						.and_where(Expr::col("tenant").eq(tenant.clone()))
-						.and_where(Expr::col("deleted_at").is_null())
-						.and_where(
-							Expr::col("node").is_in(node_names.iter().cloned().map(Expr::value)),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_all(&mut **access.tx)
-				.await?;
+				let mut thread_query = Query::select();
+				thread_query
+					.columns(["id", "node", "title", "card_number"].map(Alias::new))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("deleted_at").is_null());
+				if !params.complete {
+					thread_query.and_where(
+						Expr::col("node").is_in(node_names.iter().cloned().map(Expr::value)),
+					);
+				}
+				let thread_rows = native::query(&thread_query.to_string(PostgresQueryBuilder))
+					.fetch_all(&mut **access.tx)
+					.await?;
 
 				#[derive(Clone)]
 				struct ThreadInfo {
@@ -844,6 +1021,9 @@ pub async fn list_tasks(
 				for row in thread_rows {
 					let id: Uuid = row.try_get("id")?;
 					if !thread_readable_memo(access, &mut thread_memo, id).await? {
+						if params.complete {
+							return Err(not_everything());
+						}
 						continue;
 					}
 					threads.insert(
@@ -856,6 +1036,9 @@ pub async fn list_tasks(
 					);
 				}
 				if threads.is_empty() {
+					if let Some(run) = run_id.filter(|_| params.complete) {
+						record_task_page(access, run, readable, &[], &params).await?;
+					}
 					return filter_sort_page(Vec::new(), &params);
 				}
 
@@ -897,6 +1080,9 @@ pub async fn list_tasks(
 						continue;
 					};
 					if !access.task_visible(&task).await? {
+						if params.complete {
+							return Err(not_everything());
+						}
 						continue;
 					}
 					let kanban_column = if task.parent_id.is_none()
@@ -926,6 +1112,10 @@ pub async fn list_tasks(
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),
 					});
+				}
+				if let Some(run) = run_id.filter(|_| params.complete) {
+					let list: Vec<Uuid> = items.iter().map(|item| item.id).collect();
+					record_task_page(access, run, readable, &list, &params).await?;
 				}
 				let (page, sources) = page_with_sources(items, &params, |item| {
 					(item.node.clone(), item.thread_id, item.id)
@@ -1179,7 +1369,7 @@ pub async fn work_report(
 		identity,
 		scope,
 		&[AidashDataKind::Tasks, AidashDataKind::Runs],
-		Some(node),
+		Asked::One(node),
 		|access, readable| {
 			Box::pin(async move {
 				let node = readable
@@ -2652,28 +2842,50 @@ async fn visible_budgets(
 	Ok(out)
 }
 
+/// Records what a Run learned about Budgets. That the Tenant has none like the
+/// ones asked for is data of the Tenant too.
 async fn record_budget_reads(
 	access: &mut Access,
 	run: Uuid,
-	kind: AidashDataKind,
+	(kind, node): (AidashDataKind, Option<&str>),
 	ids: impl Iterator<Item = Uuid> + Send,
 ) -> Result<()> {
-	for id in ids {
+	// The gate records the read of a Node.
+	let looked = node.is_none().then_some(AppSource::Node);
+	for source in looked.into_iter().chain(ids.map(AppSource::Budget)) {
 		record_source(
 			access.tx.as_mut(),
 			&access.identity.tenant,
 			run,
-			None,
+			node,
 			kind.as_str(),
-			AppSource::Budget(id),
+			source,
 		)
 		.await?;
 	}
 	Ok(())
 }
 
-fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || scope.only_node().is_some()
+fn is_node_scoped(
+	scope: &AppCallerScope,
+	requested_node: Option<&str>,
+	kind: AidashDataKind,
+) -> bool {
+	requested_node.is_some() || scope.reads_one_node(&DeclaredEffect::Aidash(kind))
+}
+
+/// The Node that Budgets were read for, or none when they are the Tenant's.
+fn budget_node(
+	scope: &AppCallerScope,
+	requested_node: Option<&str>,
+	node_scoped: bool,
+) -> Option<String> {
+	requested_node.map(str::to_owned).or_else(|| {
+		scope
+			.only_node()
+			.filter(|_| node_scoped)
+			.map(ToString::to_string)
+	})
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2684,7 +2896,8 @@ pub async fn list_spend(
 	params: &AidashQueryParams,
 ) -> Result<TypedPage<AidashBudgetStandingItem>> {
 	let caller_run_id = scope.run_id;
-	let node_scoped = is_node_scoped(scope, params.node.as_deref());
+	let node_scoped = is_node_scoped(scope, params.node.as_deref(), AidashDataKind::Spend);
+	let budget_node = budget_node(scope, params.node.as_deref(), node_scoped);
 	let params = params.clone();
 	run_aidash_gate(
 		f,
@@ -2698,8 +2911,13 @@ pub async fn list_spend(
 				let items = visible_budgets(access, readable, node_scoped).await?;
 				let (page, sources) = page_with_sources(items, &params, |item| item.id)?;
 				if let Some(run) = caller_run_id {
-					record_budget_reads(access, run, AidashDataKind::Spend, sources.into_iter())
-						.await?;
+					record_budget_reads(
+						access,
+						run,
+						(AidashDataKind::Spend, budget_node.as_deref()),
+						sources.into_iter(),
+					)
+					.await?;
 				}
 				Ok(page)
 			})
@@ -2726,7 +2944,8 @@ pub async fn get_settings(
 ) -> Result<AidashSettingsResult> {
 	let locale = request_locale.map(str::to_owned);
 	let caller_run_id = scope.run_id;
-	let node_scoped = is_node_scoped(scope, requested_node);
+	let node_scoped = is_node_scoped(scope, requested_node, AidashDataKind::Settings);
+	let budget_node = budget_node(scope, requested_node, node_scoped);
 	run_aidash_gate(
 		f,
 		identity,
@@ -2831,13 +3050,15 @@ pub async fn get_settings(
 						)
 						.await?;
 					}
-					record_budget_reads(
-						access,
-						run,
-						AidashDataKind::Settings,
-						budgets.iter().map(|item| item.id),
-					)
-					.await?;
+					if selection.budgets {
+						record_budget_reads(
+							access,
+							run,
+							(AidashDataKind::Settings, budget_node.as_deref()),
+							budgets.iter().map(|item| item.id),
+						)
+						.await?;
+					}
 				}
 				Ok(AidashSettingsResult {
 					viewer: AidashSettingsViewer {
@@ -2875,7 +3096,106 @@ pub struct AppNotificationView {
 	pub read_at: Option<DateTime<Utc>>,
 }
 
+/// Puts one notice in its recipient's bell.
+pub(crate) async fn insert_notification(
+	tx: &mut dyn TransactionExecutor,
+	row: &AppNotificationRow,
+) -> Result<()> {
+	AppNotificationRow::objects()
+		.insert_with_executor(tx, row)
+		.await
+		.map_err(framework)?;
+	Ok(())
+}
+
+/// Which notice is in the bell. It does not repeat what the notice says: when
+/// the key was used before, another Run may have written that one from data this
+/// caller has no record of reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeReceipt {
+	pub id: Uuid,
+	pub created_at: DateTime<Utc>,
+	/// The key had sent this notice before, so nothing was sent now.
+	pub deduplicated: bool,
+}
+
+/// Puts `row` in its recipient's bell unless its key did so before. Of two at
+/// once the second waits for the first.
+async fn insert_notification_once(
+	tx: &mut dyn TransactionExecutor,
+	row: AppNotificationRow,
+) -> Result<NoticeReceipt> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("app_notifications"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"recipient",
+				"node",
+				"title",
+				"body",
+				"link",
+				"source_kind",
+				"app_version_id",
+				"placement_id",
+				"run_id",
+				"duty_id",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			IntoValue::into_value(row.id),
+			IntoValue::into_value(row.tenant.clone()),
+			IntoValue::into_value(row.recipient.clone()),
+			IntoValue::into_value(row.node.clone()),
+			IntoValue::into_value(row.title.clone()),
+			IntoValue::into_value(row.body.clone()),
+			IntoValue::into_value(row.link.clone()),
+			IntoValue::into_value(row.source_kind.clone()),
+			IntoValue::into_value(row.app_version_id),
+			IntoValue::into_value(row.placement_id),
+			IntoValue::into_value(row.run_id),
+			IntoValue::into_value(row.duty_id),
+			IntoValue::into_value(row.created_at),
+		])
+		.on_conflict(
+			OnConflict::columns([Alias::new("id")])
+				.do_nothing()
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	let sent = tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?
+		.rows_affected;
+	if sent == 1 {
+		return Ok(NoticeReceipt {
+			id: row.id,
+			created_at: row.created_at,
+			deduplicated: false,
+		});
+	}
+	let first = AppNotificationRow::objects()
+		.filter(AppNotificationRow::field_tenant().eq(row.tenant.clone()))
+		.filter(AppNotificationRow::field_recipient().eq(row.recipient.clone()))
+		.filter(AppNotificationRow::field_id().eq(row.id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))?;
+	Ok(NoticeReceipt {
+		id: first.id,
+		created_at: first.created_at,
+		deduplicated: true,
+	})
+}
+
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
+/// A repeat with the same key sends nothing, whatever it says now.
 pub async fn send_notification(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -2883,14 +3203,26 @@ pub async fn send_notification(
 	title: &str,
 	body: &str,
 	link: Option<&str>,
-) -> Result<AppNotificationView> {
+	idempotency_key: Option<&str>,
+) -> Result<NoticeReceipt> {
 	let trimmed_title = title.trim();
 	validate_notification_text(trimmed_title, body)?;
 	let validated_link = match link {
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
-	let mut access = open_app_access(&f.store, identity).await?;
+	let keyed = idempotency_key
+		.map(|key| {
+			super::app_api_script::notice_id(scope, &identity.tenant, &identity.subject, key)
+		})
+		.transpose()?;
+	let mut access = open_app_output(
+		&f.store,
+		identity,
+		scope,
+		Some(FlowDestination::RequesterBell),
+	)
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -2915,8 +3247,9 @@ pub async fn send_notification(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	let id = Uuid::now_v7();
-	let now = Utc::now();
+	let id = keyed.unwrap_or_else(Uuid::now_v7);
+	// As PostgreSQL keeps it, so that a repeat names the same time.
+	let now = Utc::now().trunc_subsecs(6);
 	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
@@ -2924,60 +3257,32 @@ pub async fn send_notification(
 		AppCallerKind::ScriptRun => "script_run",
 		AppCallerKind::InlineScript => "inline_script",
 	};
-	let placement_id = scope.placement.as_ref().and_then(|p| p.placement_id());
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("app_notifications"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"recipient",
-				"node",
-				"title",
-				"body",
-				"link",
-				"source_kind",
-				"app_version_id",
-				"placement_id",
-				"run_id",
-				"duty_id",
-				"created_at",
-				"read_at",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			IntoValue::into_value(id),
-			IntoValue::into_value(tenant.as_str()),
-			IntoValue::into_value(recipient.as_str()),
-			IntoValue::into_value(node.clone()),
-			IntoValue::into_value(trimmed_title),
-			IntoValue::into_value(body),
-			IntoValue::into_value(validated_link.clone()),
-			IntoValue::into_value(source_kind),
-			IntoValue::into_value(scope.app_version_id),
-			IntoValue::into_value(placement_id),
-			IntoValue::into_value(scope.run_id),
-			IntoValue::into_value(scope.duty_id),
-			IntoValue::into_value(now),
-			IntoValue::into_value(Option::<DateTime<Utc>>::None),
-		])
-		.build(PostgresQueryBuilder);
-	let result = access
-		.tx
-		.execute(&sql, convert_values(values))
-		.await
-		.map_err(framework)
-		.map(|_| AppNotificationView {
-			id,
-			node,
-			title: trimmed_title.to_owned(),
-			body: body.to_owned(),
-			link: validated_link,
-			source_kind: source_kind.to_owned(),
-			created_at: now,
-			read_at: None,
-		});
+	let row = AppNotificationRow {
+		id,
+		tenant,
+		recipient,
+		node,
+		title: trimmed_title.to_owned(),
+		body: body.to_owned(),
+		link: validated_link,
+		source_kind: source_kind.to_owned(),
+		app_version_id: scope.app_version_id,
+		placement_id: scope.placement.as_ref().and_then(|p| p.placement_id()),
+		run_id: scope.run_id,
+		duty_id: scope.duty_id,
+		created_at: now,
+		read_at: None,
+	};
+	let result = match keyed {
+		Some(_) => insert_notification_once(&mut **access.tx, row).await,
+		None => insert_notification(&mut **access.tx, &row)
+			.await
+			.map(|()| NoticeReceipt {
+				id,
+				created_at: now,
+				deduplicated: false,
+			}),
+	};
 	access.finish(result).await
 }
 
@@ -2991,7 +3296,7 @@ pub async fn require_browser_session(
 	if scope.caller_kind == AppCallerKind::BrowserSession {
 		return Ok(());
 	}
-	let policy_revision = match open_app_access(&f.store, identity).await {
+	let policy_revision = match begin_app_access(&f.store, identity).await {
 		Ok(access) => {
 			let rev = access.snapshot.revision;
 			let _ = access.finish(Ok(())).await;
@@ -3023,7 +3328,7 @@ pub async fn list_my_notifications(
 	limit: Option<usize>,
 ) -> Result<Vec<AppNotificationView>> {
 	require_browser_session(f, identity, scope, "myNotifications").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let limit = limit.unwrap_or(50).clamp(1, 100) as u64;
@@ -3078,7 +3383,7 @@ pub async fn mark_notification_read(
 	id: Uuid,
 ) -> Result<bool> {
 	require_browser_session(f, identity, scope, "markNotificationRead").await?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
 	let now = Utc::now();
@@ -3108,7 +3413,7 @@ pub async fn load_run_for_version(
 	run_id: Uuid,
 ) -> Result<Option<AidashRunItem>> {
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -3151,7 +3456,10 @@ pub async fn load_run_for_version(
 		else {
 			return Ok(None);
 		};
-		if scope.require_node(&run.node).is_err() {
+		if scope
+			.require_node_read(&run.node, &DeclaredEffect::Aidash(AidashDataKind::Runs))
+			.is_err()
+		{
 			return Ok(None);
 		}
 		let node_res = match access.node_resource(&run.node).await {
@@ -3248,7 +3556,7 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;
@@ -3273,7 +3581,10 @@ pub async fn load_evidence_drive_versions(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	if scope.require_node(&node_name).is_err() {
+	if scope
+		.require_node_read(&node_name, &DeclaredEffect::Aidash(AidashDataKind::Drive))
+		.is_err()
+	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
@@ -3341,7 +3652,7 @@ pub async fn load_evidence_drive_versions(
 			let Some(ids) = by_node.remove(source.as_str()) else {
 				continue;
 			};
-			if !scope.allows_node(&source) {
+			if !scope.reads_node(&source, &DeclaredEffect::Aidash(AidashDataKind::Drive)) {
 				continue;
 			}
 			let resource = match access.node_resource(&source).await {
@@ -3634,7 +3945,7 @@ pub(super) async fn sources_visible(
 			AppSource::HumanRequest(id) => {
 				requests.insert(id);
 			}
-			AppSource::Node => {}
+			AppSource::Node | AppSource::TaskPage { .. } => {}
 			AppSource::NodeAdminister => {
 				let Some(name) = node else {
 					return Ok(false);

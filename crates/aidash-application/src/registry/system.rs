@@ -960,13 +960,21 @@ fn offered_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<
 }
 
 /// Seeds the Tenant's built-in definitions and the groups the Deployment offers
-/// for Tenant approval. The caller owns one transaction. A stored system
+/// for Tenant approval. `app_tools` are the bundled Script tools of the release's
+/// built-in apps. The caller owns one transaction. A stored system
 /// declaration whose bytes differ from this build's is overwritten (ADR 0202).
 pub async fn seed(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
 	node: &str,
+	app_tools: &[Entry],
 ) -> Result<()> {
+	if let Some(other) = app_tools.iter().find(|entry| !is_builtin_app_tool(entry)) {
+		return Err(crate::Error::Invalid(format!(
+			"{}@{} is not a tool of a built-in app",
+			other.id, other.version
+		)));
+	}
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_tool_entries(validation, node)?)
@@ -980,6 +988,7 @@ pub async fn seed(
 		.chain(skills::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.chain(preinstalled_entries(validation, node)?)
+		.chain(app_tools.iter().cloned())
 		.collect();
 	let entries: Vec<_> = entries
 		.into_iter()
@@ -1067,7 +1076,40 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 	ordered
 }
 
+/// A Script tool that a built-in app bundles. It needs no approval (#1657 d30).
+/// Only a release writes an `aidash.` identifier ([`reject_owner_definition`],
+/// the app manifest's rules), so a stored version of an earlier release stays
+/// usable by the Duties that pin it.
+pub fn is_builtin_app_tool(entry: &Entry) -> bool {
+	entry.installation.is_none()
+		&& app_tool_reference(&entry.id)
+		&& entry.kind == "tool"
+		&& aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+			.ok()
+			.flatten()
+			.and_then(|config| config.bundled_app)
+			.is_some_and(|app| {
+				app.version == entry.version
+					&& entry
+						.id
+						.strip_prefix(&app.id)
+						.and_then(|rest| rest.strip_prefix('.'))
+						.is_some_and(|tool| !tool.is_empty())
+			})
+}
+
+/// Whether `id` has the shape `aidash.<app>.<tool>`. The stored definition
+/// decides whether it is a built-in app's tool.
+pub fn app_tool_reference(id: &str) -> bool {
+	id.strip_prefix(aidash_domain::apps::BUILTIN_APP_PREFIX)
+		.and_then(|rest| rest.split_once('.'))
+		.is_some_and(|(app, tool)| !app.is_empty() && !tool.is_empty())
+}
+
 pub fn is_builtin(entry: &Entry) -> bool {
+	if is_builtin_app_tool(entry) {
+		return true;
+	}
 	if aidash_domain::registry::bindings::builtin_skills::contains(&entry.id, &entry.version) {
 		return skills::definitions().is_ok_and(|canonical| canonical.contains(entry));
 	}
@@ -1254,6 +1296,7 @@ pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
 	};
 	let id = reference.id.as_str();
 	builtin_reference(reference)
+		|| app_tool_reference(id)
 		|| (reference.version == PAGE_READING_VERSION
 			&& (id == "aidash.bundle.research_page" || *reference == page_reading_target()))
 		|| (reference.version == "1.0.0"
@@ -1302,6 +1345,12 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 	if entry.id.starts_with("provider.openrouter.")
 		|| entry.id.starts_with("aidash.")
 		|| entry.id.starts_with("core.")
+		// An app version's import registers its bundled tools; nobody claims one.
+		|| entry.kind == "tool"
+			&& entry
+				.config
+				.pointer("/transport/bundled_app")
+				.is_some_and(|app| !app.is_null())
 		|| entry.kind == "tool"
 			&& serde_json::from_value::<aidash_domain::tool::providers::ToolDescriptor>(
 				entry.config.clone(),

@@ -232,6 +232,24 @@ impl PolicySession for Session<'_> {
 			.await?;
 			return Ok(Some(serde_json::to_value(entry)?));
 		}
+		if aidash_application::registry::system::app_tool_reference(&reference.id) {
+			// A built-in app's tool needs no approval, whichever release stored it.
+			let stored = crate::apps::registry::models::Definition::read_in(
+				&mut **self.tx(),
+				&reference.id,
+				&reference.version,
+			)
+			.await;
+			match stored {
+				Ok(entry) => {
+					if aidash_application::registry::system::is_builtin_app_tool(&entry) {
+						return Ok(Some(serde_json::to_value(entry)?));
+					}
+				}
+				Err(crate::Error::NotFound(_)) => {}
+				Err(error) => return Err(error.into()),
+			}
+		}
 		let tx = self.tx();
 		let metadata: Option<Value> = {
 			let mut query = Query::select();

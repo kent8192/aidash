@@ -67,7 +67,7 @@ Declared Effect: agent:<name|policy>
 
 Declared Effect: notify (no recipient parameter)
 
-  notify(title, body, link?)
+  notify(title, body, link?, { idempotencyKey? }?)
 `,
   me: `aidash.me — Inspect acting Tenant and subject
 
@@ -88,6 +88,7 @@ Declared Effect: notify (no recipient parameter)
   records:write       Write Collection Records
   aidash:<kind>       tasks, runs, drive, people, duties, decisions, spend, settings
   notify              Send notice to the acting person's bell
+  events:emit         Send, schedule, and cancel events
   external:<service>  Call an approved External service (disallowed in bundled apps)
   model:<name>        Call a named catalog-approved model
   agent:<name|policy> Run an approved Agent or Generation Policy (disallowed in bundled apps)

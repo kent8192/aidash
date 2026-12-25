@@ -9,12 +9,14 @@ pub mod logs;
 pub mod model;
 pub mod tools;
 
+use super::aidash_data::audit_refusal;
 use super::repository::{WriteKey, request_keys::RequestKey};
 use crate::apps::identity::services::run_inputs::record_reads;
 use crate::apps::registry::services::script_calls::run_metadata;
 use crate::authorization::{access::Access, identity::SubjectIdentity};
+use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
+use aidash_domain::app_api::{AppApiErrorCode, AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
 use aidash_domain::nodes::NodeName;
 use aidash_domain::provenance::{Content, ContentKind};
@@ -25,21 +27,21 @@ use uuid::Uuid;
 /// A GraphQL error whose `extensions.code` names the kind of failure.
 pub fn gql_error(error: Error) -> async_graphql::Error {
 	let code = match &error {
-		Error::Unauthorized | Error::CredentialUnauthorized(_) => "UNAUTHORIZED",
+		Error::Unauthorized | Error::CredentialUnauthorized(_) => AppApiErrorCode::Unauthorized,
 		Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::AuthorityRefused(_) => {
-			"FORBIDDEN"
+			AppApiErrorCode::Forbidden
 		}
-		Error::NotFound(_) => "NOT_FOUND",
-		Error::Conflict(_) => "CONFLICT",
-		Error::BudgetExhausted { .. } => "BUDGET_EXHAUSTED",
-		Error::Refused(_) | Error::ToolRefused(_) => "REFUSED",
-		Error::Unprocessable(_) => "UNPROCESSABLE",
-		Error::Invalid(_) | Error::InvalidDocument(_) => "INVALID",
-		Error::Unavailable(_) => "UNAVAILABLE",
-		_ => "INTERNAL",
+		Error::NotFound(_) => AppApiErrorCode::NotFound,
+		Error::Conflict(_) => AppApiErrorCode::Conflict,
+		Error::BudgetExhausted { .. } => AppApiErrorCode::BudgetExhausted,
+		Error::Refused(_) | Error::ToolRefused(_) => AppApiErrorCode::Refused,
+		Error::Unprocessable(_) => AppApiErrorCode::Unprocessable,
+		Error::Invalid(_) | Error::InvalidDocument(_) => AppApiErrorCode::Invalid,
+		Error::Unavailable(_) => AppApiErrorCode::Unavailable,
+		_ => AppApiErrorCode::Internal,
 	};
 	async_graphql::Error::new(error.to_string()).extend_with(|_, ext| {
-		ext.set("code", code);
+		ext.set("code", code.as_str());
 	})
 }
 
@@ -54,7 +56,33 @@ fn refuse_inline(scope: &AppCallerScope, what: &str) -> Result<()> {
 	Ok(())
 }
 
-fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
+/// The caller's version does not declare what it asks for, so nobody approved it.
+const UNDECLARED: Error =
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::CapabilityUnapproved);
+
+/// Records in the read audit that the caller asked for what its version does not
+/// declare, as Records, Aidash data and notices do.
+async fn audited(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	(kind, node): (&str, &str),
+	declared: Result<()>,
+) -> Result<()> {
+	if declared.as_ref().is_err_and(Error::is_forbidden) {
+		audit_refusal(
+			&f.store,
+			identity,
+			scope.app_version_id,
+			(kind, node),
+			"undeclared_effect",
+		)
+		.await;
+	}
+	declared
+}
+
+pub(super) fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
 	let node = NodeName::parse(raw)?;
 	scope.require_node(&node)?;
 	Ok(node)
@@ -73,8 +101,48 @@ fn keyed_id(
 		(None, Some(run)) => format!("run:{run}"),
 		(None, None) => format!("subject:{subject}"),
 	};
+	id_of(kind, tenant, &caller, scope, parts)
+}
+
+/// The ID of the notice a key names. The key belongs to its recipient and to the
+/// Duty that sends, not to one script call: the Duty's next firing finds the
+/// notice an earlier one sent (#1868 d15).
+pub(super) fn notice_id(
+	scope: &AppCallerScope,
+	tenant: &str,
+	recipient: &str,
+	key: &str,
+) -> Result<Uuid> {
+	check_key(key)?;
+	let sender = match (scope.duty_id, scope.run_id) {
+		(Some(duty), _) => format!("duty:{duty}"),
+		(None, Some(run)) => format!("run:{run}"),
+		(None, None) => "person".to_owned(),
+	};
+	Ok(id_of("notice", tenant, &sender, scope, &[recipient, key]))
+}
+
+fn check_key(key: &str) -> Result<()> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"an idempotency key must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	Ok(())
+}
+
+fn id_of(kind: &str, tenant: &str, caller: &str, scope: &AppCallerScope, parts: &[&str]) -> Uuid {
+	// A person uses many apps, and each may pick the same key. One Placement
+	// keeps its keys when its app is updated.
+	let app = scope.app.as_ref().map_or("", |app| app.id.as_str());
+	let placement = scope
+		.placement
+		.as_ref()
+		.and_then(|placement| placement.placement_id())
+		.map(|id| id.to_string())
+		.unwrap_or_default();
 	let mut name = vec![];
-	for part in ["aidash-app-api", tenant, kind, &caller]
+	for part in ["aidash-app-api", tenant, kind, caller, app, &placement]
 		.iter()
 		.chain(parts)
 	{
@@ -94,11 +162,7 @@ fn request_key(
 	key: &str,
 	request: &Value,
 ) -> Result<RequestKey> {
-	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
-		return Err(Error::Invalid(
-			"an idempotency key must be 1..=256 bytes without NUL".into(),
-		));
-	}
+	check_key(key)?;
 	let mut digest = Sha256Writer::new();
 	write_canonical_value(&mut digest, request)?;
 	Ok(RequestKey {

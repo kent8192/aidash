@@ -24,6 +24,7 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		("records:read", DeclaredEffect::RecordsRead),
 		("records:write", DeclaredEffect::RecordsWrite),
 		("notify", DeclaredEffect::Notify),
+		("events:emit", DeclaredEffect::EventsEmit),
 		(
 			"aidash:tasks",
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
@@ -62,6 +63,8 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		"model:bad space",
 		"agent:\nfoo",
 		"records:admin",
+		"events:",
+		"events:read",
 	] {
 		assert!(
 			DeclaredEffect::parse(bad).is_err(),
@@ -106,6 +109,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	assert!(browser.require_records_read().is_ok());
 	assert!(browser.require_records_write().is_ok());
 	assert!(browser.require_notify().is_ok());
+	assert!(browser.require_events_emit().is_ok());
 	for kind in AidashDataKind::ALL {
 		assert!(browser.require_aidash(kind).is_ok());
 	}
@@ -120,6 +124,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	assert!(inline.require_records_read().is_ok());
 	assert!(inline.require_records_write().is_err());
 	assert!(inline.require_notify().is_err());
+	assert!(inline.require_events_emit().is_err());
 	for kind in AidashDataKind::ALL {
 		assert!(inline.require_aidash(kind).is_err());
 	}
@@ -138,6 +143,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 			DeclaredEffect::RecordsWrite,
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
 			DeclaredEffect::Notify,
+			DeclaredEffect::EventsEmit,
 		]),
 		run_id: Some(Uuid::now_v7()),
 		run_task_id: None,
@@ -149,6 +155,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	.into_scope();
 	assert!(forged.require_aidash(AidashDataKind::Tasks).is_err());
 	assert!(forged.require_notify().is_err());
+	assert!(forged.require_events_emit().is_err());
 	assert!(forged.require_records_read().is_ok());
 	assert!(forged.require_records_write().is_err());
 
@@ -207,6 +214,55 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 }
 
 #[test]
+fn a_script_tool_reads_past_its_own_node_only_what_a_flow_names() {
+	use super::flows::{ApprovedFlow, FlowCoverage, FlowDestination, FlowSource};
+	const TASKS: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Tasks);
+	const SPEND: DeclaredEffect = DeclaredEffect::Aidash(AidashDataKind::Spend);
+	let own = NodeName::derived("own");
+	let other = NodeName::derived("other");
+	let flow = |source, read| ApprovedFlow {
+		source,
+		read,
+		destination: FlowDestination::RequesterBell,
+		coverage: FlowCoverage::Visible,
+	};
+	let script = |app: Option<&str>, caller_kind, data_flows| AppCallerScope {
+		caller_kind,
+		app: app.map(|id| crate::registry::EntityRef {
+			id: id.into(),
+			version: "1.0.0".into(),
+		}),
+		data_flows,
+		..AppCallerScope::inline_script(own.clone(), Uuid::now_v7(), None, None)
+	};
+	let approved = vec![
+		flow(FlowSource::Node(other.clone()), TASKS),
+		flow(FlowSource::Tenant, SPEND),
+	];
+
+	let approved_tool = script(None, AppCallerKind::ScriptRun, approved.clone());
+	assert!(approved_tool.reads_node(&own, &SPEND));
+	assert!(approved_tool.require_node_read(&other, &TASKS).is_ok());
+	assert!(approved_tool.require_node_read(&other, &SPEND).is_err());
+	assert!(approved_tool.reads_one_node(&TASKS));
+	assert!(!approved_tool.reads_one_node(&SPEND));
+	// What it changes stays in its own Node.
+	assert!(approved_tool.require_node(&other).is_err());
+
+	for walled in [
+		script(None, AppCallerKind::ScriptRun, vec![]),
+		// A built-in app's tool is no exception.
+		script(Some("aidash.reports"), AppCallerKind::ScriptRun, vec![]),
+		// Code without a version has nothing anyone could approve.
+		script(None, AppCallerKind::InlineScript, approved),
+	] {
+		assert!(walled.require_node_read(&own, &TASKS).is_ok());
+		assert!(walled.require_node_read(&other, &TASKS).is_err());
+		assert!(walled.reads_one_node(&SPEND));
+	}
+}
+
+#[test]
 fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 	assert!(validate_notification_text("Ready", "Your report finished.").is_ok());
 	assert!(validate_notification_text("   ", "body").is_err());
@@ -238,5 +294,32 @@ fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 			validate_notification_link(bad).is_err(),
 			"expected error for {bad:?}"
 		);
+	}
+}
+
+#[test]
+fn the_shipped_apps_know_every_error_code() {
+	for (app, source) in [
+		(
+			"template",
+			include_str!("../../../../apps/template/lib/app_api.ts"),
+		),
+		(
+			"collection-view",
+			include_str!("../../../../apps/builtin/collection-view/lib/app_api.ts"),
+		),
+	] {
+		let mapping = source
+			.split("function statusForErrorCode(")
+			.nth(1)
+			.and_then(|rest| rest.split("\n}").next())
+			.unwrap();
+		for code in super::AppApiErrorCode::ALL {
+			assert!(
+				mapping.contains(&format!("case \"{}\":", code.as_str())),
+				"{app} does not map {}",
+				code.as_str()
+			);
+		}
 	}
 }

@@ -425,6 +425,7 @@ impl Bound {
 			staged: Some(Staged {
 				folder: folder.clone(),
 				image,
+				private_files: run.private_files,
 			}),
 		};
 		let started = match scope.stage(&self.pod, &folder, payload.bytes).await {

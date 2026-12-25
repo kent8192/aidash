@@ -14,6 +14,7 @@ use crate::apps::workspaces::models::Task as TaskRecord;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native;
 use crate::{Error, Result};
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::script::ScriptReplay;
 use chrono::{DateTime, Utc};
@@ -30,6 +31,8 @@ use uuid::Uuid;
 /// `caller_kind` of a call an Agent makes with its own Script tool. It runs in
 /// that Agent's Run; every other kind gets a Run of the Script Runner.
 pub(crate) const AGENT_CALLER: &str = "agent";
+/// `caller_kind` of a call an app's screen makes, which runs in the App Pod.
+pub(crate) const SCREEN_CALLER: &str = "viewer_token";
 
 /// Pinned dependency lock bundle stored at registration time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -691,6 +694,12 @@ pub(crate) async fn mark_dispatched(
 	})
 }
 
+/// Whether nothing but the called script runs in the call's Run and Pod. An
+/// Agent's own call shares them with the Agent, and an app's call with its server.
+pub(crate) fn runs_alone(record: &InvocationRecord) -> bool {
+	record.caller_kind != AGENT_CALLER && record.caller_kind != SCREEN_CALLER
+}
+
 /// The invocation a script-runner Task was made for. A Tool call an Agent
 /// makes itself also names its Task, so those are left out.
 pub(crate) async fn invocation_of_task(
@@ -1327,6 +1336,46 @@ async fn finish(
 		return Ok(None);
 	}
 	get_invocation(tx, tenant, id).await
+}
+
+/// Ends the calls of screens that began before `before` and never ended, because
+/// their process did. They have no Run whose end would settle them.
+pub(crate) async fn end_lost_screen_calls(
+	pool: &native::Pool,
+	before: DateTime<Utc>,
+) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+	let lost = |status: InvocationStatus, may_have_changed: bool| {
+		let unknown = Expr::col("replay")
+			.eq(Expr::value(ScriptReplay::Unsafe.as_str()))
+			.and(Expr::col("dispatched_at").is_not_null());
+		Query::update()
+			.table(Alias::new("script_tool_invocations"))
+			.value_expr(Alias::new("status"), Expr::value(status.as_str()))
+			.value_expr(
+				Alias::new("error"),
+				Expr::value("Aidash stopped while the tool ran"),
+			)
+			.value_expr(Alias::new("ended_at"), Expr::value(Utc::now()))
+			.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())))
+			.and_where(Expr::col("run_id").is_null())
+			.and_where(Expr::col("started_at").lt(Expr::value(before)))
+			.and_where(if may_have_changed {
+				unknown
+			} else {
+				unknown.not()
+			})
+			.to_string(PostgresQueryBuilder)
+	};
+	for statement in [
+		lost(InvocationStatus::Uncertain, true),
+		lost(InvocationStatus::Failed, false),
+	] {
+		native::query(&statement)
+			.execute(pool.in_scope(&scope))
+			.await?;
+	}
+	Ok(())
 }
 
 /// The most log lines and bytes one call keeps.

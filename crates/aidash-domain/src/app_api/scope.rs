@@ -1,6 +1,7 @@
 //! Caller identity shape, Placement-scoped Node narrowing, token claims, and
 //! notification validation for the App API (#1866 d4, d6, d13, d16).
 use super::effects::{AidashDataKind, DeclaredEffect, DeclaredEffects};
+use super::flows::{ApprovedFlow, FlowSource};
 use crate::{Error, Result, nodes::NodeName, registry::EntityRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,8 +82,9 @@ pub struct AppCallerScope {
 	pub app: Option<EntityRef>,
 	pub placement: Option<PlacementScope>,
 	pub placement_settings: Value,
-	/// The Node a command's Run works on. The caller reaches no other Node,
-	/// whatever the acting person may reach (#1657).
+	/// The Node a command's Run works on. The caller changes no other Node,
+	/// whatever the acting person may reach (#1657), and reads in another one
+	/// only what `data_flows` name ([`Self::reads_node`]).
 	pub node: Option<NodeName>,
 	/// `None` means no effect manifest restriction (direct browser session).
 	pub declared_effects: Option<DeclaredEffects>,
@@ -92,6 +94,9 @@ pub struct AppCallerScope {
 	pub script_tool_version: Option<String>,
 	/// The running Script tool call this command belongs to.
 	pub invocation_id: Option<Uuid>,
+	/// The data flows approved now for the running tool version. The server
+	/// loads them for each request; no token carries them.
+	pub data_flows: Vec<ApprovedFlow>,
 }
 
 impl AppCallerScope {
@@ -110,6 +115,7 @@ impl AppCallerScope {
 			duty_id: None,
 			script_tool_version: None,
 			invocation_id: None,
+			data_flows: Vec::new(),
 		}
 	}
 
@@ -133,6 +139,7 @@ impl AppCallerScope {
 			duty_id,
 			script_tool_version: None,
 			invocation_id: None,
+			data_flows: Vec::new(),
 		}
 	}
 
@@ -191,6 +198,23 @@ impl AppCallerScope {
 		}
 	}
 
+	/// Sending an event wakes Duties, and cancelling one stops what it would
+	/// have woken, so both need the same effect (#1658 d45).
+	pub fn require_events_emit(&self) -> Result<()> {
+		if self.caller_kind == AppCallerKind::InlineScript {
+			return Err(Error::Invalid(
+				"inline scripts may not send or cancel events".into(),
+			));
+		}
+		match &self.declared_effects {
+			None => Ok(()),
+			Some(effects) if effects.allows_events_emit() => Ok(()),
+			Some(_) => Err(Error::Invalid(
+				"declared effect 'events:emit' is required".into(),
+			)),
+		}
+	}
+
 	pub fn require_node(&self, node: &NodeName) -> Result<()> {
 		if self.allows_node(node) {
 			Ok(())
@@ -209,7 +233,39 @@ impl AppCallerScope {
 				.is_none_or(|placement| placement.allows_node(node))
 	}
 
-	/// The one Node this caller reaches, when its scope names one.
+	/// Whether this caller may ask for `effect` data of `node`. A Script tool
+	/// reads past its Run's Node only what an approved data flow names; where
+	/// that may go is decided for every output. Everything a caller changes goes
+	/// by [`Self::allows_node`] instead.
+	pub fn reads_node(&self, node: &NodeName, effect: &DeclaredEffect) -> bool {
+		self.allows_node(node) || self.has_flow(&FlowSource::Node(node.clone()), effect)
+	}
+
+	pub fn require_node_read(&self, node: &NodeName, effect: &DeclaredEffect) -> Result<()> {
+		if self.reads_node(node, effect) {
+			Ok(())
+		} else {
+			Err(Error::Invalid(format!(
+				"node '{node}' is outside what this caller may read"
+			)))
+		}
+	}
+
+	/// Whether this caller sees only what belongs to one Node, and not the
+	/// `effect` data of the Tenant itself.
+	pub fn reads_one_node(&self, effect: &DeclaredEffect) -> bool {
+		self.only_node().is_some() && !self.has_flow(&FlowSource::Tenant, effect)
+	}
+
+	fn has_flow(&self, source: &FlowSource, effect: &DeclaredEffect) -> bool {
+		self.caller_kind == AppCallerKind::ScriptRun
+			&& self
+				.node
+				.as_ref()
+				.is_some_and(|own| super::flows::may_read(own, source, effect, &self.data_flows))
+	}
+
+	/// The one Node this caller acts in, when its scope names one.
 	pub fn only_node(&self) -> Option<&NodeName> {
 		self.node.as_ref().or(match &self.placement {
 			Some(PlacementScope::Node { node, .. }) => Some(node),
@@ -286,6 +342,7 @@ impl AppTokenClaims {
 			duty_id: self.duty_id,
 			script_tool_version: self.script_tool_version,
 			invocation_id: self.invocation_id,
+			data_flows: Vec::new(),
 		}
 	}
 }

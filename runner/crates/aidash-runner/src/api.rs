@@ -8,6 +8,10 @@ use aidash_runner_protocol::{
 	FilePatchResult, FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest,
 	FileWriteResult, LogChunk, LogRequest, McpCallRequest, McpSession, McpStartRequest, PodReceipt,
 	PreviewStartRequest, PreviewTarget, PythonSession, PythonStartRequest,
+	app_pod::{
+		AppPackageReceived, AppPodState, AppPodSummary, AppPodsStopped, AppToolReply, CallAppTool,
+		EnsureAppPod, PACKAGE_BYTES, StopAppPods,
+	},
 	isolated::{
 		CancelDocumentJob, CreateJournalSession, DocumentAck, DocumentChunk, DocumentJob,
 		DocumentLimits, IsolatedAcknowledged, IsolatedReceipt, JournalAck, JournalQuery,
@@ -305,6 +309,18 @@ pub trait ScriptControl: Send + Sync {
 	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt>;
 }
 
+/// App Pods (#1658). The server repeats `ensure` until the Pod is ready.
+#[async_trait::async_trait]
+pub trait AppPodControl: Send + Sync {
+	async fn ensure_app_pod(&self, wanted: EnsureAppPod) -> Reply<AppPodState>;
+	/// Hand a waiting Pod its package. Bytes with another digest are refused.
+	async fn receive_app_package(&self, pod: &str, package: Bytes) -> Reply<AppPackageReceived>;
+	/// End the Pods of a version. Open requests get a while to finish.
+	async fn stop_app_pods(&self, named: StopAppPods) -> Reply<AppPodsStopped>;
+	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>>;
+	async fn call_app_tool(&self, call: CallAppTool) -> Reply<AppToolReply>;
+}
+
 #[async_trait::async_trait]
 pub trait CapacityControl: Send + Sync {
 	async fn storage_capacity(&self) -> Reply<StorageCapacity>;
@@ -323,6 +339,7 @@ pub trait RunnerApi:
 	+ BaseBlobControl
 	+ IsolatedControl
 	+ ScriptControl
+	+ AppPodControl
 	+ CapacityControl
 {
 }
@@ -336,6 +353,7 @@ impl<T> RunnerApi for T where
 		+ BaseBlobControl
 		+ IsolatedControl
 		+ ScriptControl
+		+ AppPodControl
 		+ CapacityControl
 {
 }
@@ -348,6 +366,7 @@ type ExternalAgents = Arc<dyn ExternalAgentControl>;
 type BaseBlobs = Arc<dyn BaseBlobControl>;
 type Isolated = Arc<dyn IsolatedControl>;
 type Scripts = Arc<dyn ScriptControl>;
+type AppPods = Arc<dyn AppPodControl>;
 type Capacity = Arc<dyn CapacityControl>;
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
@@ -899,6 +918,53 @@ pub(crate) fn scripts(plane: Scripts) -> Router<Plane> {
 			task_call!(Scripts, stop_script),
 		)
 		.route("/v2/script-tests", post(test_script).layer(program()))
+		.with_state(plane)
+}
+
+async fn receive_app_package(
+	State(p): State<AppPods>,
+	Path(pod): Path<String>,
+	body: Bytes,
+) -> Reply<Json<AppPackageReceived>> {
+	p.receive_app_package(&pod, body).await.map(Json)
+}
+
+/// Like [`run_script`]: the tool's dependency files make the body large.
+async fn call_app_tool(State(p): State<AppPods>, body: Bytes) -> Reply<Json<AppToolReply>> {
+	let call = script::blocking(move || parse(&body)).await?;
+	p.call_app_tool(call).await.map(Json)
+}
+
+pub(crate) fn app_pods(plane: AppPods) -> Router<Plane> {
+	Router::new()
+		.route(
+			"/v3/app-pods",
+			get(|State(p): State<AppPods>| async move { p.list_app_pods().await.map(Json) }),
+		)
+		.route(
+			"/v3/app-pods/ensure",
+			post(|State(p): State<AppPods>, body: Bytes| async move {
+				p.ensure_app_pod(parse_within(BODY_LIMIT, &body)?)
+					.await
+					.map(Json)
+			}),
+		)
+		.route(
+			"/v3/app-pods/{pod}/package",
+			post(receive_app_package).layer(DefaultBodyLimit::max(PACKAGE_BYTES)),
+		)
+		.route(
+			"/v3/app-pods/stop",
+			post(|State(p): State<AppPods>, body: Bytes| async move {
+				p.stop_app_pods(parse_within(BODY_LIMIT, &body)?)
+					.await
+					.map(Json)
+			}),
+		)
+		.route(
+			"/v3/app-pods/tools/call",
+			post(call_app_tool).layer(DefaultBodyLimit::max(script::BODY_BYTES)),
+		)
 		.with_state(plane)
 }
 

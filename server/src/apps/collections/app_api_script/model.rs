@@ -1,6 +1,6 @@
 //! `generateWithModel`: one question, one answer, no tools and no history
 //! (#1657 d17).
-use super::{node_of, refuse_inline, request_key};
+use super::{UNDECLARED, audited, node_of, refuse_inline, request_key};
 use crate::apps::collections::repository::request_keys::{self, Claim, RequestKey};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::repositories::model_calls::{
@@ -111,9 +111,7 @@ pub(super) fn require_declared(scope: &AppCallerScope, model: &str) -> Result<()
 		.as_ref()
 		.is_some_and(|effects| !effects.allows_model(model))
 	{
-		return Err(Error::Invalid(format!(
-			"declared effect 'model:{model}' is required"
-		)));
+		return Err(UNDECLARED);
 	}
 	Ok(())
 }
@@ -125,7 +123,8 @@ pub async fn generate_with_model(
 	scope: &AppCallerScope,
 	input: GenerateWithModelInput,
 ) -> Result<GenerateWithModelResultObject> {
-	require_declared(scope, &input.model)?;
+	let declared = require_declared(scope, &input.model);
+	audited(f, identity, scope, ("model", &input.node), declared).await?;
 	let node = node_of(scope, &input.node)?;
 	let named = EntityRef::parse_short(&input.model)
 		.ok_or_else(|| Error::Invalid("model must be '<id>' or '<id>@<version>'".into()))?;
@@ -171,7 +170,7 @@ pub async fn generate_with_model(
 	};
 	let tenant = &identity.tenant;
 	crate::http::waiting::admit(tenant)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let admitted = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_USE).await?;

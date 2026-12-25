@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="htmx-config"
+      content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"409","swap":true,"error":false},{"code":"[45]..","swap":true,"error":true}]}'
+    />
+    <title>Collection View</title>
+    <link rel="stylesheet" href="/_aidash/theme.css" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script
+      src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js"
+      integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.min.js"
+      integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script src="/_aidash/bridge.js" defer></script>
+    <script src="/board.js" defer></script>
+  </head>
+  <!-- Collection View declares records:read/records:write (not aidash:*), so it subscribes to data_change. -->
+  <body hx-ext="sse" sse-connect="/_aidash/events">
+    <div class="cv-frame">
+      <p data-aidash-notice class="cv-notice"></p>
+      <main
+        id="app-content"
+        class="cv-main"
+        data-offset="0"
+        hx-get="/view"
+        hx-trigger="load, sse:data_change, cv-refresh from:body"
+        hx-swap="innerHTML"
+        aria-live="polite"
+      >
+        <section class="cv-skeleton" aria-label="Loading Collection View">
+          <div class="cv-skeleton-header">
+            <div class="cv-skel-bar cv-skel-title"></div>
+            <div class="cv-skel-bar cv-skel-pill"></div>
+          </div>
+          <div class="cv-skeleton-surface">
+            <div class="cv-skel-bar cv-skel-row"></div>
+            <div class="cv-skel-bar cv-skel-row"></div>
+            <div class="cv-skel-bar cv-skel-row"></div>
+            <div class="cv-skel-bar cv-skel-row cv-skel-short"></div>
+          </div>
+          <p class="cv-skeleton-caption">Starting Collection View...</p>
+        </section>
+      </main>
+      <dialog
+        id="drawer"
+        class="cv-drawer"
+        aria-labelledby="drawer-title"
+        closedby="any"
+      ></dialog>
+    </div>
+  </body>
+</html>

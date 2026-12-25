@@ -25,6 +25,7 @@ import type {
   AidashDriveQueryOptions,
   AidashPeopleOptions,
   AidashSettingsOptions,
+  AidashTaskQueryOptions,
   BatchOpOutcome,
   CollectionTargetOptions,
   DriveContentOptions,
@@ -154,11 +155,15 @@ function collectionVars(
 
 async function queryDataKind(
   field: string,
-  options: AidashDriveQueryOptions,
+  options: AidashDriveQueryOptions & AidashTaskQueryOptions,
   defaultSelection: string,
 ): Promise<unknown> {
   const client = getClient();
-  const node = client.resolveNode(options.node, false);
+  // All of the Tenant is no Node, not even the one the command runs in.
+  const node =
+    options.coverage === undefined
+      ? client.resolveNode(options.node, false)
+      : options.node;
   const argDefs: string[] = [];
   const callArgs: string[] = [];
   const variables: Record<string, unknown> = {};
@@ -191,6 +196,11 @@ async function queryDataKind(
     argDefs.push("$offset: Int");
     callArgs.push("offset: $offset");
     variables.offset = options.offset;
+  }
+  if (options.coverage !== undefined) {
+    argDefs.push("$coverage: TaskCoverage!");
+    callArgs.push("coverage: $coverage");
+    variables.coverage = options.coverage;
   }
   const opName = field.slice(0, 1).toUpperCase() + field.slice(1);
   const header =
@@ -592,7 +602,7 @@ export const records = {
 /** Unified `aidash.data` namespace: `records` plus the 8 read-only Aidash data kinds. */
 export const data = {
   records,
-  tasks: (options: AidashDataQueryOptions = {}) =>
+  tasks: (options: AidashTaskQueryOptions = {}) =>
     queryDataKind("tasks", options, DEFAULT_TASKS_SELECTION),
   runs: (options: AidashDataQueryOptions = {}) =>
     queryDataKind("runs", options, DEFAULT_RUNS_SELECTION),
@@ -1097,24 +1107,30 @@ export const agent = {
   },
 };
 
-/** Send a notice to the acting person's bell (`notify` Declared Effect). */
+/**
+ * Send a notice to the acting person's bell (`notify` Declared Effect). A repeat
+ * with the same `idempotencyKey` sends nothing and returns the first notice's ID. The
+ * key belongs to the person and the Duty, so another firing may repeat it.
+ */
 export async function notify(
   title: string,
   body: string,
   link?: string,
+  options: { idempotencyKey?: string } = {},
 ): Promise<NotifyResult> {
   if (!title) {
     throw new AidashError("title is required", { code: "INVALID" });
   }
   const client = getClient();
   const res = await client.graphql<{ notify: NotifyResult }>(
-    `mutation Notify($title: String!, $body: String!, $link: String) {
-      notify(title: $title, body: $body, link: $link) {
+    `mutation Notify($title: String!, $body: String!, $link: String, $idempotencyKey: String) {
+      notify(title: $title, body: $body, link: $link, idempotencyKey: $idempotencyKey) {
         id
         createdAt
+        deduplicated
       }
     }`,
-    { title, body, link },
+    { title, body, link, idempotencyKey: options.idempotencyKey },
   );
   return res.notify;
 }

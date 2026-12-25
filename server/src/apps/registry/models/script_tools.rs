@@ -1,7 +1,8 @@
 //! Reinhardt ORM models for Script tool persistence (#1657).
 //!
 //! Field definitions match `registry/0138_script_tools.rs` and
-//! `registry/0140_script_tools_state.rs`.
+//! `registry/0140_script_tools_state.rs`, and for data flows
+//! `registry/0143_script_tool_flows.rs`.
 
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;
@@ -153,4 +154,40 @@ pub struct ScriptToolAgentCallRow {
 	pub stopped_at: Option<DateTime<Utc>>,
 	#[field]
 	pub created_at: DateTime<Utc>,
+}
+
+/// A data flow a Tenant Administrator approved for one tool version in one Node
+/// (#1657 d7). What it reads is what the version declares for the target.
+#[model(app_label = "registry", table_name = "script_tool_flows")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptToolFlowRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	/// The Node the tool's Run works in.
+	#[field(field_type = "text")]
+	pub node: String,
+	#[field(field_type = "text")]
+	pub tool_id: String,
+	#[field(field_type = "text")]
+	pub tool_version: String,
+	/// The Node the data comes from, or `tenant`.
+	#[field(field_type = "text")]
+	pub source: String,
+	/// The declared target, as `FlowTarget` writes it.
+	#[field(field_type = "text")]
+	pub target: String,
+	/// The Collection a `collection:` target named when it was approved.
+	#[field(null = true)]
+	pub collection_id: Option<Uuid>,
+	#[field(field_type = "text")]
+	pub approved_by: String,
+	#[field]
+	pub approved_at: DateTime<Utc>,
+	#[field(field_type = "text", null = true)]
+	pub withdrawn_by: Option<String>,
+	/// The approval holds while this is empty.
+	#[field(null = true)]
+	pub withdrawn_at: Option<DateTime<Utc>>,
 }

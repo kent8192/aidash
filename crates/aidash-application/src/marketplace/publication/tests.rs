@@ -1,6 +1,6 @@
 use super::*;
 use crate::ports::{
-	marketplace::{DefinitionScope, DistributionScope},
+	marketplace::{DefinitionScope, DistributionScope, InstallationRead, MarketplaceRead},
 	registry::CoreToolCatalog,
 };
 use aidash_domain::ForbiddenReason;
@@ -46,11 +46,12 @@ struct Fixture {
 	grants: BTreeMap<String, Audience>,
 	revisions: BTreeMap<String, Revision>,
 	lineage: BTreeSet<ConsentEdge>,
-	replay: Option<Replay>,
+	replay: Option<(Uuid, Replay)>,
 	kind: Option<String>,
 	calls: Vec<String>,
 	authority: Vec<(String, i64)>,
 	denied: Option<String>,
+	recall: Option<crate::ports::marketplace::PlaybookRecall>,
 }
 impl Fixture {
 	fn new() -> Self {
@@ -128,6 +129,13 @@ impl DefinitionScope for Fixture {
 	async fn require_reference_read(&mut self, _: Uuid) -> Result<()> {
 		self.record("reference.read")
 	}
+	async fn playbook_recall(
+		&mut self,
+		_: &str,
+		_: &str,
+	) -> Result<Option<crate::ports::marketplace::PlaybookRecall>> {
+		Ok(self.recall.clone())
+	}
 }
 #[async_trait]
 impl DistributionScope for Fixture {
@@ -200,6 +208,44 @@ impl DistributionWriter for Fixture {
 	}
 }
 #[async_trait]
+impl InstallationRead for Fixture {
+	async fn installation_lease(&mut self) -> Result<()> {
+		unreachable!("publication installs nothing")
+	}
+	async fn selected_installation(
+		&mut self,
+		_: &str,
+	) -> Result<Option<aidash_domain::marketplace::Installation>> {
+		unreachable!("publication installs nothing")
+	}
+	fn audit_installation(&mut self, _: Value) {
+		unreachable!("publication installs nothing")
+	}
+	async fn approved(&mut self, _: &str, _: &EntityRef) -> Result<bool> {
+		unreachable!("publication asks no Catalog Approval")
+	}
+}
+
+#[async_trait]
+impl MarketplaceRead for Fixture {
+	async fn version_page(&mut self, after: &str, limit: u64) -> Result<Vec<(String, Version)>> {
+		Ok(self
+			.versions
+			.iter()
+			.filter(|(key, _)| key.as_str() > after)
+			.take(limit as usize)
+			.map(|(key, version)| (key.clone(), version.clone()))
+			.collect())
+	}
+	async fn source_references(&mut self, _: usize, _: u64) -> Result<Vec<EntityRef>> {
+		unreachable!("publication lists no sources")
+	}
+	async fn installation_documents(&mut self) -> Result<Vec<Value>> {
+		unreachable!("publication installs nothing")
+	}
+}
+
+#[async_trait]
 impl PublicationScope for Fixture {
 	fn actor(&self) -> &str {
 		"publisher"
@@ -210,20 +256,27 @@ impl PublicationScope for Fixture {
 	async fn provenance(&mut self, _: &Entry) -> Result<BTreeSet<ConsentEdge>> {
 		Ok(self.lineage.clone())
 	}
-	async fn publication_replay(&mut self, _: Uuid) -> Result<Option<Replay>> {
-		Ok(self.replay.clone())
+	async fn publication_replay(&mut self, asked: Uuid) -> Result<Option<Replay>> {
+		Ok(self
+			.replay
+			.clone()
+			.filter(|(key, _)| *key == asked)
+			.map(|(_, replay)| replay))
 	}
 	async fn remember_publication(
 		&mut self,
-		_: Uuid,
+		key: Uuid,
 		fingerprint: String,
 		result: Value,
 	) -> Result<()> {
 		self.record("remember_publication")?;
-		self.replay = Some(Replay {
-			fingerprint,
-			result,
-		});
+		self.replay = Some((
+			key,
+			Replay {
+				fingerprint,
+				result,
+			},
+		));
 		Ok(())
 	}
 	async fn package_kind(&mut self, _: &str, _: &str) -> Result<Option<String>> {
@@ -264,8 +317,9 @@ async fn publication_keeps_immutable_bytes_and_orders_version_event_and_replay()
 			"remember_publication"
 		]
 	);
-	assert_eq!(scope.replay.as_ref().unwrap().fingerprint, key(&command));
-	assert_eq!(scope.replay.as_ref().unwrap().result, result);
+	let (_, replay) = scope.replay.as_ref().unwrap();
+	assert_eq!(replay.fingerprint, key(&command));
+	assert_eq!(replay.result, result);
 }
 
 #[rstest]
@@ -904,6 +958,155 @@ mod duty_templates {
 				.as_ref()
 				.is_err_and(|error| error.to_string().contains("not a valid Duty template")),
 			"{result:?}"
+		);
+	}
+}
+
+mod apps {
+	//! Tenant Apps share the publication tail and the read checks of every
+	//! package (#1658 d35).
+	use super::*;
+	use crate::{
+		marketplace::{
+			apps::{installable, newer, publish},
+			distribution::summary,
+		},
+		ports::marketplace::PlaybookRecall,
+	};
+	use aidash_domain::apps::{AppListing, ListingOrigin, REGISTRY_KIND};
+
+	fn listing() -> AppListing {
+		AppListing {
+			manifest: serde_json::from_value(json!({
+				"schema_version": 1,
+				"id": "acme.board",
+				"version": "1.0.0",
+				"name": "Board",
+				"source": "marketplace",
+				"entry": "server.ts",
+				"declared_effects": ["records:read"],
+				"settings_schema": {"type": "object"},
+			}))
+			.unwrap(),
+			files_digest: "sha256:files".into(),
+			customizable: true,
+		}
+	}
+
+	async fn published(scope: &mut Fixture) -> (String, String) {
+		let result = publish(scope, &listing(), "Acme", Uuid::nil(), "node")
+			.await
+			.unwrap();
+		(
+			result["key"].as_str().unwrap().to_owned(),
+			result["digest"].as_str().unwrap().to_owned(),
+		)
+	}
+
+	#[tokio::test]
+	async fn a_published_app_reads_back_for_its_own_tenant_only() {
+		let mut scope = Fixture::new();
+
+		let (key, digest) = published(&mut scope).await;
+		let (version, read) = installable(&mut scope, &key, Some(&digest), "node")
+			.await
+			.unwrap();
+
+		assert_eq!(version.kind, REGISTRY_KIND);
+		assert_eq!(version.package_id, "acme.board");
+		assert_eq!(read, listing());
+		assert_eq!(
+			scope.audiences[&key].tenants,
+			BTreeSet::from(["owner".into()])
+		);
+	}
+
+	#[tokio::test]
+	async fn publishing_an_app_needs_marketplace_publish() {
+		let mut scope = Fixture::new();
+		scope.denied = Some("marketplace.publish".into());
+
+		let result = publish(&mut scope, &listing(), "Acme", Uuid::nil(), "node").await;
+
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(_))),
+			"{result:?}"
+		);
+		assert!(scope.writes().is_empty());
+	}
+
+	#[tokio::test]
+	async fn only_the_reviewed_app_is_taken_in() {
+		let mut scope = Fixture::new();
+		let (key, _) = published(&mut scope).await;
+
+		let changed = installable(&mut scope, &key, Some("sha256:other"), "node").await;
+		assert!(matches!(changed, Err(Error::Conflict(_))));
+
+		scope.denied = Some("marketplace.install".into());
+		let denied = installable(&mut scope, &key, None, "node").await;
+		assert!(matches!(denied, Err(Error::ForbiddenBecause(_))));
+	}
+
+	#[rstest]
+	#[case::all_offered(&[], Some("3.0.0"))]
+	#[case::the_latest_is_known(&["3.0.0"], Some("2.0.0"))]
+	#[case::a_middle_one_is_known(&["2.0.0"], Some("3.0.0"))]
+	#[case::every_later_one_is_known(&["2.0.0", "3.0.0"], None)]
+	#[tokio::test]
+	async fn a_later_version_is_offered_unless_it_is_known(
+		#[case] known: &[&str],
+		#[case] offered: Option<&str>,
+	) {
+		let mut scope = Fixture::new();
+		let (first, _) = published(&mut scope).await;
+		for (number, version) in [(1, "2.0.0"), (2, "3.0.0")] {
+			let mut later = listing();
+			later.manifest.version = version.into();
+			publish(&mut scope, &later, "Acme", Uuid::from_u128(number), "node")
+				.await
+				.unwrap();
+		}
+		let origin = ListingOrigin::of(&scope.versions[&first], true);
+
+		let found = newer(
+			&mut scope,
+			&origin,
+			"1.0.0",
+			&known.iter().copied().collect(),
+			"node",
+		)
+		.await
+		.unwrap();
+
+		assert_eq!(
+			found.as_ref().map(|version| version.version.as_str()),
+			offered
+		);
+	}
+
+	#[tokio::test]
+	async fn a_recalled_app_is_neither_offered_nor_taken_in() {
+		let mut scope = Fixture::new();
+		let (key, digest) = published(&mut scope).await;
+		let version = scope.versions[&key].clone();
+		let offered = summary(&mut scope, &version, "node").await.unwrap();
+		assert!(offered.actions.contains(&"install".to_owned()));
+
+		scope.recall = Some(PlaybookRecall {
+			package_id: key.clone(),
+			version: "1.0.0".into(),
+			reason: "leaks data".into(),
+			recalled_at: chrono::Utc::now(),
+		});
+
+		let offered = summary(&mut scope, &version, "node").await.unwrap();
+		assert!(!offered.actions.contains(&"install".to_owned()));
+		let refused = installable(&mut scope, &key, Some(&digest), "node").await;
+		assert!(
+			refused
+				.as_ref()
+				.is_err_and(|error| error.to_string().contains("leaks data"))
 		);
 	}
 }

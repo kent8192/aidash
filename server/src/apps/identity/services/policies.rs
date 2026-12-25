@@ -441,7 +441,29 @@ async fn approve_scoped(
 			.await?;
 		}
 	}
+	settle_apps(access, deployment, source, approvals).await?;
 	Ok(source_bindings)
+}
+
+/// What decided approvals mean for apps: an app version among them is served or
+/// not, and an app may lose an Agent it asks.
+async fn settle_apps(
+	access: &mut Access,
+	deployment: &aidash_domain::nodes::DeploymentId,
+	node: &aidash_domain::nodes::NodeName,
+	approvals: &[aidash_application::authorization::catalog::approvals::Approval],
+) -> Result<()> {
+	use crate::apps::tenant_apps::agents;
+	agents::settle_approvals(access, deployment, node, approvals).await?;
+	let withdrawn: Vec<_> = approvals
+		.iter()
+		.filter(|approval| !approval.enabled)
+		.map(|approval| approval.entry.clone())
+		.collect();
+	if withdrawn.is_empty() {
+		return Ok(());
+	}
+	agents::tell_about_lost_agents(access, node, &withdrawn).await
 }
 
 /// Complete a Marketplace model activation under the same policy transaction.
@@ -485,6 +507,7 @@ pub(crate) async fn finish_installed_model_approval(
 			.restriction
 			.map(|value| serde_json::from_value(value.0))
 			.transpose()?,
+		agents: Default::default(),
 	};
 	approve_scoped(
 		access,
@@ -1216,6 +1239,7 @@ impl PolicyAdministration {
 									.restriction
 									.map(|value| serde_json::from_value(value.0))
 									.transpose()?,
+								agents: Default::default(),
 							},
 						);
 					}
@@ -1816,6 +1840,7 @@ impl PolicyAdministration {
 			groups: input.groups,
 			provider_warning_acknowledged: input.provider_warning_acknowledged,
 			restriction: input.restriction,
+			agents: input.agents,
 		};
 		Ok(self
 			.approve_with_withdrawal(
@@ -1858,6 +1883,7 @@ impl PolicyAdministration {
 					provider_warning_acknowledged: item.provider_warning_acknowledged,
 					groups: item.groups,
 					restriction: item.restriction,
+					agents: item.agents,
 				},
 			)
 			.collect();
@@ -1977,6 +2003,7 @@ impl PolicyAdministration {
 								provider_warning_acknowledged: false,
 								groups: None,
 								restriction: None,
+								agents: Default::default(),
 							},
 						);
 					}
@@ -2156,6 +2183,7 @@ impl PolicyAdministration {
 										provider_warning_acknowledged: false,
 										groups: None,
 										restriction: None,
+										agents: Default::default(),
 									}
 								})
 								.collect();
@@ -2172,6 +2200,7 @@ impl PolicyAdministration {
 									&std::collections::BTreeSet::new(),
 								)
 								.await?;
+								settle_apps(access, &f.config.deployment, &other, chunk).await?;
 							}
 						}
 						if stop_carrying {

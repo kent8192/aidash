@@ -140,6 +140,8 @@ export interface MeInfo {
 export interface NotifyResult {
   id: string;
   createdAt: string;
+  /** The key had sent this notice before, so nothing was sent now. */
+  deduplicated: boolean;
 }
 
 /** Result returned by `events.send(...)` and `events.sendLater(...)` (`emitEvent`). */
@@ -269,6 +271,15 @@ export interface AidashDataQueryOptions {
   limit?: number;
   offset?: number;
   selection?: string;
+}
+
+/** Options for `data.tasks`. */
+export interface AidashTaskQueryOptions extends AidashDataQueryOptions {
+  /**
+   * `COMPLETE` gives every Task of the Tenant or is refused. It takes no
+   * `node`, `filter` or `sort`.
+   */
+  coverage?: "VISIBLE" | "COMPLETE";
 }
 
 /** Options for `data.drive`. */

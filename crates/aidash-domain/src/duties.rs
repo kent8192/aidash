@@ -353,15 +353,15 @@ impl Definition {
 		}
 	}
 
-	/// What its Watcher runs and how often, if it has one.
-	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, i64)> {
+	/// What its Watcher runs, if it has one, and the Watcher that says when.
+	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, &scripts::Watcher)> {
 		let watcher = self.watcher.as_ref()?;
 		let program = match (&self.watcher_tool, &watcher.script) {
 			(Some(tool), _) => scripts::Program::Tool(tool),
 			(None, Some(script)) => scripts::Program::Inline(script),
 			(None, None) => return None,
 		};
-		Some((program, watcher.every_seconds))
+		Some((program, watcher))
 	}
 
 	/// Every Script tool version it names, for a check of their approval.
@@ -397,8 +397,9 @@ pub struct Duty {
 	/// Each invocation opens a separate conducted Thread (ADR 0176).
 	pub thread_id: Uuid,
 	/// The Thread it was registered from: its Agents list and change the
-	/// Duty there too. None for a Duty from before #1008, whose own Thread
-	/// is the one it was registered in.
+	/// Duty there too. Its own Thread for one registered from none, as from an
+	/// app. None for a Duty from before #1008, whose own Thread is the one it
+	/// was registered in and stays with its owner.
 	pub origin_thread_id: Option<Uuid>,
 	/// The person every Run of the Duty acts as.
 	pub requester: String,

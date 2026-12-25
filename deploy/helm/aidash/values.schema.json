@@ -228,6 +228,11 @@
           "type": "object",
           "properties": {
             "uncertainRetentionSeconds": { "type": "integer", "minimum": 1 },
+            "appPods": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "image": { "type": "string" } }
+            },
             "externalAgentJobs": {
               "type": "object",
               "additionalProperties": false,

@@ -1,5 +1,7 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{control::*, isolated::*, job::*, script::*, task::*, version::*, *};
+use aidash_runner_protocol::{
+	app_pod::*, control::*, isolated::*, job::*, script::*, task::*, version::*, *,
+};
 use axum::{
 	body::{Body, Bytes},
 	http::request::Parts,
@@ -213,6 +215,26 @@ task_calls!(ScriptControl {
 		Ok(serde_json::from_value(json!({"operation_id":test.operation_id,"status":"running","ok":false,"termination_confirmed":false})).unwrap())
 	}
 );
+#[async_trait::async_trait]
+impl AppPodControl for Controller {
+	async fn ensure_app_pod(&self, _: EnsureAppPod) -> Reply<AppPodState> {
+		Ok(AppPodState::Starting)
+	}
+	async fn receive_app_package(&self, _: &str, package: Bytes) -> Reply<AppPackageReceived> {
+		Ok(AppPackageReceived {
+			received: package.len() > 2 << 20,
+		})
+	}
+	async fn stop_app_pods(&self, _: StopAppPods) -> Reply<AppPodsStopped> {
+		Ok(AppPodsStopped { ending: 1 })
+	}
+	async fn list_app_pods(&self) -> Reply<Vec<AppPodSummary>> {
+		Ok(vec![])
+	}
+	async fn call_app_tool(&self, _: CallAppTool) -> Reply<AppToolReply> {
+		Ok(AppToolReply::Succeeded { output: json!(1) })
+	}
+}
 /// How a route answers a body it does not accept: a size over its own limit
 /// names itself, so that nobody looks for a fault in the content (#2197).
 fn refused_body(size: usize, limit: usize) -> (u16, &'static str) {
@@ -1426,6 +1448,9 @@ async fn workload_authorization_and_rotation() {
 			("activity", "blue", "/v3/external-agent-jobs", 403),
 			("activity", "blue", "/v2/pods/health", 403),
 			("activity", "blue", "/v3/tasks/t/commands/submit", 403),
+			("server", "", "/v3/app-pods", 200),
+			("preview-gateway", "blue", "/v3/app-pods", 403),
+			("preview-gateway", "blue", "/v3/health", 403),
 		] {
 			let (cert, key) = leaf(issuer, role, cell);
 			let mut roots = RootCertStore::empty();
@@ -1463,6 +1488,32 @@ async fn workload_authorization_and_rotation() {
 				}
 			}
 		}
+	}
+}
+
+#[tokio::test]
+async fn app_pods_have_routes_of_their_own() {
+	let (addr, _) = start(Auth::Loopback).await;
+	let key = json!({"tenant":"acme","app":"acme.board","version":"1.0.0","package":"0"});
+	// A package is larger than the limit of other requests.
+	let package = "x".repeat(3 << 20);
+	let mut call = key.clone();
+	call["tool"] = json!("clock");
+	call["input"] = json!({});
+	call["token"] = json!("t");
+	call["seconds"] = json!(1);
+	for (path, body, answer) in [
+		("/ensure", key.to_string(), r#"{"state":"starting"}"#),
+		("/app-1/package", package, r#"{"received":true}"#),
+		("/stop", key.to_string(), r#"{"ending":1}"#),
+		(
+			"/tools/call",
+			call.to_string(),
+			r#"{"outcome":"succeeded","output":1}"#,
+		),
+	] {
+		let route = format!("POST /v3/app-pods{path}");
+		assert_eq!(exchange(addr, &route, &body).await, (200, answer.into()));
 	}
 }
 

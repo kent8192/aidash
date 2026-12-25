@@ -561,6 +561,7 @@ enum Gate {
 }
 
 /// The gateway: a separate listener holding only the pool and the domain.
+#[derive(Clone)]
 pub(crate) struct Gateway {
 	pub store: Store,
 	pub domain: String,
@@ -732,6 +733,7 @@ impl Gateway {
 		// File previews were retired with the Working Area; only Live preview
 		// and Browser Handover rows resolve.
 		let row: Option<ResolvedRecord> = crate::database::native::query_as(
+			// orm-query-exception: a scoped pool, which takes no ORM query, runs it
 			&Query::select()
 				.columns([
 					Alias::new("id"),
@@ -743,10 +745,11 @@ impl Gateway {
 					Alias::new("pod_host"),
 				])
 				.from(Alias::new("core_previews"))
-				.and_where(
-					Expr::col(Alias::new("kind"))
-						.is_in(["live", aidash_domain::preview::HANDOVER_KIND]),
-				)
+				.and_where(Expr::col(Alias::new("kind")).is_in([
+					"live",
+					aidash_domain::preview::HANDOVER_KIND,
+					aidash_domain::preview::APP_KIND,
+				]))
 				.and_where(Expr::col(Alias::new("label")).eq(Expr::value(label.as_str())))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
@@ -934,6 +937,9 @@ impl Gateway {
 				.handover_native(outside, resolved, cookie)
 				.await
 				.map(Some);
+		}
+		if resolved.kind == aidash_domain::preview::APP_KIND {
+			return Ok(None);
 		}
 		let live_id = resolved
 			.live_preview_id
@@ -1282,6 +1288,140 @@ impl application::Authority for Gateway {
 		self.served_native(tenant, session, bytes)
 			.await
 			.map_err(Into::into)
+	}
+	async fn app(
+		&self,
+		host: &str,
+		cookie: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
+		let signing_key = self.runtime.as_ref().and_then(|f| {
+			crate::apps::collections::scope_token::signing_key_from_seed(
+				&f.config.transaction_seed_key,
+			)
+			.ok()
+		});
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::tenant_apps::preview_authority::handle_app(
+					outside,
+					&self.store,
+					&self.domain,
+					signing_key.as_ref(),
+					builtins,
+					&cdn_allowlist,
+					host,
+					cookie,
+					method,
+					path,
+				)
+				.await
+			},
+		))
+		.await
+	}
+	async fn app_events(
+		&self,
+		host: &str,
+		cookie: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::tenant_apps::preview_authority::handle_app_events(
+					outside,
+					&self.store,
+					&self.domain,
+					builtins,
+					&cdn_allowlist,
+					host,
+					cookie,
+				)
+				.await
+			},
+		))
+		.await
+	}
+	async fn app_changes(
+		&self,
+		host: &str,
+		cookie: &str,
+		stream: &aidash_application::preview::AppEventStream,
+	) -> aidash_application::Result<Box<dyn aidash_application::preview::AppChangeFeed>> {
+		use aidash_application::preview::AppChangeFeed as _;
+		let mut changes = AppChanges {
+			gateway: self.clone(),
+			host: host.to_owned(),
+			cookie: cookie.to_owned(),
+			stream: stream.clone(),
+			position: Default::default(),
+			looks: 0,
+		};
+		// Whatever happens after the page is told it is connected reaches it.
+		changes.next().await?;
+		Ok(Box::new(changes))
+	}
+}
+
+/// Looks between two checks of the viewer's session, Placement and version while
+/// nothing changes. A change is never told without a check after it was read.
+const LOOKS_PER_CHECK: u32 = 6;
+
+/// One open app page's changes, checked against the viewer's current authority.
+struct AppChanges {
+	gateway: Gateway,
+	host: String,
+	cookie: String,
+	stream: aidash_application::preview::AppEventStream,
+	position: crate::apps::tenant_apps::events_sse::Position,
+	looks: u32,
+}
+
+impl AppChanges {
+	/// Asks again what the viewer may look at now. It fails when that is nothing.
+	async fn check(&mut self) -> aidash_application::Result<()> {
+		self.looks = 0;
+		self.stream = aidash_application::preview::Authority::app_events(
+			&self.gateway,
+			&self.host,
+			&self.cookie,
+		)
+		.await?
+		.ok_or_else(|| aidash_application::Error::NotFound("app placement not found".into()))?;
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl aidash_application::preview::AppChangeFeed for AppChanges {
+	async fn next(
+		&mut self,
+	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
+		self.looks += 1;
+		if self.looks >= LOOKS_PER_CHECK {
+			self.check().await?;
+		}
+		let tenant = aidash_application::tenancy::TenancyScope::tenant(&self.stream.tenant)?;
+		let (stream, position) = (&self.stream, &mut self.position);
+		let mut notices = self
+			.gateway
+			.store
+			.pool
+			.scoped(&tenant, async |tx| {
+				position.look(tx, stream, chrono::Utc::now()).await
+			})
+			.await?;
+		if !notices.is_empty() {
+			// This check begins after the changes were read. Whoever lost a Node
+			// before one of them was committed is therefore not told of it.
+			self.check().await?;
+			notices.retain(|notice| self.stream.admits(notice));
+		}
+		Ok(notices)
 	}
 }
 

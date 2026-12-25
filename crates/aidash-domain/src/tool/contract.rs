@@ -1114,6 +1114,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		| "work_handoff" | "topology_request" | "conductor_ask" | "queue_enqueue" => {
 			behavior.continuation = Continuation::Wait;
 		}
+		"app_find" | "app_scaffold" | "app_validate" => {
+			behavior.tool_call_approval = false;
+			behavior.authority_change = false;
+		}
 		op if super::configurator::TOOLS.contains(&op) => {
 			behavior.tool_call_approval = true;
 			behavior.authority_change = true;

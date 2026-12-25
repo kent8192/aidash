@@ -22,6 +22,8 @@ pub struct CorePreviews {
 	pub file_id: Option<Uuid>,
 	#[field(null = true)]
 	pub live_preview_id: Option<Uuid>,
+	#[field(null = true)]
+	pub placement_id: Option<Uuid>,
 	/// A Browser Handover screen (`handover`): its human request, the Pod port
 	/// the gateway forwards to and the Pod address the server last resolved.
 	#[field(null = true)]
