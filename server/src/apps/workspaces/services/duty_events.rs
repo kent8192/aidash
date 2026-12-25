@@ -455,9 +455,10 @@ pub(super) async fn result_readable(access: &mut Access, event: Uuid) -> Result<
 }
 
 /// Which of the work results that woke `run` the person it works for may no
-/// longer read, each recorded as failed. The Router's decision was allowed when
-/// it was made, but the Run reads the result only at its next Thread wait
-/// (#1659 decision 20).
+/// longer read. The Router's decision was allowed when it was made, but the Run
+/// reads the result only at its next Thread wait (#1659 decision 20). One that
+/// was delivered to `run` is recorded as failed; one that `run` only observed
+/// keeps what its Duty made of it.
 pub(crate) async fn unreadable_results(
 	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
@@ -498,16 +499,11 @@ pub(crate) async fn unreadable_results(
 			duty_repository::load(&mut **access.tx, &tenant, duty, true).await?;
 		}
 		for event in refused.values() {
-			repository::conclude(
+			repository::fail_delivery(
 				&mut **access.tx,
 				&tenant,
-				event.id,
-				(
-					EventOutcome::Failed,
-					Some(aidash_domain::duties::skip::RESULT_UNREADABLE.into()),
-				),
-				None,
-				(event.task_id, Some(run.id)),
+				(event.id, run.id),
+				aidash_domain::duties::skip::RESULT_UNREADABLE,
 			)
 			.await?;
 		}
