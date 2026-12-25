@@ -219,6 +219,31 @@ async fn check_retained_quota_locked(
 	Ok(None)
 }
 
+/// Refuses the caller when what this transaction already wrote takes the Tenant
+/// over its `retained_bytes`. For a write whose size is known only afterwards.
+pub(crate) async fn enforce_retained_total(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
+	)
+	.await?;
+	let Some(limit) = limits.retained_bytes else {
+		return Ok(());
+	};
+	crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+		tx, tenant,
+	)
+	.await?;
+	match check_retained_quota_locked(tx, tenant, limit, 0).await? {
+		Some(reason) => Err(Error::Conflict(reason)),
+		None => Ok(()),
+	}
+}
+
 pub(crate) async fn enforce_retained_quota(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -236,7 +261,8 @@ pub(crate) enum StorageCheck {
 	Refuse,
 	/// Completion/Watcher intake: never fail settlement; record `skipped` with `null` payload when over limit.
 	SkipWithQuota,
-	/// Delayed Event firing / internal receipts: no storage check needed here.
+	/// Internal receipts, and a Delayed Event that fires: its caller checks the
+	/// total of all copies with [`enforce_retained_total`].
 	Unchecked,
 }
 
@@ -1165,6 +1191,8 @@ pub(crate) struct TopicEvent<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Delivered {
 	pub receivers: usize,
+	/// How many copies of the event were written.
+	pub recorded: usize,
 	pub wake: Vec<Uuid>,
 }
 
@@ -1251,6 +1279,7 @@ pub(crate) async fn deliver_to(
 			router: None,
 		};
 		insert_event(tx, tenant, duty.thread_id, &row, None, event.storage).await?;
+		delivered.recorded += 1;
 		if !too_deep {
 			delivered.wake.push(duty.id);
 		}
@@ -2336,25 +2365,38 @@ pub(crate) async fn event(
 	else {
 		return Ok(None);
 	};
-	let kind: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("kind"))
-			.from(Alias::new("duty_triggers"))
-			.and_where(Expr::col("id").eq(Expr::value(row.trigger_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	// A Watcher's events name their Duty as the trigger (#1011 D3).
-	let watcher = row.trigger_id == row.duty_id;
-	let kind = kind.unwrap_or_else(|| {
-		if watcher {
-			"watcher".into()
-		} else {
-			String::new()
-		}
-	});
+	let kind = kind_of(&mut *tx, &row)
+		.await?
+		.map_or_else(String::new, |kind| kind.as_str().to_owned());
 	Ok(Some((event_of(row)?, kind)))
+}
+
+/// The kind of trigger that brought an event, or `None` when that trigger was
+/// removed since. A work result and a Watcher's event both name their Duty as
+/// the trigger; the source tells them apart (#1659, #1011 D3).
+async fn kind_of(
+	tx: &mut dyn TransactionExecutor,
+	row: &DutyEventRecord,
+) -> Result<Option<TriggerKind>> {
+	if row.source == EventSource::ConductorResult.as_str() {
+		return Ok(Some(TriggerKind::ConductorResult));
+	}
+	if row.source == EventSource::ThreadResult.as_str() {
+		return Ok(Some(TriggerKind::ThreadResult));
+	}
+	if row.trigger_id == row.duty_id {
+		return Ok(Some(TriggerKind::Watcher));
+	}
+	Ok(DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(row.tenant.clone()))
+		.filter(DutyTriggerRecord::field_id().eq(row.trigger_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(trigger_of)
+		.transpose()?
+		.map(|trigger| trigger.kind))
 }
 
 /// One event of the Tenant and the kind of trigger that brought it, for its
@@ -2383,24 +2425,9 @@ pub(crate) async fn find(
 	else {
 		return Ok(None);
 	};
-	let kind = if row.source == EventSource::ConductorResult.as_str() {
-		TriggerKind::ConductorResult
-	} else if row.source == EventSource::ThreadResult.as_str() {
-		TriggerKind::ThreadResult
-	} else if row.trigger_id == row.duty_id {
-		TriggerKind::Watcher
-	} else {
-		DutyTriggerRecord::objects()
-			.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
-			.filter(DutyTriggerRecord::field_id().eq(row.trigger_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(framework)?
-			.pop()
-			.map(trigger_of)
-			.transpose()?
-			.map_or(TriggerKind::Webhook, |trigger| trigger.kind)
-	};
+	let kind = kind_of(&mut *tx, &row)
+		.await?
+		.unwrap_or(TriggerKind::Webhook);
 	Ok(Some((event_of(row)?, kind)))
 }
 

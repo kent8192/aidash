@@ -7,6 +7,7 @@ use aidash_domain::{
 	TaskStatus,
 	duties::{
 		Definition, Duty,
+		events::DutyEvent,
 		scripts::{Invocation, Language, OpenTask, Program, Role, Script, TaskScript, Version},
 	},
 };
@@ -580,7 +581,7 @@ pub(crate) async fn unsettled_work(
 	tenant: &str,
 	duty: Uuid,
 	key: &str,
-	event: Uuid,
+	event: &DutyEvent,
 ) -> Result<bool> {
 	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty, None)
 		.await?
@@ -617,22 +618,26 @@ pub(crate) async fn unsettled_work(
 	if unsettled.is_some() {
 		return Ok(true);
 	}
-	let result: Option<Uuid> = native::query_scalar(
-		// orm-query-exception: filters on a key inside the payload JSON document
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("duty_events"))
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-			.and_where(Expr::col("source").eq("conductor_result"))
-			.and_where(Expr::col("outcome").is_in(["pending", "routing"]))
-			.and_where(Expr::col("id").ne(Expr::value(event)))
-			.and_where(Expr::cust("payload->>'key'").eq(key.to_owned()))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
+	// orm-query-exception: filters on a key inside the payload JSON document
+	let mut results = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("duty_events"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.and_where(Expr::col("source").eq("conductor_result"))
+		.and_where(Expr::col("outcome").is_in(["pending", "routing"]))
+		.and_where(Expr::col("id").ne(Expr::value(event.id)))
+		.and_where(Expr::cust("payload->>'key'").eq(key.to_owned()))
+		.limit(1)
+		.to_owned();
+	if event.source.is_work_result() {
+		// Results are routed in order, so this one never waits for a later one:
+		// each would hold the other back.
+		results.and_where(Expr::col("seq").lt(event.seq));
+	}
+	let result: Option<Uuid> = native::query_scalar(&results.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut *tx)
+		.await?;
 	Ok(result.is_some())
 }
 

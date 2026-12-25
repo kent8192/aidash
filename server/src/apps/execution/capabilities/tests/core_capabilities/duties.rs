@@ -2245,6 +2245,62 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 		.unwrap();
 	assert_eq!(again["outcome"], "started", "{again}");
 	assert_ne!(again["task_id"], json!(task));
+
+	// The second work ends too, and the first result is sent again behind its
+	// result. A result never waits for a later one under the same key.
+	let second: Uuid = serde_json::from_value(again["task_id"].clone()).unwrap();
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_task(&c, second).await;
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (status, replay) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!(
+			"/api/duties/{id}/events/{}/redeliver",
+			result["id"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["outcome"], "pending", "{replay}");
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"]["task_id"], json!(second), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let follow_up = events
+		.iter()
+		.find(|event| event["payload"]["task_id"] == json!(second))
+		.unwrap();
+	assert_eq!(follow_up["outcome"], "started", "{events:?}");
+
+	// The result sent again reaches that work, which reads it as a result.
+	let third: Uuid = serde_json::from_value(follow_up["task_id"].clone()).unwrap();
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"]["task_id"], json!(task), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let run = run_of(&c, third).await;
+	let woken = aidash_application::ports::execution::ExecutionStore::wait_events(
+		&c.f.store.for_run(TEST_FIXTURE),
+		&run,
+		0,
+		&aidash_domain::WaitFilter::from_recovery(&run.recovery),
+	)
+	.await
+	.unwrap();
+	let woken = serde_json::to_value(&woken.events).unwrap();
+	assert!(
+		woken
+			.to_string()
+			.contains(r#""trigger":"conductor_result""#),
+		"{woken}"
+	);
 	c.close().await;
 }
 
@@ -8369,6 +8425,95 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	.await
 	.unwrap_err();
 	assert!(over.to_string().contains("STORAGE_QUOTA"), "{over}");
+	c.close().await;
+}
+
+/// A Delayed Event that fires for two Duties is stored twice, so it needs room
+/// for one more copy. Without it the event waits and is not lost, also while
+/// another sender claims the same room (#1656 decisions 16 and 18).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let run = intake_fixtures::admit_new_run(&c).await;
+	let node = run.node.to_string();
+	let mut duties = Vec::new();
+	for title in ["First listener", "Second listener", "Webhook"] {
+		let mut body = definition(title, 3600);
+		body.as_object_mut().unwrap().remove("trigger");
+		let duty = register(&c, thread(&c).await, body).await;
+		duties.push(serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap());
+	}
+	for duty in &duties[..2] {
+		add_trigger(
+			&c,
+			*duty,
+			json!({"kind": "topic", "node": node, "topic": "room", "while_busy": "all"}),
+		)
+		.await;
+	}
+	let webhook = add_trigger(&c, duties[2], json!({"kind": "webhook"})).await;
+	let payload = json!({"text": "forty bytes or so of a stored payload"});
+	let size = serde_json::to_vec(&payload).unwrap().len() as i64;
+	let due = Utc::now() + Span::seconds(60);
+	common::duty_tools::emit(
+		&c.f,
+		&run,
+		"delay-room",
+		json!({"topic": "room", "key": "k", "deliver_at": due, "payload": payload}),
+	)
+	.await
+	.unwrap();
+	let used = async || {
+		let files = intake_fixtures::quota_usage(&c)
+			.await
+			.map_or(0, |(used, reserved)| used + reserved);
+		files + intake_fixtures::total_retained_bytes(&c).await
+	};
+	let pending = used().await;
+
+	// Act and assert: one byte short of two copies.
+	intake_fixtures::set_retained_bytes_limit(&c, Some(pending + size - 1)).await;
+	pass(&c.f, due).await.unwrap();
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 1);
+	for duty in &duties[..2] {
+		assert!(events_of(&c, *duty).await.is_empty());
+	}
+
+	// Room for two copies, or for one and what the webhook brings.
+	let limit = pending + size;
+	intake_fixtures::set_retained_bytes_limit(&c, Some(limit)).await;
+	let (fired, (status, receipt)) = tokio::join!(
+		pass(&c.f, due),
+		send_event(
+			&c,
+			webhook["url"].as_str().unwrap(),
+			webhook["secret"].as_str(),
+			br#"{"msg":"another sender"}"#,
+		),
+	);
+	fired.unwrap();
+	let waiting = intake_fixtures::delayed_event_count(&c).await;
+	assert_eq!(
+		(status, waiting),
+		if waiting == 0 { (409, 0) } else { (200, 1) },
+		"{receipt}"
+	);
+	assert!(used().await <= limit);
+
+	// With room again each Duty has the event once.
+	intake_fixtures::set_retained_bytes_limit(&c, None).await;
+	pass(&c.f, due).await.unwrap();
+	pass(&c.f, due).await.unwrap();
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 0);
+	for duty in &duties[..2] {
+		let events = events_of(&c, *duty).await;
+		assert_eq!(events.len(), 1, "{events:?}");
+		assert_eq!(events[0]["payload"], payload, "{events:?}");
+	}
 	c.close().await;
 }
 

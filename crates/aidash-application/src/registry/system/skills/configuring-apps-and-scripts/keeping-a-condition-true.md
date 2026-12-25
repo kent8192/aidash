@@ -16,13 +16,15 @@ A Task meets its Goal once. When a team needs something to **stay** true ("every
 
 ## The check has three answers
 
-- **mismatch**: the source was read and differs. Emit one event per item.
-- **fine**: the source was read and agrees. Set the Record to fine and empty its `tried`.
-- **unavailable**: the source could not be read, or what it returned is too old. This is an error, never "fine". Leave the state and the tries as they are, write the error on the Record, and exit with an error if nothing could be read.
+- **mismatch**: the source was read and differs. Emit one event per item, with the item and the `episode` of its Record. When the item was fine before, or something else is expected of it now, first set the Record to `mismatch` with a new `episode` (the last one plus 1).
+- **fine**: the source was read and agrees. Set the Record to `fine` and empty its `tried`.
+- **unavailable**: the source could not be read, or what it returned is too old. This is an error, never "fine". Leave the state and the tries as they are, write the reason in the Record's `error`, and exit with an error if nothing could be read. The next check that reads the source empties `error`.
 
 Compare the exact thing that is expected. A result for an older revision, or an invoice with the same number from another supplier, does not clear an item.
 
 Work that ended well proves nothing about the condition. Only the next check clears an item, so an item that breaks again later is found without anyone asking.
+
+An event can wait a long time for its Router. By then the item may be fine, may be wrong in another way, or its source may not answer. So the Router reads the Record again and starts work only when the Record is still in `mismatch`, in the `episode` of the event, without an `error`. It drops every other event: while the item stays wrong, the next check sends a new one.
 
 ## Hand the work over once
 
@@ -115,6 +117,9 @@ def decide(event: dict, kind: str) -> dict:
         return {"action": "act"}
     record = find(event["item"])
     data = record["data"]
+    confirmed = data["state"] == "mismatch" and not data.get("error")
+    if not confirmed or event["episode"] != data["episode"]:
+        return {"action": "drop"}
     if len(data.get("tried", [])) >= MAX_TRIES:
         if not data.get("told"):
             aidash.notify(f"{event['item']} is still wrong", f"{MAX_TRIES} tries did not correct it.")
@@ -138,8 +143,8 @@ if __name__ == "__main__":
     main()
 ```
 
-The check sets `state`, `tried` and `told` back when the item is fine.
+The check sets `state`, `tried` and `told` back when the item is fine, and counts `episode` up when it is wrong again.
 
 ## Before you report it ready
 
-Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, and the same item broken again.
+Try each of these and say what you saw: an item that never arrives, the same mismatch twice, a source that cannot be read, a correction, a mismatch that is routed only after the correction, and the same item broken again.

@@ -148,7 +148,9 @@ before decision:
   scheduler pass, each due row fans out once into matching `topic` Triggers in
   `duty_events` as a `delayed` event and counts toward the 8-hop chain depth
   (eight hops run; the ninth event is recorded as skipped with the reason
-  "chain too deep").
+  "chain too deep"). The first copy takes the place of the pending row; when
+  the further copies would exceed the Tenant's `retained_bytes`, none is
+  written and the event stays pending for a later pass.
 - **Bookings & decision order**: an open booking claims a matching `pending`
   event out of order (after passing `node.read` for `topic`/`delayed`). All
   other rules decide strictly at the head (`seq` ASC): halted -> Router (one at

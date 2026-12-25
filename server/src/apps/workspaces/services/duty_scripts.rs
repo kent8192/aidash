@@ -677,7 +677,7 @@ async fn decide(
 					(match &open {
 						Some(open) => ended(lease.tx(), open.task).await?,
 						None => false,
-					}) || repository::unsettled_work(lease.tx(), &tenant, duty.id, key, event.id)
+					}) || repository::unsettled_work(lease.tx(), &tenant, duty.id, key, &event)
 						.await?
 				}
 				None => false,
