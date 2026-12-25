@@ -278,6 +278,7 @@ impl ProviderAccess for KeylessAccess {
 		endpoint: &str,
 		source: &Source,
 	) -> Result<Access> {
+		outside.require_disposed("KeylessAccess::resolve")?;
 		outside.assert_current_task("KeylessAccess::resolve");
 		match source {
 			Source::Keyless => {}

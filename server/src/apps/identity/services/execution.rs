@@ -2323,6 +2323,9 @@ impl WorkerAuthority {
 		run: &Run,
 		input: Value,
 	) -> Result<Value> {
+		outside
+			.require_disposed("WorkerAuthority::web_request")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		outside.assert_current_task("WorkerAuthority::web_request");
 		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
 		use crate::apps::identity::repositories::{budgets, catalog_approvals};
@@ -2699,6 +2702,9 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
+		outside
+			.require_disposed("WorkerAuthority::external_agent")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		outside.assert_current_task("WorkerAuthority::external_agent");
 		use aidash_domain::external_agent::{POLL, TOOL};
 		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {

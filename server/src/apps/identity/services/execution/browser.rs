@@ -22,7 +22,7 @@ impl WorkerAuthority {
 	pub(crate) fn browser_host(&self, store: &Store, run: &Run) -> Arc<dyn BrowserHost> {
 		Arc::new(Host {
 			store: store.clone(),
-			authority: self.clone(),
+			authority: self.detached(),
 			run: run.clone(),
 			local: self.remote().is_none() && run.is_local(store.deployment.as_str()),
 		})

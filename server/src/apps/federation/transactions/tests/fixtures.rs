@@ -205,11 +205,16 @@ impl Node {
 		self.stop().await;
 		self.f.store.pool.close().await;
 		self.f.store.control_pool.close().await;
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&self.database.url, Some(12))
-				.await
-				.unwrap();
-		self.database.lease = DatabaseConnectionLease::register(connection.clone()).unwrap();
+		let connection = aidash_server::database::runtime::connect(&self.database.url, 12)
+			.await
+			.unwrap();
+		let fixture_pool = aidash_server::database::scope::test_fixture_driver(
+			std::str::FromStr::from_str(&self.database.url).unwrap(),
+			4,
+		);
+		let fixture_connection =
+			aidash_server::database::native::Pool::from(fixture_pool).connection();
+		self.database.lease = DatabaseConnectionLease::register(fixture_connection).unwrap();
 		self.database.connection = connection.clone();
 		let (f, server, context) = Self::serve(&self.settings, connection, &mut self.link).await;
 		self.f = f;

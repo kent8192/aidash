@@ -19,6 +19,7 @@ pub struct Ready(pub Result<Vec<f32>>);
 #[async_trait]
 impl PendingEmbedding for Ready {
 	async fn embed(self: Box<Self>, outside: &mut crate::OutsideTx) -> Result<Vec<f32>> {
+		outside.require_disposed("PendingEmbedding::Ready::embed")?;
 		outside.assert_current_task("PendingEmbedding::Ready::embed");
 		self.0
 	}

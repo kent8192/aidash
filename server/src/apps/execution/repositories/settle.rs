@@ -2070,6 +2070,9 @@ async fn settle_and_dispatch(
 	threads.sort_unstable();
 	threads.dedup();
 	for thread in threads {
+		if !outside.is_usable() {
+			break;
+		}
 		if let Err(error) =
 			crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 				outside, federation, scope, thread,

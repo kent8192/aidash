@@ -29,7 +29,7 @@ impl Guard {
 	pub(crate) fn stdio_host(&self, store: &Store) -> Arc<dyn StdioPluginHost> {
 		Arc::new(StdioHost {
 			store: store.clone(),
-			authority: self.authority(),
+			authority: self.authority().detached(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
