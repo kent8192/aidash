@@ -49,7 +49,8 @@ pub(crate) async fn registration_sources_with_planned_in(
 	let owner = deployment.node(name);
 	// Discover sources unlocked first so blocking locks follow ADR 0256 order:
 	// NodeNames (170) -> NodeRegistrations (190) -> AtomicCoordinators (840)
-	// -> AtomicParticipants (860) -> AuthorizationRemoteTerminalReceipts (1339).
+	// -> AuthorizationRemoteTerminalReceipts (1339). AtomicParticipants (35) rank
+	// before all of them, so those are taken only when they are free.
 	let mut sources = discover_sources(tx, deployment, &owner, tenant, false).await?;
 	let receipt_sources: Vec<String> = crate::database::native::query_scalar(
 		&Query::select()

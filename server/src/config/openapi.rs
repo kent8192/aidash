@@ -101,28 +101,38 @@ impl Default for Contracts {
 
 /// Native schema deserialization requires an explicit typeless discriminator.
 /// It serializes back to an omitted type, preserving an unrestricted JSON value.
+///
+/// It also reads a reference or a composition without the properties beside it.
+/// Schemars writes those for a tagged variant that holds another enum and for a
+/// flattened enum, so they move into an `allOf` next to what they sat beside.
 fn native_schema(schema: &mut JsonSchemaDefinition) {
+	const COMPOSITIONS: [&str; 4] = ["$ref", "oneOf", "anyOf", "allOf"];
 	transform_subschemas(&mut native_schema, schema);
-	if let Some(object) = schema.as_object_mut() {
-		// An internally tagged newtype variant is a `$ref` beside its tag's `properties`.
-		// The native document keeps nothing but the reference of such a pair, so state
-		// both as an intersection.
-		if object.contains_key("properties")
-			&& let Some(reference) = object.remove("$ref")
-		{
-			let own: serde_json::Map<_, _> = ["type", "properties", "required"]
-				.into_iter()
-				.filter_map(|key| Some((key.to_owned(), object.remove(key)?)))
-				.collect();
-			object.insert("allOf".into(), json!([{ "$ref": reference }, own]));
-		}
-		if !["$ref", "oneOf", "anyOf", "allOf"]
-			.iter()
-			.any(|key| object.contains_key(*key))
-		{
-			object.entry("type").or_insert(Value::Null);
+	let Some(object) = schema.as_object_mut() else {
+		return;
+	};
+	if !COMPOSITIONS.iter().any(|key| object.contains_key(*key)) {
+		object.entry("type").or_insert(Value::Null);
+		return;
+	}
+	let Some(properties) = object.remove("properties") else {
+		return;
+	};
+	let mut parts = Vec::new();
+	for key in COMPOSITIONS {
+		match (key, object.remove(key)) {
+			(_, None) => {}
+			("allOf", Some(Value::Array(all))) => parts.extend(all),
+			(key, Some(value)) => parts.push(json!({ key: value })),
 		}
 	}
+	let mut own = json!({"type": "object", "properties": properties});
+	if let Some(required) = object.remove("required") {
+		own["required"] = required;
+	}
+	parts.push(own);
+	object.remove("type");
+	object.insert("allOf".into(), Value::Array(parts));
 }
 // Input and output contracts differ for serde defaults and skipped fields.
 // Give input definitions an explicit namespace so response fields stay required

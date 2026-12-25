@@ -81,10 +81,11 @@ impl Scope {
 }
 #[async_trait]
 impl TransactionAuthorityScope for Scope {
-	async fn require_target_node(
+	async fn hold_targets(
 		&mut self,
 		_: &str,
-		_: &aidash_domain::transactions::authority::Target,
+		_: &[aidash_domain::transactions::authority::Target],
+		_: bool,
 	) -> Result<()> {
 		Ok(())
 	}

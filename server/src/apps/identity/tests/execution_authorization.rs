@@ -5,8 +5,6 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
@@ -467,7 +465,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&result["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["text"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -1311,6 +1309,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	)
 	.await;
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"child","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -1339,29 +1338,10 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		.await
 	}
 	.unwrap();
-	// Hold the child's approval so the worker has its parent lease before
+	// Pause the worker at the child's approval so it has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
-	let mut approval = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::lock_order::scalar_one::<bool>(
-		approval.as_mut(),
-		aidash_server::database::lock_order::LockResource::AuthorizationCatalog,
-		vec![aidash_server::database::lock_order::LockKey::Text(format!(
-			"{}:child@1.0.0",
-			aidash_domain::nodes::NodeName::derived("acme")
-		))],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("enabled"))
-			.from(reinhardt::query::Alias::new("authorization_catalog"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("entry_id").eq("child"))
-			.and_where(Expr::col("entry_version").eq("1.0.0"))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
+	let owner = pause_at_child_approval(f.store.pool.fixture_driver()).await;
 	let mut concurrent = tokio::task::JoinSet::new();
 	concurrent.spawn({
 		let f = f.clone();
@@ -1370,11 +1350,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			Ok::<_, aidash_server::Error>(())
 		}
 	});
-	let holder = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
-		.scalar_one(&mut *approval)
-		.await
-		.unwrap();
-	catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
+	wait_for_delegation(
+		&f.store.pool,
+		Expr::col("wait_event").eq("PgSleep"),
+		"aidash_lock_catalog_approval",
+	)
+	.await;
 	let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let writer_pid: i32 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()
@@ -1403,7 +1384,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		"pg_advisory_xact_lock",
 	)
 	.await;
-	approval.commit().await.unwrap();
+	sqlx::query("DELETE FROM public.approval_pause")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		while let Some(result) = concurrent.join_next().await {
 			result.unwrap().unwrap();
@@ -1411,6 +1396,29 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	})
 	.await
 	.expect("local delegation and the queued distribution writer must both finish");
+	// The waiting writer makes the delegation give up a lock that it may not wait
+	// for (ADR 0256). The Run then repeats the step.
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while !f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.iter()
+		.any(|run| run.task_id == child_task)
+	{
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the delegation must be repeated: {:?}",
+			f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}
 	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
 	assert_ne!(
 		parent_after.control.as_str(),
@@ -1660,7 +1668,35 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	cleanup(f, &url, &schema).await;
 }
 
+/// Makes the read of the `child` approval sleep until the row of `approval_pause`
+/// is gone. The worker asks for that approval without waiting, because it holds
+/// later locks by then (ADR 0256), so holding the row would refuse it instead.
+async fn pause_at_child_approval(driver: &sqlx::PgPool) -> sqlx::PgPool {
+	let owner = common::owner_pool(driver).await;
+	for ddl in [
+		"CREATE TABLE public.approval_pause AS SELECT true AS paused",
+		"ALTER FUNCTION public.aidash_lock_catalog_approval(text, text, text) RENAME TO unpaused_catalog_approval",
+		"CREATE FUNCTION public.aidash_lock_catalog_approval(p_node text, p_entry text, p_version text) RETURNS boolean \
+		 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+		 WHILE p_entry = 'child' AND EXISTS (SELECT 1 FROM public.approval_pause) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+		 RETURN public.unpaused_catalog_approval(p_node, p_entry, p_version); END $$",
+		"GRANT EXECUTE ON FUNCTION public.aidash_lock_catalog_approval(text, text, text) TO aidash_dml, aidash_preview",
+	] {
+		sqlx::query(ddl).execute(&owner).await.unwrap();
+	}
+	owner
+}
+
 async fn wait_for_delegation_lock(
+	pool: &aidash_server::database::native::Pool,
+	connection: SimpleExpr,
+	query_fragment: &str,
+) {
+	let waiting = connection.and(Expr::col("wait_event_type").eq("Lock"));
+	wait_for_delegation(pool, waiting, query_fragment).await;
+}
+
+async fn wait_for_delegation(
 	pool: &aidash_server::database::native::Pool,
 	connection: SimpleExpr,
 	query_fragment: &str,
@@ -1671,8 +1707,8 @@ async fn wait_for_delegation_lock(
 				.expr(Expr::cust("1"))
 				.from(reinhardt::query::Alias::new("pg_stat_activity"))
 				.and_where(connection)
-				.and_where(Expr::col("wait_event_type").eq("Lock"))
 				.and_where(Expr::col("query").like(format!("%{query_fragment}%")))
+				.and_where(Expr::cust("pid <> pg_backend_pid()"))
 				.to_owned(),
 		))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
@@ -1689,7 +1725,7 @@ async fn wait_for_delegation_lock(
 		}
 	})
 	.await
-	.unwrap_or_else(|_| panic!("delegation did not reach its {query_fragment} lock wait"));
+	.unwrap_or_else(|_| panic!("delegation did not wait at {query_fragment}"));
 }
 
 #[rstest::rstest]
@@ -3121,6 +3157,8 @@ struct ToolCallApprovals {
 	question: Arc<AtomicBool>,
 	/// When set, the model's first call is `duty_create` (#557).
 	schedule: Arc<AtomicBool>,
+	/// The model's calls in order, by tool name and arguments, instead of the above.
+	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
 	judge: Arc<Judge>,
 }
 
@@ -3133,6 +3171,7 @@ struct Hits {
 	question: Arc<AtomicBool>,
 	/// When set, the model's first call registers a Schedule (#557).
 	schedule: Arc<AtomicBool>,
+	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
 	judge: Arc<Judge>,
 }
 
@@ -3158,6 +3197,7 @@ fn tool_call_router(
 			reads,
 			question,
 			schedule,
+			calls,
 			judge,
 		} = hits;
 		let server = reinhardt::test::stub::StubRouter::new()
@@ -3232,6 +3272,7 @@ fn tool_call_router(
 					let script = script.clone();
 					let question = question.clone();
 					let schedule = schedule.clone();
+					let calls = calls.clone();
 					async move {
 						let context: Value =
 							crate::common::captured_context(&body);
@@ -3265,6 +3306,8 @@ fn tool_call_router(
 						} else {
 							json!({"call":called + 1})
 						};
+						let scripted = calls.lock().unwrap().get(called).cloned();
+						let (name, arguments) = scripted.unwrap_or((name, arguments));
 						let message = if called < script.load(Ordering::SeqCst) {
 							json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("call-{inference}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
 						} else {
@@ -3308,6 +3351,7 @@ fn tool_call_approvals(
 			script,
 			question: hits.question,
 			schedule: hits.schedule,
+			calls: hits.calls,
 			judge: hits.judge,
 		}
 	}
@@ -5928,6 +5972,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	.await;
 	assert_eq!(status, 200, "{task}");
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"delegate","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -8163,9 +8208,21 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		recorded_run_read(reviewer, creator).await,
 		"reviewer read creator"
 	);
+	// Observing a Thread records the message it delivered, not its author (ADR 0221).
+	let recorded_message_read = |reader: Uuid, author: Uuid| async move {
+		sqlx::query_scalar::<_, bool>(
+			"SELECT EXISTS (SELECT 1 FROM authorization_run_reads r JOIN messages m ON m.id = r.resource_id \
+			 WHERE r.run_id = $1 AND r.resource_kind = 'message' AND m.run_id = $2)",
+		)
+		.bind(reader)
+		.bind(author)
+		.fetch_one(driver)
+		.await
+		.unwrap()
+	};
 	assert!(
-		recorded_run_read(leader, member).await,
-		"leader read member"
+		recorded_message_read(leader, member).await,
+		"leader read the member's message"
 	);
 	let notes = ["Review started", "Review findings"];
 	for content in notes {
@@ -8269,8 +8326,8 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	)
 	.await;
 	assert!(
-		recorded_run_read(creator, reviewer).await,
-		"creator read reviewer"
+		recorded_message_read(creator, reviewer).await,
+		"creator read the reviewer's message"
 	);
 
 	let authorization = aidash_server::authorization::Authorization {
@@ -9888,25 +9945,8 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 			.all(|query| query.contains("subnodes") && query.contains("FOR SHARE")),
 		"the call must wait at the Subnode check: {waiting:?}"
 	);
-	{
-		use reinhardt::query::{Alias, Expr, ExprTrait as _};
-		aidash_server::database::lock_order::execute_update_for_mode(
-			ending.as_mut(),
-			aidash_server::database::lock_order::LockResource::TaskExecutions,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(
-				files.late.member.id,
-			)],
-			aidash_server::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value(Alias::new("control"), "CANCELLED")
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.member.id)));
-			},
-		)
-		.await
-		.unwrap();
-	}
+	// A Run ranks before its Subnode, which `ending` holds (ADR 0256).
+	rig.set_run_control(files.late.member.id, "CANCELLED").await;
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(
@@ -10275,7 +10315,7 @@ async fn tool_call_approval_after_the_subnode_ended_is_refused(
 	late_subnode::stage(&f, run.id, "plugin_0", json!({"call":1}), "late-call").await;
 	let worker = late_subnode::start_worker(&f);
 	let waiting = end.until_a_call_waits(&f, &worker).await;
-	end.commit().await;
+	end.commit(&f).await;
 	worker.await.unwrap();
 	let cards = approval_cards(app, &token, "").await;
 	assert!(
@@ -11412,6 +11452,224 @@ async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 	assert_eq!(registrant, "alice");
 	assert_eq!(registered_by, Some(run.id));
 	assert_eq!(title, "Weekly digest");
+	drop(t.server);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A call outside a batch runs while its step holds the authority lease, an
+/// open transaction (ADR 0010). These calls begin transactions of their own,
+/// so each gives the lease up first and the step goes on afterwards (#2269).
+#[rstest::rstest]
+#[tokio::test]
+async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_lease(
+	#[future(awt)] tool_call_approvals: ToolCallApprovals,
+) {
+	// Arrange: a Duty of the person in the Run's Thread, with a webhook to book.
+	let t = tool_call_approvals;
+	let app = &t.application.application;
+	let (mut f, url, schema) = t.application.runtime.parts();
+	common::configure_webhook_store(&mut f).await;
+	app.context.set_singleton(f.clone());
+	let (token, run) = claimed_run(&t, &f, |_| {}).await;
+	let (status, duty) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/threads/{}/duties", run.thread_id),
+		json!({
+			"title":"CI watcher","mission":"Read what CI sent.",
+			"agent":{"id":"research","version":"1.0.0"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let calls = vec![
+		("duty_list", json!({})),
+		(
+			"deliverable_note",
+			json!({"system":"tracker","item":"A-1","version":"3"}),
+		),
+		(
+			"task_wait",
+			json!({"seconds":60,"on_trigger":trigger["id"]}),
+		),
+	];
+	t.script.store(calls.len(), Ordering::SeqCst);
+	*t.calls.lock().unwrap() = calls.clone();
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let results = |run: &aidash_server::domain::Run| -> Vec<(String, Value)> {
+		run.context
+			.events()
+			.filter_map(|event| match event {
+				aidash_server::context::ContextEvent::Tool { call, result, .. } => {
+					Some((call.name.clone(), result.clone()))
+				}
+				_ => None,
+			})
+			.collect()
+	};
+	// Act: the Run makes every call, one a step, and the last one parks it.
+	let stepped = step_until(&harness, &f, run.id, |run| {
+		results(run).len() == calls.len() - 1 && run.phase().as_str() == "WAITING"
+	})
+	.await;
+	// Assert: each call did its work.
+	let made = results(&stepped);
+	let names: Vec<_> = made.iter().map(|(name, _)| name.as_str()).collect();
+	assert_eq!(
+		names,
+		calls[..calls.len() - 1]
+			.iter()
+			.map(|(name, _)| *name)
+			.collect::<Vec<_>>()
+	);
+	assert!(made[0].1.to_string().contains("CI watcher"), "{made:?}");
+	let driver = f.store.pool.fixture_driver();
+	let noted: Value =
+		sqlx::query_scalar("SELECT outside_versions FROM task_executions WHERE id = $1")
+			.bind(run.id)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert!(noted.to_string().contains("A-1"), "{noted}");
+	let booked: i64 = sqlx::query_scalar("SELECT count(*) FROM duty_bookings WHERE run_id = $1")
+		.bind(run.id)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+	assert_eq!(booked, 1, "{made:?}");
+	drop(t.server);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A Duty tool that gave the step's lease up asks for the Run's own authority
+/// again in the transaction it writes in (#2269): the policy that withdraws the
+/// Agent's tools in between stops the effect, though the person at the root of
+/// the Run may still do it. The calls go straight to the tools, as a step that
+/// passed its own check before the withdrawal does.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
+	#[future(awt)] tool_call_approvals: ToolCallApprovals,
+) {
+	// Arrange: a Run whose tools still work, with a Duty that hears a topic.
+	let t = tool_call_approvals;
+	let app = &t.application.application;
+	let (f, url, schema) = t.application.runtime.parts();
+	let mut policy = Value::Null;
+	let (token, run) = claimed_run(&t, &f, |bundle| policy = bundle.clone()).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let schedule = |title: &str| {
+		json!({
+			"title":title,"mission":"Summarize the week.",
+			"trigger":{"kind":"cron","expression":"0 9 * * 1","time_zone":"UTC"}
+		})
+	};
+	common::duty_tools::agent_tool(&f, &run, "before", "duty_create", schedule("Before"))
+		.await
+		.unwrap();
+	let duty: Uuid = sqlx::query_scalar("SELECT id FROM duties")
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, trigger) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/duties/{duty}/triggers"),
+		json!({"kind":"topic","node":node,"topic":"builds"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let sent = common::duty_tools::emit(&f, &run, "before", json!({"topic":"builds","payload":{}}))
+		.await
+		.unwrap();
+	assert_eq!(sent["receivers"], 1, "{sent}");
+	common::duty_tools::note(&f.store, &run, "before", "A-1")
+		.await
+		.unwrap();
+	let written = || async {
+		sqlx::query_as::<_, (i64, i64, i64, i64)>(
+			"SELECT (SELECT count(*) FROM duties), (SELECT count(*) FROM duty_events), (SELECT count(*) FROM duty_bookings), \
+			 (SELECT count(*) FROM task_executions, jsonb_object_keys(outside_versions))",
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let before = written().await;
+	assert_eq!(before, (1, 1, 0, 1));
+	let agent = qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research",
+		"1.0.0",
+	);
+	let trigger: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
+	let administrator = common::administrator_token(&f.store.pool).await;
+	let publish = async |revision: i64, bundle: &Value| {
+		let (status, body) = request(
+			app,
+			&administrator,
+			"POST",
+			"/api/authorization/acme",
+			json!({"expected_revision":revision,"bundle":bundle}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	};
+	// A saved Agent pins `task_wait` under the name it had before.
+	let mut former = run.clone();
+	let mut snapshot = json!(former.context.binding_snapshot);
+	let pinned = snapshot["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["definition"]["config"]["operation"] == "task_wait")
+		.unwrap();
+	pinned["definition"]["config"]["operation"] = json!("workspace_wait");
+	former.context.binding_snapshot = serde_json::from_value(snapshot).unwrap();
+	// Act: the policy takes the Agent's tools away, and the calls go on.
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"agent-tool-deny","effect":"deny","subjects":{"ids":[agent]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]}}));
+	publish(1, &policy).await;
+	for result in [
+		common::duty_tools::agent_tool(&f, &run, "after", "duty_create", schedule("After")).await,
+		common::duty_tools::book(&f.store, &run, trigger).await,
+		common::duty_tools::book(&f.store, &former, trigger).await,
+		common::duty_tools::note(&f.store, &run, "after", "A-2")
+			.await
+			.map(|()| Value::Null),
+	] {
+		// Assert: each is refused by the check of its own tool.
+		let error = result.expect_err("the Run may no longer call its tools");
+		assert!(
+			matches!(&error, aidash_server::Error::AuthorityRefused(refusal)
+				if refusal.action.as_deref() == Some("tool.invoke")),
+			"{error:?}"
+		);
+	}
+	assert_eq!(written().await, before);
+	// Act: the Agent itself is switched off, which no tool's Binding decides.
+	policy["policies"].as_array_mut().unwrap().pop();
+	policy["subjects"][&agent]["enabled"] = json!(false);
+	publish(2, &policy).await;
+	let emitted =
+		common::duty_tools::emit(&f, &run, "after", json!({"topic":"builds","payload":{}})).await;
+	let noted = common::duty_tools::note(&f.store, &run, "after", "A-2").await;
+	// Assert
+	assert!(emitted.is_err(), "{emitted:?}");
+	assert!(noted.is_err(), "{noted:?}");
+	assert_eq!(written().await, before);
 	drop(t.server);
 	cleanup(f, &url, &schema).await;
 }

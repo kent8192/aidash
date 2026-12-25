@@ -277,6 +277,15 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 		let erased = late_in(tx.as_mut(), resource, &[key]).await.unwrap();
 		assert_eq!(erased, expected);
 	}
+	// It also tells which rows a stronger request would have to raise or take.
+	for (required, open) in [
+		(LockMode::Share, vec![key(1)]),
+		(LockMode::NoKeyUpdate, vec![key(1), key(2)]),
+	] {
+		let keys = vec![key(1), key(2)];
+		let answer = not_held_in(tx.as_mut(), first, keys, required).await;
+		assert_eq!(answer.unwrap(), open);
+	}
 	assert!(matches!(
 		execute_table_dml(
 			tx.as_mut(),
@@ -364,6 +373,29 @@ fn reviewed_wait_paths_increase_strictly() {
 			CardJudgeRequests,
 		],
 		&[Threads, AuthorizationThreads, Duties],
+		// A delayed event that is created, replaced, cancelled or fired.
+		&[
+			Duties,
+			AdvisoryDutyDelayedEvent,
+			DutyDelayedEvents,
+			CoreQuotas,
+		],
+		// DataChange subscription fence: Record writes take it shared before
+		// watching Duties and Collections; trigger mutations take it exclusively
+		// before locking their Duty and its triggers.
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			DutyTriggers,
+		],
+		&[
+			AuthorizationBundles,
+			AdvisoryDataChangeSubscription,
+			Duties,
+			Collections,
+			CollectionRecords,
+		],
 		// A Deployment Administrator's policy write, by host token or session.
 		&[
 			AdvisoryAuthorityChange,

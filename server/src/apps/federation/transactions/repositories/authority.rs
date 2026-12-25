@@ -49,13 +49,22 @@ where
 			.await
 			.map_err(Into::into)
 	}
-	async fn require_target_node(
+	async fn hold_targets(
 		&mut self,
 		node: &str,
-		target: &aidash_domain::transactions::authority::Target,
+		targets: &[aidash_domain::transactions::authority::Target],
+		write: bool,
 	) -> Result<()> {
-		super::mutation::require_target_node(&mut **self.access.tx, node, &target.kind, target.id)
-			.await
+		let targets: Vec<_> = targets
+			.iter()
+			.map(|target| (target.kind.as_str(), target.id))
+			.collect();
+		let hold = if write {
+			super::mutation::TargetHold::Authorize
+		} else {
+			super::mutation::TargetHold::Read
+		};
+		super::mutation::hold_targets(&mut **self.access.tx, node, &targets, hold).await
 	}
 	async fn inherit_task(&mut self, task: Uuid) -> Result<()> {
 		crate::authorization::execution::inherit_task_origin(&mut self.access, task)
