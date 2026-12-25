@@ -314,6 +314,38 @@ async fn duty_node(
 		.to_string())
 }
 
+/// Unlocked authorization precheck matching `app::editable`, run before taking
+/// an exclusive `AdvisoryDataChangeSubscription` fence so an unauthorized
+/// caller cannot block writers on a Collection. Callers still re-verify under
+/// the `Duties` row lock via `app::editable`.
+async fn precheck_editable_unlocked(scope: &mut Adapter<'_>, id: Uuid) -> Result<()> {
+	use aidash_application::duties::DutyScope as _;
+	let tenant = scope.access.identity.tenant.clone();
+	let Some(duty) = duty_repository::load(&mut *scope.access.tx, &tenant, id, false).await? else {
+		return Err(Error::NotFound("duty not found".into()));
+	};
+	let subject = scope.access.identity.subject.clone();
+	let visible = duty.requester == subject
+		|| duty.successor.as_deref() == Some(subject.as_str())
+		|| scope.sees_thread(duty.thread_id).await?
+		|| match duty.origin_thread_id {
+			Some(origin) => scope.sees_thread(origin).await?,
+			None => false,
+		} || scope.administers().await?;
+	if !visible {
+		return Err(Error::NotFound("duty not found".into()));
+	}
+	aidash_domain::duties::permit(
+		aidash_domain::duties::Actor {
+			subject: &subject,
+			administers: false,
+		},
+		duty.standing(),
+		aidash_domain::duties::Change::Edit,
+	)?;
+	Ok(())
+}
+
 /// Runs one person's trigger operation. Only the Requester adds or removes a
 /// Duty's triggers; whoever sees the Duty sees them and its events.
 ///
@@ -372,6 +404,21 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 				match op {
 					Operation::Create(id, input) => {
 						let kind = input.kind;
+						if let TriggerKind::DataChange {
+							node, collection, ..
+						} = &kind
+						{
+							precheck_editable_unlocked(&mut scope, id).await?;
+							let canonical_node =
+								check_node_permission(scope.access, node, "node.read").await?;
+							repository::lock_data_change_subscription_exclusive(
+								&mut *scope.access.tx,
+								&tenant,
+								&canonical_node,
+								collection,
+							)
+							.await?;
+						}
 						let setup = if matches!(kind, TriggerKind::Webhook) {
 							crate::authorization::execution::conductor::plan::DutySetup::lock(
 								scope.access,
@@ -392,8 +439,6 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							app::detail(&mut scope, *source_duty_id).await?;
 						} else if let TriggerKind::Topic { node, .. } = &kind {
 							check_node_permission(scope.access, node, "node.read").await?;
-						} else if let TriggerKind::DataChange { node, .. } = &kind {
-							check_node_permission(scope.access, node, "node.read").await?;
 						}
 						let trigger = DutyTrigger {
 							id: Uuid::now_v7(),
@@ -411,6 +456,19 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							&trigger,
 						)
 						.await?;
+						#[cfg(test)]
+						if let TriggerKind::DataChange {
+							node, collection, ..
+						} = &trigger.kind
+						{
+							repository::test_hooks::pause(
+								repository::test_hooks::Point::AfterTriggerInsert,
+								&tenant,
+								node,
+								collection,
+							)
+							.await;
+						}
 						if let Some(setup) = setup {
 							setup.register(scope.access, duty.id, trigger.id).await?;
 						}
@@ -477,6 +535,23 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 						Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
 					}
 					Operation::Delete(id, trigger) => {
+						if let Some((node, collection)) = repository::data_change_trigger_target(
+							&mut *scope.access.tx,
+							&tenant,
+							id,
+							trigger,
+						)
+						.await?
+						{
+							precheck_editable_unlocked(&mut scope, id).await?;
+							repository::lock_data_change_subscription_exclusive(
+								&mut *scope.access.tx,
+								&tenant,
+								&node,
+								&collection,
+							)
+							.await?;
+						}
 						let duty = app::editable(&mut scope, id).await?;
 						repository::delete_trigger(
 							&mut *scope.access.tx,
