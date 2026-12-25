@@ -958,6 +958,22 @@ async fn lock_batch_row(
 	(holder, pid)
 }
 
+/// The policy revision, read on a task of its own: the worker's root is live on
+/// the test's.
+async fn current_revision(store: &aidash_server::store::Store) -> i64 {
+	let policy = Authorization {
+		pool: store.pool.clone(),
+	};
+	tokio::spawn(async move {
+		aidash_server::database::test_root(async |outside| policy.snapshot(outside, "acme").await)
+			.await
+	})
+	.await
+	.unwrap()
+	.unwrap()
+	.revision
+}
+
 #[rstest::rstest]
 #[case::policy_busy(true)]
 #[case::revoked_after_drain(false)]
@@ -1069,15 +1085,7 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 			let (status, body) = request.await;
 			assert_eq!(status, 503, "{body}");
 			assert_eq!(body["error"], "POLICY_BUSY");
-			assert_eq!(
-				aidash_server::database::test_root(async |outside| policy
-					.snapshot(outside, "acme")
-					.await)
-				.await
-				.unwrap()
-				.revision,
-				before.revision
-			);
+			assert_eq!(current_revision(store).await, before.revision);
 			holder.release().await;
 		} else {
 			holder.release().await;
@@ -1085,22 +1093,19 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 			assert_eq!(status, 200, "{body}");
 			// Read independently as soon as the change returns, before
 			// joining the worker. Both results must already be adopted.
-			let saved = aidash_server::database::test_root(async |outside| {
-				store.run(outside, &TEST_FIXTURE, run.id).await
+			let (reader, id) = (store.clone(), run.id);
+			let saved = tokio::spawn(async move {
+				aidash_server::database::test_root(async |outside| {
+					reader.run(outside, &TEST_FIXTURE, id).await
+				})
+				.await
 			})
 			.await
+			.unwrap()
 			.unwrap();
 			assert_eq!(saved.state.tool().unwrap().cursor, 2);
 			assert_eq!(tool_events(&saved).len(), 2);
-			assert_eq!(
-				aidash_server::database::test_root(async |outside| policy
-					.snapshot(outside, "acme")
-					.await)
-				.await
-				.unwrap()
-				.revision,
-				before.revision + 1
-			);
+			assert_eq!(current_revision(store).await, before.revision + 1);
 		}
 	};
 	let (step, ()) = tokio::time::timeout(Duration::from_secs(60), async {

@@ -4743,6 +4743,7 @@ STEP_TOOL_CALLS = frozenset(
         "message_files_to_home",
         "message_with_files",
         "thread_search",
+        "without_lease",
         # Run after the step gave the lease up (`dispatches_without_lease`):
         # Node and Journal Query tools, and what a call to an external service
         # needs.
@@ -4750,12 +4751,7 @@ STEP_TOOL_CALLS = frozenset(
         "connection",
         "execute",
         "run_secret",
-        # Duty tools and outside versions still open on the token under the
-        # lease: #2269.
-        "book",
-        "cancel",
-        "emit",
-        "notify",
+        # A Run with no tool authority holds no lease.
         "record_outside_version",
         "tenancy",
     }

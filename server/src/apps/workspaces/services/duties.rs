@@ -1608,9 +1608,19 @@ fn classify(error: &Error) -> Option<Miss> {
 			aidash_domain::TaskModelRefusal::TaskModelRequired
 			| aidash_domain::TaskModelRefusal::TaskModelNotRegistered
 			| aidash_domain::TaskModelRefusal::TaskModelNotApproved { .. },
-		) => Some(Miss::Fail(error.to_string())),
+		) => Some(Miss::Fail(recorded_reason(error))),
 		Error::Conflict(message) if refusal_code(message) => Some(Miss::Fail(message.clone())),
 		_ => None,
+	}
+}
+
+/// What a Duty records as the reason of a refusal. A typed tool refusal keeps
+/// what it quotes, such as why a Topology was not applied. Any other error
+/// says no more than the API does, so a hidden reason stays hidden.
+pub(super) fn recorded_reason(error: &Error) -> String {
+	match error {
+		Error::ToolRefused(refusal) => refusal.words(),
+		_ => error.to_string(),
 	}
 }
 
@@ -2166,6 +2176,7 @@ pub async fn agent_tool(
 		subject: requester.clone(),
 	};
 	Access::scoped(outside, store, &identity, async |access| {
+				crate::authorization::execution::recheck_run_tool(access, store, run, operation).await?;
 				let run_thread = access.thread(run.thread_id).await?;
 				let mut scope = Adapter {
 					access,
@@ -2340,6 +2351,15 @@ mod tests {
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::NotFound("agent".into()), true)]
 	#[case(Error::Refused("Subnode has ended".into()), true)]
+	#[case(
+		Error::ToolRefused(
+			aidash_domain::coordination::team::TeamToolRefusal::TopologyNotApplied {
+				words: "person_unavailable".into(),
+			}
+			.refused(),
+		),
+		true
+	)]
 	#[case(Error::Conflict("authorization revision changed".into()), false)]
 	#[case(Error::PolicyBusy { retry_after: 1 }, false)]
 	#[case(Error::RateLimited, false)]
@@ -2357,7 +2377,12 @@ mod tests {
 		// Assert: a transient error records nothing, so the next pass retries.
 		assert_eq!(miss.is_some(), recorded, "{error:?}");
 		if let Some(Miss::Fail(reason)) = miss {
-			assert_eq!(reason, error.to_string());
+			assert!(reason.starts_with(&error.to_string()), "{reason}");
+			assert_eq!(
+				reason.contains("person_unavailable"),
+				matches!(error, Error::ToolRefused(_)),
+				"{reason}"
+			);
 		}
 	}
 }
