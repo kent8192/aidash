@@ -220,10 +220,21 @@ impl SendPhases for Local<'_> {
 		let Some((tenant, pod)) = prepared? else {
 			return Ok(None);
 		};
-		let files = aidash_application::capabilities::files::snapshot_message_files(
-			outside, pod, this.paths,
-		)
-		.await?;
+		let paths = this.paths;
+		// The Runner is called with the lease given up (ADR 0224).
+		let files = worker
+			.with_lease_released(
+				this.store,
+				this.run,
+				Box::pin(async {
+					aidash_application::capabilities::files::snapshot_message_files(
+						outside, pod, paths,
+					)
+					.await
+					.map_err(Error::from)
+				}),
+			)
+			.await?;
 		// An Agent describes every image it posts, so people and Agents
 		// that cannot see it can still find and understand it (#622
 		// decision 7).
@@ -276,14 +287,20 @@ impl SendPhases for Local<'_> {
 		admitted: &Admitted,
 		index: usize,
 	) -> Result<StagedFile> {
-		StagedFile::stream(
-			outside,
-			self.store,
-			&admitted.tenant,
-			&admitted.files,
-			index,
-		)
-		.await
+		let store = self.store;
+		self.worker
+			.with_lease_released(
+				self.store,
+				self.run,
+				Box::pin(StagedFile::stream(
+					outside,
+					store,
+					&admitted.tenant,
+					&admitted.files,
+					index,
+				)),
+			)
+			.await
 	}
 
 	async fn complete(&mut self, admitted: &Admitted, staged: Vec<StagedFile>) -> Result<()> {

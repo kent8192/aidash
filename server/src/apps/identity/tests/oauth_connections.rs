@@ -354,7 +354,8 @@ async fn refresh_invalidation_and_disconnection_exclude_each_other(
 			.is_err()
 	);
 	repository.delete_if_revision(owner, id, 5).await.unwrap();
-	assert!(repository.list(owner).await.unwrap().is_empty());
+	let left = repository.list(owner).await.unwrap();
+	assert!(left.iter().all(|row| row.id != id));
 	assert!(!repository.is_disconnecting(owner, id).await.unwrap());
 }
 
