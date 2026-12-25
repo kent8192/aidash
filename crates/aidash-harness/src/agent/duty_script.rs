@@ -411,7 +411,7 @@ impl Executor<'_> {
 					// The Agent holds no tool for this look, so the call that started
 					// the command answers for it.
 					if let Some(guard) = guard {
-						guard.tool(call, contract).await?;
+						guard.tool(outside, call, contract).await?;
 					}
 					self.environment
 						.poll_operation(outside, run, language.poll_operation(), arguments)
