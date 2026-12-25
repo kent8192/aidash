@@ -959,6 +959,8 @@ async function mockDataFlows(page: Page, mayApprove = true) {
         approved_by: body.approved ? "alice" : null,
         approved_at: body.approved ? "2026-12-25T00:00:00Z" : null,
       });
+      await route.fulfill({ status: 204 });
+      return;
     }
     await route.fulfill({ json: state });
   });

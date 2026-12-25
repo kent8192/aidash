@@ -70,7 +70,7 @@ export function DataFlows({
       source,
       approved,
     }: Decision & { approved: boolean }) =>
-      apiFetch<ScriptDataFlows>(path, {
+      apiFetch<void>(path, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -80,8 +80,10 @@ export function DataFlows({
           approved,
         }),
       }),
-    onSuccess: (now) => {
-      client.setQueryData(key, now);
+    onSuccess: async () => {
+      await client.invalidateQueries({
+        queryKey: ["data-flows", toolId, version],
+      });
       setAsked(null);
     },
   });

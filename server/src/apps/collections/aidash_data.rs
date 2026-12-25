@@ -2842,20 +2842,24 @@ async fn visible_budgets(
 	Ok(out)
 }
 
+/// Records what a Run learned about Budgets. That the Tenant has none like the
+/// ones asked for is data of the Tenant too.
 async fn record_budget_reads(
 	access: &mut Access,
 	run: Uuid,
 	(kind, node): (AidashDataKind, Option<&str>),
 	ids: impl Iterator<Item = Uuid> + Send,
 ) -> Result<()> {
-	for id in ids {
+	// The gate records the read of a Node.
+	let looked = node.is_none().then_some(AppSource::Node);
+	for source in looked.into_iter().chain(ids.map(AppSource::Budget)) {
 		record_source(
 			access.tx.as_mut(),
 			&access.identity.tenant,
 			run,
 			node,
 			kind.as_str(),
-			AppSource::Budget(id),
+			source,
 		)
 		.await?;
 	}
@@ -3046,13 +3050,15 @@ pub async fn get_settings(
 						)
 						.await?;
 					}
-					record_budget_reads(
-						access,
-						run,
-						(AidashDataKind::Settings, budget_node.as_deref()),
-						budgets.iter().map(|item| item.id),
-					)
-					.await?;
+					if selection.budgets {
+						record_budget_reads(
+							access,
+							run,
+							(AidashDataKind::Settings, budget_node.as_deref()),
+							budgets.iter().map(|item| item.id),
+						)
+						.await?;
+					}
 				}
 				Ok(AidashSettingsResult {
 					viewer: AidashSettingsViewer {

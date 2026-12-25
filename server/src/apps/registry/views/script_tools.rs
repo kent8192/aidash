@@ -303,7 +303,7 @@ pub async fn decide_data_flow(
 	Path((id, version)): Path<(String, String)>,
 	Json(body): Json<DecideDataFlowRequest>,
 ) -> ViewResult<Response> {
-	let result: Result<ScriptDataFlowsResponse> = async {
+	let result: Result<StatusCode> = async {
 		let identity = require_subject(actor)?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -313,10 +313,11 @@ pub async fn decide_data_flow(
 				.await
 			},
 		))
-		.await
+		.await?;
+		Ok(StatusCode::NO_CONTENT)
 	}
 	.await;
-	crate::http::json(result)
+	crate::http::status(result)
 }
 
 /// Validates input and dispatches a direct Script tool execution via the

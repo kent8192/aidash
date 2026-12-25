@@ -223,12 +223,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::script_tools::decide_data_flow,
 	)?;
-	contracts.response::<_, script_data_flows::ScriptDataFlowsResponse>(
-		document,
-		views::script_tools::decide_data_flow,
-		200,
-		"application/json",
-	)?;
+	contracts.empty(document, views::script_tools::decide_data_flow, 204)?;
 	contracts.path(
 		document,
 		views::script_tools::try_script,

@@ -13,10 +13,10 @@ use crate::apps::registry::repositories::script_tools::{NewInvocation, start_inv
 use crate::authorization::Authorization;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::flows::{FlowSource, FlowTarget};
-use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, parse_declared_effects};
+use aidash_domain::app_api::{AppCallerKind, AppTokenClaims};
 use aidash_domain::nodes::NodeName;
 use aidash_domain::registry::EntityRef;
-use aidash_domain::tool::script::ScriptReplay;
+use aidash_domain::tool::script::{ScriptReplay, parse_declared_effects};
 use chrono::{Duration, Utc};
 use reqwest::Method;
 use rstest::rstest;
@@ -301,7 +301,7 @@ impl World {
 
 	async fn approve(&self, source: &str, to: &str) {
 		let (status, answer) = self.decide(&self.alice, source, to, true).await;
-		assert_eq!(status, 200, "{answer}");
+		assert_eq!(status, 204, "{answer}");
 	}
 
 	async fn start(&self) -> Script<'_> {
@@ -511,7 +511,7 @@ async fn each_source_and_destination_is_approved_together(
 
 	// Withdrawing B stops the Run that has read it, before it writes anything.
 	let (status, answer) = world.decide(&world.alice, &world.b, "bell", false).await;
-	assert_eq!(status, 200, "{answer}");
+	assert_eq!(status, 204, "{answer}");
 	assert_eq!(both.outputs().await, ["follow", "topic"]);
 	let kept: Vec<(String, Option<String>)> = sqlx::query_as(
 		"SELECT approved_by, withdrawn_by FROM script_tool_flows WHERE source = $1 AND target = 'bell'",
@@ -734,4 +734,58 @@ async fn the_screen_says_what_is_asked_for_and_who_would_read_it(
 		.decide(&world.alice, &world.b, "collection:follow", true)
 		.await;
 	assert_eq!(status, 409);
+}
+
+#[rstest]
+#[tokio::test]
+async fn looking_for_a_budget_of_the_tenant_and_finding_none_is_a_read(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	let tool = ("acme.spending", "1.0.0");
+	let read = ["aidash:spend", "aidash:settings"];
+	let flows = json!([
+		{"read": read, "to": "bell"},
+		{"read": read, "to": "collection:follow"},
+	]);
+	seed_tool(&world.env, &world.a, tool, flows).await;
+	approve(&world.env, &world.a, tool, ("tenant", "bell"), None).await;
+	for query in [
+		"{ spend { total items { id } } }",
+		"{ spend(offset: 50) { items { id } } }",
+		"{ settings { budgets { id } } }",
+	] {
+		let (run, token) = command(&world.env, &world.alice, &world.a, tool, DUTY).await;
+		let script = Script {
+			world: &world,
+			run,
+			token,
+		};
+		assert_eq!(script.outputs().await, ALL, "{query}");
+		let answer = script.ask(query, json!({})).await;
+		assert!(answer["errors"].is_null(), "{query}: {answer}");
+		assert_eq!(script.outputs().await, ["bell"], "{query}");
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_administrator_withdraws_what_they_cannot_read(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let world = World::new(database).await;
+	world.approve(&world.b, "bell").await;
+	world
+		.env
+		.replace_policy(&world.auth, TENANT, policy(&[deny("node", &world.a)]))
+		.await;
+	let (status, answer) = world.decide(&world.alice, &world.b, "bell", false).await;
+	assert_eq!(status, 204, "{answer}");
+	assert_eq!(
+		world
+			.env
+			.count("SELECT count(*) FROM script_tool_flows WHERE withdrawn_at IS NULL")
+			.await,
+		0
+	);
 }

@@ -33,6 +33,7 @@ use aidash_domain::{
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// The Nodes one person may use an app in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -374,7 +375,7 @@ pub(crate) async fn current_scope(
 			scope.data_flows = access.finish(flows).await?;
 			return Ok(scope);
 		}
-		AppCallerKind::InlineScript => return Ok(scope),
+		AppCallerKind::BrowserSession | AppCallerKind::InlineScript => return Ok(scope),
 	}
 	let mut access = begin_app_access(store, identity).await?;
 	let nodes = nodes_now(&mut access, &scope).await;
@@ -445,7 +446,6 @@ pub(crate) async fn confirm(access: &mut Access, scope: &AppCallerScope) -> Resu
 mod tests {
 	use super::*;
 	use rstest::rstest;
-	use uuid::Uuid;
 
 	const A: &str = "calm-river-abcd1234";
 	const B: &str = "warm-stone-abcd1234";
