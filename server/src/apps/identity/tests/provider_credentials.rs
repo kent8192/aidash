@@ -2311,7 +2311,7 @@ async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
 	let release = {
 		let released = released.clone();
 		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(600)).await;
+			tokio::time::sleep(Duration::from_secs(4)).await;
 			released.store(true, std::sync::atomic::Ordering::SeqCst);
 			writer.rollback().await.unwrap();
 		})
@@ -2320,8 +2320,9 @@ async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
 		|_| {},
 		async |outside| {
 			let endpoint = Provider::Openrouter.base_url();
+			// The read must have opened its transaction before the deadline.
 			let _ended = outside
-				.deadline(Duration::from_millis(100))
+				.deadline(Duration::from_secs(1))
 				.run(access.check(outside, &context, endpoint, &source))
 				.await;
 			assert!(
