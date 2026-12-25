@@ -133,7 +133,7 @@ def check_state_only_migrations(root, graph):
                 f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0264)"
             )
         path = root / "server" / "migrations" / app / f"{name}.rs"
-        if path.exists() and "Operation::RunSQL" in path.read_text():
+        if path.exists() and re.search(r"\bOperation\s*::\s*RunSQL\b", _scan_rust_lex(path.read_text())[1]):
             errors.append(
                 f"server/migrations/{app}/{name}.rs: .state_only(true) migration must not contain "
                 "Operation::RunSQL (ADR 0264)"

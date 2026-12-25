@@ -4,9 +4,9 @@
 Defaults to dry-run mode; pass --execute to cancel selected runs via `gh api`.
 
 Never touches production or environment deployment workflows (`gcp-production.yml`,
-`gcp-environments.yml`, `release-pr.yml`, `release-pr-execute.yml`), nor the latest
-run on an open PR's current head commit, nor the newest pending Release CI or
-Deployment notifications run.
+`gcp-environments.yml`, `release-pr.yml`, `release-pr-execute.yml`), nor any
+run on an open PR's current head commit, nor the current develop tip, nor
+active or manually dispatched Deployment notifications runs.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import argparse
 import json
 import subprocess
 import sys
+from urllib.parse import quote
 
 PROTECTED_WORKFLOWS = frozenset({
     "GCP production",
@@ -32,13 +33,13 @@ RELEASE_CI_WORKFLOW = "Release CI"
 def select_stale_runs(
     runs: list[dict],
     *,
-    open_prs: dict[str, str],
+    open_prs: dict[int, dict],
     develop_heads: dict[str, str],
     include_non_latest_open_pr_runs: bool = True,
 ) -> list[tuple[dict, str]]:
     """Return [(run, reason)] for runs safe to cancel.
 
-    `open_prs` maps head branch name -> current head SHA for all OPEN PRs.
+    `open_prs` maps PR number -> current REST PR record for all OPEN PRs.
     `develop_heads` maps branch name (e.g. 'develop/0.1.0') -> current tip SHA.
     """
     selected: list[tuple[dict, str]] = []
@@ -46,7 +47,12 @@ def select_stale_runs(
 
     # 1. Duplicate queued Deployment notifications: keep only the newest 1.
     notif_runs = sorted(
-        [r for r in runs if r.get("name") == NOTIFICATION_WORKFLOW and r.get("status") != "completed"],
+        [
+            r for r in runs
+            if r.get("name") == NOTIFICATION_WORKFLOW
+            and r.get("event") == "schedule"
+            and r.get("status") in ("queued", "pending")
+        ],
         key=lambda r: (r.get("created_at", ""), int(r.get("id", 0))),
         reverse=True,
     )
@@ -63,7 +69,6 @@ def select_stale_runs(
     for branch, group in rel_by_branch.items():
         ordered = sorted(group, key=lambda r: (r.get("created_at", ""), int(r.get("id", 0))), reverse=True)
         tip_sha = develop_heads.get(branch)
-        kept_latest = False
         for r in ordered:
             rid = int(r["id"])
             if rid in seen_ids:
@@ -72,47 +77,43 @@ def select_stale_runs(
             if tip_sha and sha != tip_sha:
                 seen_ids.add(rid)
                 selected.append((r, f"superseded-release-ci (head {sha[:8]} != {tip_sha[:8]})"))
-            elif kept_latest:
-                seen_ids.add(rid)
-                selected.append((r, "duplicate-release-ci"))
-            else:
-                kept_latest = True
 
-    # 3. PR workflow runs (CI / Desktop) for closed/merged PRs or superseded SHAs.
-    # Keep at most the newest run per (workflow, head_branch, head_sha) on open PRs.
-    latest_open_key: dict[tuple[str, str], int] = {}
-    pr_runs = sorted(
-        [
-            r
-            for r in runs
-            if r.get("name") in PR_WORKFLOWS
-            and r.get("event") == "pull_request"
-            and r.get("status") != "completed"
-        ],
-        key=lambda r: (r.get("created_at", ""), int(r.get("id", 0))),
-        reverse=True,
-    )
-    for r in pr_runs:
-        rid = int(r["id"])
-        if rid in seen_ids or r.get("name") in PROTECTED_WORKFLOWS:
+    # 3. PR workflow runs with a provably closed PR or superseded head.
+    # The API does not expose the PR action (e.g. no-op edited vs synchronize),
+    # so never deduplicate runs on the current head. Branch names alone are not
+    # identities: forks and different base branches can share them.
+    for r in runs:
+        if (
+            r.get("name") not in PR_WORKFLOWS
+            or r.get("event") != "pull_request"
+            or r.get("status") == "completed"
+        ):
             continue
-        branch = r.get("head_branch", "")
-        sha = r.get("head_sha", "")
-        open_sha = open_prs.get(branch)
-        if open_sha is None:
-            seen_ids.add(rid)
+        rid = int(r["id"])
+        associations = r.get("pull_requests") or []
+        repo_id = (r.get("head_repository") or {}).get("id")
+        sha = r.get("head_sha")
+        if (
+            not associations or not repo_id or not sha
+            or any(
+                not pr.get("number")
+                or ((pr.get("head") or {}).get("repo") or {}).get("id") != repo_id
+                for pr in associations
+            )
+        ):
+            continue  # Missing/ambiguous provenance: leave the run alone.
+        live = [open_prs[pr["number"]] for pr in associations if pr["number"] in open_prs]
+        if not live:
             selected.append((r, "merged-or-closed-pr"))
             continue
-        if include_non_latest_open_pr_runs and sha != open_sha:
-            seen_ids.add(rid)
-            selected.append((r, f"superseded-pr-commit ({sha[:8]} != {open_sha[:8]})"))
-            continue
-        key = (r.get("name", ""), branch)
-        if key in latest_open_key:
-            seen_ids.add(rid)
-            selected.append((r, "duplicate-open-pr-run"))
-        else:
-            latest_open_key[key] = rid
+        # All associated open PRs must have a known, different head in this repo.
+        if include_non_latest_open_pr_runs and all(
+            (pr.get("head") or {}).get("sha")
+            and (pr.get("head") or {}).get("sha") != sha
+            and ((pr.get("head") or {}).get("repo") or {}).get("id") == repo_id
+            for pr in live
+        ):
+            selected.append((r, f"superseded-pr-commit ({sha[:8]})"))
 
     return selected
 
@@ -137,18 +138,52 @@ def fetch_active_runs(repo: str) -> list[dict]:
     return list(runs.values())
 
 
-def fetch_open_prs(repo: str) -> dict[str, str]:
-    prs = gh_json("pr", "list", "--repo", repo, "--state", "open", "--limit", "200", "--json", "headRefName,headRefOid")
-    return {pr["headRefName"]: pr["headRefOid"] for pr in prs}
+def fetch_open_prs(repo: str) -> dict[int, dict]:
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/pulls?state=open&per_page=100")
+    return {pr["number"]: pr for page in pages for pr in page}
 
 
 def fetch_develop_heads(repo: str) -> dict[str, str]:
-    branches = gh_json("api", f"repos/{repo}/branches?per_page=100")
+    pages = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/branches?per_page=100")
     return {
         b["name"]: b["commit"]["sha"]
-        for b in branches
+        for page in pages for b in page
         if b["name"].startswith("develop/")
     }
+
+
+def confirm_stale(repo: str, run_id: int) -> bool:
+    """Re-read the exact run and authoritative current PR/branch state."""
+    run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
+    if run.get("status") not in ("queued", "pending", "in_progress", "waiting"):
+        return False
+    if run.get("name") == NOTIFICATION_WORKFLOW:
+        # The pending schedule may have begun after selection, or the newer
+        # schedule may no longer be queued. Re-evaluate against fresh runs.
+        return any(
+            candidate["id"] == run_id
+            for candidate, _ in select_stale_runs(fetch_active_runs(repo), open_prs={}, develop_heads={})
+            if candidate.get("name") == NOTIFICATION_WORKFLOW
+        )
+    prs = {}
+    heads = {}
+    if run.get("name") in PR_WORKFLOWS:
+        for associated in run.get("pull_requests") or []:
+            number = associated.get("number")
+            if not number:
+                return False
+            current = gh_json("api", f"repos/{repo}/pulls/{number}")
+            if current.get("state") == "open":
+                prs[number] = current
+            elif current.get("state") != "closed":
+                return False
+    elif run.get("name") == RELEASE_CI_WORKFLOW:
+        branch = run.get("head_branch", "")
+        if not branch.startswith("develop/"):
+            return False
+        current = gh_json("api", f"repos/{repo}/branches/{quote(branch, safe='')}")
+        heads[branch] = current["commit"]["sha"]
+    return bool(select_stale_runs([run], open_prs=prs, develop_heads=heads))
 
 
 def cancel_run(repo: str, run_id: int) -> tuple[bool, str]:
@@ -199,6 +234,9 @@ def main(argv: list[str] | None = None) -> int:
     cancelled = 0
     errors = 0
     for run, _ in targets:
+        if not confirm_stale(repo, int(run["id"])):
+            print(f"  SKIP id={run['id']}: no longer proven stale")
+            continue
         ok, msg = cancel_run(repo, int(run["id"]))
         if ok:
             cancelled += 1

@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PARTITIONS = (
@@ -17,6 +18,39 @@ PERSISTENCE = {
     "composite_keys", "startup", "providers", "provider_timeout_persistence",
     "orchestration", "observation",
 }
+
+
+APP_TO_PARTITION = {
+    "identity": "identity", "registry": "collaboration",
+    "workspaces": "collaboration", "collections": "collaboration",
+    "drives": "collaboration", "uploads": "collaboration",
+    "federation": "federation", "knowledge": "knowledge-marketplace",
+    "marketplace": "knowledge-marketplace", "operations": "execution",
+    "execution": "execution",
+}
+
+
+def server_test_partition(source, target):
+    app = source.parts[0]
+    if app == "execution" and target in PERSISTENCE:
+        return "persistence"
+    return APP_TO_PARTITION[app]
+
+
+def manifest_test_partitions(root=ROOT):
+    """Resolve declared server targets without running Cargo in the scope job."""
+    with (root / "server/Cargo.toml").open("rb") as manifest:
+        server = tomllib.load(manifest)
+    if server["package"].get("autotests") is not False:
+        raise ValueError("Server has implicit test targets; cannot scope from its manifest")
+    targets = {}
+    for target in server["test"]:
+        path = Path("server") / target["path"]
+        source = path.relative_to("server/src/apps")
+        targets.setdefault(path.as_posix(), set()).add(server_test_partition(source, target["name"]))
+    if not targets:
+        raise ValueError("No explicit server test targets")
+    return targets
 
 
 def inventory(metadata, root=ROOT):
@@ -34,16 +68,7 @@ def inventory(metadata, root=ROOT):
                 partition = "server-unit"
             elif target["kind"] == ["test"]:
                 source = Path(target["src_path"]).relative_to(root / "server/src/apps")
-                app = source.parts[0]
-                partition = {
-                    "identity": "identity", "registry": "collaboration",
-                    "workspaces": "collaboration", "federation": "federation",
-                    "knowledge": "knowledge-marketplace",
-                    "marketplace": "knowledge-marketplace",
-                    "operations": "execution", "execution": "execution",
-                }[app]
-                if app == "execution" and target["name"] in PERSISTENCE:
-                    partition = "persistence"
+                partition = server_test_partition(source, target["name"])
             else:
                 raise ValueError(f"Unpartitioned target kind: {target['name']} {target['kind']}")
             partitions[partition].append({

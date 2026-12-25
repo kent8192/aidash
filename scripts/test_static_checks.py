@@ -1297,7 +1297,7 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(any("do not pin an exact state_only count (1)" in e for e in errors), errors)
         self.assertTrue(any("do not hardcode 0003_policy_probe" in e for e in errors), errors)
 
-    def test_state_only_migrations_enforce_naming_and_forbid_run_sql(self):
+    def test_state_only_migrations_enforce_naming(self):
         tree = self.tree()
         tree.write(
             "server/migrations/execution/0003_surprise.rs",
@@ -1306,14 +1306,29 @@ class MigrationTests(unittest.TestCase):
         errors = static_checks.check_migrations(tree.root)
         self.assertTrue(any("must end with _state, _merge, _relation, _relations" in e for e in errors), errors)
 
-        tree2 = self.tree()
-        tree2.write(
-            "server/migrations/execution/0003_bad_state.rs",
-            migration("execution", "0003_bad_state", ("execution", "0002_b_state"), state_only=True)
-            + "\n// Operation::RunSQL {}\n",
-        )
-        errors2 = static_checks.check_migrations(tree2.root)
-        self.assertTrue(any("must not contain Operation::RunSQL" in e for e in errors2), errors2)
+    def test_state_only_migrations_reject_real_run_sql(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_bad_state.rs"
+        source = migration("execution", "0003_bad_state", ("execution", "0002_b_state"), state_only=True)
+        for operation in ("Operation::RunSQL", "Operation :: RunSQL", "Operation /* comment */ :: RunSQL"):
+            with self.subTest(operation=operation):
+                run_sql = f'.add_operation({operation} {{ sql: "SELECT 1".into(), reverse_sql: None }})'
+                tree.write(path, source.replace("\n}", f"\n{run_sql}\n}}"))
+                self.assertEqual(static_checks.check_migrations(tree.root), [
+                    f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0264)"
+                ])
+
+    def test_state_only_migrations_ignore_run_sql_in_comments_and_strings(self):
+        tree = self.tree()
+        path = "server/migrations/execution/0003_safe_state.rs"
+        source = migration("execution", "0003_safe_state", ("execution", "0002_b_state"), state_only=True)
+        tree.write(path, source.replace(
+            "\n}",
+            '\n// Operation::RunSQL\n/* nested /* Operation::RunSQL */ comment */\n'
+            '.add_operation(Operation::CreateTable { name: "Operation::RunSQL".into(), columns: vec![], '
+            'constraints: vec![], without_rowid: None, interleave_in_parent: None, partition: None })\n}',
+        ))
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
 
     def test_migration_sql_rejects_double_slash_comments(self):
         tree = self.tree()

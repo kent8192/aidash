@@ -20,48 +20,20 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
-ALL_PARTITIONS = (
-    "foundation",
-    "server-unit",
-    "identity",
-    "execution",
-    "persistence",
-    "collaboration",
-    "federation",
-    "knowledge-marketplace",
-)
+# The builder and scope classifier must use the same Cargo target partition rule.
+_PARTITION_CONTRACT = runpy.run_path(str(Path(__file__).with_name("rust-test-partitions.py")))
+ALL_PARTITIONS = _PARTITION_CONTRACT["PARTITIONS"]
+APP_TO_PARTITION = _PARTITION_CONTRACT["APP_TO_PARTITION"]
 
-# Keep in sync with scripts/rust-test-partitions.py.
-PERSISTENCE_TARGETS = frozenset({
-    "migrations",
-    "postgres",
-    "reinhardt_persistence",
-    "record_constraints",
-    "composite_keys",
-    "startup",
-    "providers",
-    "provider_timeout_persistence",
-    "orchestration",
-    "observation",
+# Keep these in sync with the repeated file-call regression's git diff in CI.
+ISOLATED_RUNNER_REPEAT_PATHS = frozenset({
+    "server/src/apps/execution/tests/support/fixtures.rs",
+    "server/src/apps/execution/repositories/capability_objects.rs",
 })
-
-# Production apps under server/src/apps/<app> -> directly owned Rust E2E partition.
-APP_TO_PARTITION = {
-    "identity": "identity",
-    "registry": "collaboration",
-    "workspaces": "collaboration",
-    "collections": "collaboration",
-    "drives": "collaboration",
-    "uploads": "collaboration",
-    "federation": "federation",
-    "knowledge": "knowledge-marketplace",
-    "marketplace": "knowledge-marketplace",
-    "operations": "execution",
-    "execution": "execution",
-}
 
 ALL_FULL_JOBS = (
     "gcp-infrastructure",
@@ -199,7 +171,17 @@ def _add_enterprise_jobs(jobs: set[str], path: str) -> None:
         })
 
 
-def _add_server_app_jobs(jobs: set[str], partitions: set[str], path: str) -> None:
+def _owned_partitions(app: str, target_partitions: dict[str, set[str]]) -> set[str]:
+    owned = {APP_TO_PARTITION[app]}
+    for target_path, target_scope in target_partitions.items():
+        if target_path.startswith(f"server/src/apps/{app}/"):
+            owned.update(target_scope)
+    return owned
+
+
+def _add_server_app_jobs(
+    jobs: set[str], partitions: set[str], path: str, target_partitions: dict[str, set[str]]
+) -> None:
     jobs.update({"lint", "licensing", "rust-lint", "build-rust-tests", "rust-tests"})
     partitions.add("server-unit")
 
@@ -208,21 +190,23 @@ def _add_server_app_jobs(jobs: set[str], partitions: set[str], path: str) -> Non
         app = rest.split("/", 1)[0]
         partitions.add("persistence")
         if app in APP_TO_PARTITION:
-            partitions.add(APP_TO_PARTITION[app])
+            partitions.update(_owned_partitions(app, target_partitions))
         jobs.add("bruno")
         return
 
     rest = path.removeprefix("server/src/apps/")
     app = rest.split("/", 1)[0].removesuffix(".rs")
-    partition = APP_TO_PARTITION[app]
-    partitions.add(partition)
+    # Production changes and shared test modules can affect every partition
+    # owned by this app. Direct targets use the declared Cargo name, not the
+    # filename (e.g. startup_suite.rs is the persistence target `startup`).
+    if path in target_partitions:
+        partitions.add(APP_TO_PARTITION[app])
+        partitions.update(target_partitions[path])
+    else:
+        partitions.update(_owned_partitions(app, target_partitions))
 
     is_test_only = "/tests/" in path or path.endswith("/tests.rs")
-    if app == "execution" and "/tests/" in path:
-        target = Path(path).stem
-        if target in PERSISTENCE_TARGETS:
-            partitions.add("persistence")
-    if path.startswith("server/src/apps/execution/capabilities/"):
+    if path.startswith("server/src/apps/execution/capabilities/") or path in ISOLATED_RUNNER_REPEAT_PATHS:
         jobs.add("isolated-runner")
 
     if not is_test_only:
@@ -279,6 +263,7 @@ def compute_scope(
 
     jobs: set[str] = {"lint", "licensing"}
     partitions: set[str] = set()
+    target_partitions = None
 
     for raw in changed_files:
         path = raw.strip().lstrip("./")
@@ -323,7 +308,12 @@ def compute_scope(
                 jobs.add("gcp-infrastructure")
             continue
         if path.startswith(("server/src/apps/", "server/migrations/")):
-            _add_server_app_jobs(jobs, partitions, path)
+            if target_partitions is None:
+                try:
+                    target_partitions = _PARTITION_CONTRACT["manifest_test_partitions"]()
+                except (OSError, ValueError, KeyError, TypeError):
+                    return full_result()
+            _add_server_app_jobs(jobs, partitions, path, target_partitions)
             continue
         # Unknown path: fail closed to full CI so nothing slips past.
         return full_result()

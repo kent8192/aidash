@@ -2,6 +2,12 @@
 
 import importlib.util
 import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import tomllib
 from pathlib import Path
 import unittest
 
@@ -146,6 +152,72 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(cap["mode"], "scoped")
         self.assertIn("isolated-runner", json.loads(cap["required_jobs"]))
         self.assertEqual(json.loads(cap["rust_partitions"]), ["server-unit", "execution"])
+
+    def test_real_cargo_target_paths_select_their_partition(self):
+        root = Path(__file__).resolve().parents[1]
+        manifest = tomllib.loads((root / "server/Cargo.toml").read_text())
+        targets = manifest["test"]
+        partitioner = runpy.run_path(str(root / "scripts/rust-test-partitions.py"))
+        # The real inventory function is fed the explicit Cargo targets. The
+        # server disables autotests, so no filesystem name inference is needed.
+        self.assertFalse(manifest["package"]["autotests"])
+        metadata = {
+            "workspace_members": ["aidash-server", "foundation"],
+            "packages": [
+                {"id": "aidash-server", "name": "aidash-server", "targets": [
+                    {"name": "aidash_server", "kind": ["lib"], "test": True},
+                    *({"name": target["name"], "kind": ["test"], "test": True,
+                       "src_path": str(root / "server" / target["path"])} for target in targets),
+                ]},
+                {"id": "foundation", "name": "aidash-foundation", "targets": [
+                    {"name": "aidash_foundation", "kind": ["lib"], "test": True},
+                ]},
+            ],
+        }
+        inventory = partitioner["inventory"](metadata, root)
+        target_partitions = {item["target"]: partition for partition, items in inventory.items()
+                             for item in items}
+        self.assertEqual(target_partitions["startup"], "persistence")
+        self.assertIn("startup", partitioner["command_arguments"](metadata, inventory, "persistence"))
+        for target in targets:
+            path = "server/" + target["path"]
+            with self.subTest(path=path, target=target["name"]):
+                scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
+                                               base_ref="develop/0.1.0", changed_files=[path])
+                self.assertIn(target_partitions[target["name"]], json.loads(scope["rust_partitions"]))
+
+    def test_scope_cli_selects_persistence_for_startup_suite(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            files = Path(temporary) / "changed.txt"
+            files.write_text("server/src/apps/execution/tests/startup_suite.rs\n")
+            output = subprocess.check_output(
+                [sys.executable, root / "scripts/ci_scope.py", "--files-file", files,
+                 "--github-output", ""], text=True,
+                env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge",
+                     "GITHUB_BASE_REF": "develop/0.1.0", "PR_DRAFT": "false", "PR_ACTION": "opened"},
+            )
+            scope = dict(line.split("=", 1) for line in output.splitlines())
+            self.assertEqual(scope["mode"], "scoped")
+            self.assertIn("persistence", json.loads(scope["rust_partitions"]))
+            self.assertEqual(scope["run_rust_tests"], "true")
+
+    def test_execution_production_and_shared_test_support_select_persistence(self):
+        for path in ("server/src/apps/execution/repositories/capability_objects.rs",
+                     "server/src/apps/execution/tests/support/fixtures.rs"):
+            with self.subTest(path=path):
+                scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
+                                               base_ref="develop/0.1.0", changed_files=[path])
+                self.assertIn("persistence", json.loads(scope["rust_partitions"]))
+
+    def test_attachment_race_repeat_trigger_files_require_isolated_runner(self):
+        for path in ("server/src/apps/execution/repositories/capability_objects.rs",
+                     "server/src/apps/execution/tests/support/fixtures.rs"):
+            with self.subTest(path=path):
+                scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
+                                               base_ref="develop/0.1.0", changed_files=[path])
+                self.assertEqual(scope["run_isolated_runner"], "true")
+                self.assertIn("isolated-runner", json.loads(scope["required_jobs"]))
 
     def test_web_runner_and_enterprise_paths_isolate_subsystems(self):
         web = ci_scope.compute_scope(
