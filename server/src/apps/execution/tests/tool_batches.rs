@@ -1110,11 +1110,19 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 		}
 	};
 	let (step, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-		tokio::join!(worker.worker_once(), change)
+		// The worker is another process: a transaction of the request must not
+		// count as one that its task holds.
+		let stepping = Harness {
+			federation: b.f.clone(),
+		};
+		tokio::join!(
+			tokio::spawn(async move { stepping.worker_once().await }),
+			change
+		)
 	})
 	.await
 	.expect("the authority wait and both reads must finish");
-	assert!(step.unwrap());
+	assert!(step.unwrap().unwrap());
 	let first = aidash_server::database::test_root(async |outside| {
 		store.run(outside, &TEST_FIXTURE, run.id).await
 	})
