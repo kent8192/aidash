@@ -15,6 +15,7 @@ export default defineConfig({
     "transaction-authority.spec.ts",
     "google-auth.spec.ts",
     "collaboration.spec.ts",
+    "completion-report.spec.ts",
     "inference-progress.spec.ts",
     "core-capabilities.spec.ts",
     "kanban.spec.ts",

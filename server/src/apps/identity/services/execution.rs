@@ -203,6 +203,85 @@ pub(crate) async fn access_for_run(
 	access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await
 }
 
+/// Refuse unless `run` may still call its tool `operation`, in the transaction
+/// `owner` holds for the person the Run acts for. A tool that works in a
+/// transaction of its own gave up the step's lease, and the person's authority
+/// alone would let an effect through after the Run's was withdrawn (#2269). What
+/// this reads stays locked until `owner` commits.
+pub(crate) fn recheck_run_tool<'a>(
+	owner: &'a mut Access,
+	store: &'a Store,
+	run: &'a Run,
+	operation: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		let mut retire = std::collections::BTreeSet::new();
+		let mut reader = conductor::work_queues::borrow_run(owner, &mut retire, store, run)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
+		let checked = invoke_run_tool(&mut reader, run, operation).await;
+		reader.finish_borrow().await?;
+		checked
+	})
+}
+
+/// Refuse unless the policy lets the Run behind `reader` call its tool
+/// `operation`. A Run is offered its pinned Bindings and the coordination tools
+/// built into a Subnode. The latter have no Registry entry to ask. A saved Agent
+/// may pin a tool under its former name.
+async fn invoke_run_tool(reader: &mut Access, run: &Run, operation: &str) -> Result<()> {
+	let Some(snapshot) = &run.context.binding_snapshot else {
+		return Ok(());
+	};
+	for binding in &snapshot.bindings {
+		let pinned = binding.excluded_reason.is_none()
+			&& binding.definition.config["operation"]
+				.as_str()
+				.is_some_and(|bound| aidash_domain::tool::thread_tools::is(bound, operation));
+		if pinned {
+			let reference = binding.identity.local();
+			catalog::tool_entry(
+				reader,
+				&reference,
+				"tool.invoke",
+				binding.alias.as_deref().unwrap_or(&reference.id),
+			)
+			.await?;
+		}
+	}
+	Ok(())
+}
+
+/// Records what `deliverable_note` names, in a transaction that holds the Run's
+/// own authority: the step gave up its lease for this (#2269).
+pub async fn note_outside_version(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	key: &str,
+	input: &aidash_domain::deliverable::OutsideVersion,
+) -> Result<()> {
+	let metadata = run.metadata();
+	with_run_access_boxed(outside, store, &metadata, move |access, _| {
+		Box::pin(async move {
+			invoke_run_tool(access, run, "deliverable_note").await?;
+			crate::apps::execution::repositories::deliverables::record(
+				&mut **access.tx,
+				run,
+				key,
+				input,
+			)
+			.await
+		})
+	})
+	.await?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
+}
+
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
 pub(crate) async fn required_access_for_run(
 	store: &Store,
