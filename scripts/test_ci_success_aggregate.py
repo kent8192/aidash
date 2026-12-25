@@ -123,19 +123,31 @@ class WorkflowInvariantsTests(unittest.TestCase):
             self.assertIn("github.event.action == 'edited' && github.event.changes.base == null", text, name)
             self.assertIn("cancel-in-progress: true", text, name)
 
-    def _run_lifecycle_script(self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict) -> list[int]:
+    def _run_lifecycle_script(
+        self, script: str, *, live_pr: dict, runs: list[dict], extra_env: dict,
+        live_pr_after_listing: dict | None = None,
+        run_details: dict | None = None,
+        live_pr_after_run_detail: dict | None = None,
+    ) -> list[int]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cancelled_log = tmp_path / "cancelled.json"
             cancelled_log.write_text("[]")
             state_file = tmp_path / "gh_state.json"
-            state_file.write_text(json.dumps({"live_pr": live_pr, "runs": runs}))
+            state_file.write_text(json.dumps({
+                "live_pr": live_pr,
+                "runs": runs,
+                "live_pr_after_listing": live_pr_after_listing,
+                "run_details": run_details or {},
+                "live_pr_after_run_detail": live_pr_after_run_detail or {},
+            }))
             gh = tmp_path / "gh"
             gh.write_text(r"""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-state = json.loads(Path(os.environ["GH_STATE_FILE"]).read_text())
+state_path = Path(os.environ["GH_STATE_FILE"])
+state = json.loads(state_path.read_text())
 if "--method" in args and "POST" in args:
     rid = int(args[-1].split("/runs/")[1].split("/cancel")[0])
     p = Path(os.environ["CANCELLED_LOG"])
@@ -145,7 +157,18 @@ if "--method" in args and "POST" in args:
     print("{}")
 elif "/pulls/" in args[-1]:
     print(json.dumps(state["live_pr"]))
+elif "/actions/runs/" in args[-1]:
+    rid = int(args[-1].split("/runs/")[1])
+    current = state["run_details"].get(str(rid), next(r for r in state["runs"] if r["id"] == rid))
+    if str(rid) in state["live_pr_after_run_detail"]:
+        state["live_pr"] = state["live_pr_after_run_detail"].pop(str(rid))
+        state_path.write_text(json.dumps(state))
+    print(json.dumps(current))
 else:
+    if state["live_pr_after_listing"] is not None:
+        state["live_pr"] = state.pop("live_pr_after_listing")
+        state["live_pr_after_listing"] = None
+        state_path.write_text(json.dumps(state))
     status = args[-1].split("status=")[1].split("&")[0]
     matched = [r for r in state["runs"] if r["status"] == status]
     print(json.dumps({"workflow_runs": matched}))
@@ -186,6 +209,7 @@ else:
                 "status": status,
                 "head_sha": head_sha,
                 "created_at": created_at,
+                "run_attempt": 1,
                 "head_repository": {"id": 99},
                 "pull_requests": [
                     {
@@ -212,7 +236,8 @@ else:
                 "EVENT_TIMESTAMP": "2026-12-25T01:05:00Z",
             },
         )
-        self.assertEqual(closed_cancelled, [1001, 1002])
+        with self.subTest(case="closed"):
+            self.assertEqual(closed_cancelled, [1001, 1002])
 
         # 2. Unchanged-head retarget (feat/parent -> develop/0.1.0 at SHA_1):
         #    cancels ONLY old feat/parent runs (1001, 1002) and preserves new
@@ -235,15 +260,18 @@ else:
                 "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
             },
         )
-        self.assertEqual(retarget_cancelled, [1001, 1002])
+        with self.subTest(case="retarget"):
+            self.assertEqual(retarget_cancelled, [1001, 1002])
 
         # 3. Delayed retarget cleanup interleaved with a new synchronize (SHA_1 -> SHA_2):
-        #    cancels superseded SHA_1 runs (1001, 2001) and preserves SHA_2 runs (3001, 3002).
+        #    Cancel only provably pre-event generations. The same-second SHA_1
+        #    replacement is left to CI concurrency, not guessed from run IDs.
         sync_interleaved_cancelled = self._run_lifecycle_script(
             script,
             live_pr={"state": "open", "head": {"sha": sha_2}, "base": {"ref": "develop/0.1.0"}},
             runs=[
                 pr_run(1001, "CI", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:00:00Z"),
+                pr_run(2000, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:09:59Z"),
                 pr_run(2001, "CI", base_ref="develop/0.1.0", head_sha=sha_1, created_at="2026-12-25T01:10:00Z"),
                 pr_run(3001, "CI", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:15:00Z"),
                 pr_run(3002, "Desktop", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:15:00Z"),
@@ -257,7 +285,8 @@ else:
                 "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
             },
         )
-        self.assertEqual(sync_interleaved_cancelled, [1001, 2001])
+        with self.subTest(case="sync-interleaved"):
+            self.assertEqual(sync_interleaved_cancelled, [1001, 2000])
 
         # 4. Delayed closed cleanup interleaved with PR reopen (unchanged SHA_1 and develop/0.1.0):
         #    cancels pre-close runs (1001, 1002) and preserves post-reopen runs (3001, 3002).
@@ -276,7 +305,98 @@ else:
                 "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
             },
         )
-        self.assertEqual(reopen_interleaved_cancelled, [1001, 1002])
+        with self.subTest(case="reopen-interleaved"):
+            self.assertEqual(reopen_interleaved_cancelled, [1001, 1002])
+
+        # 5. A stale live PR snapshot must never cancel validation created while
+        #    the paginated Actions listing is in flight. Test close/reopen and a
+        #    second retarget/synchronize with an earlier lifecycle run still active.
+        before = {"state": "closed", "head": {"sha": sha_1}, "base": {"ref": "feat/parent"}}
+        after = {"state": "open", "head": {"sha": sha_2}, "base": {"ref": "develop/0.1.0"}}
+        old = pr_run(1001, "CI", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:00:00Z")
+        replacement_run = pr_run(3001, "CI", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:12:00Z")
+        # A replacement created in the same second as the lifecycle event has
+        # ambiguous chronological ordering; do not use independent run IDs to
+        # infer its generation.
+        same_second = pr_run(1900, "Desktop", base_ref="develop/0.1.0", head_sha=sha_2, created_at="2026-12-25T01:10:00Z")
+        for action in ("closed", "edited"):
+            with self.subTest(action=action):
+                cancelled = self._run_lifecycle_script(
+                    script,
+                    live_pr=before if action == "closed" else {**before, "state": "open"},
+                    live_pr_after_listing=after,
+                    runs=[old, replacement_run, same_second],
+                    extra_env={
+                        "PR_ACTION": action,
+                        "LIFECYCLE_RUN_ID": "2000",
+                        "OLD_BASE_REF": "feat/parent",
+                        "EVENT_BASE_REF": "develop/0.1.0",
+                        "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+                    },
+                )
+                self.assertEqual(cancelled, [1001])
+
+        # 6. Before cancellation, re-read the exact active attempt (the REST
+        #    run ID and created_at are reused on reruns) and actual PR state.
+        #    A run that completed and was manually retried while the listing
+        #    was in flight must not be treated as the old first attempt.
+        rerun = pr_run(1002, "Desktop", base_ref="feat/parent", head_sha=sha_1, created_at="2026-12-25T01:02:00Z")
+        ambiguous = {**rerun, "id": 1003, "created_at": ""}
+        shared = {
+            **rerun,
+            "id": 1004,
+            "pull_requests": [
+                *rerun["pull_requests"],
+                {**rerun["pull_requests"][0], "number": 43},
+            ],
+        }
+        cancelled = self._run_lifecycle_script(
+            script,
+            live_pr=before,
+            runs=[old, rerun, ambiguous, shared, replacement_run],
+            run_details={"1002": {**rerun, "run_attempt": 2}},
+            live_pr_after_run_detail={"1001": after},
+            extra_env={
+                "PR_ACTION": "closed",
+                "LIFECYCLE_RUN_ID": "2000",
+                "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+            },
+        )
+        with self.subTest(case="attempt-changed"):
+            self.assertEqual(cancelled, [1001])
+
+        # 7. A candidate from the eventual target base may still match live
+        #    validation when the PR retargets again while the detail request is
+        #    in flight. Re-read the authoritative PR after the detail check.
+        already_target = pr_run(
+            1005, "Desktop", base_ref="develop/0.1.0", head_sha=sha_2,
+            created_at="2026-12-25T01:01:00Z",
+        )
+        cancelled = self._run_lifecycle_script(
+            script,
+            live_pr={**before, "state": "open"},
+            runs=[old, already_target],
+            live_pr_after_run_detail={"1005": after},
+            extra_env={
+                "PR_ACTION": "edited",
+                "OLD_BASE_REF": "feat/parent",
+                "EVENT_BASE_REF": "develop/0.1.0",
+                "EVENT_TIMESTAMP": "2026-12-25T01:10:00Z",
+            },
+        )
+        with self.subTest(case="refresh-before-cancel"):
+            self.assertEqual(cancelled, [1001])
+
+    def test_pr_lifecycle_uses_actual_retarget_webhook_shape(self):
+        lifecycle = (WORKFLOWS / "pr-lifecycle.yml").read_text()
+        # Payload shape used by GitHub's pull_request.edited event:
+        # https://github.com/octokit/webhooks/blob/main/payload-types/schema.d.ts
+        event = {"changes": {"base": {"ref": {"from": "feat/parent"}, "sha": {"from": "1" * 40}}}}
+        expression = re.search(r"OLD_BASE_REF:\s*\$\{\{ github\.event\.([^ ]+) \|\| '' \}\}", lifecycle).group(1)
+        value = event
+        for component in expression.split("."):
+            value = value.get(component, {})
+        self.assertEqual(value, "feat/parent")
 
     def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
         for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):

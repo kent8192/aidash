@@ -29,10 +29,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           PR_ACTION: ${{ github.event.action }}
-          LIFECYCLE_RUN_ID: ${{ github.run_id }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          OLD_BASE_REF: ${{ github.event.changes.base.from || '' }}
+          OLD_BASE_REF: ${{ github.event.changes.base.ref.from || '' }}
           EVENT_TIMESTAMP: ${{ github.event.action == 'closed' && (github.event.pull_request.closed_at || github.event.pull_request.updated_at) || github.event.pull_request.updated_at }}
         run: |
           python3 - <<'PY'
@@ -42,28 +40,32 @@ jobs:
           import subprocess
 
           def parse_ts(raw: str):
-              if not raw:
+              try:
+                  parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              except (AttributeError, TypeError, ValueError):
                   return None
-              return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              return parsed if parsed.tzinfo is not None else None
 
           repo = os.environ["REPO"]
           pr_number = int(os.environ["PR_NUMBER"])
           head_repo_id = int(os.environ["HEAD_REPO_ID"])
           pr_action = os.environ["PR_ACTION"]
-          lifecycle_run_id = int(os.environ.get("LIFECYCLE_RUN_ID") or "0")
           old_base_ref = os.environ.get("OLD_BASE_REF") or ""
+          event_base_ref = os.environ.get("EVENT_BASE_REF") or ""
           event_ts = parse_ts(os.environ.get("EVENT_TIMESTAMP") or "")
           target_workflows = {"CI", "Desktop"}
+          active_states = ("queued", "pending", "in_progress", "waiting")
 
-          live_pr = json.loads(
-              subprocess.check_output(["gh", "api", f"repos/{repo}/pulls/{pr_number}"], text=True)
-          )
-          live_state = live_pr.get("state") or ""
-          live_head_sha = (live_pr.get("head") or {}).get("sha") or ""
-          live_base_ref = (live_pr.get("base") or {}).get("ref") or ""
+          # A cleanup event must never classify a newer validation run as old.
+          # Independent workflow run IDs and equal (second-resolution) timestamps
+          # are not evidence that a run predates this lifecycle event.
+          if event_ts is None or pr_action not in ("closed", "edited"):
+              raise SystemExit("No unambiguous lifecycle event timestamp/action; preserving runs.")
+          if pr_action == "edited" and (not old_base_ref or not event_base_ref or old_base_ref == event_base_ref):
+              raise SystemExit("No unambiguous old/new base refs; preserving runs.")
 
           seen = {}
-          for status in ("queued", "pending", "in_progress", "waiting"):
+          for status in active_states:
               page = 1
               while page <= 10:
                   out = subprocess.check_output(
@@ -77,61 +79,88 @@ jobs:
                       break
                   page += 1
 
-          def is_superseded(run: dict, pr_assoc: dict) -> tuple[bool, str]:
+          def matching_generation(run: dict):
+              # A workflow run can be associated with several PRs. Do not cancel
+              # an ambiguous association on behalf of only one of those PRs.
+              if (
+                  run.get("name") not in target_workflows
+                  or run.get("event") != "pull_request"
+                  or run.get("status") not in active_states
+                  or (run.get("head_repository") or {}).get("id") != head_repo_id
+                  or run.get("run_attempt") != 1
+              ):
+                  return None
+              run_ts = parse_ts(run.get("created_at"))
+              if run_ts is None or run_ts >= event_ts:
+                  return None
+              associations = run.get("pull_requests") or []
+              if len(associations) != 1:
+                  return None
+              assoc = associations[0]
+              if (
+                  assoc.get("number") != pr_number
+                  or ((assoc.get("head") or {}).get("repo") or {}).get("id") != head_repo_id
+              ):
+                  return None
+              head = (assoc.get("head") or {}).get("sha")
+              base = (assoc.get("base") or {}).get("ref")
+              if not head or not base:
+                  return None
+              return (run.get("id"), run.get("name"), run_ts, head, base)
+
+          def is_superseded(generation, live_pr: dict) -> tuple[bool, str]:
+              live_state = live_pr.get("state")
+              if live_state == "closed":
+                  return True, "pr_state=closed"
               if live_state != "open":
-                  return True, f"pr_state={live_state}"
+                  return False, "unknown_live_pr_state"
 
-              run_id = int(run["id"])
-              run_head_sha = (pr_assoc.get("head") or {}).get("sha") or run.get("head_sha") or ""
-              run_base_ref = (pr_assoc.get("base") or {}).get("ref") or ""
-              run_ts = parse_ts(run.get("created_at") or "")
-
-              if run_head_sha and live_head_sha and run_head_sha != live_head_sha:
+              _, _, _, run_head_sha, run_base_ref = generation
+              live_head_sha = (live_pr.get("head") or {}).get("sha")
+              live_base_ref = (live_pr.get("base") or {}).get("ref")
+              if not live_head_sha or not live_base_ref:
+                  return False, "unknown_live_pr_identity"
+              if run_head_sha != live_head_sha:
                   return True, f"head_sha={run_head_sha[:12]}!=live={live_head_sha[:12]}"
-              if run_base_ref and live_base_ref and run_base_ref != live_base_ref:
+              if run_base_ref != live_base_ref:
                   return True, f"base_ref={run_base_ref}!=live={live_base_ref}"
 
+              # Even if the PR reopened or was retargeted back to the original
+              # base unchanged, a proven pre-event generation is obsolete.
               if pr_action == "closed":
-                  if lifecycle_run_id and run_id < lifecycle_run_id:
-                      return True, f"pre_close_run_id={run_id}<{lifecycle_run_id}"
-                  if event_ts is not None and run_ts is not None and run_ts <= event_ts:
-                      return True, "pre_close_timestamp"
-
-              if pr_action == "edited" and old_base_ref:
-                  if run_base_ref == old_base_ref:
-                      if live_base_ref != old_base_ref:
-                          return True, f"old_base_ref={old_base_ref}"
-                      if lifecycle_run_id and run_id < lifecycle_run_id:
-                          return True, f"pre_retarget_run_id={run_id}<{lifecycle_run_id}"
-                      if event_ts is not None and run_ts is not None and run_ts < event_ts:
-                          return True, "pre_retarget_timestamp"
-                  elif not run_base_ref and lifecycle_run_id and run_id < lifecycle_run_id:
-                      if event_ts is None or (run_ts is not None and run_ts < event_ts):
-                          return True, f"unattributed_pre_retarget_run_id={run_id}<{lifecycle_run_id}"
+                  return True, "pre_close_timestamp"
+              if pr_action == "edited" and run_base_ref == old_base_ref:
+                  return True, f"pre_retarget_base={old_base_ref}"
 
               return False, "matches_live_open_pr"
 
           cancelled = 0
           preserved = 0
           for run in seen.values():
-              if run.get("name") not in target_workflows or run.get("event") != "pull_request":
-                  continue
-              run_repo_id = (run.get("head_repository") or {}).get("id")
-              if run_repo_id != head_repo_id:
-                  continue
-              associations = run.get("pull_requests") or []
-              matching_assoc = next(
-                  (
-                      pr for pr in associations
-                      if pr.get("number") == pr_number
-                      and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
-                  ),
-                  None,
-              )
-              if matching_assoc is None:
+              generation = matching_generation(run)
+              if generation is None:
                   continue
 
-              superseded, reason = is_superseded(run, matching_assoc)
+              # The run ID and created_at are reused on reruns. Reconfirm the
+              # exact active first attempt, PR association and current PR state
+              # after pagination and immediately before requesting cancellation.
+              try:
+                  fresh_run = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/actions/runs/{run['id']}"], text=True,
+                  ))
+                  if matching_generation(fresh_run) != generation:
+                      preserved += 1
+                      print(f"Preserved run {run['id']}: generation or attempt changed")
+                      continue
+                  live_pr = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/pulls/{pr_number}"], text=True,
+                  ))
+              except (subprocess.CalledProcessError, ValueError):
+                  preserved += 1
+                  print(f"Preserved run {run['id']}: could not confirm live identity")
+                  continue
+
+              superseded, reason = is_superseded(generation, live_pr)
               if not superseded:
                   preserved += 1
                   print(f"Preserved active {run['name']} run {run['id']} for PR #{pr_number} ({reason})")
