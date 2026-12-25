@@ -1260,6 +1260,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			"identity",
 			"knowledge",
 			"marketplace",
+			"operations",
 			"registry",
 			"workspaces",
 		])
