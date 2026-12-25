@@ -129,7 +129,7 @@ pub enum Halt {
 	/// Its Thread was deleted.
 	ThreadDeleted,
 	/// The Thread that created it as a Duty Seat no longer needs it. It never
-	/// runs again: the document that wrote it is over (#1659, ADR 0264).
+	/// runs again: the document that wrote it is over (#1659, ADR 0266).
 	ThreadEnded,
 	/// The named Scratch Space it works in was deleted, or its Requester may
 	/// no longer use it (#1377). The reason names the space.
@@ -1124,7 +1124,7 @@ pub mod skip {
 	/// follows: starting the Duty's work for it would never end (#1659).
 	pub const RESULT_WITHOUT_ROUTER: &str =
 		"the Conductor's result is recorded; the Duty has no Router to act on it";
-	/// A Duty Seat takes no event after its Thread ended (#1659, ADR 0264).
+	/// A Duty Seat takes no event after its Thread ended (#1659, ADR 0266).
 	pub const THREAD_ENDED: &str = "the Thread that created this Duty ended";
 	/// The Requester may not read the Thread the Conductor worked in, so its
 	/// result reaches no Router (#1659 decision 20).

@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-// The Duties a Topology document holds (#1659, ADR 0264): which Duty stands for
+// The Duties a Topology document holds (#1659, ADR 0266): which Duty stands for
 // each entry, and when the Thread stops needing it. A wait a document writes keeps
 // the last event recorded before it, since only later ones answer it.
 use reinhardt::db::migrations::prelude::*;

@@ -1,4 +1,4 @@
-//! The Duties the Topology document of a Thread holds (#1659, ADR 0264).
+//! The Duties the Topology document of a Thread holds (#1659, ADR 0266).
 use chrono::{DateTime, Utc};
 use reinhardt::model;
 use serde::{Deserialize, Serialize};

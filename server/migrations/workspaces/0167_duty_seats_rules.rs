@@ -1,7 +1,7 @@
 // reinhardt-migration-source: 1
 // The tenant key, partial indexes and row policy of `duty_seats`, the halt of a
 // Duty Seat whose Thread ended, and the event that brings a team's result to a
-// standing Duty (#1659, ADR 0264).
+// standing Duty (#1659, ADR 0266).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

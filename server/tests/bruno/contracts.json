@@ -77315,7 +77315,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -77884,7 +77884,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -78450,7 +78450,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -78713,7 +78713,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -79216,7 +79216,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -79915,7 +79915,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -80481,7 +80481,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -81047,7 +81047,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -81613,7 +81613,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -83904,7 +83904,7 @@
                 "type": "string"
               },
               {
-                "description": "What a team that names this Duty reached (#1659, ADR 0264).",
+                "description": "What a team that names this Duty reached (#1659, ADR 0266).",
                 "enum": ["thread_result"],
                 "type": "string"
               }
@@ -85990,7 +85990,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -86663,7 +86663,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -87271,7 +87271,7 @@
                 "type": "string"
               },
               {
-                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0264).",
+                "description": "The Thread that created it as a Duty Seat no longer needs it. It never\nruns again: the document that wrote it is over (#1659, ADR 0266).",
                 "enum": ["thread_ended"],
                 "type": "string"
               },
@@ -101809,7 +101809,7 @@
                 "type": "string"
               },
               {
-                "description": "What a team that names this Duty reached (#1659, ADR 0264).",
+                "description": "What a team that names this Duty reached (#1659, ADR 0266).",
                 "enum": ["thread_result"],
                 "type": "string"
               }

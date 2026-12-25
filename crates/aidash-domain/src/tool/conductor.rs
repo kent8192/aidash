@@ -5,7 +5,7 @@ pub const ID: &str = "aidash.conductor";
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.18";
 /// Conductor Requests (ADR 0240), before a Topology could hold Duties (#1659,
-/// ADR 0264).
+/// ADR 0266).
 pub const REQUESTS_VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.

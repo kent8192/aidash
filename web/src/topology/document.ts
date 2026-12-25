@@ -56,7 +56,7 @@ export type DutyWait = {
   condition: string;
   matches?: Record<string, unknown>;
 };
-/** A Duty the document holds (#1659, ADR 0264). A `seat` is created when the
+/** A Duty the document holds (#1659, ADR 0266). A `seat` is created when the
  *  team starts and ends with the Thread; a `standing` one already exists, and
  *  only a Playbook may leave its `duty` open. */
 export type DocumentDuty =

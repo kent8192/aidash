@@ -1333,7 +1333,7 @@ _Avoid_: Run (its former name), session, shift, activation
 A standing responsibility in a Node that one Agent, one Playbook or the Conductor carries out for the person who set it up, with its mission, procedure, triggers, routing, budget, memory and its own Thread. It never completes and has no authority of its own: every Task it starts acts for its requester, and it stops when that person leaves until its named successor takes it over, becoming its requester while it stays stopped. Deleting its Thread stops it too; its requester's next edit or resume opens a new Thread for it, without the old Thread's memory. Its Tasks work in the Node's Scratch Space unless it names one of the Node's named spaces its requester may use (#1274). Deleting that named space stops it, as does its requester no longer being allowed to use it; it resumes only once it names a space its requester may use. A Node may hold any number of Duties.
 _Avoid_: post, role, standing task, routine, watcher (one of its parts)
 
-**Duty Seat** (#1659; ADR 0264):
+**Duty Seat** (#1659; ADR 0266):
 A Duty a Topology holds as part of a team. Aidash creates it when the team starts, for the person the Thread works for, and ends it for good with the Thread. A Topology may also name a standing Duty, one that person already has, which outlives the Thread.
 _Avoid_: temporary Duty, setup Task, Duty observation, Participant (a Duty Seat has no place in the team's Threads)
 
