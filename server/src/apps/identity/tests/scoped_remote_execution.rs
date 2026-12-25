@@ -4378,6 +4378,385 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 	p.close().await;
 }
 
+/// Three-Node onward delegation (#2199, ADR 0258): an admitted Run on Worker B
+/// delegates through Home A to Target C.
+/// - A Catalog Approval denial at Target C reaches Worker B's model, Journal,
+///   and ContextEvent as `target_catalog_approval` (`same_call = fails_again`)
+///   with zero grants or admissions created.
+/// - When Target C commits an admission and drops its HTTP reply, Worker B's
+///   model, Journal, and ContextEvent record `status = uncertain` with code
+///   `admission_unanswered` (`same_call = unknown`), and replaying the
+///   delegation (under the same command key and a subsequent worker tool call)
+///   reuses the single grant and admission without duplicating either.
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_across_three_nodes(
+	#[future(awt)] scoped_pair: Pair,
+	#[from(reply_state)] target_drop: Arc<Mutex<Option<String>>>,
+	#[future(awt)]
+	#[from(scoped_peer_composition::scoped_peer)]
+	#[with(
+		false,
+		"aidash://scoped-target",
+		RouterObservers {
+			reply: Some(target_drop.clone()),
+			activity: None,
+		}
+	)]
+	target: ScopedPeer,
+) {
+	use aidash_application::ports::journal_export::JournalSource;
+
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+
+	let ScopedPeer {
+		application: target_app_owner,
+		server: target_server,
+	} = target;
+	let target_owner = target_app_owner.application;
+	let (c, cu, cschema) = target_owner.runtime.parts();
+	let ca = target_owner.application;
+	let endpoint = p.providers[0].url.clone();
+	let (_c_policy, _c_token, _) = common::bootstrap_with_context(&c, &ca, &endpoint, false).await;
+	c.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
+
+	let c_node_addr: aidash_domain::nodes::NodeAddress = node_of(&c).parse().unwrap();
+	let c_agent_subject = aidash_domain::agent_subject(&node_of(&c), "research", "1.0.0");
+
+	// Allow Target C's executor subject in Home A's Tenant bundle and register Home A <-> Target C.
+	let home_auth = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let snapshot = home_auth.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	bundle["subjects"][&c_agent_subject] = json!({"kind": "agent", "node": c_node_addr.node});
+	home_auth
+		.replace(
+			"acme",
+			snapshot.revision,
+			serde_json::from_value(bundle).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	common::register_pair((&p.a, &p.aa, "acme"), (&c, &ca, "acme")).await;
+	let c_credential = common::issued_credential(&c.store, "acme", "alice").await;
+	assert_eq!(
+		common::set_peer_mapping(
+			&c,
+			"acme",
+			"alice",
+			json!({
+				"node": aidash_domain::nodes::NodeName::derived("acme"),
+				"source_node": node_of(&p.a),
+				"source_subject": "alice",
+				"credential_id": c_credential["credential"]["id"],
+				"enabled": true,
+				"expected_revision": 0,
+			}),
+		)
+		.await
+		.0,
+		200
+	);
+
+	// 1. Deny Catalog Approval for research@1.0.0 on Target C.
+	let c_auth = aidash_server::authorization::Authorization {
+		pool: c.store.pool.clone(),
+	};
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c_auth
+			.set_catalog(
+				outside,
+				"acme",
+				&c_node_addr.node,
+				&agent,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
+
+	let run = p.run().await;
+	let home = Home::new(p.b.clone(), run.clone());
+	let child_denied = home
+		.create_task(
+			"three-node-denied",
+			&NewTask {
+				task_model: None,
+				title: "Denied at C".into(),
+				description: "Catalog denied on Target C".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let child_uncertain = home
+		.create_task(
+			"three-node-uncertain",
+			&NewTask {
+				task_model: None,
+				title: "Admitted at C with dropped reply".into(),
+				description: "Admission reply lost between A and C".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+
+	let finish_tool_round = async |expected_step: i32| {
+		for _ in 0..8 {
+			let current = p.run().await;
+			assert_eq!(
+				current.control.as_str(),
+				"ACTIVE",
+				"Run paused unexpectedly: {:?}",
+				current.causes
+			);
+			if current.phase().as_str() == "THINKING" && current.step >= expected_step {
+				return current;
+			}
+			p.step().await;
+		}
+		panic!(
+			"Run did not reach THINKING at step {expected_step}: {:?}",
+			p.run().await
+		);
+	};
+
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_denied.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let after_denied = finish_tool_round(1).await;
+	assert_eq!(after_denied.phase().as_str(), "THINKING");
+
+	let denied_grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_denied.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let denied_admissions: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_remote_admissions WHERE task_id = $1",
+	)
+	.bind(child_denied.id)
+	.fetch_one(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!((denied_grants, denied_admissions), (0, 0));
+
+	// 2. Approve research@1.0.0 on Target C, arm dropped `/scoped/execution/admissions` reply,
+	//    and queue `task_delegate` for `child_uncertain`.
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research_c = c.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	common::approve_agent_on(&c, "acme", &research_c, &c_node_addr).await;
+	*target_drop.lock().await = Some("execution.admissions".into());
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_uncertain.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	let after_uncertain = finish_tool_round(2).await;
+	assert!(
+		target_drop.lock().await.is_none(),
+		"Target C middleware must have intercepted and dropped the committed admission reply"
+	);
+	assert_eq!(after_uncertain.phase().as_str(), "THINKING");
+
+	// Queue a retry of `task_delegate` on `child_uncertain` so inference round 3 captures
+	// material-2's tool result on the wire to the model AND round 3 tests worker replay/retry.
+	p.model.material_calls.lock().await.push_back((
+		"task_delegate".into(),
+		json!({
+			"task_id": child_uncertain.id,
+			"node_id": node_of(&c),
+			"agent": agent,
+		}),
+	));
+	// Step 3a: THINKING -> TOOL_CALL (sends material-2 result to model, emits material-3).
+	p.step().await;
+
+	// Verify Model requests, Journal, and ContextEvents all agree on both codes & outcomes!
+	let model_requests = p.requests.lock().await.clone();
+	assert!(
+		model_requests.len() >= 3,
+		"expected >=3 model calls, got {}",
+		model_requests.len()
+	);
+	let tool_payload = |request: &Value, call_id: &str| -> Value {
+		request["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|msg| msg["role"] == "tool" && msg["tool_call_id"] == call_id)
+			.and_then(|msg| msg["content"].as_str())
+			.map(|raw| serde_json::from_str::<Value>(raw).unwrap()["content"].clone())
+			.unwrap_or_else(|| panic!("missing tool result {call_id} in {request}"))
+	};
+	let model_denied = tool_payload(&model_requests[1], "material-1");
+	assert_eq!(model_denied["status"], json!("rejected"), "{model_denied}");
+	assert_eq!(
+		model_denied["error"]["code"],
+		json!("target_catalog_approval"),
+		"{model_denied}"
+	);
+	assert_eq!(
+		model_denied["error"]["may_have_run"],
+		json!(false),
+		"{model_denied}"
+	);
+	assert_eq!(
+		model_denied["error"]["same_call"],
+		json!("fails_again"),
+		"{model_denied}"
+	);
+
+	let model_uncertain = tool_payload(&model_requests[2], "material-2");
+	assert_eq!(
+		model_uncertain["status"],
+		json!("uncertain"),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["code"],
+		json!("admission_unanswered"),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["may_have_run"],
+		json!(true),
+		"{model_uncertain}"
+	);
+	assert_eq!(
+		model_uncertain["error"]["same_call"],
+		json!("unknown"),
+		"{model_uncertain}"
+	);
+
+	let history = json!(p.run().await.context);
+	let result_events: Vec<Value> = history["history"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|entry| {
+			entry["event"]
+				.get("result")
+				.map(|result| aidash_domain::agent_result::payload(result).clone())
+		})
+		.collect();
+	assert_eq!(result_events.len(), 2, "{history}");
+	assert_eq!(result_events[0]["status"], json!("rejected"));
+	assert_eq!(
+		result_events[0]["error"]["code"],
+		json!("target_catalog_approval")
+	);
+	assert_eq!(result_events[0]["error"]["may_have_run"], json!(false));
+	assert_eq!(result_events[0]["error"]["same_call"], json!("fails_again"));
+	assert_eq!(result_events[1]["status"], json!("uncertain"));
+	assert_eq!(
+		result_events[1]["error"]["code"],
+		json!("admission_unanswered")
+	);
+	assert_eq!(result_events[1]["error"]["may_have_run"], json!(true));
+	assert_eq!(result_events[1]["error"]["same_call"], json!("unknown"));
+
+	let journal = JournalSource::snapshot(&p.b.store, &TEST_FIXTURE, run.id, run.id, None)
+		.await
+		.unwrap();
+	let journal_payloads: Vec<Value> = journal
+		.lines
+		.iter()
+		.filter_map(|line| {
+			line.result
+				.as_ref()
+				.map(|result| aidash_domain::agent_result::payload(result).clone())
+		})
+		.collect();
+	assert_eq!(journal_payloads.len(), 2, "{journal_payloads:?}");
+	assert_eq!(journal_payloads[0], result_events[0]);
+	assert_eq!(journal_payloads[1], result_events[1]);
+
+	// 3. Replay cannot duplicate admissions: execute material-3 via the worker AND replay
+	//    the exact same command key directly through Home::delegate_with_key.
+	let _ = finish_tool_round(3).await;
+	let home_after = Home::new(p.b.clone(), p.run().await);
+	let replayed = home_after
+		.delegate_with_key(
+			&format!(
+				"run:{}:task:{}:node:{}:agent:research@1.0.0",
+				run.id,
+				child_uncertain.id,
+				node_of(&c)
+			),
+			child_uncertain.id,
+			&node_of(&c),
+			&agent,
+		)
+		.await
+		.unwrap();
+	assert_eq!(replayed.task_id, child_uncertain.id);
+
+	let grants_count: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child_uncertain.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let admissions_count: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_remote_admissions WHERE task_id = $1",
+	)
+	.bind(child_uncertain.id)
+	.fetch_one(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let target_runs_count: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM task_executions WHERE id IN (SELECT id FROM authorization_remote_admissions WHERE task_id = $1)",
+	)
+	.bind(child_uncertain.id)
+	.fetch_one(c.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		grants_count, 1,
+		"replay must not create a second Home grant"
+	);
+	assert_eq!(
+		admissions_count, 1,
+		"replay must not duplicate Target C admissions"
+	);
+	assert_eq!(
+		target_runs_count, 1,
+		"Target C must activate at most one Run"
+	);
+
+	target_server.abort();
+	let _ = target_server.stopped().await;
+	cleanup(c, &cu, &cschema).await;
+	p.close().await;
+}
+
 /// Another Tenant's Node reaches only a `node_event` trigger that names it
 /// (#1013): an open trigger refuses it, as an unknown one does.
 #[rstest::rstest]
@@ -9563,12 +9942,17 @@ impl reinhardt::Middleware for SourceReplyMiddleware {
 		next: Arc<dyn reinhardt::Handler>,
 	) -> reinhardt::Result<reinhardt::Response> {
 		let semantic = request.uri.path().ends_with("/scoped/semantic/query");
+		let admissions = request.uri.path() == "/federation/v0.1/scoped/execution/admissions";
 		let control = request
 			.uri
 			.path()
 			.starts_with("/federation/v0.1/scoped/execution/admissions/")
 			&& request.uri.path().ends_with("/control");
-		if !semantic && !control && !request.uri.path().ends_with("/scoped/execution/commands") {
+		if !semantic
+			&& !admissions
+			&& !control
+			&& !request.uri.path().ends_with("/scoped/execution/commands")
+		{
 			return next.handle(request).await;
 		}
 		let input: Value = request.json().unwrap();
@@ -9576,6 +9960,8 @@ impl reinhardt::Middleware for SourceReplyMiddleware {
 		let lose = wanted.as_deref().is_some_and(|v| {
 			if semantic {
 				v == "semantic.query"
+			} else if admissions {
+				v == "execution.admissions"
 			} else if control {
 				v == "execution.control"
 			} else {

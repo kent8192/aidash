@@ -929,11 +929,11 @@ async fn holder_may_decline<R: HomeRepository>(
 /// outcome (`tools::after_remote_effect`), where pausing would resume into a second admission; the
 /// management endpoint keeps `Forbidden`. It is the one `ToolRefused` raised after an effect, so
 /// every tool that delegates must pass it through that function.
-fn after_effect(by_tool: bool, what: &str) -> Error {
+fn after_effect(by_tool: bool, task: Uuid, what: &str) -> Error {
 	if by_tool {
 		Error::ToolRefused(
 			TaskRefusal::DelegationUnrecorded {
-				task: None,
+				task: Some(task),
 				words: what.into(),
 			}
 			.refused(),
@@ -951,21 +951,21 @@ const UNRECORDED: &str =
 /// a second admission. An ask stays an Authority Pause, as ADR 0109 decided for another Node.
 /// Everything else keeps its meaning: a `Conflict` is an internal fault that still fails the Run,
 /// and a pending transaction or a database error has its own retry path.
-fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
+fn refused_after_effect(by_tool: bool, task: Uuid, what: &str, error: Error) -> Error {
 	if !by_tool {
 		return error;
 	}
 	match error {
 		Error::RemoteExecutionRefused(Refusal::PolicyAsk | Refusal::NodeUseAsk) => error,
 		Error::RemoteExecutionRefused(reason) => {
-			after_effect(by_tool, &format!("{what}: {reason}"))
+			after_effect(by_tool, task, &format!("{what}: {reason}"))
 		}
 		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
 		| Error::Internal(_)
-		| Error::Unavailable(_) => after_effect(by_tool, what),
+		| Error::Unavailable(_) => after_effect(by_tool, task, what),
 		error => error,
 	}
 }
@@ -991,16 +991,28 @@ async fn activate_as<R: HomeRepository>(
 			"/scoped/execution/admissions",
 			&json!({"grant_id":id}),
 		)
-		.await?;
+		.await
+		.map_err(|error| {
+			if by_tool
+				&& (error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable")
+					|| matches!(error, Error::NodeUnreachable { .. }))
+			{
+				Error::ToolRefused(TaskRefusal::AdmissionUnanswered { task }.refused())
+			} else {
+				error
+			}
+		})?;
 	// From here on the target Node has acted, so the tool hears a refusal of any later step as a
 	// partial effect.
 	let source = repository
 		.node_address(grant.thread_id)
 		.await
-		.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
+		.map_err(|error| refused_after_effect(by_tool, task, UNRECORDED, error))?;
 	if admission.grant_id != id || admission.source_node != source || admission.task_id != task {
 		return Err(after_effect(
 			by_tool,
+			task,
 			"the target Node admitted the task, but its admission did not match this request",
 		));
 	}
@@ -1020,7 +1032,7 @@ async fn activate_as<R: HomeRepository>(
 		})
 	})
 	.await
-	.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
+	.map_err(|error| refused_after_effect(by_tool, task, UNRECORDED, error))?;
 	let activation: Activation = repository
 		.request(
 			grant.thread_id,
@@ -1032,6 +1044,7 @@ async fn activate_as<R: HomeRepository>(
 		.map_err(|error| {
 			refused_after_effect(
 				by_tool,
+				task,
 				"the target Node admitted the task, but did not activate it",
 				error,
 			)
@@ -1042,6 +1055,7 @@ async fn activate_as<R: HomeRepository>(
 	{
 		return Err(after_effect(
 			by_tool,
+			task,
 			"the target Node activated the task, but its activation did not match this request",
 		));
 	}

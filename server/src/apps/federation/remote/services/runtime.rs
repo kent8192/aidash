@@ -1920,45 +1920,7 @@ impl Home {
 					selection,
 				)
 				.await
-				.map_err(|error| match error {
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::PolicyAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("federation.execute".into()),
-						subject: None,
-						call: None,
-					})),
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::NodeUseAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("node.use".into()),
-						subject: None,
-						call: None,
-					})),
-					// A refusal comes before the target Node admits anything; one after that
-					// arrives already typed.
-					Error::RemoteExecutionRefused(reason) => Error::ToolRefused(
-						aidash_domain::coordination::task::TaskRefusal::TargetRefused(reason)
-							.refused(),
-					),
-					// This can be a lost admission reply, so it claims no outcome.
-					error
-						if error.flattened_text().as_deref()
-							== Some("remote execution authority unavailable") =>
-					{
-						Error::ToolRefused(
-							aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered {
-								task: task_id,
-							}
-							.refused(),
-						)
-					}
-					other => other,
-				});
+				.map_err(|error| map_delegation_error(task_id, error));
 		}
 		if self.local() {
 			return Err(Error::ForbiddenBecause(
@@ -1980,7 +1942,9 @@ impl Home {
 		{
 			command["inherited_task_model"] = json!(model);
 		}
-		self.command("delegate", command).await
+		self.command("delegate", command)
+			.await
+			.map_err(|error| map_delegation_error(task_id, error))
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		if let Some((_, root)) = self.receiving_card().await? {
@@ -2231,5 +2195,46 @@ impl Home {
 		self.execution
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("delivery has no executable continuation".into()))
+	}
+}
+
+fn map_delegation_error(task_id: Uuid, error: Error) -> Error {
+	match error {
+		Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::PolicyAsk) => {
+			Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+				tool: "task_delegate".into(),
+				check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+				action: Some("federation.execute".into()),
+				subject: None,
+				call: None,
+			}))
+		}
+		Error::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::NodeUseAsk,
+		) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+			action: Some("node.use".into()),
+			subject: None,
+			call: None,
+		})),
+		// A refusal comes before the target Node admits anything; one after that
+		// arrives already typed.
+		Error::RemoteExecutionRefused(reason) => Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::TargetRefused(reason).refused(),
+		),
+		// This can be a lost admission reply, so it claims no outcome.
+		error
+			if error.flattened_text().as_deref()
+				== Some("remote execution authority unavailable") =>
+		{
+			Error::ToolRefused(
+				aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered {
+					task: task_id,
+				}
+				.refused(),
+			)
+		}
+		other => other,
 	}
 }

@@ -584,7 +584,23 @@ impl Error {
 			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
 			Self::ToolRefused(refusal) => {
 				use aidash_domain::agent_result::Explain as _;
-				json!({"error": message, "code": refusal.explain().code().as_str(), "tool_refusal": true})
+				let mut body = json!({
+					"error": message,
+					"code": refusal.explain().code().as_str(),
+					"tool_refusal": true,
+				});
+				if let aidash_domain::tool::ReceiptRefusal::Coordination(
+					aidash_domain::coordination::Refusal::Task(task_refusal),
+				) = refusal.as_ref()
+					&& let Some(wire) =
+						aidash_domain::federation::execution::RemoteDelegationRefusal::from_task_refusal(
+							task_refusal,
+						)
+				{
+					body["delegation_refusal"] =
+						serde_json::to_value(wire).expect("delegation refusal serializes");
+				}
+				body
 			}
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})

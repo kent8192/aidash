@@ -697,6 +697,42 @@ async fn changed_initial_task_binding_blocks_receiver_activation() {
 const ACTIVATE: &str = "/activate";
 
 #[rstest]
+#[tokio::test]
+async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_management_keeps_error()
+{
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let tool_result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(&tool_result, Err(error) if matches!(refusal(error), TaskRefusal::AdmissionUnanswered { task } if *task == task_id)),
+		"{tool_result:?}"
+	);
+
+	let mgmt = Repository::default();
+	mgmt.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let mgmt_result = activate(&mgmt, task_id, Uuid::from_u128(4)).await;
+	assert!(
+		matches!(mgmt_result, Err(Error::Upstream(_))),
+		"{mgmt_result:?}"
+	);
+}
+
+#[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
 #[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]
