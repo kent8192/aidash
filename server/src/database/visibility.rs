@@ -373,6 +373,27 @@ impl VisibilityEpoch {
 		unit: &'static str,
 	) -> Result<Self> {
 		let commit_epoch = exempt(read(outside, pool)).await?;
+		Self::begin_at(commit_epoch, unit)
+	}
+
+	/// [`Self::begin_for`] for a caller that holds its step's authority lease, an
+	/// open transaction the token cannot pass. The epoch is read on a task root of
+	/// its own beside that lease; the unit belongs to the caller's task.
+	pub(crate) async fn begin_beside(
+		store: &crate::store::Store,
+		unit: &'static str,
+	) -> Result<Self> {
+		let pool = store.control_pool.clone();
+		let read = super::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { exempt(read(outside, &pool)).await })
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?;
+		Self::begin_at(read.value?, unit)
+	}
+
+	/// Register a unit of the current task that began at `commit_epoch`.
+	fn begin_at(commit_epoch: i64, unit: &'static str) -> Result<Self> {
 		let task = tokio::task::try_id();
 		let id = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
 		if let Some(task) = task {
