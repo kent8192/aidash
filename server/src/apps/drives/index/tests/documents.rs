@@ -1,5 +1,6 @@
 //! Exercise the private download, paid dispatch and final cache as one path.
 use super::*;
+use crate::database::test_root;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reinhardt_test::msw::{InterceptedRequest, MockResponse, MockServiceWorker, UrlMatcher, rest};
 
@@ -169,7 +170,11 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		assert!(
 			matches!(prepared, Err(Error::Conflict(ref message)) if message == "EXTRACTION_OUTPUT_CHANGED")
 		);
-		plan.claim.release(&f.store, TENANT).await.unwrap();
+		crate::database::test_root(async |outside| {
+			plan.claim.release(outside, &f.store, TENANT).await
+		})
+		.await
+		.unwrap();
 		assert!(log.lock().unwrap().is_empty());
 		assert!(f.records("embedding_attempts").await.is_empty());
 		assert!(f.records("drive_index_parts").await.is_empty());
@@ -199,12 +204,17 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 			.unwrap();
 		}
 		Outcome::Replace => {
-			embedding_settings_command::set(&f.store.pool, TENANT, reference("2.0.0"))
-				.await
-				.unwrap();
-			crate::apps::knowledge::repositories::reembedding::sweep(&f.store)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				embedding_settings_command::set(outside, &f.store.pool, TENANT, reference("2.0.0"))
+					.await
+			})
+			.await
+			.unwrap();
+			test_root(async |outside| {
+				crate::apps::knowledge::repositories::reembedding::sweep(outside, &f.store).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				f.records("tenant_embedding_settings").await[0]["active"]["version"],
 				"2.0.0"
@@ -230,7 +240,9 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	))
 	.await;
 	drop(prepared);
-	plan.claim.release(&f.store, TENANT).await.unwrap();
+	crate::database::test_root(async |outside| plan.claim.release(outside, &f.store, TENANT).await)
+		.await
+		.unwrap();
 	assert!(result.is_err());
 	assert_eq!(runner.events.lock().unwrap().as_slice(), &one_read);
 	assert!(f.records("drive_passages").await.is_empty());
@@ -268,7 +280,9 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	)
 	.await
 	.unwrap();
-	tick(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.request(request.version).await.state, "ready");
 	assert_eq!(*runner.events.lock().unwrap(), one_read.repeat(2));
 	assert_eq!(

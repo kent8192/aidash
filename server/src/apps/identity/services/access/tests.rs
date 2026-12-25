@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 
 use crate::apps::execution::test_database as native_database;
 
@@ -21,10 +22,13 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		.replace("acme", 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
@@ -32,14 +36,18 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		credential_id: issued.credential.id,
 	};
 	let entry: crate::registry::Entry = serde_json::from_value(json!({"id":"first","version":"1.0.0","kind":"skill","name":{"en":"First"},"description":{"en":"Fixture"},"config":{"instructions":"Frozen"}})).unwrap();
-	crate::registry::Registry::new(pool.clone(), &deployment)
-		.unwrap()
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			entry.clone(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		crate::registry::Registry::new(pool.clone(), &deployment)
+			.unwrap()
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				entry.clone(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let reference = crate::registry::EntityRef {
 		id: entry.id.clone(),
 		version: entry.version.clone(),
@@ -128,17 +136,23 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		)
 		.await
 		.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "member", 3600, "fixture")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "member", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),
 		subject: "member".into(),
 		credential_id: issued.credential.id,
 	};
-	let read = authorization.snapshot("acme").await.unwrap();
+	let read =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	// Act: a change grants the member the permission before the member's lock.
 	document["subjects"]["member"]["groups"] = json!(["administrators"]);
 	authorization
@@ -150,12 +164,12 @@ async fn a_change_decided_on_a_policy_that_has_since_granted_it_is_refused_as_st
 		)
 		.await
 		.unwrap();
-	let stale =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &read.bundle).await;
-	let current = authorization.snapshot("acme").await.unwrap();
-	let fresh =
-		Access::begin_change_deciding_on(&store, &identity, &["policy.update"], &current.bundle)
-			.await;
+	let stale = Access::begin_change(&store, &identity, &["policy.update"], &read.bundle).await;
+	let current =
+		crate::database::test_root(async |outside| authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
+	let fresh = Access::begin_change(&store, &identity, &["policy.update"], &current.bundle).await;
 
 	// Assert: the shared lock the stale decision took is not used to change the
 	// policy, while a decision on the current policy takes the exclusive lock.
@@ -1022,10 +1036,12 @@ async fn audited_owner(
 	}))
 	.unwrap();
 	auth.replace("acme", 0, policy, "fixture").await.unwrap();
-	let credential = auth
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: "acme".into(),

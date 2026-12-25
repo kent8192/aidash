@@ -124,12 +124,16 @@ trait Watch<T: Send + Sync + 'static>: Clone + Send + Sync + 'static {
 	/// waits for their transactions (ADR 0234).
 	fn drains(&self) -> Drains;
 	/// Unlocked current authority, checked every `AUTH_INTERVAL`.
-	async fn idle_authority(&self) -> Result<()>;
+	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()>;
 	/// Browser session and slower resource checks, every `BROWSER_INTERVAL`.
-	async fn periodic_authority(&self) -> std::result::Result<(), Closed>;
+	async fn periodic_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> std::result::Result<(), Closed>;
 	/// Authorize and render one item under a Visibility Epoch.
 	async fn frame(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		item: &T,
 		control: &Control<T>,
 	) -> std::result::Result<Option<Frame>, Closed>;
@@ -208,6 +212,7 @@ impl Context {
 	}
 	async fn browser_authorized(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		recheck: aidash_application::ports::accounts::Recheck,
 	) -> bool {
 		let Some(origin) = &self.browser else {
@@ -216,11 +221,17 @@ impl Context {
 		metrics::counter!("aidash_sse_browser_checks_total").increment(1);
 		let result = match recheck {
 			aidash_application::ports::accounts::Recheck::Online => {
-				crate::dashboard_auth::actor_from_headers(&self.f, &self.headers, &Method::GET)
-					.await
+				crate::dashboard_auth::actor_from_headers(
+					outside,
+					&self.f,
+					&self.headers,
+					&Method::GET,
+				)
+				.await
 			}
 			aidash_application::ports::accounts::Recheck::WithinT => {
 				crate::dashboard_auth::stream_actor_from_headers(
+					outside,
 					&self.f,
 					&self.headers,
 					&Method::GET,
@@ -237,17 +248,24 @@ impl Context {
 			Err(_) => false,
 		}
 	}
-	async fn authority(&self, browser: bool) -> Result<()> {
+	async fn authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		browser: bool,
+	) -> Result<()> {
 		self.service
 			.inner
 			.counts
 			.checks
 			.fetch_add(1, Ordering::Relaxed);
 		metrics::counter!("aidash_sse_authority_checks_total").increment(1);
-		self.scope.stream_authority(self.thread).await?;
+		self.scope.stream_authority(outside, self.thread).await?;
 		if browser
 			&& !self
-				.browser_authorized(aidash_application::ports::accounts::Recheck::Online)
+				.browser_authorized(
+					outside,
+					aidash_application::ports::accounts::Recheck::Online,
+				)
 				.await
 		{
 			return Err(Error::Unauthorized);
@@ -264,12 +282,18 @@ impl Watch<Event> for Context {
 	fn drains(&self) -> Drains {
 		self.f.store.run_drains.service_slot("sse")
 	}
-	async fn idle_authority(&self) -> Result<()> {
-		self.authority(false).await
+	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.authority(outside, false).await
 	}
-	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
+	async fn periodic_authority(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> std::result::Result<(), Closed> {
 		if self
-			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+			.browser_authorized(
+				outside,
+				aidash_application::ports::accounts::Recheck::WithinT,
+			)
 			.await
 		{
 			Ok(())
@@ -279,17 +303,19 @@ impl Watch<Event> for Context {
 	}
 	async fn frame(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		event: &Event,
 		control: &Control,
 	) -> std::result::Result<Option<Frame>, Closed> {
 		loop {
 			self.service.gate_check();
-			match VisibilityEpoch::begin_for(&self.f.store, "sse").await {
+			match VisibilityEpoch::begin_for(outside, &self.f.store, "sse").await {
 				Ok(mut visibility) => {
 					control.waiting_for_gate(&self.service, false);
 					let outcome = async {
 						if !self
 							.browser_authorized(
+								outside,
 								aidash_application::ports::accounts::Recheck::WithinT,
 							)
 							.await
@@ -304,25 +330,22 @@ impl Watch<Event> for Context {
 								.await
 								.map_err(|_| Closed::Authority)
 						} else {
-							Ok(
-								provider_io::run_owner(provider_io::run_root(async |outside| {
-									scope.can_emit_listing(outside, event).await
-								}))
+							Ok(scope
+								.can_emit_listing(outside, event)
 								.await
 								.map_err(|_| Closed::Authority)?
 								.then(|| {
 									event
 										.cloud_event(self.f.store.deployment.as_str())
 										.to_string()
-								}),
-							)
+								}))
 						}
 					}
 					.await;
 					// A commit during the frame may have refused one of its checks:
 					// decide again from fresh state instead of closing (ADR 0153).
 					if matches!(
-						visibility.resume(&self.f.store).await,
+						visibility.resume(outside, &self.f.store).await,
 						Err(Error::StaleInference)
 					) {
 						continue;
@@ -360,7 +383,12 @@ pub(crate) struct StreamRequest {
 }
 
 impl Service {
-	pub(crate) async fn open(&self, f: Federation, request: StreamRequest) -> Result<EventStream> {
+	pub(crate) async fn open(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: Federation,
+		request: StreamRequest,
+	) -> Result<EventStream> {
 		let StreamRequest {
 			actor,
 			browser,
@@ -390,10 +418,10 @@ impl Service {
 			thread,
 			service: self.clone(),
 		};
-		context.authority(true).await?;
+		context.authority(outside, true).await?;
 		context.admitted();
 		if cursor < 0 {
-			let _visibility = VisibilityEpoch::begin_for(&context.f.store, "sse").await?;
+			let _visibility = VisibilityEpoch::begin_for(outside, &context.f.store, "sse").await?;
 			self.record_read(Reasons::INITIAL);
 			cursor = crate::database::native::query_scalar(
 				&reinhardt::query::Query::select()
@@ -401,19 +429,17 @@ impl Service {
 					.from(reinhardt::query::Alias::new("events"))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.scalar_one(context.f.store.pool.in_scope(&tenancy))
+			.scalar_one(context.f.store.pool.in_scope_with(outside, &tenancy))
 			.await?;
 		}
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
-		let reader = read(
+		stream(
 			context.clone(),
 			control.clone(),
-			observation,
-			cursor,
-			sender,
-		);
-		stream(context, control, reader, pages)
+			move |outside| Box::pin(read(outside, context, control, observation, cursor, sender)),
+			pages,
+		)
 	}
 }
 
@@ -424,7 +450,11 @@ impl Service {
 fn stream<T, C>(
 	context: C,
 	control: Arc<Control<T>>,
-	reader: impl Future<Output = Result<()>> + Send + 'static,
+	reader: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+	+ Send
+	+ 'static,
 	mut pages: mpsc::Receiver<()>,
 ) -> Result<EventStream<T>>
 where
@@ -442,7 +472,9 @@ where
 				let _ = closed.wait_for(|state| state.is_some()).await;
 				Ok(())
 			});
-			group.spawn(outside, reader);
+			group.spawn_root(outside, move |child| {
+				Box::pin(crate::database::disposal::run_owner(reader(child)))
+			});
 			if group.join_first().await.value.is_err() {
 				reader_control.close(Closed::Database);
 			}
@@ -484,12 +516,12 @@ where
 					let (answer, answered) = oneshot::channel();
 					let (check_context, check_control, check_event) =
 						(context.clone(), body_control.clone(), event.clone());
-					let checking = provider_io::spawn_detached_under(
+					let checking = provider_io::spawn_detached_root_under(
 						drains.clone(),
-						async move {
-							let frame = check_context.frame(&check_event, &check_control).await;
+						move |outside| Box::pin(async move {
+							let frame = check_context.frame(outside, &check_event, &check_control).await;
 							let _ = answer.send((frame, Instant::now()));
-						},
+						}),
 					);
 					let Ok(_checking) = checking.map(Stopped) else {
 						body_control.close(Closed::Shutdown);
@@ -545,6 +577,7 @@ where
 }
 
 async fn read(
+	outside: &mut aidash_application::OutsideTx,
 	context: Context,
 	control: Arc<Control>,
 	mut observation: Observation,
@@ -568,7 +601,7 @@ async fn read(
 			&context.scope.identity.tenant,
 		)
 		.await;
-		let visibility = match VisibilityEpoch::begin_for(&context.f.store, "sse").await {
+		let visibility = match VisibilityEpoch::begin_for(outside, &context.f.store, "sse").await {
 			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => {
 				control.waiting_for_gate(&context.service, true);
@@ -579,15 +612,12 @@ async fn read(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&context.service, false);
-		let page = provider_io::run_owner(provider_io::run_root(async |outside| {
-			context
-				.scope
-				.stream_page(outside, cursor, context.thread, || {
-					context.service.record_read(reasons)
-				})
-				.await
-		}))
-		.await;
+		let page = context
+			.scope
+			.stream_page(outside, cursor, context.thread, || {
+				context.service.record_read(reasons)
+			})
+			.await;
 		drop(visibility);
 		let (events, scanned, more) = match page {
 			// A commit during the page: read it again from the same cursor (ADR 0153).
@@ -636,9 +666,11 @@ async fn monitor<T: Send + Sync + 'static, C: Watch<T>>(context: C, control: Arc
 				crate::lifecycle::stopped(&mut stopping).await;
 				shutdown_control.close(Closed::Shutdown);
 			});
-			group.spawn(child, async move {
-				let reason = authority_monitor(&auth_context).await;
-				auth_control.close(reason);
+			group.spawn_root(child, move |outside| {
+				Box::pin(crate::database::disposal::run_owner(async move {
+					let reason = authority_monitor(outside, &auth_context).await;
+					auth_control.close(reason);
+				}))
 			});
 			group.spawn(child, async move {
 				output_monitor(out_context.service(), &out_control).await;
@@ -656,7 +688,10 @@ async fn monitor<T: Send + Sync + 'static, C: Watch<T>>(context: C, control: Arc
 	.await;
 }
 
-async fn authority_monitor<T: Send + Sync + 'static, C: Watch<T>>(context: &C) -> Closed {
+async fn authority_monitor<T: Send + Sync + 'static, C: Watch<T>>(
+	outside: &mut aidash_application::OutsideTx,
+	context: &C,
+) -> Closed {
 	let mut ticks = tokio::time::interval(AUTH_INTERVAL);
 	ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut browser_deadline = Instant::now() + BROWSER_INTERVAL;
@@ -665,11 +700,11 @@ async fn authority_monitor<T: Send + Sync + 'static, C: Watch<T>>(context: &C) -
 		let browser = Instant::now() >= browser_deadline;
 		let check = async {
 			context
-				.idle_authority()
+				.idle_authority(outside)
 				.await
 				.map_err(|_| Closed::Authority)?;
 			if browser {
-				context.periodic_authority().await?;
+				context.periodic_authority(outside).await?;
 			}
 			Ok(())
 		};

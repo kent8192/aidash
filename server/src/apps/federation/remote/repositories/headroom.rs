@@ -1,7 +1,7 @@
 //! Registered definitions and private contents retain their native read authority.
 use crate::federation::Federation;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
 	ports::execution::headroom::{Definitions, PromptSources},
 	registry::DefinitionValidation,
 };
@@ -14,7 +14,6 @@ use aidash_domain::{
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use serde_json::Value;
-use std::borrow::Cow;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -35,42 +34,43 @@ fn pinned_instructions(run: &Run) -> StandingInstructions {
 		.unwrap_or_default()
 }
 
-pub(crate) struct Context<'a>(
-	pub(crate) &'a Federation,
-	pub(crate) Option<(&'a Run, &'a TenantName)>,
-);
+/// The reads of an admitted Run, each in a transaction of its own.
+pub(crate) struct Context<'a> {
+	federation: &'a Federation,
+	/// The port reads through `&self`. One message is sized at a time, so
+	/// this lock is never contended.
+	outside: Mutex<&'a mut OutsideTx>,
+}
 
-impl Context<'_> {
-	async fn execution(&self, id: Uuid) -> Result<Cow<'_, Run>> {
-		if let Some((run, _)) = self.1 {
-			return Ok(Cow::Borrowed(run));
+impl<'a> Context<'a> {
+	pub(crate) fn new(federation: &'a Federation, outside: &'a mut OutsideTx) -> Self {
+		Self {
+			federation,
+			outside: Mutex::new(outside),
 		}
-		Ok(Cow::Owned(
-			self.0
-				.store
-				.run(&self.0.store.run_tenancy(id).await?, id)
-				.await?,
-		))
 	}
 
-	async fn tenant(&self, id: Uuid) -> Result<Cow<'_, TenantName>> {
-		if let Some((_, tenant)) = self.1 {
-			return Ok(Cow::Borrowed(tenant));
-		}
-		Ok(Cow::Owned(self.0.store.run_tenant(id).await?))
+	async fn execution(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Run> {
+		let scope = self.federation.store.run_tenancy(outside, id).await?;
+		Ok(self.federation.store.run(outside, &scope, id).await?)
+	}
+
+	async fn tenant(&self, outside: &mut OutsideTx, id: Uuid) -> Result<TenantName> {
+		Ok(self.federation.store.run_tenant(outside, id).await?)
 	}
 }
 
 #[async_trait]
 impl Definitions for Context<'_> {
 	fn node(&self) -> &str {
-		self.0.config.deployment.as_str()
+		self.federation.config.deployment.as_str()
 	}
 	async fn definition(&self, run: &RunMetadata, id: &str, version: &str) -> Result<Entry> {
-		let tenant = self.tenant(run.id).await?;
-		self.0
+		let mut outside = self.outside.lock().await;
+		let tenant = self.tenant(&mut outside, run.id).await?;
+		self.federation
 			.registry
-			.get_for_run(&tenant, run.clone(), id, version)
+			.get_for_run(&mut outside, &tenant, run.clone(), id, version)
 			.await
 			.map_err(Into::into)
 	}
@@ -79,7 +79,8 @@ impl Definitions for Context<'_> {
 #[async_trait]
 impl PromptSources for Context<'_> {
 	async fn snapshot(&self, run: &RunMetadata) -> Result<BindingSnapshot> {
-		binding_snapshot(&*self.execution(run.id).await?)
+		let mut outside = self.outside.lock().await;
+		binding_snapshot(&self.execution(&mut outside, run.id).await?)
 	}
 	async fn documents(
 		&self,
@@ -87,26 +88,27 @@ impl PromptSources for Context<'_> {
 		sources: &[Entry],
 		budget: &aidash_domain::registry::knowledge::delivery::Budget,
 	) -> Result<Value> {
-		let tenant = self.tenant(run.id).await?;
-		self.0
+		let mut outside = self.outside.lock().await;
+		let tenant = self.tenant(&mut outside, run.id).await?;
+		self.federation
 			.registry
-			.deliver_documents(&tenant, sources, budget)
+			.deliver_documents(&mut outside, &tenant, sources, budget)
 			.await
 			.map_err(Into::into)
 	}
 	fn validation(&self) -> DefinitionValidation {
-		crate::bootstrap::registry_validation_for(&self.0.store)
+		crate::bootstrap::registry_validation_for(&self.federation.store)
 	}
 	async fn standing_instructions(&self, run: &RunMetadata) -> Result<StandingInstructions> {
-		Ok(pinned_instructions(&*self.execution(run.id).await?))
+		let mut outside = self.outside.lock().await;
+		Ok(pinned_instructions(
+			&self.execution(&mut outside, run.id).await?,
+		))
 	}
 	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
-		if self.1.is_some() {
-			// The new execution is still in its admission transaction.
-			return Ok(0);
-		}
+		let mut outside = self.outside.lock().await;
 		aidash_application::capabilities::skills::context_headroom_reserve(
-			&mut crate::bootstrap::skill_headroom(&self.0.store),
+			&mut crate::bootstrap::skill_headroom(&self.federation.store, &mut outside),
 			run,
 		)
 		.await

@@ -36,7 +36,7 @@ use reinhardt::query::SimpleExpr;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::{future::Future, ops::ControlFlow};
 use uuid::Uuid;
 
 /// The Store as one Run's executor sees it: every transaction opens in the
@@ -78,15 +78,35 @@ async fn retry_publication<T, F>(attempt: impl Fn() -> F + Send) -> Result<T>
 where
 	F: Future<Output = Result<T>> + Send,
 {
-	for base_ms in [8_u64, 16] {
-		let result = attempt().await;
-		if !result.as_ref().is_err_and(event_records::yielded) {
+	let mut publication = PublicationRetry::default();
+	loop {
+		if let ControlFlow::Break(result) = publication.settle(attempt().await).await {
 			return result;
 		}
+	}
+}
+
+/// The attempts of [`retry_publication`], for a caller whose attempt borrows the
+/// root of its task: only one of them may hold it at a time.
+#[derive(Default)]
+struct PublicationRetry {
+	yielded: usize,
+}
+
+impl PublicationRetry {
+	/// The outcome of an attempt, or a pause before the next one when it gave way
+	/// to another publication.
+	async fn settle<T>(&mut self, result: Result<T>) -> ControlFlow<Result<T>> {
+		let pause = [8_u64, 16].get(self.yielded).copied();
+		let Some(base_ms) = pause.filter(|_| result.as_ref().is_err_and(event_records::yielded))
+		else {
+			return ControlFlow::Break(result);
+		};
+		self.yielded += 1;
 		let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % base_ms;
 		tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
+		ControlFlow::Continue(())
 	}
-	attempt().await
 }
 
 #[derive(Clone)]
@@ -405,8 +425,12 @@ impl Store {
 			.await
 	}
 
-	pub(crate) async fn run_tenant(&self, run: Uuid) -> Result<aidash_domain::tenancy::TenantName> {
-		self.run_tenancy(run)
+	pub(crate) async fn run_tenant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<aidash_domain::tenancy::TenantName> {
+		self.run_tenancy(outside, run)
 			.await?
 			.tenant_name()
 			.cloned()
@@ -415,9 +439,14 @@ impl Store {
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
 	/// records, found across Tenants.
-	pub(crate) async fn run_tenancy(&self, run: Uuid) -> Result<TenancyScope> {
+	pub(crate) async fn run_tenancy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<TenancyScope> {
 		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
-		self.run_tenancy_in(self.pool.in_scope(&lookup), run).await
+		self.run_tenancy_in(self.pool.in_scope_with(outside, &lookup), run)
+			.await
 	}
 
 	/// Like [`Self::run_tenancy`], for a caller that holds no transaction.
@@ -456,7 +485,11 @@ impl Store {
 	}
 
 	/// The Tenant that owns a local thread.
-	pub(crate) async fn thread_tenant(&self, thread: Uuid) -> Result<String> {
+	pub(crate) async fn thread_tenant(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<String> {
 		if let Some(tenant) = self.tenancies.thread(thread) {
 			return Ok(tenant.into_inner());
 		}
@@ -468,7 +501,7 @@ impl Store {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(self.pool.in_scope(scope))
+		.scalar_optional(self.pool.in_scope_with(outside, scope))
 		.await?;
 		let tenant = tenant.ok_or_else(|| Error::NotFound("thread".into()))?;
 		self.tenancies.remember_thread(
@@ -479,8 +512,14 @@ impl Store {
 	}
 
 	/// The scope of a Thread that a caller names only by id: its Tenant.
-	pub(crate) async fn thread_tenancy(&self, thread: Uuid) -> Result<TenancyScope> {
-		Ok(TenancyScope::tenant(&self.thread_tenant(thread).await?)?)
+	pub(crate) async fn thread_tenancy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<TenancyScope> {
+		Ok(TenancyScope::tenant(
+			&self.thread_tenant(outside, thread).await?,
+		)?)
 	}
 
 	/// The scope of a cross-node generation or semantic operation, found from
@@ -488,6 +527,7 @@ impl Store {
 	/// the Run, or the remote grant this node issued.
 	pub(crate) async fn remote_tenancy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		admission: Uuid,
 		grant: Uuid,
 	) -> Result<TenancyScope> {
@@ -500,7 +540,7 @@ impl Store {
 		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
 		let tenant: Option<(&str, String)> = self
 			.pool
-			.scoped(&lookup, async |tx| {
+			.scoped_with(outside, &lookup, async |tx| {
 				for (table, column, id) in [
 					("authorization_execution", "run_id", admission),
 					("authorization_remote_admissions", "id", admission),
@@ -545,6 +585,7 @@ impl Store {
 	/// and not the sender (#751).
 	pub(crate) async fn remote_node(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		admission: Uuid,
 		grant: Uuid,
@@ -552,7 +593,7 @@ impl Store {
 	) -> Result<aidash_domain::nodes::NodeName> {
 		let name: Option<String> = self
 			.pool
-			.scoped(scope, async |tx| {
+			.scoped_with(outside, scope, async |tx| {
 				for (table, column, id) in [
 					("task_executions", "id", admission),
 					("authorization_remote_admissions", "id", admission),
@@ -1152,6 +1193,7 @@ impl Store {
 	}
 	pub async fn emit(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Option<Uuid>,
 		kind: &str,
@@ -1161,38 +1203,51 @@ impl Store {
 			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
 		};
 		let id = Uuid::new_v4();
-		let result = retry_publication(|| async {
-			self.pool
-				.atomic(scope, async |tx| {
+		let mut publication = PublicationRetry::default();
+		let result = loop {
+			let attempt = self
+				.pool
+				.atomic_with(outside, scope, async |tx| {
 					event_records::record_id(tx, id, thread, kind, data.clone(), None).await
 				})
-				.await
-		})
-		.await;
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		};
 		match result {
-			Ok(_) => self.committed_event(scope, id).await.map_err(|cause| {
-				Error::from(FrameworkError::from(
-					DatabaseError::new(
-						DatabaseErrorKind::Transaction,
-						format!("committed event {id} could not be read"),
-					)
-					.with_code("event_committed")
-					.with_source(cause),
-				))
-			}),
+			Ok(_) => self
+				.committed_event(outside, scope, id)
+				.await
+				.map_err(|cause| {
+					Error::from(FrameworkError::from(
+						DatabaseError::new(
+							DatabaseErrorKind::Transaction,
+							format!("committed event {id} could not be read"),
+						)
+						.with_code("event_committed")
+						.with_source(cause),
+					))
+				}),
 			// The event is its own receipt. An unavailable or missing receipt
 			// never authorizes a second insert.
-			Err(cause) if cause.has_database_code("08007") => {
-				self.committed_event(scope, id).await.or(Err(cause))
-			}
+			Err(cause) if cause.has_database_code("08007") => self
+				.committed_event(outside, scope, id)
+				.await
+				.or(Err(cause)),
 			Err(cause) => Err(cause),
 		}
 	}
 	/// Resolve a writer receipt under the reader's current Tenant scope.
-	pub async fn committed_event(&self, scope: &TenancyScope, id: Uuid) -> Result<Event> {
+	pub async fn committed_event(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Event> {
 		use reinhardt::db::orm::Model;
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				Ok(EventRecord::objects()
 					.filter(EventRecord::field_id().eq(id))
 					.get_with_db(tx)
@@ -1351,19 +1406,30 @@ impl Store {
 			.await?;
 		Ok(w)
 	}
-	pub async fn threads(&self, scope: &TenancyScope) -> Result<Vec<Thread>> {
+	pub async fn threads(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<Thread>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| ThreadRecord::newest_first(tx).await)
+			.atomic_with(outside, scope, async |tx| {
+				ThreadRecord::newest_first(tx).await
+			})
 			.await?
 			.into_iter()
 			.map(Into::into)
 			.collect())
 	}
-	pub async fn thread(&self, scope: &TenancyScope, id: Uuid) -> Result<Thread> {
+	pub async fn thread(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Thread> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| ThreadRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| ThreadRecord::read(tx, id).await)
 			.await?
 			.into())
 	}
@@ -1433,22 +1499,39 @@ impl Store {
 		self.event(tx, Some(id), "thread.updated", json!(w)).await?;
 		Ok(w)
 	}
-	pub async fn task(&self, scope: &TenancyScope, id: Uuid) -> Result<Task> {
+	pub async fn task(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Task> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| TaskRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| TaskRecord::read(tx, id).await)
 			.await?
 			.into())
 	}
-	pub async fn task_page(&self, scope: &TenancyScope, offset: u64) -> Result<TaskPage> {
+	pub async fn task_page(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		offset: u64,
+	) -> Result<TaskPage> {
 		self.pool
-			.atomic(scope, async |tx| TaskRecord::page(tx, offset).await)
+			.atomic_with(outside, scope, async |tx| {
+				TaskRecord::page(tx, offset).await
+			})
 			.await
 	}
-	pub async fn tasks(&self, scope: &TenancyScope, thread: Option<Uuid>) -> Result<Vec<Task>> {
+	pub async fn tasks(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		thread: Option<Uuid>,
+	) -> Result<Vec<Task>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				TaskRecord::chronological(tx, thread).await
 			})
 			.await?
@@ -1806,13 +1889,14 @@ impl Store {
 	}
 	pub async fn claim(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		id: Uuid,
 		revision: i64,
 		owner: &str,
 		agent: &Entry,
 	) -> Result<Task> {
-		let task = self.task(scope, id).await?;
+		let task = self.task(outside, scope, id).await?;
 		let store = self.clone();
 		let scope = scope.clone();
 		let owner = owner.to_owned();
@@ -3713,6 +3797,7 @@ impl Store {
 
 	pub async fn events(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		after: i64,
 		thread: Option<Uuid>,
@@ -3720,7 +3805,7 @@ impl Store {
 	) -> Result<Vec<Event>> {
 		Ok(self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				EventRecord::after(tx, after, thread, limit).await
 			})
 			.await?
@@ -3730,6 +3815,7 @@ impl Store {
 	}
 	pub async fn snapshot_page(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		collection: &str,
@@ -3737,7 +3823,7 @@ impl Store {
 	) -> Result<SnapshotPage> {
 		let rows = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				ThreadRecord::snapshot_rows(tx, thread, collection, after).await
 			})
 			.await?;
@@ -3747,13 +3833,14 @@ impl Store {
 	/// event/message collections in `snapshot`.
 	pub async fn thread_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
 		self.pool
-			.atomic(scope, async |db| match kind {
+			.atomic_with(outside, scope, async |db| match kind {
 				"thread" if thread == id => {
 					Ok(json!(Thread::from(ThreadRecord::read(db, thread).await?)))
 				}
@@ -3768,19 +3855,25 @@ impl Store {
 
 	pub async fn child_task_summary(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		thread: Uuid,
 		parent: Uuid,
 	) -> Result<ChildTaskSummary> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				TaskRecord::child_summary(tx, thread, parent).await
 			})
 			.await
 	}
-	pub async fn snapshot(&self, scope: &TenancyScope, id: Uuid) -> Result<ThreadSnapshot> {
+	pub async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<ThreadSnapshot> {
 		self.pool
-			.atomic(scope, async |db| {
+			.atomic_with(outside, scope, async |db| {
 				if let Some(tenant) = scope.tenant_name() {
 					crate::authorization::remote::deployment_administrator::tenant(
 						db,
@@ -3860,6 +3953,7 @@ impl Store {
 	/// The task lock orders this operation with every terminal transition.
 	pub async fn reserve_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3868,7 +3962,7 @@ impl Store {
 		content: &str,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::reserve(tx, task_id, run_id, peer_node, key, content).await
 			})
 			.await
@@ -3878,17 +3972,21 @@ impl Store {
 	/// matching run atomically completes or transitions the home task.
 	pub async fn commit_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
 		key: &str,
 		content: &str,
 	) -> Result<()> {
-		self.commit_remote_run_message_with_sequence(scope, task_id, run_id, key, content, None)
-			.await
+		self.commit_remote_run_message_with_sequence(
+			outside, scope, task_id, run_id, key, content, None,
+		)
+		.await
 	}
 	pub(crate) async fn commit_remote_run_message_with_sequence(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3897,13 +3995,14 @@ impl Store {
 		input_seq: Option<i64>,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::commit(tx, task_id, run_id, key, content, input_seq).await
 			})
 			.await
 	}
 	pub async fn release_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		task_id: Uuid,
 		run_id: Uuid,
@@ -3911,7 +4010,7 @@ impl Store {
 		keys: &[String],
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				RemoteRunMessageFence::release(tx, task_id, run_id, peer_node, keys).await
 			})
 			.await
@@ -4014,6 +4113,7 @@ impl Store {
 	}
 	pub async fn accept_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		sender: &str,
@@ -4021,9 +4121,11 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		retry_publication(|| async {
-			self.pool
-				.atomic(scope, async |tx| {
+		let mut publication = PublicationRetry::default();
+		loop {
+			let attempt = self
+				.pool
+				.atomic_with(outside, scope, async |tx| {
 					InputRecord::admit(
 						tx,
 						self.deployment.as_str(),
@@ -4035,9 +4137,11 @@ impl Store {
 					)
 					.await
 				})
-				.await
-		})
-		.await
+				.await;
+			if let ControlFlow::Break(result) = publication.settle(attempt).await {
+				break result;
+			}
+		}
 	}
 	pub(crate) async fn accept_run_message_in(
 		&self,
@@ -4089,48 +4193,61 @@ impl Store {
 	/// The pages people asked `run_id` to read, oldest first (ADR 0052).
 	pub async fn url_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		let records = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				crate::apps::execution::models::url_intents::UrlIntentRecord::for_run(tx, run_id)
 					.await
 			})
 			.await?;
 		Ok(records.iter().map(|record| record.intent()).collect())
 	}
-	pub async fn run_inputs(&self, scope: &TenancyScope, run_id: Uuid) -> Result<Vec<RunInput>> {
+	pub async fn run_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		run_id: Uuid,
+	) -> Result<Vec<RunInput>> {
 		self.pool
-			.atomic(scope, async |tx| InputRecord::for_run(tx, run_id).await)
+			.atomic_with(outside, scope, async |tx| {
+				InputRecord::for_run(tx, run_id).await
+			})
 			.await
 	}
 	pub(crate) async fn run_input_sequence(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
 		content: &str,
 	) -> Result<i64> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::matching_sequence(tx, run_id, key, content).await
 			})
 			.await
 	}
 	pub(crate) async fn run_input_high_watermark(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<i64> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::high_watermark(tx, run_id).await
 			})
 			.await
 	}
-	pub async fn pending_terminal_run_message(&self) -> Result<Option<RunMetadata>> {
+	pub async fn pending_terminal_run_message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 		Ok({
 			let query_bind_1 = self.deployment.as_str();
@@ -4141,37 +4258,40 @@ impl Store {
 				.order_by(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Order::Asc)
 				.limit(1)
 				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.fetch_optional(self.pool.in_scope(scope))
+		.fetch_optional(self.pool.in_scope_with(outside, scope))
 		.await?
 		})
 	}
 
 	pub async fn defer_run_message_delivery(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::defer_delivery(tx, run_id).await
 			})
 			.await
 	}
 	pub async fn bind_run_input_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
 		message_id: Uuid,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::bind_message(tx, run_id, key, message_id).await
 			})
 			.await
 	}
 	pub async fn import_remote_run_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		key: &str,
@@ -4179,6 +4299,7 @@ impl Store {
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.import_remote_run_messages(
+			outside,
 			scope,
 			run_id,
 			&[(key.to_owned(), message.clone())],
@@ -4188,13 +4309,14 @@ impl Store {
 	}
 	pub async fn import_remote_run_messages(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		messages: &[(String, Message)],
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::import_history(tx, run_id, messages, max_input_tokens).await
 			})
 			.await
@@ -4212,6 +4334,7 @@ impl Store {
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
 	pub async fn import_remote_run_messages_and_accept(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		messages: &[(String, Message)],
@@ -4221,7 +4344,7 @@ impl Store {
 		max_input_tokens: usize,
 	) -> Result<()> {
 		self.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				InputRecord::import_history(tx, run_id, messages, max_input_tokens).await?;
 				InputRecord::admit(
 					tx,
@@ -4705,14 +4828,23 @@ impl Store {
 }
 
 impl Store {
-	pub async fn run(&self, scope: &TenancyScope, id: Uuid) -> Result<Run> {
+	pub async fn run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<Run> {
 		self.pool
-			.atomic(scope, async |tx| RunRecord::read(tx, id).await)
+			.atomic_with(outside, scope, async |tx| RunRecord::read(tx, id).await)
 			.await?
 			.try_into()
 	}
 	/// List validated executable records. Inspection uses inspect_runs and retains invalid rows.
-	pub async fn runs(&self, scope: &TenancyScope) -> Result<Vec<Run>> {
+	pub async fn runs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<Run>> {
 		let rows: Vec<RawRun> = aidash_server::database::query_as(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
@@ -4728,7 +4860,7 @@ impl Store {
 				.limit(500)
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(rows
 			.into_iter()
@@ -4893,6 +5025,7 @@ impl Store {
 	/// need not wait save nothing.
 	pub async fn save_gated_wait(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &mut Run,
 		worker: Uuid,
@@ -4901,19 +5034,19 @@ impl Store {
 	) -> Result<aidash_application::ports::execution::GatedSave> {
 		use crate::authorization::execution::conductor::requests;
 		use aidash_application::ports::execution::{GatedSave, WaitGate};
-		let mut tx = self.pool.begin(scope).await?;
-		requests::observe_replies(self, &mut *tx, run).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		requests::observe_replies(self, &mut **tx, run).await?;
 		match gate {
 			WaitGate::ConductorAbandon { wait, tasks } => {
 				if let Some((denial, _)) =
-					requests::conductor_wait(self, &mut *tx, run, true, Some(wait), &tasks).await?
+					requests::conductor_wait(self, &mut **tx, run, true, Some(wait), &tasks).await?
 				{
 					tx.commit().await?;
 					return Ok(GatedSave::Denied(denial));
 				}
 			}
 			WaitGate::Participant { request } => {
-				match requests::participant_wait(self, &mut *tx, run, request).await? {
+				match requests::participant_wait(self, &mut **tx, run, request).await? {
 					Ok(pending) => {
 						if let Some(gate) = run.recovery.conductor_request.as_mut() {
 							gate.pending_delivery = pending;
@@ -4961,14 +5094,15 @@ impl Store {
 	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
 	pub async fn conductor_reply(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 		request: aidash_domain::conductor_request::ConductorRequestId,
 	) -> Result<aidash_application::ports::execution::ConductorReplyGate> {
 		use crate::authorization::execution::conductor::requests::{self, Gate};
 		use aidash_application::ports::execution::ConductorReplyGate;
-		let mut tx = self.pool.begin(scope).await?;
-		let gate = requests::participant_gate(self, &mut *tx, run, request).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let gate = requests::participant_gate(self, &mut **tx, run, request).await?;
 		tx.commit().await?;
 		Ok(match gate {
 			Gate::Resume => ConductorReplyGate::Resume,
@@ -4980,12 +5114,13 @@ impl Store {
 	/// may. The completion's own commit checks again.
 	pub async fn conductor_completion_gate(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		use crate::authorization::execution::conductor::requests;
-		let mut tx = self.pool.begin(scope).await?;
-		let denial = requests::conductor_wait(self, &mut *tx, run, false, None, &[]).await?;
+		let mut tx = self.pool.begin_with(outside, scope).await?;
+		let denial = requests::conductor_wait(self, &mut **tx, run, false, None, &[]).await?;
 		tx.commit().await?;
 		Ok(denial.map(|(denial, _)| denial))
 	}
@@ -5464,6 +5599,7 @@ impl Store {
 	}
 	pub(crate) async fn outage_turn(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		outage_id: &str,
@@ -5474,7 +5610,7 @@ impl Store {
 		let values = reinhardt::db::orm::execution::convert_values(values);
 		let row = self
 			.pool
-			.atomic(scope, async |tx| {
+			.atomic_with(outside, scope, async |tx| {
 				Ok(tx.fetch_optional(&sql, values).await?)
 			})
 			.await?;
@@ -8262,6 +8398,7 @@ tx.as_mut(),
 	}
 	pub(crate) async fn run_message_has_media(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		message_ids: &[Uuid],
 	) -> Result<bool> {
@@ -8292,7 +8429,7 @@ tx.as_mut(),
 					.limit(1)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.scalar_optional(self.pool.in_scope(scope))
+			.scalar_optional(self.pool.in_scope_with(outside, scope))
 			.await?
 		};
 		Ok(id.is_some())

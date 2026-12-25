@@ -1192,7 +1192,7 @@ pub async fn publish(
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
-	let visibility = repository.visibility().await?;
+	let visibility = repository.visibility(outside).await?;
 	let token = Uuid::new_v4();
 	let rows = repository.publish_batch(outside, token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
@@ -1275,7 +1275,7 @@ pub async fn receive(
 		}
 	};
 	let disposition = async {
-		let visibility = repository.visibility().await?;
+		let visibility = repository.visibility(outside).await?;
 		let handoff = claim(outside, repository, &envelope).await?;
 		Result::Ok((visibility, handoff))
 	}

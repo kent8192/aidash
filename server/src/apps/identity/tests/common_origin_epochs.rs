@@ -79,12 +79,15 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.replace("acme", 0, policy, "deployment_administrator")
 		.await
 		.unwrap();
-	let credential = crate::authorization::Authorization { pool: pool.clone() }
-		.issue_credential("acme", "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.credential
-		.id;
+	let credential = crate::database::test_root(async |outside| {
+		crate::authorization::Authorization { pool: pool.clone() }
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
 	let source = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
 	let run = Uuid::new_v4();

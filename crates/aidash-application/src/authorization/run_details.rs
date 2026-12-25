@@ -30,10 +30,17 @@ pub async fn inspect(
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("run details slot")
-		.take()
-		.ok_or_else(|| Error::Internal("run details scope lost its result".into()))
+	let details = slot.lock().expect("run details slot").take();
+	let mut details =
+		details.ok_or_else(|| Error::Internal("run details scope lost its result".into()))?;
+	// Media input routes depend on the executable Binding snapshot. They are
+	// read in transactions of their own, after the scope above has ended.
+	if details.run.context.is_some() {
+		details.media_input_routes = repository
+			.media_input_routes(outside, &details.run.metadata)
+			.await?;
+	}
+	Ok(details)
 }
 /// The same visibility decision as [`inspect`], without reading the Run's
 /// persisted diagnostics. A missing or invisible Run is `Forbidden`.
@@ -187,7 +194,7 @@ async fn in_thread(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspe
 	}
 	Ok(run)
 }
-pub async fn inspect_in(
+async fn inspect_in(
 	scope: &mut dyn RunDetailsScope,
 	id: Uuid,
 	page: InspectionPage,
@@ -233,12 +240,6 @@ pub async fn inspect_in(
 		scope.provider_tool_activity(id, offset).await?
 	};
 	let memory = scope.memory(&run.metadata).await?;
-	// Media input routes depend on the executable Binding snapshot.
-	let media_input_routes = if run.context.is_some() {
-		scope.media_input_routes(&run.metadata).await?
-	} else {
-		Vec::new()
-	};
 	let (intervention, intervention_detail) = scope
 		.intervention(id, run.is_local(scope.node_id()))
 		.await?
@@ -258,7 +259,7 @@ pub async fn inspect_in(
 		declinable_call,
 		invocations,
 		memory,
-		media_input_routes,
+		media_input_routes: vec![],
 	})
 }
 #[cfg(test)]

@@ -18,11 +18,6 @@ pub struct WriteContext<'a> {
 	pub admission: Uuid,
 }
 pub enum Effect<'a> {
-	Connection {
-		owner: &'a crate::oauth_connections::Owner,
-		call: &'a aidash_domain::identity::commands::connections::ConnectionCall,
-		list: bool,
-	},
 	HumanRequest {
 		kind: &'a str,
 		prompt: &'a str,

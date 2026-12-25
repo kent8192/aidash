@@ -11,7 +11,7 @@ use aidash_domain::{
 	NewTask, TaskStatus,
 	federation::Delegation,
 	identity::commands::{
-		self, Metadata,
+		self, Metadata, connections,
 		effects::{AuditError, audit_event, child_eligible, field},
 	},
 	policy::Resource,
@@ -70,104 +70,22 @@ pub async fn execute(
 	input: Command<'_>,
 	agent: &Entry,
 ) -> Result<Value> {
-	let command = Command {
-		grant_id: input.grant_id,
-		admission_id: input.admission_id,
-		operation: input.operation,
-		data: input.data,
-		node: input.node,
-		agent: input.agent,
-		version: input.version,
-		request: input.request,
-	};
 	if matches!(
 		input.operation,
-		"human_request"
-			| "connection_request"
-			| "outbound_request"
-			| "mcp.connection_call"
-			| "mcp.connection_list"
+		"human_request" | "connection_request" | "outbound_request"
 	) {
-		let bound = scope
-			.binding(input.grant_id)
-			.await?
-			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
-		if bound.admission_id != input.admission_id {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-		}
-		let task = scope.task(bound.task_id).await?;
-		let attributes = scope.task_resource(&task).await?.attributes;
-		let resource = scope.resource(
-			"run",
-			&format!("{}/runs/{}", scope.local_node(), input.admission_id),
-			attributes,
-		);
-		scope
-			.require(
-				&resource,
-				if matches!(
-					input.operation,
-					"human_request" | "connection_request" | "outbound_request"
-				) {
-					"human.request"
-				} else {
-					"tool.invoke"
-				},
-			)
-			.await?;
+		require_run(scope, &input, "human.request").await?;
 	}
-	let connection_call = if matches!(
-		input.operation,
-		"mcp.connection_call" | "mcp.connection_list"
-	) {
-		let call: aidash_domain::identity::commands::connections::ConnectionCall =
-			serde_json::from_value(input.data.clone())?;
-		call.validate(input.operation == aidash_domain::identity::commands::connections::LIST)?;
-		scope
-			.connection_target(
-				&call,
-				input.operation == aidash_domain::identity::commands::connections::LIST,
-			)
-			.await?;
-		Some(call)
-	} else {
-		None
-	};
-	let connection_owner = connection_call
-		.as_ref()
-		.and_then(|_| scope.connection_owner());
-	if let Some(call) = &connection_call
-		&& connection_owner.is_none()
-	{
-		let result = scope
-			.connection_unowned(
-				call,
-				input.operation == aidash_domain::identity::commands::connections::LIST,
-			)
-			.await?;
-		if !scope.live(input.grant_id).await? {
-			return Err(Error::ForbiddenBecause(
-				ForbiddenReason::CrossNodeGrantRevoked,
-			));
-		}
-		return Ok(result);
-	}
-
 	let Prepared {
 		task,
 		owner,
 		metadata,
 		key,
 		task_resource,
-	} = match prepare(scope, command).await? {
+	} = match prepare(scope, input).await? {
 		Admission::Replay(result) => return Ok(result),
 		Admission::Ready(prepared) => *prepared,
 	};
-	let Metadata {
-		mutation,
-		digest,
-		request_key,
-	} = metadata;
 	let data = input.data;
 	let context = || WriteContext {
 		task: &task,
@@ -176,25 +94,6 @@ pub async fn execute(
 		admission: input.admission_id,
 	};
 	let result = match input.operation {
-		"mcp.connection_call" | "mcp.connection_list" => {
-			let call = connection_call
-				.as_ref()
-				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
-			let list = input.operation == aidash_domain::identity::commands::connections::LIST;
-			scope
-				.apply(
-					context(),
-					Effect::Connection {
-						owner: connection_owner
-							.as_ref()
-							.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
-						call,
-						list,
-					},
-				)
-				.await?
-				.value
-		}
 		"human_request" => {
 			let run = scope.resource(
 				"run",
@@ -729,12 +628,29 @@ pub async fn execute(
 		}
 		_ => return Err(Error::Invalid("unsupported scoped home operation".into())),
 	};
-	if mutation
-		&& !(input.operation == aidash_domain::identity::commands::connections::CALL
-			&& aidash_domain::identity::commands::connections::retryable(&result))
+	record(scope, &input, task.id, &metadata, result).await
+}
+
+/// Save what a repeat of the command answers, then check that its grant still
+/// lives before the answer leaves.
+async fn record(
+	scope: &mut dyn RemoteCommandEffects,
+	input: &Command<'_>,
+	task: Uuid,
+	metadata: &Metadata,
+	result: Value,
+) -> Result<Value> {
+	if metadata.mutation
+		&& !(input.operation == connections::CALL && connections::retryable(&result))
 	{
 		scope
-			.persist_replay(input.grant_id, task.id, &request_key, &digest, &result)
+			.persist_replay(
+				input.grant_id,
+				task,
+				&metadata.request_key,
+				&metadata.digest,
+				&result,
+			)
 			.await?;
 	}
 	if !scope.live(input.grant_id).await? {
@@ -743,6 +659,92 @@ pub async fn execute(
 		));
 	}
 	Ok(result)
+}
+
+/// The grant's Run may do `action` now.
+async fn require_run(
+	scope: &mut dyn RemoteCommandEffects,
+	input: &Command<'_>,
+	action: &str,
+) -> Result<()> {
+	let bound = scope
+		.binding(input.grant_id)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
+	if bound.admission_id != input.admission_id {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	let task = scope.task(bound.task_id).await?;
+	let attributes = scope.task_resource(&task).await?.attributes;
+	let resource = scope.resource(
+		"run",
+		&format!("{}/runs/{}", scope.local_node(), input.admission_id),
+		attributes,
+	);
+	scope.require(&resource, action).await
+}
+
+/// A call to a person's own connection, which the Home makes for the Run. It
+/// leaves the process, so it runs between [`connection`] and
+/// [`settle_connection`], once the lease of the first has ended (ADR 0234).
+pub struct ConnectionWork {
+	pub owner: crate::oauth_connections::Owner,
+	pub call: connections::ConnectionCall,
+	pub list: bool,
+}
+
+/// What [`connection`] decided under the command's lease.
+pub enum ConnectionStep {
+	Answer(Value),
+	Call(Box<ConnectionWork>),
+}
+
+pub fn is_connection(operation: &str) -> bool {
+	matches!(operation, connections::CALL | connections::LIST)
+}
+
+/// Check a connection command as [`execute`] checks the others.
+pub async fn connection(
+	scope: &mut dyn RemoteCommandEffects,
+	input: Command<'_>,
+) -> Result<ConnectionStep> {
+	if !is_connection(input.operation) {
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
+	}
+	require_run(scope, &input, "tool.invoke").await?;
+	let list = input.operation == connections::LIST;
+	let call: connections::ConnectionCall = serde_json::from_value(input.data.clone())?;
+	call.validate(list)?;
+	scope.connection_target(&call, list).await?;
+	let Some(owner) = scope.connection_owner() else {
+		let result = scope.connection_unowned(&call, list).await?;
+		if !scope.live(input.grant_id).await? {
+			return Err(Error::ForbiddenBecause(
+				ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		}
+		return Ok(ConnectionStep::Answer(result));
+	};
+	Ok(match prepare(scope, input).await? {
+		Admission::Replay(result) => ConnectionStep::Answer(result),
+		Admission::Ready(_) => ConnectionStep::Call(Box::new(ConnectionWork { owner, call, list })),
+	})
+}
+
+/// Record the outcome of a [`ConnectionWork`] under a new lease. The command is
+/// admitted again: its grant can have ended and its Task can have been taken
+/// over during the call.
+pub async fn settle_connection(
+	scope: &mut dyn RemoteCommandEffects,
+	input: Command<'_>,
+	result: Value,
+) -> Result<Value> {
+	match prepare(scope, input).await? {
+		Admission::Replay(saved) => Ok(saved),
+		Admission::Ready(prepared) => {
+			record(scope, &input, prepared.task.id, &prepared.metadata, result).await
+		}
+	}
 }
 /// A scoped `delegate` that names a Node other than the Home's own (#654,
 /// ADR 0109). The Home hands the child on through a Remote Grant of its own,
@@ -883,6 +885,7 @@ pub trait HandOnRepository: Send + Sync {
 	/// for exactly `chain`.
 	fn delegate<'o>(
 		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>>;
@@ -948,7 +951,7 @@ pub async fn hand_on<R: HandOnRepository>(
 			}),
 		)
 		.await?;
-	let delegation = repository.delegate(chain, &onward).await?;
+	let delegation = repository.delegate(outside, chain, &onward).await?;
 	let result = serde_json::to_value(delegation)?;
 	// The child is handed on whether or not the answer is saved, so a failed
 	// save does not turn it into a refusal. Only a repeat of this command after

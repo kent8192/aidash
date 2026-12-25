@@ -25,7 +25,14 @@ pub async fn status(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, provider)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.status(actor, origin, tenant, provider).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.status(outside, actor, origin, tenant, provider)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -41,11 +48,22 @@ pub async fn start(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Start>,
 ) -> ViewResult<Response> {
-	crate::http::response(
-		service
-			.start(actor, origin, request.headers, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			service
+				.start(
+					outside,
+					actor,
+					origin,
+					request.headers,
+					tenant,
+					provider,
+					input,
+				)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -60,11 +78,14 @@ pub async fn complete(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Complete>,
 ) -> ViewResult<Response> {
-	crate::http::response(
-		service
-			.complete(actor, origin, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			service
+				.complete(outside, actor, origin, tenant, provider, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 /// Polled by the dashboard while the server's loopback listener waits.
@@ -80,11 +101,14 @@ pub async fn received(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Poll>,
 ) -> ViewResult<Response> {
-	crate::http::response(
-		service
-			.received(actor, origin, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			service
+				.received(outside, actor, origin, tenant, provider, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[delete(
@@ -99,11 +123,14 @@ pub async fn disconnect(
 	Path((tenant, provider)): Path<(String, String)>,
 	Json(input): Json<Disconnect>,
 ) -> ViewResult<Response> {
-	json(
-		service
-			.disconnect(actor, origin, tenant, provider, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.disconnect(outside, actor, origin, tenant, provider, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -117,5 +144,12 @@ pub async fn models(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, provider)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.models(actor, origin, tenant, provider).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.models(outside, actor, origin, tenant, provider)
+				.await,
+		)
+	}))
+	.await
 }

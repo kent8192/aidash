@@ -23,6 +23,7 @@ pub const DEFAULT_LIFETIME_SECONDS: i64 = 3600;
 /// For single-database fixtures with an already selected pool. The host
 /// command resolves the serving Cell from the Directory before issuance.
 pub async fn issue(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	tenant: &str,
 	subject: &str,
@@ -30,7 +31,7 @@ pub async fn issue(
 	label: &str,
 ) -> Result<IssuedCredential> {
 	Authorization { pool: pool.clone() }
-		.issue_credential(tenant, subject, lifetime_seconds, label)
+		.issue_credential(outside, tenant, subject, lifetime_seconds, label)
 		.await
 }
 
@@ -51,7 +52,13 @@ impl Host<'_> {
 	}
 }
 
-async fn run(tenant: &str, subject: &str, lifetime: i64, label: &str) -> Result<IssuedCredential> {
+async fn run(
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	subject: &str,
+	lifetime: i64,
+	label: &str,
+) -> Result<IssuedCredential> {
 	let settings = crate::config::startup::load_settings()?;
 	crate::bootstrap::require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
@@ -69,7 +76,7 @@ async fn run(tenant: &str, subject: &str, lifetime: i64, label: &str) -> Result<
 	};
 	let authorization = Authorization { pool };
 	let issued = authorization
-		.issue_host_credential(tenant, subject, lifetime, label, Some(&host))
+		.issue_host_credential(outside, tenant, subject, lifetime, label, Some(&host))
 		.await;
 	authorization.pool.close().await;
 	issued
@@ -117,24 +124,36 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		let result: Result<()> = async {
-			let required = |name: &str| {
-				matches.get_one::<String>(name).ok_or_else(|| {
-					Error::Invalid(format!("issue-subject-credential requires --{name}"))
-				})
-			};
-			let label = matches
-				.get_one::<String>("label")
-				.map_or(DEFAULT_LABEL, String::as_str);
-			let lifetime = matches
-				.get_one::<i64>("expires_in_seconds")
-				.copied()
-				.unwrap_or(DEFAULT_LIFETIME_SECONDS);
-			let issued = run(required("tenant")?, required("subject")?, lifetime, label).await?;
-			println!("{}", serde_json::to_string(&issued)?);
-			Ok(())
-		}
-		.await;
-		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let result: Result<()> = async {
+				let required = |name: &str| {
+					matches.get_one::<String>(name).ok_or_else(|| {
+						Error::Invalid(format!("issue-subject-credential requires --{name}"))
+					})
+				};
+				let label = matches
+					.get_one::<String>("label")
+					.map_or(DEFAULT_LABEL, String::as_str);
+				let lifetime = matches
+					.get_one::<i64>("expires_in_seconds")
+					.copied()
+					.unwrap_or(DEFAULT_LIFETIME_SECONDS);
+				let issued = run(
+					outside,
+					required("tenant")?,
+					required("subject")?,
+					lifetime,
+					label,
+				)
+				.await?;
+				println!("{}", serde_json::to_string(&issued)?);
+				Ok(())
+			}
+			.await;
+			result.map_err(|error| {
+				reinhardt::commands::CommandError::ExecutionError(error.to_string())
+			})
+		}))
+		.await
 	}
 }

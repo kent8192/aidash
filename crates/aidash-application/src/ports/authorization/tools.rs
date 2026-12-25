@@ -38,20 +38,29 @@ pub trait AgentToolRepository: Send + Sync {
 	fn binding_snapshot(&self) -> Option<&BindingSnapshot>;
 	/// The plugin tools the Run pinned at its first step; `None` before it pinned any.
 	fn plugin_tools(&self) -> Option<&PluginTools>;
-	async fn lease(&self) -> Result<Box<dyn AgentToolScope + '_>>;
+	/// Current policy, credentials and grant for one decision. The scope borrows the
+	/// task's token, so nothing can reach a provider before [`AgentToolScope::finish`].
+	async fn lease<'a>(
+		&'a self,
+		outside: &'a mut crate::OutsideTx,
+	) -> Result<Box<dyn AgentToolScope + 'a>>;
+	/// Ask the Home of a remote Run for its current description, outside any
+	/// scope, and act on it from then on. `false` when the Home no longer
+	/// describes the Run.
+	async fn replace_remote_authority(&self, outside: &mut crate::OutsideTx) -> Result<bool>;
 	/// Whether the Home records `task` as an output of the Remote Grant that
 	/// started this Run (#654): a Task the Run created there, which it may hand
 	/// on. Asked only for a Run started by a Remote Grant, outside any lease.
-	async fn grant_output(&self, task: Uuid) -> Result<bool>;
+	async fn grant_output(&self, outside: &mut crate::OutsideTx, task: Uuid) -> Result<bool>;
 }
 #[async_trait]
 pub trait AgentToolScope: Send {
 	/// None outside a Subnode; a dissolved Subnode or removed member is refused.
 	async fn subnode_allowance(&mut self) -> Result<Option<MemberAuthority>>;
-	/// Replace the retained authority without releasing this scope's lease.
-	async fn replace_remote_authority(&mut self) -> Result<bool>;
+	/// End the scope with the outcome of its decision.
+	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 	/// The Federation tool lists of a remote Run, from the Home's Request that the last
-	/// [`Self::replace_remote_authority`] read from its fresh description (no further network
+	/// [`AgentToolRepository::replace_remote_authority`] read from its fresh description (no further network
 	/// call) and the receiving Node's own Node Registration of the Home. `None` when the Home
 	/// shares the receiver's Tenant, so the lists do not apply.
 	async fn remote_tool_lists(&mut self) -> Result<Option<OwnedRemoteToolLists>>;

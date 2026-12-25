@@ -95,25 +95,23 @@ pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
 	Ok(State::read(layer)?.notice)
 }
 
-pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Result<Option<String>> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
+pub(crate) async fn write_hold(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<String>> {
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	let Some(layer) = layer else {
-		tx.commit().await?;
 		return Ok(None);
 	};
 	if !layer.storage_held {
-		tx.commit().await?;
 		return Ok(None);
 	}
 	let state = State::read(&layer)?;
@@ -125,11 +123,10 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
 		.limit(1)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.is_empty();
-	tx.commit().await?;
 	Ok(leased.then(|| {
 		state
 			.notice

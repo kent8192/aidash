@@ -595,6 +595,7 @@ impl HarnessManagement {
 
 	pub(crate) async fn stream(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		browser: Option<crate::dashboard_auth::BrowserOrigin>,
 		headers: HeaderMap,
@@ -609,6 +610,7 @@ impl HarnessManagement {
 		let stream = self
 			.event_streams
 			.open(
+				outside,
 				self.runtime.clone(),
 				crate::sse::StreamRequest {
 					actor,
@@ -626,6 +628,7 @@ impl HarnessManagement {
 	/// Display-only Inference Progress of one Run, resumable by `progress_seq`.
 	pub(crate) async fn run_inference_stream(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		browser: Option<crate::dashboard_auth::BrowserOrigin>,
 		headers: HeaderMap,
@@ -641,6 +644,7 @@ impl HarnessManagement {
 		let stream = self
 			.event_streams
 			.open_run(
+				outside,
 				self.runtime.clone(),
 				crate::sse::RunStreamRequest {
 					actor,
@@ -654,14 +658,17 @@ impl HarnessManagement {
 			.await?;
 		Ok(keepalive(stream))
 	}
-	pub(crate) async fn health(&self) -> Result<Value> {
+	pub(crate) async fn health(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Value> {
 		let f = self.runtime.clone();
 		crate::database::native::query(
 			&Query::select()
 				.expr(Expr::cust("1"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(f.store.pool.in_scope(&TenancyScope::NoTenant))
+		.execute(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?;
 		Ok(json!({"status":"ok","deployment":f.config.deployment}))
 	}
@@ -733,7 +740,8 @@ impl HarnessManagement {
 									"tenant": access.identity.tenant,
 									"subject": access.identity.subject,
 								}));
-								let limit = f_ref.run_message_limit(run_ref).await?;
+								let limit =
+									f_ref.message_limit_in(&mut **access.tx, run_ref).await?;
 								let (existing, record) =
 									crate::apps::execution::models::RunInput::admit_media(
 										access.tx.as_mut(),
@@ -759,21 +767,20 @@ impl HarnessManagement {
 								.await?;
 									return Ok(());
 								}
-								let tenant = f_ref.store.run_tenant(run_ref.id).await?;
 								let snapshot = run_ref.context.binding_snapshot.as_ref().ok_or(
 									Error::Internal("a Run has no Binding snapshot".into()),
 								)?;
 								let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
 								let reference = agent.required_model()?;
-								let model = f_ref
-									.registry
-									.get_for_run(
-										&tenant,
-										run_ref,
-										&reference.id,
-										&reference.version,
-									)
-									.await?;
+								let model = aidash_application::registry::get_for_run(
+									&mut crate::apps::registry::repositories::NativeScope(
+										&mut **access.tx,
+									),
+									run_ref,
+									&reference.id,
+									&reference.version,
+								)
+								.await?;
 								let model: crate::registry::ModelConfig =
 									crate::registry::ModelConfig::from_stored(model.config)?;
 								let mut render = None;

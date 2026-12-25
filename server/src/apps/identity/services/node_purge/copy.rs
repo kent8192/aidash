@@ -117,13 +117,20 @@ impl CapabilityCommand for Command {
 		Vec::new()
 	}
 	async fn execute(&self, args: &clap::ArgMatches, _: &CapabilityContext) -> CommandResult<()> {
-		check(args, self)
-			.await
-			.map_err(|error| CommandError::ExecutionError(error.to_string()))
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			check(outside, args, self)
+				.await
+				.map_err(|error| CommandError::ExecutionError(error.to_string()))
+		}))
+		.await
 	}
 }
 
-async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
+async fn check(
+	outside: &mut aidash_application::OutsideTx,
+	args: &clap::ArgMatches,
+	command: &Command,
+) -> Result<()> {
 	let stage = !matches!(command, Command::Check);
 	let moving = matches!(command, Command::Move);
 	let arg = |name| {
@@ -159,7 +166,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let source = open(&source).await?;
 	let target = open(&target).await?;
-	let mut left = source.begin_serializable(&scope).await?;
+	let mut left = source.serializable_in_cell(&scope).await?;
 	let mut right = target.serializable_in_cell(&scope).await?;
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
@@ -242,7 +249,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		let (claim, home) = directory.expect("a switched move owns its claim");
 		claim.commit().await?;
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			shared::refresh(outside, &home, &target, tenant, node.as_str()).await?;
 		}
 		return Ok(());
 	}
@@ -345,7 +352,15 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 			return claim.commit().await;
 		}
 		if let Some(home) = home {
-			shared::refresh(&home, &target, tenant, node.as_str()).await?;
+			// The Directory claim stays held: these are other Cells.
+			crate::database::native::in_other_cell(shared::refresh(
+				outside,
+				&home,
+				&target,
+				tenant,
+				node.as_str(),
+			))
+			.await?;
 		}
 		if !switched {
 			movement.switch(&mut *claim).await?;
@@ -353,8 +368,8 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		claim.commit().await?;
 		// Recovery after the Directory commit repeats verification, then
 		// releases only this move's destination. No two Cells accept writes.
-		let mut activate = target.begin(&scope).await?;
-		if movement.phase(&mut *activate, None).await?.as_deref() != Some("ready") {
+		let mut activate = target.begin_with(outside, &scope).await?;
+		if movement.phase(&mut **activate, None).await?.as_deref() != Some("ready") {
 			return Err(Error::Conflict("destination fence changed".into()));
 		}
 		let mut release = Query::update();

@@ -8,6 +8,7 @@ use aidash_application::plan_connections::{
 use aidash_domain::plan_connections::{PlanConnection, State};
 use aidash_integrations::chatgpt::{ChatgptAuthorization, ISSUER};
 use aidash_server::apps::identity::repositories::secret_store::PostgresStore;
+use aidash_server::database::test_root;
 use chrono::Duration;
 use openidconnect::{
 	JsonWebKeyId, PrivateSigningKey,
@@ -161,11 +162,15 @@ async fn postgres_service(
 	oidc: &OidcFixture,
 ) -> (Service, Arc<NativeRepository>, Arc<PostgresStore>) {
 	let store = Arc::new(
-		PostgresStore::new(
-			f.store.control_pool.clone(),
-			MASTER_KEY.repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				MASTER_KEY.repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -211,43 +216,50 @@ async fn connect_and_expire(
 		&request.redirect_uri,
 	)
 	.unwrap();
-	service
-		.complete(
-			&owner(),
-			identity_of(&fixture.f, "plan-connection-alice").await,
-			Pending {
-				state: request.state.expose_secret(),
-				verifier: &request.verifier,
-				nonce: request.nonce.expose_secret(),
-				redirect_uri: &request.redirect_uri,
-				saved_client: None,
-			},
-			&callback,
-			"fixture",
-		)
-		.await
-		.unwrap();
-	let mut row = service
-		.repository
-		.read_snapshot(&owner())
-		.await
-		.unwrap()
-		.row
-		.unwrap();
+	let before = identity_of(&fixture.f, "plan-connection-alice").await;
+	test_root(async |outside| {
+		service
+			.complete(
+				outside,
+				&owner(),
+				before,
+				Pending {
+					state: request.state.expose_secret(),
+					verifier: &request.verifier,
+					nonce: request.nonce.expose_secret(),
+					redirect_uri: &request.redirect_uri,
+					saved_client: None,
+				},
+				&callback,
+				"fixture",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let mut row = aidash_server::database::test_root(async |outside| {
+		service.repository.read_snapshot(outside, &owner()).await
+	})
+	.await
+	.unwrap()
+	.row
+	.unwrap();
 	let expected_revision = row.revision;
 	row.access_expires_at = chrono::Utc::now() - Duration::seconds(1);
 	assert!(
-		service
+		aidash_server::database::test_root(async |outside| service
 			.repository
 			.save_state(
+				outside,
 				&owner(),
 				expected_revision,
 				&row,
 				"fixture.expired",
 				"fixture",
 			)
-			.await
-			.unwrap()
+			.await)
+		.await
+		.unwrap()
 	);
 	row
 }
@@ -295,12 +307,14 @@ async fn competing_instances_elect_exactly_one_refresh_owner_without_duplicate_r
 	let row = connect_and_expire(&fixture, &oidc, &service_a).await;
 	let pin = row.pin();
 
-	let first = tokio::spawn(async move { service_a.bearer(pin).await });
+	let first = tokio::spawn(async move {
+		test_root(async |outside| service_a.bearer(outside, pin).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(15), gate.entered.notified())
 		.await
 		.unwrap();
 
-	let second = service_b.bearer(pin).await;
+	let second = test_root(async |outside| service_b.bearer(outside, pin).await).await;
 	assert!(
 		matches!(second, Err(Error::Upstream(_))),
 		"competing refresh must be refused as busy: {second:?}"
@@ -336,14 +350,25 @@ impl Store for CrashBeforeRotatedStore {
 	fn resource(&self, id: Uuid) -> String {
 		self.inner.resource(id)
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.inner.create(tenant, id).await
+	async fn create(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.inner.create(outside, tenant, id).await
 	}
-	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.inner.create_plan(tenant, id).await
+	async fn create_plan(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.inner.create_plan(outside, tenant, id).await
 	}
 	async fn add_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		value: &SecretString,
@@ -352,19 +377,41 @@ impl Store for CrashBeforeRotatedStore {
 			self.reached.notify_one();
 			std::future::pending::<()>().await;
 		}
-		self.inner.add_version(tenant, resource, value).await
+		self.inner
+			.add_version(outside, tenant, resource, value)
+			.await
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
-		self.inner.versions(tenant, resource).await
+	async fn versions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		self.inner.versions(outside, tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
-		self.inner.disable(tenant, version).await
+	async fn disable(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		self.inner.disable(outside, tenant, version).await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
-		self.inner.destroy(tenant, version).await
+	async fn destroy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		self.inner.destroy(outside, tenant, version).await
 	}
-	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
-		self.inner.delete(tenant, resource).await
+	async fn delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		self.inner.delete(outside, tenant, resource).await
 	}
 }
 
@@ -392,7 +439,9 @@ async fn expired_dispatched_claim_after_provider_success_never_silently_refreshe
 		reached: Default::default(),
 	});
 	crashing.store = crash.clone();
-	let task = tokio::spawn(async move { crashing.bearer(pin).await });
+	let task = tokio::spawn(async move {
+		test_root(async |outside| crashing.bearer(outside, pin).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(15), crash.reached.notified())
 		.await
 		.unwrap();
@@ -409,7 +458,7 @@ async fn expired_dispatched_claim_after_provider_success_never_silently_refreshe
 	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let (restarted, _, _) = postgres_service(&fixture.f, &oidc).await;
 	for _ in 0..2 {
-		let outcome = restarted.bearer(pin).await;
+		let outcome = test_root(async |outside| restarted.bearer(outside, pin).await).await;
 		assert!(
 			matches!(outcome, Err(Error::Plan(Failure::NeedsReconnection))),
 			"expired dispatched claim must require explicit reconnection: {outcome:?}"
@@ -427,7 +476,13 @@ async fn expired_dispatched_claim_after_provider_success_never_silently_refreshe
 	assert!(owner_after.is_none());
 	assert_eq!(intent_after, intent_before);
 	assert_eq!(
-		restarted.status(&owner()).await.unwrap().unwrap().state,
+		aidash_server::database::test_root(async |outside| restarted
+			.status(outside, &owner())
+			.await)
+		.await
+		.unwrap()
+		.unwrap()
+		.state,
 		State::NeedsReconnection
 	);
 	fixture.cleanup().await;
@@ -453,25 +508,32 @@ async fn stale_owner_and_generation_cannot_overwrite_rotated_credentials(
 	let lease = Duration::seconds(REFRESH_LEASE_SECONDS);
 
 	// Acquire claim 1, persist intent, mark dispatched, then let lease expire.
-	let ClaimOutcome::Acquired(claim_1) = repo
-		.acquire_refresh_claim(&owner(), row.pin(), row.revision, lease)
-		.await
-		.unwrap()
-	else {
+	let ClaimOutcome::Acquired(claim_1) = aidash_server::database::test_root(async |outside| {
+		repo.acquire_refresh_claim(outside, &owner(), row.pin(), row.revision, lease)
+			.await
+	})
+	.await
+	.unwrap() else {
 		panic!("expected to acquire initial claim");
 	};
-	let intent_1 = store
-		.add_version(
-			&row.tenant,
-			&row.secret_resource,
-			&SecretString::from(r#"{"refresh_intent":{"fixture":1}}"#),
-		)
-		.await
-		.unwrap();
-	assert!(
-		repo.mark_refresh_dispatched(&owner(), claim_1, &intent_1, lease)
+	let intent_1 = aidash_server::database::test_root(async |outside| {
+		store
+			.add_version(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&SecretString::from(r#"{"refresh_intent":{"fixture":1}}"#),
+			)
 			.await
-			.unwrap()
+	})
+	.await
+	.unwrap();
+	assert!(
+		aidash_server::database::test_root(async |outside| repo
+			.mark_refresh_dispatched(outside, &owner(), claim_1, &intent_1, lease)
+			.await)
+		.await
+		.unwrap()
 	);
 	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 
@@ -480,14 +542,17 @@ async fn stale_owner_and_generation_cannot_overwrite_rotated_credentials(
 	late_row.revision += 1;
 	late_row.pinned_version = Some(format!("{}/versions/99", row.secret_resource));
 	assert_eq!(
-		repo.commit_refreshed(
-			&owner(),
-			claim_1,
-			&intent_1,
-			&late_row,
-			"plan_connection.refreshed",
-			"stale-worker",
-		)
+		aidash_server::database::test_root(async |outside| repo
+			.commit_refreshed(
+				outside,
+				&owner(),
+				claim_1,
+				&intent_1,
+				&late_row,
+				"plan_connection.refreshed",
+				"stale-worker",
+			)
+			.await)
 		.await
 		.unwrap(),
 		CommitRefreshOutcome::Expired
@@ -504,45 +569,59 @@ async fn stale_owner_and_generation_cannot_overwrite_rotated_credentials(
 		..claim_1
 	};
 	assert_eq!(
-		repo.commit_refreshed(
-			&owner(),
-			wrong_owner,
-			&intent_1,
-			&late_row,
-			"plan_connection.refreshed",
-			"stale-worker",
-		)
+		aidash_server::database::test_root(async |outside| repo
+			.commit_refreshed(
+				outside,
+				&owner(),
+				wrong_owner,
+				&intent_1,
+				&late_row,
+				"plan_connection.refreshed",
+				"stale-worker",
+			)
+			.await)
 		.await
 		.unwrap(),
 		CommitRefreshOutcome::Stale
 	);
 	assert_eq!(
-		repo.commit_refreshed(
-			&owner(),
-			claim_1,
-			&intent_1,
-			&late_row,
-			"plan_connection.refreshed",
-			"stale-worker",
-		)
+		aidash_server::database::test_root(async |outside| repo
+			.commit_refreshed(
+				outside,
+				&owner(),
+				claim_1,
+				&intent_1,
+				&late_row,
+				"plan_connection.refreshed",
+				"stale-worker",
+			)
+			.await)
 		.await
 		.unwrap(),
 		CommitRefreshOutcome::Stale
 	);
 	assert!(
-		!repo
-			.mark_refresh_dispatched(&owner(), claim_1, &intent_1, lease)
-			.await
-			.unwrap()
+		!aidash_server::database::test_root(async |outside| repo
+			.mark_refresh_dispatched(outside, &owner(), claim_1, &intent_1, lease)
+			.await)
+		.await
+		.unwrap()
 	);
 	assert!(
-		!repo
-			.release_refresh_claim(&owner(), claim_1, Some(intent_1))
-			.await
-			.unwrap()
+		!aidash_server::database::test_root(async |outside| repo
+			.release_refresh_claim(outside, &owner(), claim_1, Some(intent_1))
+			.await)
+		.await
+		.unwrap()
 	);
 
-	let current = repo.read_snapshot(&owner()).await.unwrap().row.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		repo.read_snapshot(outside, &owner()).await
+	})
+	.await
+	.unwrap()
+	.row
+	.unwrap();
 	assert_eq!(current.revision, row.revision);
 	assert_eq!(current.pinned_version, row.pinned_version);
 	let (_, gen_final, _, _) = claim_row(fixture.f.store.pool.fixture_driver(), row.id).await;
@@ -571,28 +650,39 @@ async fn a_disconnect_keeps_refreshes_and_reconnections_from_committing(
 	let generation = |snapshot: aidash_application::plan_connections::Snapshot| {
 		snapshot.claim.map_or(1, |claim| claim.generation())
 	};
-	let before = generation(repo.read_snapshot(&owner()).await.unwrap());
+	let before = generation(
+		aidash_server::database::test_root(async |outside| {
+			repo.read_snapshot(outside, &owner()).await
+		})
+		.await
+		.unwrap(),
+	);
 	let mut renewed = row.clone();
 	renewed.revision += 1;
 
-	let ending = repo
-		.begin_disconnect(&owner(), row.revision)
-		.await
-		.unwrap()
-		.unwrap();
-	let retried = repo
-		.begin_disconnect(&owner(), row.revision)
-		.await
-		.unwrap()
-		.unwrap();
+	let ending = aidash_server::database::test_root(async |outside| {
+		repo.begin_disconnect(outside, &owner(), row.revision).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
+	let retried = aidash_server::database::test_root(async |outside| {
+		repo.begin_disconnect(outside, &owner(), row.revision).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(retried.claim, ending.claim);
 	assert_eq!(
-		repo.acquire_refresh_claim(
-			&owner(),
-			row.pin(),
-			row.revision,
-			Duration::seconds(REFRESH_LEASE_SECONDS),
-		)
+		aidash_server::database::test_root(async |outside| repo
+			.acquire_refresh_claim(
+				outside,
+				&owner(),
+				row.pin(),
+				row.revision,
+				Duration::seconds(REFRESH_LEASE_SECONDS),
+			)
+			.await)
 		.await
 		.unwrap(),
 		ClaimOutcome::Busy
@@ -600,39 +690,54 @@ async fn a_disconnect_keeps_refreshes_and_reconnections_from_committing(
 	// Neither a reconnection that saw the disconnect nor one that did not.
 	for seen in [before, ending.claim.generation] {
 		assert!(matches!(
-			repo.save_reconnected(
-				&owner(),
-				identity,
-				row.revision,
-				seen,
-				&renewed,
-				"plan_connection.reconnected",
-				"fixture",
-			)
+			aidash_server::database::test_root(async |outside| repo
+				.save_reconnected(
+					outside,
+					&owner(),
+					identity,
+					row.revision,
+					seen,
+					&renewed,
+					"plan_connection.reconnected",
+					"fixture",
+				)
+				.await)
 			.await,
 			Err(Error::Conflict(_))
 		));
 	}
-	repo.extend_ending(&owner(), ending.claim).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		repo.extend_ending(outside, &owner(), ending.claim).await
+	})
+	.await
+	.unwrap();
 
 	// An expired lease is not renewed, and a retried disconnect does not
 	// revive its generation: a reconnection may have seen it expire.
 	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	assert!(matches!(
-		repo.extend_ending(&owner(), ending.claim).await,
+		aidash_server::database::test_root(async |outside| repo
+			.extend_ending(outside, &owner(), ending.claim)
+			.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	let expired = ending;
-	let ending = repo
-		.begin_disconnect(&owner(), row.revision)
-		.await
-		.unwrap()
-		.unwrap();
+	let ending = aidash_server::database::test_root(async |outside| {
+		repo.begin_disconnect(outside, &owner(), row.revision).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(ending.claim.generation > expired.claim.generation);
 
 	// The disconnect failed and gave up. A reconnection that began before it
 	// may pin a version it deleted; one that begins now need not wait.
-	repo.release_ending(&owner(), ending.claim).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		repo.release_ending(outside, &owner(), ending.claim).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		claim_row(fixture.f.store.pool.fixture_driver(), row.id)
 			.await
@@ -640,32 +745,48 @@ async fn a_disconnect_keeps_refreshes_and_reconnections_from_committing(
 		"uncertain"
 	);
 	assert!(matches!(
+		aidash_server::database::test_root(async |outside| repo
+			.save_reconnected(
+				outside,
+				&owner(),
+				identity,
+				row.revision,
+				before,
+				&renewed,
+				"plan_connection.reconnected",
+				"fixture",
+			)
+			.await)
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let after = generation(
+		aidash_server::database::test_root(async |outside| {
+			repo.read_snapshot(outside, &owner()).await
+		})
+		.await
+		.unwrap(),
+	);
+	aidash_server::database::test_root(async |outside| {
 		repo.save_reconnected(
+			outside,
 			&owner(),
 			identity,
 			row.revision,
-			before,
+			after,
 			&renewed,
 			"plan_connection.reconnected",
 			"fixture",
 		)
-		.await,
-		Err(Error::Conflict(_))
-	));
-	let after = generation(repo.read_snapshot(&owner()).await.unwrap());
-	repo.save_reconnected(
-		&owner(),
-		identity,
-		row.revision,
-		after,
-		&renewed,
-		"plan_connection.reconnected",
-		"fixture",
-	)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(matches!(
-		repo.extend_ending(&owner(), ending.claim).await,
+		aidash_server::database::test_root(async |outside| repo
+			.extend_ending(outside, &owner(), ending.claim)
+			.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	fixture.cleanup().await;
@@ -784,7 +905,7 @@ async fn oidc_http_refresh_runs_with_no_open_database_transaction(
 	let pin = row.pin();
 
 	let token = aidash_server::database::run_owner(aidash_server::database::run_root(
-		async move |outside| service.bearer_with(outside, pin).await,
+		async move |outside| service.bearer(outside, pin).await,
 	))
 	.await
 	.unwrap();

@@ -14,6 +14,7 @@ use aidash_domain::identity::tenancy::TENANT_UPDATE;
 impl TenantAdministrations {
 	pub(crate) async fn execution_settings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -27,7 +28,7 @@ impl TenantAdministrations {
 				TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 			return store
 				.pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					read_execution_settings(
 						tx,
 						&tenant,
@@ -39,12 +40,12 @@ impl TenantAdministrations {
 				})
 				.await;
 		}
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let audit = if let Some(mut update) = update {
 					let (_, audit) = administrator
 						.locked_settings(tx, TENANT_UPDATE, true)
@@ -124,18 +125,19 @@ async fn read_execution_settings(
 impl TenantAdministrations {
 	pub(crate) async fn goal_judge_model(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		update: Option<super::super::serializers::execution_settings::GoalJudgeModel>,
 	) -> Result<super::super::serializers::execution_settings::GoalJudgeModel> {
 		use super::super::repositories::goal_judge;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let audit = if let Some(update) = update {
 					let (_, audit) = administrator
 						.locked_authorized(tx, TENANT_UPDATE, true)
@@ -178,18 +180,19 @@ impl TenantAdministrations {
 impl TenantAdministrations {
 	pub(crate) async fn conductor_model(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		update: Option<super::super::serializers::execution_settings::ConductorModel>,
 	) -> Result<super::super::serializers::execution_settings::ConductorModel> {
 		use super::super::repositories::conductor_model;
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				let audit = if let Some(update) = update {
 					let (_, audit) = administrator
 						.locked_authorized(tx, TENANT_UPDATE, true)

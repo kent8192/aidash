@@ -205,7 +205,7 @@ impl Store for FakeStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("fake/{id}")
 	}
-	async fn create(&self, _tenant: &str, id: Uuid) -> Result<()> {
+	async fn create(&self, _outside: &mut crate::OutsideTx, _tenant: &str, id: Uuid) -> Result<()> {
 		self.state
 			.lock()
 			.await
@@ -214,6 +214,7 @@ impl Store for FakeStore {
 	}
 	async fn add_version(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_tenant: &str,
 		resource: &str,
 		key: &SecretString,
@@ -224,11 +225,16 @@ impl Store for FakeStore {
 		versions.insert(name.clone(), (key.clone(), "enabled"));
 		Ok(name)
 	}
-	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+	async fn versions(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
 		if let Some(repo) = self.overtaking.lock().await.take() {
 			let value = SecretString::from("newest-secret-value".to_owned());
-			let version = self.add_version("alpha", resource, &value).await?;
+			let version = self.add_version(outside, "alpha", resource, &value).await?;
 			let mut data = repo.0.lock().await;
 			data.claim_lost = true;
 			for row in data.rows.values_mut() {
@@ -246,7 +252,12 @@ impl Store for FakeStore {
 			.map(|v| v.keys().cloned().collect())
 			.unwrap_or_default())
 	}
-	async fn disable(&self, _tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		if let Some(error) = self.disable_failure.lock().await.as_ref() {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -263,7 +274,12 @@ impl Store for FakeStore {
 		}
 		panic!("unknown version")
 	}
-	async fn destroy(&self, _tenant: &str, version: &str) -> Result<()> {
+	async fn destroy(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		if self.destroy_failure.lock().await.as_deref() == Some(version) {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -281,7 +297,12 @@ impl Store for FakeStore {
 		}
 		panic!("unknown version")
 	}
-	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
+	async fn delete(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		resource: &str,
+	) -> Result<()> {
 		if *self.delete_failure.lock().await {
 			return Err(Error::upstream(
 				crate::upstream::Service::SecretStore,
@@ -359,14 +380,22 @@ async fn lifecycle_rotates_disables_revokes_irreversibly_and_keeps_tombstone() {
 			.await,
 		Err(Error::Domain(aidash_domain::Error::Conflict(_)))
 	));
-	let revoked = s.revoke("alpha", id, 3, "actor").await.unwrap();
+	let revoked = crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", id, 3, "actor").await
+	})
+	.await
+	.unwrap();
 	assert_eq!(revoked.state, State::Revoked);
 	assert!(
 		s.rotate("alpha", id, 4, "replacement-key-9999".into(), "actor")
 			.await
 			.is_err()
 	);
-	let deleted = s.delete("alpha", id, 4, "actor").await.unwrap();
+	let deleted = crate::OutsideTx::test_root(async |outside| {
+		s.delete(outside, "alpha", id, 4, "actor").await
+	})
+	.await
+	.unwrap();
 	assert_eq!(deleted.state, State::Deleted);
 	assert!(store.state.lock().await.is_empty());
 	assert!(repo.0.lock().await.rows.contains_key(&id));
@@ -438,13 +467,18 @@ async fn tenant_fingerprints_and_quota_are_isolated_and_bindings_require_active_
 		.is_err()
 	);
 	assert!(matches!(
-		s.delete("alpha", a.provider_credential.id, 2, "actor")
-			.await,
+		crate::OutsideTx::test_root(async |outside| s
+			.delete(outside, "alpha", a.provider_credential.id, 2, "actor")
+			.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
-	s.revoke("alpha", a.provider_credential.id, 2, "actor")
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", a.provider_credential.id, 2, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		s.bind(
 			"alpha",
@@ -481,8 +515,15 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 	pending.created_at = Utc::now() - Duration::minutes(6);
 	let id = pending.id;
 	repo.0.lock().await.rows.insert(id, pending);
-	store.create("alpha", id).await.unwrap();
-	assert_eq!(s.reconcile().await.unwrap(), 1);
+	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", id).await)
+		.await
+		.unwrap();
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.unwrap(),
+		1
+	);
 	assert_eq!(repo.0.lock().await.rows[&id].state, State::Deleted);
 	assert!(
 		store
@@ -545,9 +586,12 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 	)
 	.await
 	.unwrap();
-	s.revoke("alpha", a.provider_credential.id, 2, "actor")
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", a.provider_credential.id, 2, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 			.await
@@ -607,10 +651,12 @@ async fn unbind_preserves_revision_and_allows_deleting_the_last_credential() {
 	assert_eq!(unbound.revision, 2);
 	assert_eq!(unbound.provider_credential_id, None);
 	assert_eq!(
-		s.delete("alpha", row.id, row.revision, "actor")
-			.await
-			.unwrap()
-			.state,
+		crate::OutsideTx::test_root(async |outside| s
+			.delete(outside, "alpha", row.id, row.revision, "actor")
+			.await)
+		.await
+		.unwrap()
+		.state,
 		State::Deleted
 	);
 }
@@ -630,15 +676,21 @@ async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 	let (s, repo, store) = service();
 	let row = create(&s, "alpha").await.provider_credential;
 	let metadata = repo.0.lock().await.rows[&row.id].clone();
-	let abandoned = store
-		.add_version(
-			"alpha",
-			&metadata.secret_resource,
-			&SecretString::from("uncommitted-key-1234"),
-		)
+	let abandoned = crate::OutsideTx::test_root(async |outside| {
+		store
+			.add_version(
+				outside,
+				"alpha",
+				&metadata.secret_resource,
+				&SecretString::from("uncommitted-key-1234"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
 		.await
 		.unwrap();
-	s.reconcile().await.unwrap();
 	let states = store.state.lock().await;
 	assert_eq!(states[&metadata.secret_resource][&abandoned].1, "destroyed");
 	assert_eq!(
@@ -649,7 +701,16 @@ async fn reconciler_destroys_the_version_a_rotation_crash_left_unpinned() {
 
 #[async_trait]
 impl crate::provider_access::KeyMaterialReader for FakeStore {
-	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+	async fn read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_isolated(tenant, resource, version).await
+	}
+	async fn read_isolated(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
 		let state = self.state.lock().await;
 		let (key, status) = state.get(resource).and_then(|v| v.get(version)).unwrap();
 		if *status != "enabled" {
@@ -717,7 +778,11 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 			.is_err()
 	);
 	context.tenant = "alpha".into();
-	s.revoke("alpha", row.id, 3, "actor").await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", row.id, 3, "actor").await
+	})
+	.await
+	.unwrap();
 	assert!(
 		run_resolve(&access, &context, endpoint, &source)
 			.await
@@ -765,7 +830,9 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 		assert_eq!(store.state.lock().await[&resource][&new].1, "enabled");
 		*store.destroy_failure.lock().await = None;
 	}
-	s.reconcile().await.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+		.await
+		.unwrap();
 	let pinned = repo.0.lock().await.rows[&first.id]
 		.pinned_version
 		.clone()
@@ -791,10 +858,13 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	let resource = store.resource(first.id);
 	let mut refused = repo.0.lock().await.rows[&first.id].clone();
 	refused.pinned_version = Some(
-		store
-			.add_version("alpha", &resource, &"refused-key-5678".into())
-			.await
-			.unwrap(),
+		crate::OutsideTx::test_root(async |outside| {
+			store
+				.add_version(outside, "alpha", &resource, &"refused-key-5678".into())
+				.await
+		})
+		.await
+		.unwrap(),
 	);
 	s.rotate(
 		"alpha",
@@ -813,7 +883,10 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	else {
 		panic!("the rotation released its claim");
 	};
-	s.settle_failed_write(claim, &refused).await;
+	crate::OutsideTx::test_root(async |outside| {
+		s.settle_failed_write(outside, claim, &refused).await
+	})
+	.await;
 	let state = store.state.lock().await;
 	let states: Vec<_> = (1..=3)
 		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
@@ -860,14 +933,20 @@ async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_c
 	assert_ne!(committed.pinned_version, original.pinned_version);
 	let old = original.pinned_version.unwrap();
 	let new = committed.pinned_version.unwrap();
-	assert!(s.reconcile().await.is_err());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+			.await
+			.is_err()
+	);
 	{
 		let versions = store.state.lock().await;
 		assert_eq!(versions[&committed.secret_resource][&old].1, "enabled");
 		assert_eq!(versions[&committed.secret_resource][&new].1, "enabled");
 	}
 	*store.disable_failure.lock().await = None;
-	s.reconcile().await.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.reconcile(outside).await)
+		.await
+		.unwrap();
 	let versions = store.state.lock().await;
 	assert_eq!(versions[&committed.secret_resource][&old].1, "disabled");
 	assert_eq!(versions[&committed.secret_resource][&new].1, "enabled");
@@ -890,22 +969,33 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	rows.sort();
 	// Leave an unpinned version on the first candidate, and simulate an outage.
 	let first = repo.0.lock().await.rows[&rows[0]].clone();
-	let uncommitted = store
-		.add_version(
-			&first.tenant,
-			&first.secret_resource,
-			&"uncommitted-version-key".into(),
-		)
-		.await
-		.unwrap();
+	let uncommitted = crate::OutsideTx::test_root(async |outside| {
+		store
+			.add_version(
+				outside,
+				&first.tenant,
+				&first.secret_resource,
+				&"uncommitted-version-key".into(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// It follows the pinned version, so it is destroyed rather than disabled.
 	*store.destroy_failure.lock().await = Some(uncommitted);
-	let first_page = s.reconcile_page(None).await.unwrap();
+	let first_page =
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+			.await
+			.unwrap();
 	assert_eq!(first_page.cleaned, 0);
 	assert_eq!(first_page.failed, 1);
 	assert_eq!(first_page.next, Some(rows[24]));
 	assert_eq!(store.version_lists.lock().await.len(), 25);
-	let second_page = s.reconcile_page(first_page.next).await.unwrap();
+	let second_page = crate::OutsideTx::test_root(async |outside| {
+		s.reconcile_page(outside, first_page.next).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(second_page.failed, 0);
 	assert_eq!(second_page.next, None);
 	let visited = store.version_lists.lock().await.clone();
@@ -918,7 +1008,13 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 		32
 	);
 	*store.destroy_failure.lock().await = None;
-	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 0);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+			.await
+			.unwrap()
+			.failed,
+		0
+	);
 }
 
 #[tokio::test]
@@ -927,19 +1023,25 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	let (s, repo, store) = service();
 	let first = create(&s, "alpha").await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
-	store
-		.add_version(
-			&original.tenant,
-			&original.secret_resource,
-			&"unpinned-key-5678".into(),
-		)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		store
+			.add_version(
+				outside,
+				&original.tenant,
+				&original.secret_resource,
+				&"unpinned-key-5678".into(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	repo.0.lock().await.commit_failure = true;
 	assert!(
-		s.revoke("alpha", first.id, first.revision, "actor")
-			.await
-			.is_err()
+		crate::OutsideTx::test_root(async |outside| s
+			.revoke(outside, "alpha", first.id, first.revision, "actor")
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(store.version_lists.lock().await.is_empty());
 	{
@@ -955,10 +1057,12 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	}
 	repo.0.lock().await.commit_failure = false;
 	*store.disable_failure.lock().await = Some("cleanup-error-canary".into());
-	let revoked = s
-		.revoke("alpha", first.id, first.revision, "actor")
-		.await
-		.unwrap();
+	let revoked = crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", first.id, first.revision, "actor")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(revoked.state, State::Revoked);
 	assert_eq!(revoked.revision, first.revision + 1);
 	assert_eq!(repo.0.lock().await.rows[&first.id].state, State::Revoked);
@@ -992,9 +1096,21 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 	.await
 	.unwrap_err();
 	assert!(error.to_string().contains("not active"));
-	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 1);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+			.await
+			.unwrap()
+			.failed,
+		1
+	);
 	*store.disable_failure.lock().await = None;
-	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 0);
+	assert_eq!(
+		crate::OutsideTx::test_root(async |outside| s.reconcile_page(outside, None).await)
+			.await
+			.unwrap()
+			.failed,
+		0
+	);
 	assert!(
 		store.state.lock().await[&original.secret_resource]
 			.values()
@@ -1013,9 +1129,11 @@ async fn deletion_commit_failure_preserves_metadata_and_key_material() {
 	let original = repo.0.lock().await.rows[&first.id].clone();
 	repo.0.lock().await.commit_failure = true;
 	assert!(
-		s.delete("alpha", first.id, first.revision, "actor")
-			.await
-			.is_err()
+		crate::OutsideTx::test_root(async |outside| s
+			.delete(outside, "alpha", first.id, first.revision, "actor")
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(store.version_lists.lock().await.is_empty());
 	let data = repo.0.lock().await;
@@ -1041,24 +1159,30 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 		let (s, repo, store) = service();
 		let first = create(&s, "alpha").await.provider_credential;
 		let original = repo.0.lock().await.rows[&first.id].clone();
-		let extra = store
-			.add_version(
-				&original.tenant,
-				&original.secret_resource,
-				&"extra-key-5678".into(),
-			)
-			.await
-			.unwrap();
+		let extra = crate::OutsideTx::test_root(async |outside| {
+			store
+				.add_version(
+					outside,
+					&original.tenant,
+					&original.secret_resource,
+					&"extra-key-5678".into(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		match failure {
 			"destroy" => *store.destroy_failure.lock().await = Some(extra.clone()),
 			"delete" => *store.delete_failure.lock().await = true,
 			"commit" => *store.fail_commit_after_delete.lock().await = Some(repo.1.clone()),
 			_ => unreachable!(),
 		}
-		let deleted = s
-			.delete("alpha", first.id, first.revision, "actor")
-			.await
-			.unwrap();
+		let deleted = crate::OutsideTx::test_root(async |outside| {
+			s.delete(outside, "alpha", first.id, first.revision, "actor")
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(deleted.state, State::Deleted);
 		assert_eq!(deleted.revision, first.revision + 1);
 		assert!(
@@ -1123,7 +1247,11 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 			max_per_tenant: 2,
 			supplied_keys: false,
 		};
-		let page = restarted.reconcile_page(None).await.unwrap();
+		let page = crate::OutsideTx::test_root(async |outside| {
+			restarted.reconcile_page(outside, None).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(page.cleaned, 1);
 		assert_eq!(page.failed, 0);
 		assert!(
@@ -1158,7 +1286,15 @@ async fn deleted_intent_recovers_partial_destruction_secret_deletion_and_final_c
 				.unwrap()
 				.is_empty()
 		);
-		assert_eq!(restarted.reconcile_page(None).await.unwrap().cleaned, 0);
+		assert_eq!(
+			crate::OutsideTx::test_root(async |outside| restarted
+				.reconcile_page(outside, None)
+				.await)
+			.await
+			.unwrap()
+			.cleaned,
+			0
+		);
 	}
 }
 
@@ -1217,8 +1353,9 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 	]);
 	let verifier = SecretString::from("fixture-verifier");
 	let id = Uuid::now_v7();
-	let connected = s
-		.authorize(
+	let connected = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id },
@@ -1227,8 +1364,10 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 			"actor",
 		)
 		.await
-		.unwrap()
-		.provider_credential;
+	})
+	.await
+	.unwrap()
+	.provider_credential;
 	assert_eq!(connected.id, id);
 	assert_eq!(connected.state, State::Active);
 	let digest = crate::provider_authorization::key_digest(&"sk-or-v1-first-issued-key".into());
@@ -1236,8 +1375,9 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 		connected.key_settings_url.as_deref(),
 		Some(format!("https://openrouter.ai/keys/{digest}").as_str())
 	);
-	let reconnected = s
-		.authorize(
+	let reconnected = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Reconnect {
@@ -1249,7 +1389,9 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 			"actor",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	// The replaced key stays live at the provider; its settings page is reported
 	// once, because the row now records only the new digest.
 	assert_eq!(
@@ -1273,8 +1415,9 @@ async fn authorization_connects_and_reconnects_with_a_deep_link_digest() {
 async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 	let (s, repo, store, _) = authorizing(&[("only-code", "sk-or-v1-issued-key")]);
 	let wrong = SecretString::from("wrong-verifier");
-	let failure = s
-		.authorize(
+	let failure = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
@@ -1283,11 +1426,14 @@ async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 			"actor",
 		)
 		.await
-		.unwrap_err();
+	})
+	.await
+	.unwrap_err();
 	// No key was issued, so there is nothing to clean up at the provider.
 	assert!(failure.key_settings_url.is_none());
-	let failure = s
-		.authorize(
+	let failure = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
@@ -1296,7 +1442,9 @@ async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 			"actor",
 		)
 		.await
-		.unwrap_err();
+	})
+	.await
+	.unwrap_err();
 	assert!(failure.key_settings_url.is_none());
 	assert!(repo.0.lock().await.rows.is_empty());
 	assert!(store.state.lock().await.is_empty());
@@ -1305,8 +1453,9 @@ async fn rejected_or_replayed_codes_and_wrong_verifiers_store_nothing() {
 async fn failures_after_the_exchange_report_the_issued_key_settings_page() {
 	// The provider issues a key that the write path then refuses.
 	let (s, repo, store, _) = authorizing(&[("code", "bad")]);
-	let failure = s
-		.authorize(
+	let failure = crate::OutsideTx::test_root(async |outside| {
+		s.authorize(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
@@ -1315,7 +1464,9 @@ async fn failures_after_the_exchange_report_the_issued_key_settings_page() {
 			"actor",
 		)
 		.await
-		.unwrap_err();
+	})
+	.await
+	.unwrap_err();
 	assert!(matches!(failure.error, Error::Invalid(_)));
 	let digest = crate::provider_authorization::key_digest(&"bad".into());
 	assert_eq!(
@@ -1333,14 +1484,17 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 	let verifier = SecretString::from("fixture-verifier");
 	// Quota reached (max_per_tenant = 2).
 	assert!(matches!(
-		s.authorize(
-			"alpha",
-			Provider::Openrouter,
-			Target::Connect { id: Uuid::now_v7() },
-			"code",
-			&verifier,
-			"actor",
-		)
+		crate::OutsideTx::test_root(async |outside| s
+			.authorize(
+				outside,
+				"alpha",
+				Provider::Openrouter,
+				Target::Connect { id: Uuid::now_v7() },
+				"code",
+				&verifier,
+				"actor",
+			)
+			.await)
 		.await,
 		Err(AuthorizationFailure {
 			error: Error::Conflict(_),
@@ -1349,17 +1503,20 @@ async fn refusals_that_the_write_would_make_happen_before_a_key_is_issued() {
 	));
 	// Stale reconnect revision.
 	assert!(
-		s.authorize(
-			"alpha",
-			Provider::Openrouter,
-			Target::Reconnect {
-				id: existing.id,
-				expected_revision: existing.revision - 1,
-			},
-			"code",
-			&verifier,
-			"actor",
-		)
+		crate::OutsideTx::test_root(async |outside| s
+			.authorize(
+				outside,
+				"alpha",
+				Provider::Openrouter,
+				Target::Reconnect {
+					id: existing.id,
+					expected_revision: existing.revision - 1,
+				},
+				"code",
+				&verifier,
+				"actor",
+			)
+			.await)
 		.await
 		.is_err()
 	);
@@ -1379,7 +1536,11 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 		.await
 		.unwrap();
 	let revoked = create(&s, "alpha").await.provider_credential.id;
-	s.revoke("alpha", revoked, 2, "actor").await.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		s.revoke(outside, "alpha", revoked, 2, "actor").await
+	})
+	.await
+	.unwrap();
 	let pending = Uuid::now_v7();
 	let mut row = repo.0.lock().await.rows[&alpha].clone();
 	row.id = pending;
@@ -1387,12 +1548,22 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	row.pinned_version = None;
 	row.secret_resource = store.resource(pending);
 	repo.0.lock().await.rows.insert(pending, row);
-	store.create("alpha", pending).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| store.create(outside, "alpha", pending).await)
+		.await
+		.unwrap();
 	// Act: the first attempt cannot delete the secrets.
 	*store.delete_failure.lock().await = true;
-	assert!(s.purge_tenant("alpha", "purge").await.is_err());
+	assert!(
+		crate::OutsideTx::test_root(async |outside| s
+			.purge_tenant(outside, "alpha", "purge")
+			.await)
+		.await
+		.is_err()
+	);
 	*store.delete_failure.lock().await = false;
-	s.purge_tenant("alpha", "purge").await.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, "alpha", "purge").await)
+		.await
+		.unwrap();
 	// Assert: every alpha credential is deleted with no secret left, beta's is untouched.
 	let data = repo.0.lock().await;
 	for id in [alpha, revoked, pending] {
@@ -1418,21 +1589,27 @@ async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credent
 	}
 	// Act and assert: the purge does not report success over the stored key.
 	assert!(matches!(
-		s.purge_tenant("alpha", "purge").await,
+		crate::OutsideTx::test_root(async |outside| s
+			.purge_tenant(outside, "alpha", "purge")
+			.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	assert!(store.state.lock().await.contains_key(&store.resource(id)));
 	// The next purge finishes the work.
 	repo.0.lock().await.claim_busy = false;
-	s.purge_tenant("alpha", "purge").await.unwrap();
+	crate::OutsideTx::test_root(async |outside| s.purge_tenant(outside, "alpha", "purge").await)
+		.await
+		.unwrap();
 	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
 	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
 }
 #[tokio::test]
 async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {
 	let (s, repo, store) = service();
-	let refused = s
-		.supply(
+	let refused = crate::OutsideTx::test_root(async |outside| {
+		s.supply(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id: Uuid::now_v7() },
@@ -1440,7 +1617,9 @@ async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {
 			KeyOrigin::Pasted,
 			"actor",
 		)
-		.await;
+		.await
+	})
+	.await;
 	assert!(
 		matches!(refused, Err(Error::Conflict(ref code)) if code == "SUPPLIED_KEYS_UNAVAILABLE"),
 		"{refused:?}"
@@ -1453,8 +1632,9 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let (mut s, repo, _store) = service();
 	s.supplied_keys = true;
 	let id = Uuid::now_v7();
-	let pasted = s
-		.supply(
+	let pasted = crate::OutsideTx::test_root(async |outside| {
+		s.supply(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Connect { id },
@@ -1463,14 +1643,17 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 			"alice",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(pasted.provider_credential.key_origin, KeyOrigin::Pasted);
 	assert_eq!(pasted.provider_credential.last4, "1234");
 	assert!(pasted.provider_credential.key_settings_url.is_none());
 	assert!(repo.0.lock().await.rows[&id].key_digest.is_none());
 	// A new version from the host replaces the recorded origin.
-	let replaced = s
-		.supply(
+	let replaced = crate::OutsideTx::test_root(async |outside| {
+		s.supply(
+			outside,
 			"alpha",
 			Provider::Openrouter,
 			Target::Reconnect {
@@ -1482,7 +1665,9 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 			"host_access",
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		replaced.provider_credential.key_origin,
 		KeyOrigin::HostAccess
@@ -1495,14 +1680,17 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 		(Provider::Chatgpt, KeyOrigin::Pasted),
 	] {
 		assert!(
-			s.supply(
-				"alpha",
-				provider,
-				Target::Connect { id: Uuid::now_v7() },
-				"another-provider-key".into(),
-				origin,
-				"alice",
-			)
+			crate::OutsideTx::test_root(async |outside| s
+				.supply(
+					outside,
+					"alpha",
+					provider,
+					Target::Connect { id: Uuid::now_v7() },
+					"another-provider-key".into(),
+					origin,
+					"alice",
+				)
+				.await)
 			.await
 			.is_err()
 		);
@@ -1521,7 +1709,10 @@ async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
 	let id = create(&service, "alpha").await.provider_credential.id;
 	*store.overtaking.lock().await = Some(repo.clone());
 	// Act
-	let result = service.reconcile_page(None).await.unwrap();
+	let result =
+		crate::OutsideTx::test_root(async |outside| service.reconcile_page(outside, None).await)
+			.await
+			.unwrap();
 	// Assert
 	assert_eq!(result.failed, 1);
 	let pinned = repo.0.lock().await.rows[&id].pinned_version.clone();

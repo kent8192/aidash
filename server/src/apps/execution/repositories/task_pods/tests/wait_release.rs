@@ -6,6 +6,7 @@
 //! apply its answers directly.
 use super::{final_completion::running, *};
 use crate::apps::execution::models::RunInput;
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -467,22 +468,31 @@ async fn release(
 	waiting: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> super::super::wait_release::ReleaseOutcome {
-	super::super::wait_release::release_for_capacity(
-		&rig.store,
-		"acme",
-		rig.space,
-		waiting,
-		false,
-		Some(settings),
-	)
+	test_root(async |outside| {
+		super::super::wait_release::release_for_capacity(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			waiting,
+			false,
+			Some(settings),
+		)
+		.await
+	})
 	.await
 	.unwrap()
 }
 
 async fn reclaim(rig: &Rig, requester: Uuid) -> bool {
-	super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester)
+	test_root(async |outside| {
+		super::super::wait_release::reclaim_storage(
+			outside, &rig.store, "acme", rig.space, requester,
+		)
 		.await
-		.unwrap()
+	})
+	.await
+	.unwrap()
 }
 
 /// Whether `task` still has a Task Layer being used: Active.
@@ -549,7 +559,12 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
 		.await;
 	rig.place_task(reader.id).await.expect("reader placed");
-	let mut worker = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut worker = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	crate::database::lock_order::query_one(
 		&mut *worker,
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -669,14 +684,18 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 
 	// Notify twice in the same wait episode -> exactly one Conductor input emitted.
 	for _ in 0..2 {
-		super::super::wait_release::notify_unresolvable(
-			&rig.store,
-			"acme",
-			rig.space,
-			reviewer.id,
-			&outcome.live_blocked,
-			false,
-		)
+		test_root(async |outside| {
+			super::super::wait_release::notify_unresolvable(
+				outside,
+				&rig.store,
+				"acme",
+				rig.space,
+				reviewer.id,
+				&outcome.live_blocked,
+				false,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
@@ -824,14 +843,18 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 		tx.commit().await.unwrap();
 	}
 
-	super::super::wait_release::notify_unresolvable(
-		&rig.store,
-		"acme",
-		rig.space,
-		waiting.id,
-		&std::collections::HashSet::from([holder.id]),
-		false,
-	)
+	test_root(async |outside| {
+		super::super::wait_release::notify_unresolvable(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			waiting.id,
+			&std::collections::HashSet::from([holder.id]),
+			false,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -956,7 +979,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			Some(Uuid::new_v4()),
 		)
 		.await;
-	ensure_base(&rig.store, "acme", other_space).await;
+	test_root(async |outside| ensure_base(outside, &rig.store, "acme", other_space).await).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let other_settings = ExecutionPodSettings {
@@ -980,9 +1003,14 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 	}
 
 	assert!(
-		!super::super::wait_release::release_for_task_outage(&rig.store, "acme", waiting.id)
+		!test_root(async |outside| {
+			super::super::wait_release::release_for_task_outage(
+				outside, &rig.store, "acme", waiting.id,
+			)
 			.await
-			.unwrap()
+		})
+		.await
+		.unwrap()
 	);
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -1025,9 +1053,14 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 		tx.commit().await.unwrap();
 	}
 	assert!(
-		!super::super::wait_release::release_for_task_outage(&rig.store, "acme", waiting.id)
+		!test_root(async |outside| {
+			super::super::wait_release::release_for_task_outage(
+				outside, &rig.store, "acme", waiting.id,
+			)
 			.await
-			.unwrap()
+		})
+		.await
+		.unwrap()
 	);
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -1167,18 +1200,22 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 
 	// Placement can also ask for a notice before the maintenance pass.
 	for task in [returned_waiter.id, backoff_waiter.id] {
-		super::super::wait_release::notify_unresolvable(
-			&rig.store,
-			"acme",
-			rig.space,
-			task,
-			&Default::default(),
-			true,
-		)
+		test_root(async |outside| {
+			super::super::wait_release::notify_unresolvable(
+				outside,
+				&rig.store,
+				"acme",
+				rig.space,
+				task,
+				&Default::default(),
+				true,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
-	super::super::wait_release::maintain(&rig.store)
+	test_root(async |outside| super::super::wait_release::maintain(outside, &rig.store).await)
 		.await
 		.unwrap();
 	assert!(active(&rig, holder.id).await);
@@ -1264,7 +1301,7 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	super::super::wait_release::maintain(&rig.store)
+	test_root(async |outside| super::super::wait_release::maintain(outside, &rig.store).await)
 		.await
 		.unwrap();
 	assert!(
@@ -1286,7 +1323,7 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 		tx.commit().await.unwrap();
 	}
 
-	super::super::wait_release::maintain(&rig.store)
+	test_root(async |outside| super::super::wait_release::maintain(outside, &rig.store).await)
 		.await
 		.unwrap();
 	rig.assert_stowing(holder.id).await;
@@ -1485,7 +1522,12 @@ async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder
 	}
 	let before = rig.layer(busy).await;
 	assert!(before.storage_bytes > 0);
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	assert_eq!(
 		crate::database::lock_order::queries::query_all_models::<TaskPod>(
 			&mut *holder,
@@ -1509,7 +1551,12 @@ async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder
 	let attempt = || {
 		tokio::time::timeout(
 			std::time::Duration::from_secs(5),
-			super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester),
+			test_root(async |outside| {
+				super::super::wait_release::reclaim_storage(
+					outside, &rig.store, "acme", rig.space, requester,
+				)
+				.await
+			}),
 		)
 	};
 	assert!(attempt().await.unwrap().unwrap());

@@ -2,6 +2,7 @@
 use super::{common, personal_credentials};
 use aidash_application::{oauth_clients::Put, tenant_secrets::Ownership};
 use aidash_domain::oauth_connections::OAuthProvider;
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::execution::repositories::scope_egress::{DurableScopes, ScratchAuthority},
 	federation::Home,
@@ -122,9 +123,12 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		common::start_research_handoff(&f, &token, "OAuth", "Call the service", "Call the service")
 			.await;
 	let run = handoff.agent_run;
-	let owner = aidash_server::apps::identity::repositories::oauth_connections::owner_of_run(
-		&f.store, &run,
-	)
+	let owner = test_root(async |outside| {
+		aidash_server::apps::identity::repositories::oauth_connections::owner_of_run(
+			outside, &f.store, &run,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.unwrap();
@@ -167,13 +171,17 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	f.store.keyless.permit_origin_of(&origin).unwrap();
 	let entry = json!({"id":"fixture","kind":"external_service","version":"1.0.0","name":{"en":"Fixture"},"description":{"en":"Local HTTPS service"},"config":{"base_url":format!("{resource}/"),"methods":["GET"],"oauth_connection":resource}});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(entry).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(entry).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
@@ -208,18 +216,22 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	.await;
 	assert_eq!(status, 200, "{created}");
 	let space: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
-	let grant = connection
-		.begin_configured(
-			&owner,
-			&issuer,
-			Some(space),
-			&resource,
-			&[],
-			&"https://aidash.example/callback".parse().unwrap(),
-			"/",
-		)
-		.await
-		.unwrap();
+	let grant = test_root(async |outside| {
+		connection
+			.begin_configured(
+				outside,
+				&owner,
+				&issuer,
+				Some(space),
+				&resource,
+				&[],
+				&"https://aidash.example/callback".parse().unwrap(),
+				"/",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		grant
 			.authorization_url
@@ -227,17 +239,19 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	);
 	assert!(grant.authorization_url.contains("scope=offline.access"));
 	assert_eq!(
-		connection
-			.complete(grant.pending, Some("code"), None)
-			.await
-			.unwrap(),
+		test_root(async |outside| connection
+			.complete(outside, grant.pending, Some("code"), None)
+			.await)
+		.await
+		.unwrap(),
 		aidash_application::oauth_connections::Outcome::Connected
 	);
 	assert!(
-		connection
-			.space_bearer(&owner, &resource, Uuid::new_v4())
-			.await
-			.is_err()
+		test_root(async |outside| connection
+			.space_bearer(outside, &owner, &resource, Uuid::new_v4())
+			.await)
+		.await
+		.is_err()
 	);
 
 	let config = json!({"transport":"http","endpoint":format!("{resource}/tool"),"replay":"idempotent","oauth_connection":resource});
@@ -267,10 +281,13 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 			.unwrap();
 	narrow.keyless = f.store.keyless.clone();
 	let scope_authority = ScratchAuthority::new(narrow.clone(), f.config.scratch_policy.clone());
-	let credential = ScratchAuthority::new(f.store.clone(), f.config.scratch_policy.clone())
-		.credential("acme", space, run.id)
-		.await
-		.unwrap();
+	let credential = test_root(async |outside| {
+		ScratchAuthority::new(f.store.clone(), f.config.scratch_policy.clone())
+			.credential(outside, "acme", space, run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let proxy = reqwest::Proxy::http(format!("http://{}", listener.local_addr().unwrap()))
 		.unwrap()

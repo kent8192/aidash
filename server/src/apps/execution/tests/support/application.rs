@@ -1,5 +1,6 @@
 //! A running production router for fixtures that customize their runtime.
 use super::{RuntimeFixture, RuntimeFuture, runtime};
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use futures_util::{
 	FutureExt,
@@ -56,7 +57,9 @@ pub async fn application_with(
 	router: impl Fn(ServerRouter) -> ServerRouter,
 ) -> TestApplication {
 	// Production startup admits immutable system declarations before serving routes.
-	runtime.registry.seed_system().await.unwrap();
+	test_root(async |outside| runtime.registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	let _ = tracing_subscriber::fmt()
 		.with_test_writer()
 		.with_env_filter(
@@ -212,7 +215,7 @@ fn application_context(
 			.environment()
 			.bounded_setup(
 				format!("seed system declarations on {}", owner.schema),
-				runtime.registry.seed_system(),
+				test_root(async |outside| runtime.registry.seed_system(outside).await),
 			)
 			.await
 			.unwrap();

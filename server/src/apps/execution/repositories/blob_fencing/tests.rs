@@ -7,6 +7,7 @@ use super::{
 	deletion::{self, Collection, Marked},
 	staging::{self, OwnerTable, Planned, Purpose, Reservations, StagingError, SurvivingOwner},
 };
+use crate::database::test_root;
 use crate::{
 	apps::execution::{
 		capabilities::services::core::Runtime,
@@ -721,12 +722,14 @@ impl Rig {
 	async fn reap(&self) {
 		let mut after = None;
 		loop {
-			after = self
-				.store
-				.capabilities
-				.reap_transfers(&self.store.pool, after, WAIT)
-				.await
-				.unwrap();
+			after = test_root(async |outside| {
+				self.store
+					.capabilities
+					.reap_transfers(outside, &self.store.pool, after, WAIT)
+					.await
+			})
+			.await
+			.unwrap();
 			if after.is_none() {
 				break;
 			}
@@ -803,9 +806,18 @@ async fn a_delayed_delete_of_an_old_generation_cannot_remove_a_newer_publication
 
 	// Reconciliation takes the marker over, deletes `first` and releases
 	// the quota once.
-	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+	let cleared = test_root(async |outside| {
+		deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			Duration::ZERO,
+			16,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(cleared, 1);
 	assert_eq!(rig.markers("acme").await, 0);
 	assert_eq!(rig.used("acme").await, 0);
@@ -846,9 +858,16 @@ async fn object_and_tus_writers_never_reuse_a_collected_generation(
 	let stalled = rig.finish_later(marked);
 	timeout(WAIT, gate.entered.notified()).await.unwrap();
 	assert_eq!(
-		deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
-			.await
-			.unwrap(),
+		test_root(async |outside| deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			Duration::ZERO,
+			16
+		)
+		.await)
+		.await
+		.unwrap(),
 		1
 	);
 
@@ -1131,27 +1150,49 @@ async fn an_uncertain_delete_keeps_its_marker_until_reconciliation(
 	));
 
 	// A young marker still belongs to its collector.
-	let young = deletion::reconcile(
-		&rig.store.pool,
-		rig.dyn_blobs(),
-		deletion::RECONCILE_AFTER,
-		16,
-	)
+	let young = test_root(async |outside| {
+		deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			deletion::RECONCILE_AFTER,
+			16,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(young, 0);
 	assert_eq!(rig.markers("acme").await, 1);
 
-	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+	let cleared = test_root(async |outside| {
+		deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			Duration::ZERO,
+			16,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(cleared, 1);
 	assert_eq!(rig.markers("acme").await, 0);
 	assert_eq!(rig.used("acme").await, 0);
 	assert!(rig.blobs.inner.generations("acme", d).is_empty());
-	let repeated = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+	let repeated = test_root(async |outside| {
+		deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			Duration::ZERO,
+			16,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(repeated, 0);
 	assert_eq!(rig.used("acme").await, 0);
 	rig.publish("acme", bytes).await;
@@ -1343,10 +1384,13 @@ async fn a_slow_delete_never_holds_back_other_expired_reservations(
 	let gate = rig.blobs.hold_next_delete();
 	let store = rig.store.clone();
 	let page = tokio::spawn(async move {
-		store
-			.capabilities
-			.reap_transfers(&store.pool, None, WAIT)
-			.await
+		test_root(async |outside| {
+			store
+				.capabilities
+				.reap_transfers(outside, &store.pool, None, WAIT)
+				.await
+		})
+		.await
 	});
 	timeout(WAIT, gate.entered.notified()).await.unwrap();
 	assert!(rig.reservations("acme").await.is_empty());
@@ -1363,18 +1407,29 @@ async fn a_slow_delete_never_holds_back_other_expired_reservations(
 	assert_eq!((objects(), rig.markers("acme").await), (0, 0));
 
 	give_up().await;
-	let next = rig
-		.store
-		.capabilities
-		.reap_transfers(&rig.store.pool, None, Duration::ZERO)
-		.await
-		.unwrap();
+	let next = test_root(async |outside| {
+		rig.store
+			.capabilities
+			.reap_transfers(outside, &rig.store.pool, None, Duration::ZERO)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(next, None);
 	assert!(rig.reservations("acme").await.is_empty());
 	assert_eq!((objects(), rig.markers("acme").await), (3, 3));
-	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+	let cleared = test_root(async |outside| {
+		deletion::reconcile(
+			outside,
+			&rig.store.pool,
+			rig.dyn_blobs(),
+			Duration::ZERO,
+			16,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(cleared, 3);
 	assert_eq!((objects(), rig.markers("acme").await), (0, 0));
 }
@@ -1718,10 +1773,10 @@ async fn a_refused_later_chunk_abandons_the_chunks_already_reserved(
 	// The maintenance loop releases only expired rows, so an empty table proves
 	// it, and it releases the whole chunk in one pass, not one page a minute.
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let maintenance = tokio::spawn(crate::apps::uploads::maintenance::release(
-		rig.store.clone(),
-		stopping,
-	));
+	let store = rig.store.clone();
+	let maintenance = tokio::spawn(test_root(async move |outside| {
+		crate::apps::uploads::maintenance::release(outside, store, stopping).await
+	}));
 	timeout(Duration::from_secs(50), async {
 		while !rig.reservations("acme").await.is_empty() {
 			tokio::time::sleep(Duration::from_millis(50)).await;

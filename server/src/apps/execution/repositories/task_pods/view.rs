@@ -380,9 +380,9 @@ impl Read {
 			Source::Inspected { layer, reason } => {
 				let mut tx = store
 					.control_pool
-					.begin(&TenancyScope::tenant(tenant)?)
+					.begin_with(outside, &TenancyScope::tenant(tenant)?)
 					.await?;
-				let version = inspection::readable(&mut *tx, &layer).await?;
+				let version = inspection::readable(&mut **tx, &layer).await?;
 				let tree = match &version {
 					Some(version)
 						if Some(version.id) == layer.retained_version_id
@@ -407,7 +407,7 @@ impl Read {
 			Source::Recovered(layer) => {
 				let mut tx = store
 					.control_pool
-					.begin(&TenancyScope::tenant(tenant)?)
+					.begin_with(outside, &TenancyScope::tenant(tenant)?)
 					.await?;
 				let tree = SavedTree::of(&mut tx, &layer).await?;
 				tx.commit().await?;
@@ -446,7 +446,7 @@ impl Read {
 				(named, work.files)
 			}
 			Source::Request { layer, wait } => {
-				inherit::request_stowed(store, tenant, layer, &wait).await?;
+				inherit::request_stowed(outside, store, tenant, layer, &wait).await?;
 				return Ok(Drawn {
 					key: self.key,
 					outcome: Outcome::Requested(wait),
@@ -455,9 +455,9 @@ impl Read {
 		};
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
 			.await?;
-		let files = sized(&mut *tx, tenant, &files).await?;
+		let files = sized(&mut **tx, tenant, &files).await?;
 		tx.commit().await?;
 		let context = stored(store, tenant, self.space, files).await?;
 		Ok(Drawn {
@@ -849,8 +849,12 @@ pub(crate) struct TreeRequest {
 impl TreeRequest {
 	/// Ask for the tree unless it is being built. The caller holds no
 	/// transaction.
-	pub(crate) async fn ask(&self, store: &Store) -> Result<()> {
-		inherit::request_stowed(store, &self.tenant, self.layer, &self.wait).await
+	pub(crate) async fn ask(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<()> {
+		inherit::request_stowed(outside, store, &self.tenant, self.layer, &self.wait).await
 	}
 }
 

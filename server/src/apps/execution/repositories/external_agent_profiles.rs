@@ -1483,8 +1483,15 @@ pub(crate) async fn effective_api_key(
 
 /// Look at the Tenant's API-key holds now. The [`tick`] that this wakes checks the
 /// effective secret in the transaction that releases them, so this is only a hint.
-pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+pub(crate) async fn api_key_changed(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+) -> Result<()> {
+	let mut tx = store
+		.pool
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
+		.await?;
 	let due = rows_of(ExternalAgentProfile::table_name(), tenant)
 		.and_where(Expr::col("due_at").is_not_null())
 		.order_by(Alias::new("id"), Order::Asc)
@@ -1832,8 +1839,17 @@ async fn request_open(tx: &mut dyn TransactionExecutor, request: Option<Uuid>) -
 
 /// Move one profile's holds on: release what is over, hand a sign-in over, try an
 /// account again, and keep one open request wherever only a person can help.
-pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Utc>) -> Result<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+pub(crate) async fn tick(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut tx = store
+		.pool
+		.begin_with(outside, &TenancyScope::tenant(tenant)?)
+		.await?;
 	let Some(row) = ExternalAgentProfile::objects()
 		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
 		.filter(ExternalAgentProfile::field_id().eq(id))

@@ -3,6 +3,7 @@ use super::*;
 use crate::apps::execution::{
 	repositories::task_pods::publication::fixtures, test_database::DatabaseFuture,
 };
+use crate::database::test_root;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::Notify as _;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
@@ -70,7 +71,10 @@ impl Family {
 			.with_blob_store(std::sync::Arc::new(
 				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
 			));
-		let mut thread = store.thread(&scope, card).await.unwrap();
+		let mut thread =
+			crate::database::test_root(async |outside| store.thread(outside, &scope, card).await)
+				.await
+				.unwrap();
 		if nested {
 			thread = subnode(&store, &scope, &thread).await;
 		}
@@ -108,7 +112,10 @@ impl Family {
 		)
 		.await;
 		let space = self.thread.scratch_space_id;
-		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let lower =
+			test_root(async |outside| bases::ensure(outside, &self.store, "acme", space).await)
+				.await
+				.unwrap();
 		let d = fixtures::store_blobs(&self.store, "acme", [bytes.to_vec()]).await[0];
 		let files = paths.iter().map(|p| (p.to_string(), d)).collect();
 		let version = fixtures::store_version(&self.store, "acme", space, files, false).await;
@@ -155,19 +162,22 @@ impl Family {
 	}
 
 	async fn completions(&self) -> Vec<(String, i64)> {
-		self.store
-			.events(&self.scope, 0, Some(self.thread.id), 1000)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|event| event.kind == "task.completed")
-			.map(|event| {
-				(
-					event.data["task"]["id"].as_str().unwrap().to_owned(),
-					event.sequence,
-				)
-			})
-			.collect()
+		test_root(async |outside| {
+			self.store
+				.events(outside, &self.scope, 0, Some(self.thread.id), 1000)
+				.await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| event.kind == "task.completed")
+		.map(|event| {
+			(
+				event.data["task"]["id"].as_str().unwrap().to_owned(),
+				event.sequence,
+			)
+		})
+		.collect()
 	}
 
 	async fn complete(&self, task: Uuid) -> String {
@@ -198,7 +208,10 @@ impl Family {
 	/// A Layer of `task` that no sandbox used.
 	async fn unfolded_layer(&self, task: Uuid) {
 		let space = self.thread.scratch_space_id;
-		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let lower =
+			test_root(async |outside| bases::ensure(outside, &self.store, "acme", space).await)
+				.await
+				.unwrap();
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let layer = new_layer(
 			Uuid::new_v4(),
@@ -265,9 +278,11 @@ impl Family {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let row = bases::ensure(&self.store, "acme", self.thread.scratch_space_id)
-			.await
-			.unwrap();
+		let row = test_root(async |outside| {
+			bases::ensure(outside, &self.store, "acme", self.thread.scratch_space_id).await
+		})
+		.await
+		.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
 			.await
 			.unwrap()
@@ -352,7 +367,9 @@ pub(super) async fn running(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	store.task(scope, task.id).await.unwrap()
+	test_root(async |outside| store.task(outside, scope, task.id).await)
+		.await
+		.unwrap()
 }
 
 #[rstest::rstest]
@@ -412,7 +429,9 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 	tx.commit().await.unwrap();
 	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
 	assert!(f.current_files().await.is_empty());
-	events::folds(&f.store).await.unwrap();
+	test_root(async |outside| events::folds(outside, &f.store).await)
+		.await
+		.unwrap();
 	for task in [old, a, b] {
 		assert!(f.layer(task).await.is_none());
 	}
@@ -539,10 +558,17 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 			Err(PlacementWait::Prepare(preparation)) => {
 				tx.rollback().await.unwrap();
 				assert!(
-					attempts
-						.settle::<()>(&f.store, Ok(inherit::Attempt::Prepare(preparation)))
-						.await
-						.is_continue()
+					crate::database::test_root(async |outside| {
+						attempts
+							.settle::<()>(
+								outside,
+								&f.store,
+								Ok(inherit::Attempt::Prepare(preparation)),
+							)
+							.await
+					})
+					.await
+					.is_continue()
 				);
 			}
 			Err(_) => panic!("a recovered Layer waits for nothing else"),
@@ -560,7 +586,9 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	assert_eq!(work, fold::Files::from([(conflict.clone(), a)]));
 	assert_eq!(f.complete(f.parent.id).await, message);
 	// The Task end reaches the Layer, which is then Released and can be cleared.
-	events::deliver(&f.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &f.store).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	inspection::purge(&mut tx, f.thread.scratch_space_id, f.parent.id, false)
 		.await
@@ -640,7 +668,10 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		assert_eq!(status().await, QueueItemStatus::Running);
 		assert_eq!(f.item_settlement(task).await, None);
 
-		let task = f.store.task(&f.scope, task).await.unwrap();
+		let task =
+			crate::database::test_root(async |outside| f.store.task(outside, &f.scope, task).await)
+				.await
+				.unwrap();
 		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 		assert!(fold::lost(&mut tx, &task).await.unwrap().is_none());
 		tx.commit().await.unwrap();
@@ -658,7 +689,9 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 				.unwrap();
 			tx.commit().await.unwrap();
 		} else {
-			events::folds(&f.store).await.unwrap();
+			test_root(async |outside| events::folds(outside, &f.store).await)
+				.await
+				.unwrap();
 		}
 
 		assert_eq!(status().await, QueueItemStatus::FoldConflict);
@@ -734,7 +767,10 @@ fn the_fold_of_an_items_task_waits_for_the_card_without_the_space(database: Data
 			assert_eq!(status().await, QueueItemStatus::Running);
 			writer.commit().await.unwrap();
 		};
-		let (folded, ()) = tokio::join!(fold::complete_pending(&f.store, layer.id), write);
+		let (folded, ()) = tokio::join!(
+			test_root(async |outside| fold::complete_pending(outside, &f.store, layer.id).await),
+			write
+		);
 		folded.unwrap();
 
 		assert!(!f.layer(task).await.unwrap().fold_pending);
@@ -775,7 +811,9 @@ fn an_item_is_not_done_when_a_participants_fold_was_refused(
 			assert_eq!(f.item_settlement(task).await, None);
 			f.refuse_fold(child).await;
 			f.hold_fold(child, false).await;
-			events::folds(&f.store).await.unwrap();
+			test_root(async |outside| events::folds(outside, &f.store).await)
+				.await
+				.unwrap();
 		} else {
 			f.refuse_fold(child).await;
 			f.complete(task).await;
@@ -815,7 +853,11 @@ async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFi
 				.contains(&format!("Child Task {child} did not hand over"))
 		})
 	};
-	let start = || stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4());
+	let start = || {
+		test_root(async |outside| {
+			stint::start_task(outside, &f.store, f.parent.id, "acme", Uuid::new_v4()).await
+		})
+	};
 	assert!(told(start().await.unwrap()));
 	assert!(!told(start().await.unwrap()));
 	assert_eq!(f.complete(f.parent.id).await, "done");
@@ -907,7 +949,9 @@ async fn a_child_cleared_while_its_parents_fold_is_pending_still_folds(
 	let f = Family::new(&db).await;
 	let (child, digest) = f.child(b"kept", &["shared/kept"], 100).await;
 	// The ended child's Layer, which no sandbox used, is released empty.
-	events::deliver(&f.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &f.store).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 	f.complete_in(&mut tx, f.parent.id).await;
 	tx.commit().await.unwrap();
@@ -926,7 +970,9 @@ async fn a_child_cleared_while_its_parents_fold_is_pending_still_folds(
 	tx.commit().await.unwrap();
 	assert!(f.layer(child).await.unwrap().result_version_id.is_some());
 
-	events::folds(&f.store).await.unwrap();
+	test_root(async |outside| events::folds(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.current_files().await["shared/kept"], digest);
 	assert!(f.layer(child).await.is_none());
 }
@@ -972,7 +1018,9 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 	assert_eq!(ready().await, [first]);
 
 	// A Layer of the parent, so that a Stint start takes the results in.
-	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let lower = test_root(async |outside| bases::ensure(outside, &f.store, "acme", space).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	lifecycle::insert_without_volume(
 		&mut tx,
@@ -993,9 +1041,11 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let notices = stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
-		.await
-		.unwrap();
+	let notices = test_root(async |outside| {
+		stint::start_task(outside, &f.store, f.parent.id, "acme", Uuid::new_v4()).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		notices
 			.iter()
@@ -1007,9 +1057,11 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 
 	hold(false, slow_result).await;
 	assert_eq!(ready().await, [slow, last]);
-	stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4())
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		stint::start_task(outside, &f.store, f.parent.id, "acme", Uuid::new_v4()).await
+	})
+	.await
+	.unwrap();
 	assert!(f.layer(last).await.is_none());
 	f.complete(f.parent.id).await;
 	assert_eq!(f.current_files().await["shared/order"], digest);
@@ -1050,7 +1102,9 @@ async fn unsuccessful_parent_preserves_child_until_cleared(
 	assert!(f.current_files().await.is_empty());
 	assert!(f.layer(f.parent.id).await.is_none());
 	// The ended child's Layer, which no sandbox used, is released empty.
-	events::deliver(&f.store).await.unwrap();
+	test_root(async |outside| events::deliver(outside, &f.store).await)
+		.await
+		.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let space = f.thread.scratch_space_id;
 	assert!(
@@ -1104,7 +1158,10 @@ async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
 	assert!(f.completions().await.is_empty());
 	for id in [a, b] {
 		assert_eq!(
-			f.store.task(&f.scope, id).await.unwrap().status,
+			crate::database::test_root(async |outside| f.store.task(outside, &f.scope, id).await)
+				.await
+				.unwrap()
+				.status,
 			TaskStatus::Running
 		);
 		assert_eq!(f.layer(id).await.unwrap().completion_sequence, None);
@@ -1189,24 +1246,31 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 	let mut retry = f.store.pool.begin(&f.scope).await.unwrap();
 	f.complete_in(&mut retry, a).await;
 	f.complete_in(&mut retry, b).await;
+	// On tasks of their own: this one holds the completions.
+	let (delivering, sent) = (f.store.clone(), ticket.clone());
 	assert!(
 		tokio::time::timeout(
 			Duration::from_secs(3),
-			crate::marketplace::deliver(&f.store, &ticket)
+			tokio::spawn(test_root(async move |outside| {
+				crate::marketplace::deliver(outside, &delivering, &sent).await
+			}))
 		)
 		.await
 		.expect("pending completions must not block Marketplace")
 		.unwrap()
+		.unwrap()
 	);
 	assert!(f.completions().await.is_empty());
-	let copies = f
-		.store
-		.events(&f.scope, 0, None, 1000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| event.kind.starts_with("marketplace."))
-		.collect::<Vec<_>>();
+	let (reading, scope) = (f.store.clone(), f.scope.clone());
+	let copies = tokio::spawn(test_root(async move |outside| {
+		reading.events(outside, &scope, 0, None, 1000).await
+	}))
+	.await
+	.unwrap()
+	.unwrap()
+	.into_iter()
+	.filter(|event| event.kind.starts_with("marketplace."))
+	.collect::<Vec<_>>();
 	assert_eq!(
 		copies
 			.iter()
@@ -1232,9 +1296,12 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 	assert_eq!(f.current_files().await["shared/order"], last);
 	assert_eq!(f.completions().await.len(), 3);
 	assert!(
-		!crate::marketplace::deliver(&f.store, &ticket)
-			.await
-			.unwrap()
+		!crate::database::test_root(async |outside| crate::marketplace::deliver(
+			outside, &f.store, &ticket
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 }
 
@@ -1249,7 +1316,12 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	let conflict = format!("threads/{}/file", f.thread.id);
 	let (first, digest) = f.child(b"first", &["shared/first", &conflict], 200).await;
 	let (last, _) = f.child(b"last", &[&conflict], 100).await;
-	let mut other = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let mut other = f
+		.store
+		.control_pool
+		.begin_elsewhere(&f.scope)
+		.await
+		.unwrap();
 	crate::database::lock_order::query_one(
 		&mut *other,
 		crate::database::lock_order::LockResource::Messages,
@@ -1285,7 +1357,15 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 		.unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	other.rollback().await.unwrap();
-	assert_eq!(f.store.task(&f.scope, f.parent.id).await.unwrap(), f.parent);
+	assert_eq!(
+		crate::database::test_root(async |outside| f
+			.store
+			.task(outside, &f.scope, f.parent.id)
+			.await)
+		.await
+		.unwrap(),
+		f.parent
+	);
 	assert!(f.current_files().await.is_empty());
 	for child in [first, last] {
 		assert!(f.layer(child).await.unwrap().result_version_id.is_some());

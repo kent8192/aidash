@@ -14,6 +14,7 @@ mod provider_fixtures;
 use aidash_server::apps::registry::models::{
 	AgentKnowledge, AgentKnowledgeExtraction, AgentKnowledgeImage, AgentKnowledgeText,
 };
+use aidash_server::database::test_root;
 use aidash_server::{context, harness::Harness, knowledge, registry::Entry, tool};
 use endpoint::assert_json;
 use execution_fixtures::{ExecutionFixture, execution};
@@ -248,17 +249,23 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	// and when it is tried again.
 	for _ in 0..2 {
 		assert!(
-			work_once(&f.store, async |_| Attempt::Unavailable(
-				"runner_disk_full".into()
-			))
+			test_root(async |outside| work_once(
+				outside,
+				&f.store,
+				async |_| Attempt::Unavailable("runner_disk_full".into())
+			)
+			.await)
 			.await
 			.unwrap()
 		);
 	}
 	assert!(
-		!work_once(&f.store, async |_| -> Attempt {
-			unreachable!("both wait for their next try")
-		})
+		!test_root(
+			async |outside| work_once(outside, &f.store, async |_| -> Attempt {
+				unreachable!("both wait for their next try")
+			})
+			.await
+		)
 		.await
 		.unwrap()
 	);
@@ -287,9 +294,12 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		.await
 		.unwrap();
 	assert!(
-		work_once(&f.store, async |_| Attempt::Unavailable(
-			"runner_disk_full".into()
-		))
+		test_root(
+			async |outside| work_once(outside, &f.store, async |_| Attempt::Unavailable(
+				"runner_disk_full".into()
+			))
+			.await
+		)
 		.await
 		.unwrap()
 	);
@@ -342,16 +352,22 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		.await
 		.unwrap();
 	assert!(
-		work_once(&f.store, async |_| Attempt::Unavailable(
-			"runner_disk_full".into()
-		))
+		test_root(
+			async |outside| work_once(outside, &f.store, async |_| Attempt::Unavailable(
+				"runner_disk_full".into()
+			))
+			.await
+		)
 		.await
 		.unwrap()
 	);
 	assert!(
-		!work_once(&f.store, async |_| -> Attempt {
-			unreachable!("the cancelled one is not claimed")
-		})
+		!test_root(
+			async |outside| work_once(outside, &f.store, async |_| -> Attempt {
+				unreachable!("the cancelled one is not claimed")
+			})
+			.await
+		)
 		.await
 		.unwrap()
 	);
@@ -369,7 +385,7 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	// answer must not settle the extraction, whoever runs it next (#2016).
 	let mut position = 0;
 	assert!(
-		work_once(&f.store, async |_| {
+		test_root(async |outside| work_once(outside, &f.store, async |_| {
 			let running: i32 = sqlx::query_scalar(
 				"SELECT document_index FROM agent_knowledge_extractions WHERE claimed_until IS NOT NULL",
 			)
@@ -381,6 +397,7 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 			assert_eq!(act(document(position, "retry")).await.0, 200);
 			Attempt::Unreadable("the answer of a cancelled attempt".into())
 		})
+		.await)
 		.await
 		.unwrap()
 	);
@@ -391,16 +408,21 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	}
 	// One document cannot be read; it fails with its own reason.
 	assert!(
-		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))
+		test_root(
+			async |outside| work_once(outside, &f.store, async |_| Attempt::Unreadable(
+				"encrypted".into()
+			))
 			.await
-			.unwrap()
+		)
+		.await
+		.unwrap()
 	);
 	// The other is read without a Runner, as text. Its row is busy when the text
 	// is to be saved, and another worker counts the claim as lapsed meanwhile:
 	// the text is still saved, once, and no wait is left behind (#2016).
 	let mut extractions = 0;
 	assert!(
-		work_once(&f.store, async |claimed| {
+		test_root(async |outside| work_once(outside, &f.store, async |claimed| {
 			extractions += 1;
 			let attempt = extract(&f.store, claimed).await;
 			let mut holder = f.store.pool.fixture_driver().begin().await.unwrap();
@@ -415,7 +437,7 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 			});
 			attempt
 		})
-		.await
+		.await).await
 		.unwrap()
 	);
 	assert_eq!(extractions, 1);
@@ -423,9 +445,12 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		assert_eq!((count, delay), (0, None));
 	}
 	assert!(
-		!work_once(&f.store, async |_| -> Attempt {
-			unreachable!("nothing waits")
-		})
+		!test_root(
+			async |outside| work_once(outside, &f.store, async |_| -> Attempt {
+				unreachable!("nothing waits")
+			})
+			.await
+		)
 		.await
 		.unwrap()
 	);
@@ -659,9 +684,15 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 		.await
 		.unwrap();
 	assert!(
-		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
+		test_root(
+			async |outside| work_once(outside, &f.store, async |claimed| extract(
+				&f.store, claimed
+			)
+			.await)
 			.await
-			.unwrap()
+		)
+		.await
+		.unwrap()
 	);
 	let states: Vec<(String, Option<String>)> =
 		sqlx::query_as("SELECT state, reason FROM agent_knowledge_extractions")
@@ -670,9 +701,12 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 			.unwrap();
 	assert_eq!(states, [("ready".to_owned(), None)]);
 	assert!(
-		!work_once(&f.store, async |_| -> Attempt {
-			unreachable!("nothing waits")
-		})
+		!test_root(
+			async |outside| work_once(outside, &f.store, async |_| -> Attempt {
+				unreachable!("nothing waits")
+			})
+			.await
+		)
 		.await
 		.unwrap()
 	);
@@ -704,7 +738,9 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	runtime.store.keyless.permit_origin_of(&endpoint).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
-	runtime.registry.register(&tenant, embedding).await.unwrap();
+	test_root(async |outside| runtime.registry.register(outside, &tenant, embedding).await)
+		.await
+		.unwrap();
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
@@ -873,14 +909,20 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	);
 	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
 	if large_documents {
-		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+		let mut model = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &tenant, "model", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		model.id = "small-model".into();
 		// The default tools include the Schedule tools (#557), the Tenant
 		// Configurator's tools (#1155) and the Drive and browser tools (#1176,
 		// #1187). With them, 131,072 leaves the document under the 4,000-token
 		// whole-set limit, so it would be sent whole.
 		model.config["context_window"] = json!(262144);
-		f.registry.register(&tenant, model).await.unwrap();
+		test_root(async |outside| f.registry.register(outside, &tenant, model).await)
+			.await
+			.unwrap();
 		input["entry"]["config"]["model"]["id"] = json!("small-model");
 		let tools = tool::builtins()
 			.values()
@@ -966,12 +1008,16 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	let mut cloned = entry.clone();
 	cloned.id = "cloned-personal".into();
 	cloned.binding_normalization = None;
-	let cloned = f.registry.register(&tenant, cloned).await.unwrap();
+	let cloned = test_root(async |outside| f.registry.register(outside, &tenant, cloned).await)
+		.await
+		.unwrap();
 	assert_eq!(
-		knowledge::load(&f.registry, &tenant, &cloned)
+		test_root(async |outside| knowledge::load(outside, &f.registry, &tenant, &cloned).await)
 			.await
 			.unwrap(),
-		knowledge::load(&f.registry, &tenant, &entry).await.unwrap()
+		test_root(async |outside| knowledge::load(outside, &f.registry, &tenant, &entry).await)
+			.await
+			.unwrap()
 	);
 	// A text document needs text; a PDF without a text layer registers (#1168).
 	let mut invalid = input;
@@ -1024,7 +1070,10 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
 	let run: Uuid = serde_json::from_value(diagnostic_state["runs"][0]["id"].clone()).unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let run = f.store.run(&scope, run).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.run(outside, &scope, run).await)
+			.await
+			.unwrap();
 	let borrowed =
 		aidash_server::authorization::services::execution::testing::message_limit_in_transaction(
 			f, &run,
@@ -1033,7 +1082,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.unwrap();
 	assert_eq!(
 		borrowed,
-		f.run_message_limit(&run).await.unwrap(),
+		test_root(async |outside| f.run_message_limit(outside, &run).await)
+			.await
+			.unwrap(),
 		"private documents and Skills count the same on the caller's transaction"
 	);
 	let context: Value = crate::native_request::captured_context(&body);

@@ -29,6 +29,7 @@ pub trait SignInProvider: Send + Sync {
 	/// `GET /auth/login`.
 	async fn login(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		query: LoginQuery,
@@ -36,6 +37,7 @@ pub trait SignInProvider: Send + Sync {
 	/// `POST /auth/login`, which resolves user input to a sign-in.
 	async fn discover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		input: LoginDiscovery,
@@ -43,18 +45,24 @@ pub trait SignInProvider: Send + Sync {
 	/// What the sign-in page needs for the pending login `state` names.
 	async fn transaction(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		state: String,
 	) -> Result<Response>;
 	/// Bring durable sign-in records in line with this configuration before
 	/// the Deployment serves requests.
-	async fn reconcile(&self, _f: &Federation) -> Result<()> {
+	async fn reconcile(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_f: &Federation,
+	) -> Result<()> {
 		Ok(())
 	}
 	/// Finish the pending login with the ID token the sign-in page obtained.
 	async fn exchange(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		headers: HeaderMap,
 		state: String,
@@ -94,6 +102,7 @@ pub fn sign_in_page(params: &[(&str, &str)]) -> Result<Response> {
 /// Begin a browser-bound login of an External Identity of `issuer`, which
 /// returns to `callback`, and send the browser to the sign-in page.
 pub async fn begin(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	destination: &str,
@@ -117,7 +126,7 @@ pub async fn begin(
 		.started_at(Some(now))
 		.issuer(Some(issuer))
 		.finish();
-	transaction.reserve(&f.store.pool).await?;
+	transaction.reserve(outside, &f.store.pool).await?;
 	let mut response =
 		Response::new(StatusCode::SEE_OTHER).with_location(&format!("/sign-in?state={state}"));
 	oidc::set_cookie(
@@ -134,6 +143,7 @@ pub async fn begin(
 
 /// The pending login `state` names, begun in this browser for `callback`.
 pub async fn pending(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	state: &str,
@@ -148,7 +158,7 @@ pub async fn pending(
 	let transaction = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			Ok(DashboardLoginTransaction::objects()
 				.filter(
 					DashboardLoginTransaction::field_state_hash().eq(ByteKey(oidc::digest(state))),
@@ -173,12 +183,18 @@ pub async fn pending(
 
 /// The issuer of the External Identity whose valid browser session `headers`
 /// carry, so that a provider can sign the same person in again through it.
-pub async fn session_issuer(f: &Federation, headers: &HeaderMap) -> Option<String> {
-	let session = oidc::browser_session_from_headers(f, headers).await.ok()?;
+pub async fn session_issuer(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	headers: &HeaderMap,
+) -> Option<String> {
+	let session = oidc::browser_session_from_headers(outside, f, headers)
+		.await
+		.ok()?;
 	let identity = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			crate::apps::identity::models::DashboardIdentity::find(tx, session.identity_id()).await
 		})
 		.await
@@ -187,12 +203,16 @@ pub async fn session_issuer(f: &Federation, headers: &HeaderMap) -> Option<Strin
 }
 
 /// The External Identity a verified sign-in names, if it exists yet.
-pub async fn existing_identity(f: &Federation, sign_in: &SignIn) -> Result<Option<uuid::Uuid>> {
+pub async fn existing_identity(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	sign_in: &SignIn,
+) -> Result<Option<uuid::Uuid>> {
 	use crate::apps::identity::models::DashboardIdentity;
 	let found = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			Ok(DashboardIdentity::objects()
 				.filter(DashboardIdentity::field_issuer().eq(sign_in.issuer.clone()))
 				.filter(DashboardIdentity::field_subject().eq(sign_in.subject.clone()))
@@ -205,16 +225,24 @@ pub async fn existing_identity(f: &Federation, sign_in: &SignIn) -> Result<Optio
 
 /// Disable an External Identity until a Deployment Administrator restores it,
 /// revoking its sessions and pausing its work.
-pub async fn disable(f: &Federation, identity: uuid::Uuid) -> Result<()> {
+pub async fn disable(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	identity: uuid::Uuid,
+) -> Result<()> {
 	Ok(crate::bootstrap::dashboard_authority(f)
-		.disable(identity, None)
+		.disable(outside, identity, None)
 		.await?)
 }
 
 /// Admit a verified sign-in through the shared authority, which also
 /// disables an existing identity whose issuer is no longer admitted. An
 /// identity restricted to a deleted Tenant gets that Tenant's answer.
-pub async fn admit(f: &Federation, sign_in: &SignIn) -> Result<Account> {
+pub async fn admit(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	sign_in: &SignIn,
+) -> Result<Account> {
 	if let Some(tenant) = f
 		.store
 		.pool
@@ -224,7 +252,7 @@ pub async fn admit(f: &Federation, sign_in: &SignIn) -> Result<Account> {
 		let deleted = f
 			.store
 			.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, &tenant).await
 			})
 			.await?;
@@ -234,6 +262,7 @@ pub async fn admit(f: &Federation, sign_in: &SignIn) -> Result<Account> {
 	}
 	Ok(crate::bootstrap::dashboard_authority(f)
 		.admit_login(
+			outside,
 			&mut crate::bootstrap::dashboard_login(
 				f.store.pool.clone(),
 				f.config.deployment.as_str(),
@@ -247,6 +276,7 @@ pub async fn admit(f: &Federation, sign_in: &SignIn) -> Result<Account> {
 /// Consume the pending login `state` names and start a browser session for
 /// `identity`, whose issuer must be the one the login began for.
 pub async fn start_session(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	headers: &HeaderMap,
 	state: &str,
@@ -257,6 +287,7 @@ pub async fn start_session(
 	let browser = oidc::cookie_value(headers, &oidc::cookie_name(LOGIN_COOKIE, session_config))
 		.ok_or(Error::Unauthorized)?;
 	let transaction = DashboardLoginTransaction::consume_bound(
+		outside,
 		&f.store.pool,
 		oidc::digest(state),
 		oidc::digest(browser),
@@ -270,6 +301,7 @@ pub async fn start_session(
 	let previous = oidc::cookie_value(headers, &oidc::cookie_name(SESSION_COOKIE, session_config))
 		.map(oidc::browser_session_digest);
 	DashboardSession::start(
+		outside,
 		&f.store.pool,
 		identity.id,
 		(oidc::browser_session_digest(&secret), oidc::digest(&csrf)),
@@ -305,7 +337,10 @@ pub async fn start_session(
 /// Refuse to start when a restriction names a Tenant that cannot hold it: a
 /// Tenant without a root record, or a Personal Tenant. A deleted or purged
 /// Tenant keeps its root record, so it passes here and refuses sign-in.
-pub(crate) async fn check_restrictions(f: &Federation) -> Result<()> {
+pub(crate) async fn check_restrictions(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	use crate::apps::identity::models::Tenant;
 	let Some(policy) = f.store.pool.dashboard_policy() else {
 		return Ok(());
@@ -322,7 +357,7 @@ pub(crate) async fn check_restrictions(f: &Federation) -> Result<()> {
 	let tenants = f
 		.store
 		.pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			Tenant::personal_flags(tx, &restricted).await
 		})
 		.await?;

@@ -1,6 +1,7 @@
 //! Contention at the Task, trigger and Runner boundaries, on separate connections.
 use super::*;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::database::test_root;
 use aidash_domain::{RunControlAction, TaskStatus};
 use tokio::time::{Duration, timeout};
 
@@ -79,7 +80,13 @@ async fn terminal_transition_yields_before_trigger_or_layer_contention(
 		assert!(error.has_database_code("55P03"), "{table}: {error:?}");
 		other.rollback().await.unwrap();
 		assert_eq!(
-			rig.store.task(&rig.scope, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Running
 		);
 		assert_eq!(rig.place_task(task.id).await.unwrap().fence, binding.fence);
@@ -142,7 +149,10 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 	let id = rig
 		.insert_run(task.id, "reader", "THINKING", Some(worker))
 		.await;
-	let run = rig.store.run(&rig.scope, id).await.unwrap();
+	let run =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	let binding = rig.place_task(task.id).await.unwrap();
 	rig.store
 		.control(&rig.scope, id, RunControlAction::Cancel)
@@ -167,7 +177,13 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 	other.rollback().await.unwrap();
 	cancel().await.unwrap();
 	assert_eq!(
-		rig.store.task(&rig.scope, task.id).await.unwrap().status,
+		crate::database::test_root(async |outside| rig
+			.store
+			.task(outside, &rig.scope, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Cancelled
 	);
 	assert_retired(&rig, &binding).await;
@@ -186,7 +202,12 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 	rig.start_pod(&placed).await;
 	let waiter = Uuid::new_v4();
 	let release = || {
-		super::super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter)
+		test_root(async |outside| {
+			super::super::super::wait_release::reclaim_storage(
+				outside, &rig.store, "acme", rig.space, waiter,
+			)
+			.await
+		})
 	};
 	let other = hold(&rig, "tasks", task.id, LockMode::Update).await;
 	let busy = timeout(LIMIT, release()).await.unwrap().unwrap_err();
@@ -216,7 +237,7 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
 	let first = Uuid::new_v4();
-	stint::start_task(&rig.store, task.id, "acme", first)
+	test_root(async |outside| stint::start_task(outside, &rig.store, task.id, "acme", first).await)
 		.await
 		.unwrap();
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -232,11 +253,17 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 		.await
 		.unwrap();
 	let next = Uuid::new_v4();
-	let start = || stint::start_task(&rig.store, task.id, "acme", next);
-	let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
+	// On a task of its own: this one holds the ending.
+	let start = || {
+		let store = rig.store.clone();
+		tokio::spawn(test_root(async move |outside| {
+			stint::start_task(outside, &store, task.id, "acme", next).await
+		}))
+	};
+	let busy = timeout(LIMIT, start()).await.unwrap().unwrap().unwrap_err();
 	assert!(busy.has_database_code("55P03"), "{busy:?}");
 	ending.commit().await.unwrap();
-	assert!(start().await.unwrap().is_empty());
+	assert!(start().await.unwrap().unwrap().is_empty());
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let retained = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(binding.layer_id))
@@ -321,9 +348,11 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 	assert!(layer.has_volume);
 	assert!(rig.runner.lock().unwrap().calls.is_empty());
 	for _ in 0..3 {
-		outbox::run_layer_now(&rig.store, binding.layer_id)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			outbox::run_layer_now(outside, &rig.store, binding.layer_id).await
+		})
+		.await
+		.unwrap();
 	}
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert!(
@@ -400,7 +429,15 @@ async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
 		Err(Error::TransactionPending)
 	));
 	other.rollback().await.unwrap();
-	assert_eq!(rig.store.task(&rig.scope, task.id).await.unwrap(), task);
+	assert_eq!(
+		crate::database::test_root(async |outside| rig
+			.store
+			.task(outside, &rig.scope, task.id)
+			.await)
+		.await
+		.unwrap(),
+		task
+	);
 	let ended = cancel().await.unwrap();
 	assert_eq!(ended.status, TaskStatus::Cancelled);
 	assert_eq!(cancel().await.unwrap(), ended);
@@ -459,23 +496,44 @@ async fn thread_deletion_cannot_partially_cancel_a_busy_task_set(
 		);
 		other.rollback().await.unwrap();
 		assert_eq!(
-			rig.store.task(&rig.scope, task.id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, task.id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Running
 		);
 		assert_eq!(
-			rig.store.run(&rig.scope, run).await.unwrap().control,
+			crate::database::test_root(async |outside| rig
+				.store
+				.run(outside, &rig.scope, run)
+				.await)
+			.await
+			.unwrap()
+			.control,
 			aidash_domain::RunControl::Active
 		);
 	}
 	erase().await.unwrap();
 	for id in [task.id, sibling.id] {
 		assert_eq!(
-			rig.store.task(&rig.scope, id).await.unwrap().status,
+			crate::database::test_root(async |outside| rig
+				.store
+				.task(outside, &rig.scope, id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			TaskStatus::Cancelled
 		);
 	}
 	assert_eq!(
-		rig.store.run(&rig.scope, run).await.unwrap().control,
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, run).await)
+			.await
+			.unwrap()
+			.control,
 		aidash_domain::RunControl::Cancelled
 	);
 }
@@ -489,7 +547,9 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 	let rig = Rig::new(&db).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let binding = rig.place_task(task.id).await.unwrap();
-	let mount = || stint::mounted(&rig.store, "acme", &binding, None);
+	let mount = || {
+		test_root(async |outside| stint::mounted(outside, &rig.store, "acme", &binding, None).await)
+	};
 	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	rig.store
 		.transition_in(
@@ -537,7 +597,10 @@ async fn cancellation_cleanup_reconciles_an_already_terminal_task(
 	let id = rig
 		.insert_run(task.id, "reader", "THINKING", Some(worker))
 		.await;
-	let run = rig.store.run(&rig.scope, id).await.unwrap();
+	let run =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	rig.store
 		.control(&rig.scope, id, RunControlAction::Cancel)
 		.await
@@ -565,7 +628,10 @@ async fn cancellation_cleanup_reconciles_an_already_terminal_task(
 		.cancel_execution(&rig.scope, &run, worker)
 		.await
 		.unwrap();
-	let saved = rig.store.run(&rig.scope, id).await.unwrap();
+	let saved =
+		crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+			.await
+			.unwrap();
 	assert_eq!(saved.phase().as_str(), status);
 	assert!(saved.causes.current_wait.is_none());
 	assert_eq!(saved.causes.terminal_cause.map(|c| c.kind), cause);

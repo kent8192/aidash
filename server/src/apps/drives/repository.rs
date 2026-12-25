@@ -1333,13 +1333,14 @@ pub(crate) struct Deliverables<'a> {
 impl aidash_application::deliverables::DeliverablePort for Deliverables<'_> {
 	async fn published_versions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		task: Uuid,
 	) -> aidash_application::Result<Vec<aidash_application::deliverables::DriveVersionRef>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(self.tenant)?;
 		Ok(self
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				published_versions(tx, self.tenant, task).await
 			})
 			.await?

@@ -215,7 +215,11 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
-	let member = store.run(&scope, member).await.unwrap().metadata();
+	let member =
+		crate::database::test_root(async |outside| store.run(outside, &scope, member).await)
+			.await
+			.unwrap()
+			.metadata();
 	let mut holder = store.pool.begin(&scope).await.unwrap();
 	RunInput::locked_run(&mut *holder, creator).await.unwrap();
 
@@ -389,7 +393,9 @@ async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
 		.await
 		.unwrap();
 	let creator = receiver(&store, &scope, &root, "leader").await;
-	let run = store.run(&scope, creator).await.unwrap();
+	let run = crate::database::test_root(async |outside| store.run(outside, &scope, creator).await)
+		.await
+		.unwrap();
 	let subnode = Subnode {
 		id: SubnodeId(Uuid::new_v4()),
 		tenant: "acme".into(),

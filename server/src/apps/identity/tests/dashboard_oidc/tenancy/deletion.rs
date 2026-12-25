@@ -1,6 +1,7 @@
 //! Tenant Deletion, restore, leaving and Personal Tenant re-creation (#239,
 //! ADR 0060), over HTTP and PostgreSQL.
 use super::*;
+use aidash_server::database::test_root;
 
 impl Deployment {
 	/// A Tenant `person` creates, and its Tenant Creator's context selector.
@@ -105,17 +106,20 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.await
 		.unwrap();
 	let path = format!("/api/threads/{}", thread.id);
-	let tenant_event = d
-		.federation
-		.store
-		.emit(
-			&scope,
-			None,
-			"tenant.fixture",
-			json!({"content":"Tenant-only event"}),
-		)
-		.await
-		.unwrap();
+	let tenant_event = test_root(async |outside| {
+		d.federation
+			.store
+			.emit(
+				outside,
+				&scope,
+				None,
+				"tenant.fixture",
+				json!({"content":"Tenant-only event"}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, body) = d
 		.as_person(&alice, "GET", &path, Some(&context), Value::Null)
 		.await;
@@ -400,7 +404,9 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert!(revoked);
 	// Startup reconciliation must leave a deleted Tenant's authority frozen
 	// and must not prevent a later restore.
-	d.federation.registry.seed_system().await.unwrap();
+	test_root(async |outside| d.federation.registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(deletion["deleted_by_kind"], "tenant_administrator");
 	let deleted_at: chrono::DateTime<chrono::Utc> =
 		serde_json::from_value(deletion["deleted_at"].clone()).unwrap();
@@ -1504,7 +1510,11 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
 	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
 	let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-	d.federation.registry.seed(&name).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed(outside, &name).await
+	})
+	.await
+	.unwrap();
 	let mut entries = vec![];
 	for (kind, key, config) in [
 		(
@@ -1519,11 +1529,14 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		),
 	] {
 		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
-		d.federation
-			.registry
-			.register(&name, entry.clone())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			d.federation
+				.registry
+				.register(outside, &name, entry.clone())
+				.await
+		})
+		.await
+		.unwrap();
 		entries.push(entry);
 	}
 	{
@@ -1531,7 +1544,11 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		let authorization = aidash_server::authorization::Authorization {
 			pool: d.federation.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot(&tenant).await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, &tenant).await
+		})
+		.await
+		.unwrap();
 		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"fixture-agents","effect":"allow","subjects":{"kinds":["agent"]},"actions":["*"],"resources":{"kinds":["*"]}}));
 		authorization
@@ -1616,7 +1633,9 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		.await
 		.unwrap();
 	make_due().await;
-	let fired = pass(&d.federation, chrono::Utc::now()).await.unwrap();
+	let fired = test_root(async |outside| pass(outside, &d.federation, chrono::Utc::now()).await)
+		.await
+		.unwrap();
 	// Assert: it fired as Bob.
 	assert_eq!(fired.started.len(), 1, "{fired:?}");
 	assert!(fired.stopped.is_empty(), "{fired:?}");

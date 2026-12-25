@@ -40,10 +40,14 @@ pub(crate) struct Leases {
 }
 #[async_trait]
 impl WorkerLeases for Leases {
-	async fn current_id(&self, token: Uuid) -> Result<Uuid> {
+	async fn current_id(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Uuid> {
 		self.store
 			.pool
-			.atomic(&claimed(), async |tx| {
+			.atomic_with(outside, &claimed(), async |tx| {
 				super::super::models::Run::leased_id(tx, token).await
 			})
 			.await?
@@ -97,17 +101,25 @@ impl WorkerLeases for Leases {
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
+	async fn control(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<RunControl> {
 		// A cancellation poll beside the step: it must not swallow the step's
 		// one Stale report (ADR 0153) or count against the step task's open
 		// transactions (ADR 0224, #1967).
 		let store = self.store.clone();
-		crate::database::provider_io::try_isolated_task(async move {
-			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
-				super::super::models::Run::committed_control(tx, run).await
-			}))
-			.await
-			.map_err(Into::into)
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				crate::database::visibility::exempt(store.pool.atomic_with(
+					outside,
+					&claimed(),
+					async |tx| super::super::models::Run::committed_control(tx, run).await,
+				))
+				.await
+				.map_err(Into::into)
+			})
 		})
 		.await
 		.map_err(|error| Error::Conflict(error.to_string()))?
@@ -147,7 +159,7 @@ impl Step {
 		// Most steps go on in a Stint that already started.
 		if let (Some(started), Some(guard)) =
 			(self.run.recovery.task_layer_stint, self.guard.as_ref())
-			&& guard.open_stint().await? == Some(started)
+			&& guard.open_stint(outside).await? == Some(started)
 		{
 			return Ok(());
 		}
@@ -155,7 +167,6 @@ impl Step {
 		// and start place the Task Pod, call the Runner and read saved trees:
 		// none of it holds the Run's lease (ADR 0255 §4), which comes back
 		// checked once they are done.
-		let store = &self.federation.store;
 		let held = match &self.guard {
 			Some(guard) => guard.release().await?,
 			None => false,
@@ -170,7 +181,7 @@ impl Step {
 		)
 		.await;
 		if held && let Some(guard) = &self.guard {
-			guard.rejoin(store).await?;
+			guard.rejoin(outside).await?;
 		}
 		if let Some((stint, notices)) = started? {
 			for notice in notices {
@@ -298,7 +309,7 @@ async fn start_stint(
 		&claim,
 	)
 	.await?;
-	let instructions = stint::start(store, run.task_id, tenant, &claim).await?;
+	let instructions = stint::start(outside, store, run.task_id, tenant, &claim).await?;
 	mount_with_capacity_release(
 		outside,
 		guard,
@@ -338,6 +349,7 @@ async fn mount_with_capacity_release(
 							| ExecutionPodErrorCode::StartupTimeout
 					)
 			) && super::task_pods::wait_release::release_for_task_outage(
+				outside,
 				&federation.store,
 				tenant,
 				task_id,
@@ -375,10 +387,10 @@ impl WorkerStep for Step {
 		self.run.recovery.lease_recoveries = charged;
 		Ok(())
 	}
-	async fn tenant(&mut self) -> Option<String> {
+	async fn tenant(&mut self, outside: &mut aidash_application::OutsideTx) -> Option<String> {
 		self.federation
 			.store
-			.run_tenant(self.run.id)
+			.run_tenant(outside, self.run.id)
 			.await
 			.ok()
 			.map(|tenant| tenant.as_str().to_owned())
@@ -389,16 +401,21 @@ impl WorkerStep for Step {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure {
 		classify_failure(&NativeError::from(error))
 	}
-	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool> {
-		execution::cancel_if_scoped(&self.federation.store, &self.run, token)
+	async fn cancel_scoped(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<bool> {
+		execution::cancel_if_scoped(outside, &self.federation.store, &self.run, token)
 			.await
 			.map_err(Into::into)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		// A new step waits behind an Authority Change and rechecks its Visibility
 		// Epoch (ADR 0121). If the Tenant read fails, `Guard::begin` checks it again.
-		if let Ok(tenant) = self.federation.store.run_tenant(self.run.id).await {
+		if let Ok(tenant) = self.federation.store.run_tenant(outside, self.run.id).await {
 			crate::database::authority_change::enter_releasing(
+				outside,
 				&self.federation.store,
 				tenant.as_str(),
 				&mut self.visibility,
@@ -427,7 +444,7 @@ impl WorkerStep for Step {
 			.await
 			.map_err(|_| Error::Conflict("node is draining".into()))?
 			.value?;
-			let result = Guard::begin(&self.federation, &self.run).await;
+			let result = Guard::begin(outside, &self.federation, &self.run).await;
 			match &result {
 				Err(NativeError::NodeUnreachable {
 					node,
@@ -469,7 +486,7 @@ impl WorkerStep for Step {
 			}
 			result?
 		} else {
-			Guard::begin(&self.federation, &self.run).await?
+			Guard::begin(outside, &self.federation, &self.run).await?
 		};
 		self.guard = Some(guard);
 		Ok(())
@@ -485,14 +502,17 @@ impl WorkerStep for Step {
 		{
 			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
 			let task_id = self.run.task_id;
-			let reason = self
-				.federation
-				.store
-				.pool
-				.scoped(&scope, async move |tx| {
-					super::task_pods::waits::returned_reason(tx, task_id).await
+			let pool = self.federation.store.pool.clone();
+			// The step can hold its authority lease here (ADR 0010).
+			let reason = super::agent::beside_step(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						super::task_pods::waits::returned_reason(tx, task_id).await
+					})
+					.await
 				})
-				.await?;
+			})
+			.await?;
 			if let Some(reason) = reason {
 				return Err(Error::Conflict(format!(
 					"TASK_CAPACITY_EXHAUSTED: {reason}"
@@ -544,13 +564,21 @@ impl WorkerStep for Step {
 		self.offloaded.clear();
 		result
 	}
-	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
-		super::placement::defer(&self.federation.store, self.run.id, token, space).await?;
+	async fn defer_placement(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+		space: Uuid,
+	) -> Result<()> {
+		super::placement::defer(outside, &self.federation.store, self.run.id, token, space).await?;
 		Ok(())
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		self.visibility
-			.resume(&self.federation.store)
+			.resume(outside, &self.federation.store)
 			.await
 			.map_err(Into::into)
 	}
@@ -578,11 +606,12 @@ struct Failure {
 impl TerminalRepository for Terminal {
 	async fn claim_failure(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>> {
 		let visibility =
-			VisibilityEpoch::begin_for(&self.federation.store, "failure_delivery").await?;
+			VisibilityEpoch::begin_for(outside, &self.federation.store, "failure_delivery").await?;
 		let Some(record) = self
 			.federation
 			.store
@@ -599,23 +628,34 @@ impl TerminalRepository for Terminal {
 			_visibility: visibility,
 		})))
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		self.federation
 			.store
-			.pending_terminal_run_message()
+			.pending_terminal_run_message(outside)
 			.await
 			.map_err(Into::into)
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		self.federation
-			.deliver_run_message_metadata(run)
+			.deliver_run_message_metadata(outside, run)
 			.await
 			.map_err(Into::into)
 	}
-	async fn defer_inputs(&self, run: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<()> {
 		self.federation
 			.store
-			.defer_run_message_delivery(&claimed(), run)
+			.defer_run_message_delivery(outside, &claimed(), run)
 			.await
 			.map_err(Into::into)
 	}
@@ -628,34 +668,41 @@ impl FailureScope for Failure {
 	fn target(&self) -> TaskStatus {
 		self.record.target.task_status()
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		Ok(crate::authorization::peer::admission::run_grant(
+			outside,
 			&self.federation.store,
 			&self.record.metadata,
 		)
 		.await?
 		.is_some())
 	}
-	async fn admit(&mut self) -> Result<()> {
-		self.guard = Some(DeliveryGuard::begin(&self.federation, &self.record.metadata).await?);
+	async fn admit(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.guard =
+			Some(DeliveryGuard::begin(outside, &self.federation, &self.record.metadata).await?);
 		Ok(())
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.federation
-			.deliver_run_message_metadata(&self.record.metadata)
+			.deliver_run_message_metadata(outside, &self.record.metadata)
 			.await
 			.map_err(Into::into)
 	}
-	async fn task(&mut self) -> Result<Task> {
+	async fn task(&mut self, outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Home::for_delivery(self.federation.clone(), self.record.metadata.clone())
 			.with_authority(self.guard.as_ref().and_then(DeliveryGuard::local_authority))
-			.task()
+			.task(outside)
 			.await
 			.map_err(Into::into)
 	}
-	async fn transition(&mut self, status: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		status: TaskStatus,
+	) -> Result<Task> {
 		self.federation
 			.transition_terminal_metadata(
+				outside,
 				&self.record.metadata,
 				status,
 				self.guard.as_ref().and_then(DeliveryGuard::local_authority),

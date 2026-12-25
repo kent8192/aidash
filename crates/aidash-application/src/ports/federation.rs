@@ -38,7 +38,7 @@ pub trait FederationRepository: Send + Sync {
 	async fn route(&self, node: &str) -> Result<Route>;
 	/// Every Node the sender addresses: the Nodes registered at it and the
 	/// other Nodes of its own Tenant.
-	async fn routes(&self) -> Result<Vec<Route>>;
+	async fn routes(&self, outside: &mut crate::OutsideTx) -> Result<Vec<Route>>;
 }
 
 pub mod dependencies;

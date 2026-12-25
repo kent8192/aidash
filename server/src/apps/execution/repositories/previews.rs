@@ -5,7 +5,6 @@ use crate::{
 	apps::identity::services::identity::SubjectIdentity, authorization::access::Access,
 	store::Store,
 };
-use aidash_application::ports::authorization::ExecutionGrantRepository as _;
 use aidash_application::preview::{
 	self as application, Exchange, HandoverScreen, Page, Preview, TicketIssue,
 };
@@ -109,7 +108,6 @@ pub(crate) async fn peer_run_admission(
 /// The ticket use case's authority and transaction.
 pub(crate) struct Scope<'a> {
 	pub access: &'a mut Access,
-	pub store: &'a Store,
 	pub domain: Option<&'a str>,
 	pub public_port: Option<u16>,
 	pub origin: &'a str,
@@ -196,10 +194,10 @@ async fn handover_request(
 
 /// The person at the root of the Run's chain: the only one a Browser Handover
 /// screen opens for (ADR 0163). A Run without a durable local grant has none.
-async fn root_person(store: &Store, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
-	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run)
-		.await?;
+async fn root_person(access: &mut Access, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
+	let grant =
+		crate::apps::identity::repositories::execution::Grant::lookup(&mut **access.tx, run)
+			.await?;
 	Ok(grant
 		.filter(|grant| grant.tenant == tenant)
 		.map(|grant| grant.root_subject))
@@ -217,7 +215,7 @@ impl Scope<'_> {
 			.await?
 			.ok_or_else(|| NativeError::NotFound("handover unavailable".into()))?;
 		let tenant = self.access.identity.tenant.clone();
-		if root_person(self.store, row.run_id, &tenant)
+		if root_person(self.access, row.run_id, &tenant)
 			.await?
 			.as_deref()
 			!= Some(self.access.identity.subject.as_str())
@@ -724,7 +722,11 @@ impl Gateway {
 		}
 	}
 
-	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+	) -> NativeResult<Resolved> {
 		let label = label_of(host, &self.domain).ok_or(NativeError::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
 		))?;
@@ -763,7 +765,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)),
+				.in_scope_with(outside, &TenancyScope::Deployment(PREVIEW_SCOPE)),
 		)
 		.await?;
 		let row = row.ok_or(NativeError::ForbiddenBecause(
@@ -786,7 +788,7 @@ impl Gateway {
 		host: &str,
 		ticket: &str,
 	) -> NativeResult<Exchange> {
-		let preview = self.resolve(host).await?;
+		let preview = self.resolve(outside, host).await?;
 		let secret = PreviewSecret::parse(ticket)?;
 		let scope = TenancyScope::tenant(&preview.tenant)?;
 		self.store
@@ -896,7 +898,13 @@ impl Gateway {
 			.await
 	}
 
-	async fn served_native(&self, tenant: &str, session: Uuid, bytes: u64) -> NativeResult<()> {
+	async fn served_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		session: Uuid,
+		bytes: u64,
+	) -> NativeResult<()> {
 		if bytes == 0 {
 			return Ok(());
 		}
@@ -910,7 +918,11 @@ impl Gateway {
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(session)))
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
-			.execute(self.store.pool.in_scope(&TenancyScope::tenant(tenant)?))
+			.execute(
+				self.store
+					.pool
+					.in_scope_with(outside, &TenancyScope::tenant(tenant)?),
+			)
 			.await?;
 		Ok(())
 	}
@@ -924,7 +936,7 @@ impl Gateway {
 		cookie: &str,
 		activity: bool,
 	) -> NativeResult<Option<application::Proxy>> {
-		let resolved = match self.resolve(host).await {
+		let resolved = match self.resolve(outside, host).await {
 			Ok(resolved) => resolved,
 			Err(NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
@@ -973,7 +985,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
 		let Some(PreviewSessionRow {
@@ -1158,7 +1170,7 @@ impl Gateway {
 		.fetch_optional(
 			self.store
 				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+				.in_scope_with(outside, &TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
 		let Some(PreviewSessionRow {
@@ -1197,7 +1209,7 @@ impl Gateway {
 					let row = handover_request(access, request_id).await?.ok_or(
 						NativeError::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 					)?;
-					if root_person(&self.store, row.run_id, &resolved.tenant)
+					if root_person(access, row.run_id, &resolved.tenant)
 						.await?
 						.as_deref() != Some(access.identity.subject.as_str())
 					{
@@ -1279,9 +1291,12 @@ impl application::Authority for Gateway {
 		session: Uuid,
 		bytes: u64,
 	) -> aidash_application::Result<()> {
-		self.served_native(tenant, session, bytes)
-			.await
-			.map_err(Into::into)
+		// The gateway serves each connection on a task of its own.
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.served_native(outside, tenant, session, bytes).await,
+		))
+		.await
+		.map_err(Into::into)
 	}
 }
 

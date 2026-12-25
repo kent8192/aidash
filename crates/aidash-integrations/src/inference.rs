@@ -713,6 +713,7 @@ impl ModelProvider for OpenRouterProvider {
 				};
 				let content_length = wire_body.content_length(&parts_for_stream)?;
 				let prepared_media = streaming_body::prepare_media(
+					outside,
 					&wire_body,
 					&parts_for_stream,
 					self.media_opener.as_deref(),

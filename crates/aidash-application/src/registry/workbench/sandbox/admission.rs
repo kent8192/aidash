@@ -146,6 +146,7 @@ pub fn admit<'a>(
 			admission
 				.repository
 				.finish(
+					outside,
 					session_id,
 					&sandbox::TestOutcome {
 						status: "failed".into(),

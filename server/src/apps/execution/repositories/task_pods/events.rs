@@ -20,18 +20,24 @@ fn scope() -> TenancyScope {
 }
 
 /// Feed ended Tasks and ended Stints to their Layers.
-pub(crate) async fn deliver(store: &Store) -> Result<()> {
+pub(crate) async fn deliver(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_events");
-	let ended = drain(store, Feed::Tasks).await;
-	let stints = drain(store, Feed::Stints).await;
+	let ended = drain(outside, store, Feed::Tasks).await;
+	let stints = drain(outside, store, Feed::Stints).await;
 	ended.and(stints)
 }
 
 /// Fold the completed Layers whose inputs are ready. A Fold reads and writes
 /// blobs for as long as the storage takes, so only [`fold::worker`] runs this.
-pub(super) async fn folds(store: &Store) -> Result<()> {
+pub(super) async fn folds(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_folds");
-	drain(store, Feed::Folds).await
+	drain(outside, store, Feed::Folds).await
 }
 
 /// Unlocked discovery only. The owner must recheck every required row.
@@ -44,6 +50,7 @@ pub(super) struct Candidate {
 }
 
 pub(super) async fn page(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut query: SelectStatement,
 	time: &'static str,
@@ -68,9 +75,9 @@ pub(super) async fn page(
 		.order_by(("c", time), Order::Asc)
 		.order_by(("c", "id"), Order::Asc)
 		.limit(BATCH);
-	let mut tx = store.control_pool.begin(&scope()).await?;
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(&mut *tx)
+		.fetch_all(&mut **tx)
 		.await?;
 	tx.commit().await?;
 	rows.into_iter()
@@ -206,14 +213,18 @@ fn unfolded_child() -> SelectStatement {
 		.to_owned()
 }
 
-async fn drain(store: &Store, feed: Feed) -> Result<()> {
+async fn drain(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	feed: Feed,
+) -> Result<()> {
 	let (query, time, owner) = feed.selection();
 	let mut after = None;
 	let mut blocked = std::collections::HashSet::new();
 	let mut remaining = BATCH;
 	let mut outcome = Ok(());
 	loop {
-		let candidates = page(store, query.clone(), time, owner, after).await?;
+		let candidates = page(outside, store, query.clone(), time, owner, after).await?;
 		let full = candidates.len() == BATCH as usize;
 		for item in candidates {
 			after = Some(item);
@@ -221,9 +232,11 @@ async fn drain(store: &Store, feed: Feed) -> Result<()> {
 				continue;
 			}
 			let result = match feed {
-				Feed::Tasks => sweep::attempt("layer_end", item.id, end_task(store, item)).await,
+				Feed::Tasks => {
+					sweep::attempt("layer_end", item.id, end_task(outside, store, item)).await
+				}
 				Feed::Stints => {
-					sweep::attempt("layer_stint", item.id, end_stint(store, item)).await
+					sweep::attempt("layer_stint", item.id, end_stint(outside, store, item)).await
 				}
 				Feed::Folds => {
 					let Some(_folding) = fold::Folding::start(item.id) else {
@@ -232,7 +245,7 @@ async fn drain(store: &Store, feed: Feed) -> Result<()> {
 					sweep::attempt(
 						"layer_fold",
 						item.id,
-						fold::complete_pending(store, item.id),
+						fold::complete_pending(outside, store, item.id),
 					)
 					.await
 				}
@@ -312,23 +325,27 @@ pub(super) async fn stop_at(
 	Ok(stop.unwrap_or(now))
 }
 
-async fn end_task(store: &Store, item: Candidate) -> Result<()> {
+async fn end_task(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	item: Candidate,
+) -> Result<()> {
 	let layer = item.id;
-	let mut tx = store.control_pool.begin(&scope()).await?;
-	let Some(rows) = lifecycle::load(&mut tx, layer).await? else {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+	let Some(rows) = lifecycle::load(&mut **tx, layer).await? else {
 		return Ok(());
 	};
 	if rows.layer.task_id != item.owner
 		|| rows.layer.task_ended
-		|| !inspection::task_info(&mut *tx, rows.layer.task_id, true)
+		|| !inspection::task_info(&mut **tx, rows.layer.task_id, true)
 			.await?
 			.is_some_and(|(_, status)| status.is_terminal())
 	{
 		return Ok(());
 	}
 	let now = Utc::now();
-	let stop_at = stop_at(&mut *tx, rows.layer.task_id, now).await?;
-	lifecycle::apply_rows(&mut tx, rows, &Event::TaskEnded { stop_at }, now).await?;
+	let stop_at = stop_at(&mut **tx, rows.layer.task_id, now).await?;
+	lifecycle::apply_rows(&mut **tx, rows, &Event::TaskEnded { stop_at }, now).await?;
 	tx.commit().await?;
 	outbox::wake();
 	Ok(())
@@ -336,11 +353,15 @@ async fn end_task(store: &Store, item: Candidate) -> Result<()> {
 
 /// Re-select the oldest end after taking the slot. A concurrent worker can
 /// already have delivered it, but no worker may bypass a locked predecessor.
-async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
-	let rows = lifecycle::load(&mut tx, item.owner).await?;
+async fn end_stint(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	item: Candidate,
+) -> Result<()> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+	let rows = lifecycle::load(&mut **tx, item.owner).await?;
 	let Some(head) = crate::database::lock_order::queries::query_optional_model::<LayerStintEnd>(
-		&mut *tx,
+		&mut **tx,
 		crate::database::lock_order::LockResource::ExecutionLayerStintEnds,
 		vec![crate::database::lock_order::LockKey::All],
 		crate::database::lock_order::LockMode::Update,
@@ -369,7 +390,7 @@ async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
 			));
 		}
 		lifecycle::apply_rows(
-			&mut tx,
+			&mut **tx,
 			rows,
 			&Event::StintEnded { stint_id: head.id },
 			Utc::now(),
@@ -377,7 +398,7 @@ async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
 		.await?;
 	}
 	LayerStintEnd::objects()
-		.delete_with_executor(&mut *tx, head.id)
+		.delete_with_executor(&mut **tx, head.id)
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
@@ -389,7 +410,7 @@ async fn end_stint(store: &Store, item: Candidate) -> Result<()> {
 /// out, an ended Task's stop time, a checkpoint retry or answer deadline,
 /// and a wait long enough to warn about. One slot per transaction, so no
 /// transaction holds two Space locks.
-pub(crate) async fn tick(store: &Store) -> Result<()> {
+pub(crate) async fn tick(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_tick");
 	let now = Utc::now();
 	let live = [
@@ -447,13 +468,18 @@ pub(crate) async fn tick(store: &Store) -> Result<()> {
 		.to_owned();
 	let mut warm = pods;
 	warm.column("id").and_where(Expr::col("layer_id").is_null());
-	let assigned = tick_slots(store, layers, false).await;
-	let pooled = tick_slots(store, warm, true).await;
+	let assigned = tick_slots(outside, store, layers, false).await;
+	let pooled = tick_slots(outside, store, warm, true).await;
 	outbox::wake();
 	assigned.and(pooled)
 }
 
-async fn tick_slots(store: &Store, query: SelectStatement, warm: bool) -> Result<()> {
+async fn tick_slots(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	query: SelectStatement,
+	warm: bool,
+) -> Result<()> {
 	let stage = if warm { "warm_tick" } else { "layer_tick" };
 	let mut after: Option<Uuid> = None;
 	let mut remaining = BATCH * 4;
@@ -463,21 +489,21 @@ async fn tick_slots(store: &Store, query: SelectStatement, warm: bool) -> Result
 		if let Some(id) = after {
 			page.and_where(Expr::col("id").gt(Expr::value(id)));
 		}
-		let mut tx = store.control_pool.begin(&scope()).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 		let ids = crate::database::native::query_scalar::<Uuid>(
 			&page
 				.order_by("id", Order::Asc)
 				.limit(BATCH)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(&mut *tx)
+		.scalar_all(&mut **tx)
 		.await?;
 		tx.commit().await?;
 		let full = ids.len() == BATCH as usize;
 		for id in ids {
 			after = Some(id);
 			let result = sweep::attempt(stage, id, async {
-				let mut tx = store.control_pool.begin(&scope()).await?;
+				let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 				if warm {
 					lifecycle::apply_warm(&mut tx, id, None, Utc::now()).await?;
 				} else {

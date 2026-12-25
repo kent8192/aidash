@@ -84,37 +84,63 @@ pub(super) async fn run_under(
 	join_isolated_under(
 		&supervisor,
 		[
-			Box::pin(async move {
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
+			Box::pin(crate::database::provider_io::run_service(
+				"capabilities.reclamation",
+				move |outside| {
+					let (store, stopping) =
+						(reclamation_store.clone(), reclamation_stopping.clone());
+					Box::pin(async move {
 						aidash_runtime::reclamation::run(
 							outside,
-							&crate::bootstrap::reclamation_repository(&reclamation_store),
-							&crate::bootstrap::runner_transport(&reclamation_store),
-							reclamation_stopping,
+							&crate::bootstrap::reclamation_repository(&store),
+							&crate::bootstrap::runner_transport(&store),
+							stopping,
 						)
 						.await
 						.map_err(crate::Error::from)
-					},
-				))
-				.await
-			}) as IsolatedLoop,
-			Box::pin(crate::apps::drives::maintenance::run(
-				drives_store,
-				drives_stopping,
+					})
+				},
+			)) as IsolatedLoop,
+			Box::pin(crate::database::provider_io::run_service(
+				"Drive maintenance",
+				move |outside| {
+					let (store, stopping) = (drives_store.clone(), drives_stopping.clone());
+					Box::pin(async move {
+						crate::apps::drives::maintenance::run(outside, store, stopping).await
+					})
+				},
 			)),
-			Box::pin(crate::apps::uploads::maintenance::run(
-				uploads_store,
-				uploads_stopping,
+			Box::pin(crate::database::provider_io::run_service(
+				"upload maintenance",
+				move |outside| {
+					let (store, stopping) = (uploads_store.clone(), uploads_stopping.clone());
+					Box::pin(async move {
+						crate::apps::uploads::maintenance::run(outside, store, stopping).await
+					})
+				},
 			)),
 			// Apart from the upload sweeps, which must not wait for its deletes.
-			Box::pin(crate::apps::uploads::maintenance::release(
-				releases_store,
-				releases_stopping,
+			Box::pin(crate::database::provider_io::run_service(
+				"blob transfer release",
+				move |outside| {
+					let (store, stopping) = (releases_store.clone(), releases_stopping.clone());
+					Box::pin(async move {
+						crate::apps::uploads::maintenance::release(outside, store, stopping).await
+					})
+				},
 			)),
 			Box::pin(journals_store.run_journal_maintenance(journals_stopping)),
-			Box::pin(crate::apps::registry::services::reference_documents::run(
-				store, stopping,
+			Box::pin(crate::database::provider_io::run_service(
+				"Reference Document extraction",
+				move |outside| {
+					let (store, stopping) = (store.clone(), stopping.clone());
+					Box::pin(async move {
+						crate::apps::registry::services::reference_documents::run(
+							outside, store, stopping,
+						)
+						.await
+					})
+				},
 			)),
 		],
 	)

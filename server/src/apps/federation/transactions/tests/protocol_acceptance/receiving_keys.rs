@@ -15,6 +15,7 @@ use aidash_capability::{
 	},
 };
 use aidash_domain::{nodes::DeploymentKeyId, tenancy::TenantName};
+use aidash_server::database::test_root;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::ExposeSecret;
 #[path = "../../../../execution/tests/support/federation_clock.rs"]
@@ -85,50 +86,71 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		200
 	);
 
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	b.restart().await;
 	for _ in 0..10 {
-		if coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::status(outside, &a.f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.visible
 		{
 			break;
 		}
-		coordinator::advance(&a.f, manifest.id).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &a.f, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
 	assert!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.visible
 	);
+	let share = common::share(&a.f, &manifest, &b.address).await;
 	// A real terminal result whose coordinator has not recorded its final ACK.
-	let terminal = participant::finish(
-		&b.f,
-		None,
-		&a.address,
-		&common::share(&a.f, &manifest, &b.address).await,
-	)
+	let terminal = aidash_server::database::test_root(async |outside| {
+		participant::finish(outside, &b.f, None, &a.address, &share).await
+	})
 	.await
 	.unwrap();
 	assert_eq!(terminal.phase, "COMMITTED");
 	assert!(
-		!coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		!aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.complete
 	);
 
 	let (status, sibling) = b
@@ -206,14 +228,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		node: b.node_address().node,
 		source_node: a.node_address(),
 	};
-	let initial = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+	let initial = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(initial.keys_revision, 1);
 	let other_owner = ReceivingKeyOwner::Registration {
 		tenant: tenant.clone(),
 		node: name.clone(),
 		source_node: other.clone(),
 	};
-	let other_initial = b.f.receiving_keys(&other_owner).await.unwrap().unwrap();
+	let other_initial = test_root(async |outside| b.f.receiving_keys(outside, &other_owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	// Every negative carries a valid successor proof and a correctly signed
 	// outer request; the durable owner must refuse BEFORE any key write.
 	let mut changed = manifest.clone();
@@ -250,10 +278,19 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 				.0,
 			401
 		);
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), initial);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			initial
+		);
 	}
 	assert_eq!(
-		b.f.receiving_keys(&other_owner).await.unwrap().unwrap(),
+		test_root(async |outside| b.f.receiving_keys(outside, &other_owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
 		other_initial
 	);
 	let wrong_binding = FederationClaims {
@@ -276,7 +313,13 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		.0,
 		401
 	);
-	assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), initial);
+	assert_eq!(
+		test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
+		initial
+	);
 
 	let mut disable = common::peering::registration(&a.address, None);
 	disable["enabled"] = json!(false);
@@ -345,15 +388,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		401,
 		"stale authority/quarantine cannot promote captured keys"
 	);
-	let before =
-		b.f.registration(&tenant, &name, &a.node_address())
+	let before = test_root(async |outside| {
+		b.f.registration(outside, &tenant, &name, &a.node_address())
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert!(!before.enabled);
 	assert!(!before.atomic_transactions);
 	assert_eq!(before.revision, 2);
-	let retained = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+	let retained = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(retained.keys.current.key_id, initial.keys.current.key_id);
 	assert_eq!(retained.keys_revision, if quarantine { 2 } else { 1 });
 	let token = FederationClaims {
@@ -374,7 +422,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	if quarantine {
 		assert_eq!(status, 401, "{value}");
 		assert!(
-			b.f.receiving_keys(&owner)
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
 				.await
 				.unwrap()
 				.unwrap()
@@ -386,11 +434,20 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 			status, 200,
 			"fresh exact recovery must learn while still disabled: {value}"
 		);
-		let learned = b.f.receiving_keys(&owner).await.unwrap().unwrap();
+		let learned = test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap();
 		assert_eq!(learned.keys.current.key_id.as_str(), next.kid());
 		assert_eq!(learned.keys_revision, 2);
 		b.restart().await;
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			learned
+		);
 		// Only time is virtual. All authority/key reads use the restarted real
 		// adapter, then the actual participant owner retrieves the coordinator
 		// decision over HTTP and returns its terminal outcome again.
@@ -408,24 +465,26 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 			path: "/transactions/finish",
 			body: &body,
 		};
-		let admitted = inbound::accept(
-			Inbound {
-				receiver: b.node_address(),
-				sender: a.node_address(),
-				subject: String::new(),
-				proof: Proof::Token(token.expose_secret().to_owned()),
-			},
-			&digest,
-			&Clock(&b.f, after),
-		)
+		let admitted = aidash_server::database::test_root(async |outside| {
+			inbound::accept(
+				outside,
+				Inbound {
+					receiver: b.node_address(),
+					sender: a.node_address(),
+					subject: String::new(),
+					proof: Proof::Token(token.expose_secret().to_owned()),
+				},
+				&digest,
+				&Clock(&b.f, after),
+			)
+			.await
+		})
 		.await
 		.unwrap();
-		let terminal = participant::finish(
-			&b.f,
-			Some(&admitted),
-			&a.address,
-			&common::share(&a.f, &manifest, &b.address).await,
-		)
+		let share = common::share(&a.f, &manifest, &b.address).await;
+		let terminal = aidash_server::database::test_root(async |outside| {
+			participant::finish(outside, &b.f, Some(&admitted), &a.address, &share).await
+		})
 		.await
 		.unwrap();
 		assert_eq!(terminal.phase, "COMMITTED");
@@ -438,7 +497,8 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		.await
 		.unwrap();
 		assert!(matches!(
-			inbound::accept(
+			aidash_server::database::test_root(async |outside| inbound::accept(
+				outside,
 				Inbound {
 					receiver: b.node_address(),
 					sender: a.node_address(),
@@ -448,28 +508,39 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 				&digest,
 				&Clock(&b.f, after)
 			)
+			.await)
 			.await,
 			Err(aidash_application::Error::Unauthorized)
 		));
 		assert!(complete(&a, manifest.id).await.complete);
 		for (node, id) in [(&a, wa), (&b, wb)] {
 			assert_eq!(
-				node.f
+				aidash_server::database::test_root(async |outside| node
+					.f
 					.store
-					.thread(&TEST_FIXTURE, id)
-					.await
-					.unwrap()
-					.revision,
+					.thread(outside, &TEST_FIXTURE, id)
+					.await)
+				.await
+				.unwrap()
+				.revision,
 				1
 			);
 		}
-		assert_eq!(b.f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
+		assert_eq!(
+			test_root(async |outside| b.f.receiving_keys(outside, &owner).await)
+				.await
+				.unwrap()
+				.unwrap(),
+			learned
+		);
 	}
-	let after =
-		b.f.registration(&tenant, &name, &a.node_address())
+	let after = test_root(async |outside| {
+		b.f.registration(outside, &tenant, &name, &a.node_address())
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(
 		(
 			after.enabled,
@@ -489,7 +560,14 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		)
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1,
 		"terminal retry has exactly one effect"
 	);

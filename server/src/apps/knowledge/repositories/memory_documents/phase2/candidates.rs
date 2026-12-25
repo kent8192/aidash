@@ -624,9 +624,13 @@ async fn scrub_registry_definition(
 ///
 /// Only tests run a whole Tenant at once; the worker takes the due jobs.
 #[cfg(test)]
-pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDreamingOutcome> {
+pub(crate) async fn distill_tenant(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+) -> Result<TenantDreamingOutcome> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = pool.begin(&scope).await?;
+	let mut tx = pool.begin_with(outside, &scope).await?;
 	if !tenant_dreaming_enabled(&mut tx, tenant).await? {
 		tx.commit().await?;
 		return Ok(TenantDreamingOutcome {
@@ -646,7 +650,7 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 			.order_by("updated_at", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(&mut *tx)
+	.scalar_all(&mut **tx)
 	.await?;
 	let mut paths = BTreeSet::new();
 	for doc in documents(&mut tx, tenant, ids).await? {
@@ -682,7 +686,12 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 		let drafted = std::sync::Arc::clone(&drafted_for_jobs);
 		let reused = std::sync::Arc::clone(&reused_for_jobs);
 		Box::pin(async move {
-			let (attempt, status) = run_job(&pool, job).await?;
+			let (attempt, status) =
+				crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move { run_job(outside, &pool, job).await })
+				})
+				.await
+				.map_err(|error| Error::Conflict(error.to_string()))??;
 			if matches!(attempt, Attempt::Published) {
 				match status {
 					DraftStatus::Drafted => {

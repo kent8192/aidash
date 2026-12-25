@@ -815,11 +815,14 @@ async fn native_offloading_keeps_calls_and_original_journal_results(mut fixture:
 	let originals = fixture.run.context.history.clone();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(events(&fixture).last().unwrap(), "context.offloaded");
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	// The step state recorded before fitting is journaled after the originals (#942).
 	let (states, journal): (Vec<_>, Vec<_>) = journal.into_iter().partition(|entry| {
 		matches!(
@@ -920,11 +923,14 @@ async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixtu
 	assert!(aidash_application::context::offload::is_marker(
 		&projected[0].content
 	));
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX >> 1)
+			.await
+	})
+	.await
+	.unwrap();
 	let journaled = notes(&journal);
 	assert_eq!(journaled.len(), 1);
 	// The Journal holds the bytes the item was admitted with, as its digest

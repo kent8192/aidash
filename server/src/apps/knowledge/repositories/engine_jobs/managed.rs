@@ -1177,10 +1177,13 @@ mod tests {
 			assert!(
 				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
 			);
-			let rows = store
-				.events(&scope, cursor.unwrap(), Some(thread), 100)
-				.await
-				.unwrap();
+			let rows = crate::database::test_root(async |outside| {
+				store
+					.events(outside, &scope, cursor.unwrap(), Some(thread), 100)
+					.await
+			})
+			.await
+			.unwrap();
 			let published = rows
 				.iter()
 				.find(|event| {

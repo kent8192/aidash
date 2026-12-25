@@ -510,7 +510,7 @@ impl Runtime {
 					// soon: only a complete walk earns the full interval.
 					let mut next_page = activation::MIN_RETRY_FLOOR;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						let started = Instant::now();
 						let page = repository.audit_waiting(outside).await?;
 						let elapsed = started.elapsed();
@@ -554,7 +554,7 @@ impl Runtime {
 					let mut claimed = None;
 					let mut idle_delay = None;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
 						let started = Instant::now();
 						let outcome = repository.recover_outcome(outside).await?;

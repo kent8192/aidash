@@ -38,8 +38,17 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	let task = f.store.task(&TEST_FIXTURE, task_id).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task_id).await
+	})
+	.await
+	.unwrap();
 	let task = f
 		.store
 		.transition(
@@ -105,79 +114,105 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	assert_eq!(status, if denied { 403 } else { 202 }, "{body}");
 	if denied {
 		assert!(matches!(
-			coordinator::status(&f, manifest.id).await,
+			aidash_server::database::test_root(async |outside| coordinator::status(
+				outside,
+				&f,
+				manifest.id
+			)
+			.await)
+			.await,
 			Err(aidash_server::Error::NotFound(_))
 		));
 		assert_eq!(
-			f.store
-				.run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.phase()
-				.as_str(),
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
 			"TOOL_CALL"
 		);
 		assert!(
-			f.store
-				.snapshot(&TEST_FIXTURE, task.thread_id)
-				.await
-				.unwrap()
-				.messages
-				.into_iter()
-				.filter(|message| message.completion.is_some())
-				.collect::<Vec<_>>()
-				.is_empty()
-		);
-	} else {
-		for _ in 0..12 {
-			if coordinator::advance(&f, manifest.id)
-				.await
-				.unwrap()
-				.complete
-			{
-				break;
-			}
-		}
-		let outcome = coordinator::status(&f, manifest.id).await.unwrap();
-		assert!(outcome.complete, "{outcome:?}");
-		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
-		for _ in 0..2 {
-			participant::finish(
-				&f,
-				None,
-				node(&f).await.as_str(),
-				&common::share(&f, &manifest, &node(&f).await).await,
-			)
-			.await
-			.unwrap();
-		}
-		assert_eq!(
-			f.store
-				.task(&TEST_FIXTURE, task_id)
-				.await
-				.unwrap()
-				.status
-				.as_str(),
-			"COMPLETED"
-		);
-		assert_eq!(
-			f.store
-				.run(&TEST_FIXTURE, run.id)
-				.await
-				.unwrap()
-				.phase()
-				.as_str(),
-			"COMPLETED"
-		);
-		let completions = f
-			.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.snapshot(outside, &TEST_FIXTURE, task.thread_id)
+				.await)
 			.await
 			.unwrap()
 			.messages
 			.into_iter()
 			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>();
+			.collect::<Vec<_>>()
+			.is_empty()
+		);
+	} else {
+		for _ in 0..12 {
+			if aidash_server::database::test_root(async |outside| {
+				coordinator::advance(outside, &f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
+			{
+				break;
+			}
+		}
+		let outcome = aidash_server::database::test_root(async |outside| {
+			coordinator::status(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap();
+		assert!(outcome.complete, "{outcome:?}");
+		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
+		for _ in 0..2 {
+			aidash_server::database::test_root(async |outside| {
+				participant::finish(
+					outside,
+					&f,
+					None,
+					node(&f).await.as_str(),
+					&common::share(&f, &manifest, &node(&f).await).await,
+				)
+				.await
+			})
+			.await
+			.unwrap();
+		}
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.task(outside, &TEST_FIXTURE, task_id)
+				.await)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+			"COMPLETED"
+		);
+		assert_eq!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
+			"COMPLETED"
+		);
+		let completions = aidash_server::database::test_root(async |outside| {
+			f.store
+				.snapshot(outside, &TEST_FIXTURE, task.thread_id)
+				.await
+		})
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>();
 		assert_eq!(completions.len(), 1);
 		assert_eq!(completions[0].sender, task.owner.unwrap());
 	}
@@ -200,7 +235,12 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, subject, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let manifest: Manifest = serde_json::from_value(json!({
 		"id": Uuid::new_v4(), "coordinator":node(&f).await,
 		"isolation": "serializable", "deadline": Utc::now() + Duration::minutes(5),
@@ -213,7 +253,11 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	let (status, body) = common::post(&app, &subject, "/api/transactions", json!(manifest)).await;
 	assert_eq!(status, 202, "{body}");
 	for _ in 0..steps_before_revocation {
-		coordinator::advance(&f, manifest.id).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap();
 	}
 	// Alice's credentials are administered through her browser Mapping; every
 	// one but the Mapping's own is revoked, which includes the submitter's.
@@ -245,23 +289,31 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 		);
 	}
 	for _ in 0..12 {
-		if coordinator::advance(&f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
 	}
-	let outcome = coordinator::status(&f, manifest.id).await.unwrap();
+	let outcome = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(outcome.complete, "{outcome:?}");
 	assert_eq!(outcome.decision.as_deref(), Some(decision));
 	assert_eq!(
-		f.store
-			.thread(&TEST_FIXTURE, thread)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.thread(outside, &TEST_FIXTURE, thread)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		revision
 	);
 	assert_eq!(
@@ -356,19 +408,23 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 			.starts_with("Failed to deserialize the JSON body into the target type: ")
 	);
 	assert!(matches!(
-		coordinator::status(
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
 			&f,
 			Uuid::parse_str(external["id"].as_str().unwrap()).unwrap()
 		)
+		.await)
 		.await,
 		Err(Error::NotFound(_))
 	));
 	assert_eq!(
-		f.store
-			.thread(&TEST_FIXTURE, thread.id)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.thread(outside, &TEST_FIXTURE, thread.id)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	cleanup(f, &url, &schema).await;
@@ -395,7 +451,11 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 	let auth = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let revision = auth.snapshot("acme").await.unwrap().revision;
+	let revision =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap()
+			.revision;
 	auth.replace(
 		"acme",
 		revision,
@@ -404,7 +464,12 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 	)
 	.await
 	.unwrap();
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let id = Uuid::new_v4();
 	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
         "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]});
@@ -415,15 +480,20 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 		return;
 	}
 	assert!(matches!(
-		aidash_server::transactions::coordinator::status(&f, id).await,
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &f, id).await
+		})
+		.await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	assert_eq!(
-		f.store
-			.thread(&TEST_FIXTURE, thread)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.thread(outside, &TEST_FIXTURE, thread)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	cleanup(f, &url, &schema).await;
@@ -440,7 +510,12 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let id = Uuid::new_v4();
 	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
         "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]});
@@ -450,7 +525,9 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 			.0,
 		202
 	);
-	coordinator::advance(&f, id).await.unwrap();
+	aidash_server::database::test_root(async |outside| coordinator::advance(outside, &f, id).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		common::post(&app, &token, "/api/transactions", manifest.clone())
 			.await
@@ -475,7 +552,11 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let auth = aidash_server::authorization::Authorization {
 		pool: f.store.control_pool.clone(),
 	};
-	let revision = auth.snapshot("acme").await.unwrap().revision;
+	let revision =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap()
+			.revision;
 	let (status, body) = common::post(
 		&app,
 		&common::administrator_token(&f.store.pool).await,
@@ -495,24 +576,34 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 		json!([])
 	);
 	for _ in 0..12 {
-		if coordinator::advance(&f, id).await.unwrap().complete {
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, id).await
+		})
+		.await
+		.unwrap()
+		.complete
+		{
 			break;
 		}
 	}
 	assert_eq!(
-		coordinator::status(&f, id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(
+			async |outside| coordinator::status(outside, &f, id).await
+		)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	assert_eq!(
-		f.store
-			.thread(&TEST_FIXTURE, thread)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.thread(outside, &TEST_FIXTURE, thread)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	cleanup(f, &url, &schema).await;
@@ -529,7 +620,12 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let manifest:Manifest=serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
         "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]})).unwrap();
 	assert_eq!(
@@ -538,7 +634,11 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			.0,
 		202
 	);
-	coordinator::advance(&f, manifest.id).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		coordinator::advance(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	// Authority metadata and audit can change, but neither HTTP nor a direct
 	// Store mutation may use those control paths to publish application data.
 	for operation in ["evaluate", "simulate"] {
@@ -595,22 +695,30 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			.0,
 		503
 	);
-	coordinator::abort(&f, manifest.id).await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		coordinator::abort(outside, &f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	for _ in 0..8 {
-		if coordinator::advance(&f, manifest.id)
-			.await
-			.unwrap()
-			.complete
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &f, manifest.id).await
+		})
+		.await
+		.unwrap()
+		.complete
 		{
 			break;
 		}
 	}
 	assert_eq!(
-		f.store
-			.thread(&TEST_FIXTURE, thread)
-			.await
-			.unwrap()
-			.revision,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.thread(outside, &TEST_FIXTURE, thread)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	cleanup(f, &url, &schema).await;
@@ -634,7 +742,12 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://localhost:1").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let own = review::manifest(node(&f).await.as_str(), thread);
 	let own_id = own["id"].as_str().unwrap().to_owned();
 	assert_eq!(
@@ -671,7 +784,13 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let (status, body) = as_administrator("POST", "/api/transactions", attempted).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(matches!(
-		coordinator::status(&f, attempted_id).await,
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&f,
+			attempted_id
+		)
+		.await)
+		.await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	let (status, body) = as_administrator("GET", "/api/transactions", Value::Null).await;

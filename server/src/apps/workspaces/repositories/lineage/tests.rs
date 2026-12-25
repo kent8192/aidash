@@ -13,6 +13,7 @@ use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::{
 	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::test_root;
 use aidash_domain::{
 	NewTask,
 	deliverable::{
@@ -368,8 +369,16 @@ async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_t
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let conductor = env.store.run(&env.tenancy, root_run.id).await.unwrap();
-	let participant = env.store.run(&env.tenancy, reader_run.id).await.unwrap();
+	let conductor = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, root_run.id).await
+	})
+	.await
+	.unwrap();
+	let participant = crate::database::test_root(async |outside| {
+		env.store.run(outside, &env.tenancy, reader_run.id).await
+	})
+	.await
+	.unwrap();
 
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	// Only an input this Task was handed can be reported.
@@ -1363,47 +1372,63 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	let source_event = Uuid::new_v4();
 
 	// Record produced + taint in tenant A.
-	aidash_application::ports::lineage::LineageRepository::record_produced(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		&p1,
-	)
+	test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::record_produced(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			&p1,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	// Idempotent redelivery of produced.
-	aidash_application::ports::lineage::LineageRepository::record_produced(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		&p1,
-	)
+	test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::record_produced(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			&p1,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
 	let reason = NonEmptyReason::parse("taint event").unwrap();
-	let first = aidash_application::ports::lineage::LineageRepository::apply_replace(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		"wq-source-task",
-		&[d1],
-		source_event,
-		&reason,
-		Utc::now(),
-	)
+	let first = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::apply_replace(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			"wq-source-task",
+			&[d1],
+			source_event,
+			&reason,
+			Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
-	let second = aidash_application::ports::lineage::LineageRepository::apply_replace(
-		&repo,
-		&env_a.tenancy,
-		root_a,
-		"wq-source-task",
-		&[d1],
-		source_event,
-		&reason,
-		Utc::now(),
-	)
+	let second = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::apply_replace(
+			&repo,
+			outside,
+			&env_a.tenancy,
+			root_a,
+			"wq-source-task",
+			&[d1],
+			source_event,
+			&reason,
+			Utc::now(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(first[0].taint_id, second[0].taint_id);
@@ -1484,23 +1509,30 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 	tx_a.commit().await.unwrap();
 
 	// Tenant B cannot see Tenant A's lineage graph or taint markers.
-	let graph_b = aidash_application::ports::lineage::LineageRepository::load_graph(
-		&repo,
-		&env_b.tenancy,
-		root_a,
-	)
+	let graph_b = test_root(async |outside| {
+		aidash_application::ports::lineage::LineageRepository::load_graph(
+			&repo,
+			outside,
+			&env_b.tenancy,
+			root_a,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(graph_b.produced().is_empty());
 	assert!(graph_b.taints().is_empty());
-	let tainted_b =
+	let tainted_b = test_root(async |outside| {
 		aidash_application::ports::lineage::LineageRepository::roots_with_confirmed_taints(
 			&repo,
+			outside,
 			&env_b.tenancy,
 			&[root_a],
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(tainted_b.is_empty());
 }
 

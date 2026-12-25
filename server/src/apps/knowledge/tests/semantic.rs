@@ -68,7 +68,11 @@ mod controlled_context_composition {
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = f.registry.get(&acme, "research", "1.0.0").await.unwrap();
+		let mut agent = aidash_server::database::test_root(async |outside| {
+			f.registry.get(outside, &acme, "research", "1.0.0").await
+		})
+		.await
+		.unwrap();
 		agent.version = "1.0.1".into();
 		agent.binding_normalization = None;
 		let mut bindings = vec![];
@@ -79,10 +83,13 @@ mod controlled_context_composition {
 			// the explicit Outage Wait policy.
 			let on_unavailable = if degrade { "degrade" } else { "pause" };
 			let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Explicit native context"},"config":{"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":on_unavailable}}});
-			f.registry
-				.register(&acme, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				f.registry
+					.register(outside, &acme, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}))
 				.await
@@ -92,7 +99,11 @@ mod controlled_context_composition {
 			bindings.push(json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
 		}
 		agent.config["bindings"] = json!(bindings);
-		f.registry.register(&acme, agent).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry.register(outside, &acme, agent).await
+		})
+		.await
+		.unwrap();
 		let owner = qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 			"research",
@@ -117,7 +128,12 @@ mod controlled_context_composition {
 			.0,
 			200
 		);
-		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let embedding_endpoint = embeddings.url.clone();
 		// The embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 		f.store
@@ -215,7 +231,13 @@ async fn automatic_semantic_context_respects_the_thread_retrieval_source(
 		contexts.len(),
 		1,
 		"run: {:?}",
-		fixture.f.store.runs(&TEST_FIXTURE).await.unwrap()[0]
+		aidash_server::database::test_root(async |outside| fixture
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()[0]
 	);
 	let semantic = &contexts[0]["snapshot"]["semantic_memory"]["thread"];
 	if !workspace_retrieval {
@@ -350,7 +372,12 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 
 	// Act: the step that requests semantic context before inference.
 	assert!(fixture.worker.worker_once().await.unwrap());
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	// Assert: a scheduled retry with the typed transient reason, no inference.
 	assert_eq!(
@@ -395,13 +422,14 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 		run.state
 	);
 	assert_ne!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed,
 		"{unavailable:?}"
 	);
@@ -440,7 +468,12 @@ async fn local_semantic_outage_waits_after_bounded_retry_and_goes_on_when_the_pr
 			fixture.worker.worker_once().await.unwrap(),
 			"attempt {failure}"
 		);
-		let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		let run = aidash_server::database::test_root(async |outside| {
+			fixture.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		run_id = Some(run.id);
 		assert!(
 			fixture.captured.lock().unwrap().is_empty(),
@@ -469,13 +502,14 @@ async fn local_semantic_outage_waits_after_bounded_retry_and_goes_on_when_the_pr
 				"{run:?}"
 			);
 			assert_ne!(
-				fixture
+				aidash_server::database::test_root(async |outside| fixture
 					.f
 					.store
-					.task(&TEST_FIXTURE, run.task_id)
-					.await
-					.unwrap()
-					.status,
+					.task(outside, &TEST_FIXTURE, run.task_id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				TaskStatus::Failed
 			);
 		}
@@ -500,7 +534,12 @@ async fn local_semantic_outage_waits_after_bounded_retry_and_goes_on_when_the_pr
 	// The wait wakes at its next check; nobody resumes the Run.
 	advance_outage_wake(&fixture, run_id).await;
 	run_to_inference(&fixture, 1).await;
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
 	assert!(run.recovery.outage.is_none(), "{run:?}");
 	let contexts = fixture.captured.lock().unwrap().clone();
@@ -523,7 +562,12 @@ async fn local_semantic_outage_waits_after_bounded_retry_and_goes_on_when_the_pr
 /// Add a visible Thread source without running the indexer. A healthy
 /// provider alone cannot make this entry READY; indexing must finish first.
 async fn add_pending_thread_entry(fixture: &ControlledContext) {
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let message = fixture
 		.f
 		.store
@@ -595,7 +639,13 @@ async fn run_to_inference(fixture: &ControlledContext, count: usize) {
 	}
 	panic!(
 		"model request {count} never arrived: {:?}",
-		fixture.f.store.runs(&TEST_FIXTURE).await.unwrap()[0]
+		aidash_server::database::test_root(async |outside| fixture
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()[0]
 	);
 }
 
@@ -626,7 +676,14 @@ async fn local_run_keeps_reusing_its_retrieval_through_an_embedding_outage(
 	fixture
 		.tool_rounds
 		.store(4, std::sync::atomic::Ordering::Release);
-	let run = || async { fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0) };
+	let run = || async {
+		aidash_server::database::test_root(async |outside| {
+			fixture.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
+	};
 
 	// Arrange: the first step retrieves while the provider is healthy.
 	let healthy = fixture.fault.requests();
@@ -713,13 +770,14 @@ async fn local_run_keeps_reusing_its_retrieval_through_an_embedding_outage(
 		"incomplete indexing makes no provider call"
 	);
 	assert_ne!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
-			.task(&TEST_FIXTURE, paused.task_id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, paused.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 
@@ -797,7 +855,12 @@ async fn an_opted_in_local_thread_outage_degrades_after_the_bounded_retry(
 			fixture.worker.worker_once().await.unwrap(),
 			"attempt {attempt}"
 		);
-		let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		let run = aidash_server::database::test_root(async |outside| {
+			fixture.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		if attempt < 6 {
 			assert!(
 				fixture.captured.lock().unwrap().is_empty(),
@@ -840,12 +903,15 @@ async fn an_opted_in_local_thread_outage_degrades_after_the_bounded_retry(
 			serde_json::to_value(&run.recovery.degraded.recent).unwrap(),
 			json!([{"step":0,"cause":"embedding_provider"}])
 		);
-		let events = fixture
-			.f
-			.store
-			.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
-			.await
-			.unwrap();
+		let events = aidash_server::database::test_root(async |outside| {
+			fixture
+				.f
+				.store
+				.events(outside, &TEST_FIXTURE, 0, Some(run.thread_id), 500)
+				.await
+		})
+		.await
+		.unwrap();
 		let degraded = events
 			.iter()
 			.find(|event| event.kind == "execution.semantic_degraded")
@@ -906,7 +972,11 @@ async fn a_skipped_thread_read_keeps_the_durable_outage(
 	configure(&fixture.f, &fixture.token, run.thread_id, &limited, 1).await;
 	let calls = fixture.fault.requests();
 	assert!(fixture.worker.worker_once().await.unwrap());
-	let saved = fixture.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let saved = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		fixture.fault.requests(),
 		calls,
@@ -948,7 +1018,12 @@ async fn local_semantic_key_rejection_and_contract_violation_pause_without_retry
 	fixture.fault.set(fault);
 
 	assert!(fixture.worker.worker_once().await.unwrap());
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 
 	assert_eq!(fixture.fault.requests() - indexed, 1, "{reason}");
 	assert!(fixture.captured.lock().unwrap().is_empty(), "{reason}");
@@ -959,13 +1034,14 @@ async fn local_semantic_key_rejection_and_contract_violation_pause_without_retry
 		reason
 	);
 	assert_ne!(
-		fixture
+		aidash_server::database::test_root(async |outside| fixture
 			.f
 			.store
-			.task(&TEST_FIXTURE, run.task_id)
-			.await
-			.unwrap()
-			.status,
+			.task(outside, &TEST_FIXTURE, run.task_id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 
@@ -1051,10 +1127,13 @@ async fn configure(
 ) -> Value {
 	// The provider-under-test uses a deliberately isolated configuration.
 	// HTTP index settings always derive their model from the Tenant.
-	let actor = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.authenticate(token)
+	let actor = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.authenticate(outside, token)
+		.await
+	})
 	.await
 	.unwrap();
 	serde_json::to_value(
@@ -1146,7 +1225,12 @@ async fn semantic_search_accounts_for_provenance_before_calling_the_provider(
 	let app = fixture.application;
 	let endpoint = provider.url();
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	configure(&f, &token, thread, &spec(&endpoint), 0).await;
 	let text = "Index this passage. ".repeat(60);
 	let entry = put(&app, &token, thread, "passage", &text, 0).await;
@@ -1224,7 +1308,12 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let (mut policy, token, task) = common::bootstrap(&f, &app, &embeddings.url).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let config = spec(&embeddings.url);
 	for (version, model_version) in [("1.0.0", "1"), ("2.0.0", "2")] {
@@ -1235,10 +1324,13 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			"name":{"en":"Switch model"}, "description":{"en":"Local embedding fixture"},
 			"config":embedding,
 		});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let mut admin = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let path = "/api/tenants/acme/embedding-settings";
@@ -1566,7 +1658,12 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut config = spec(&endpoint);
 	config.embedding.provider = provider.into();
 	let first = configure(&f, &token, thread, &config, 0).await;
@@ -1675,15 +1772,19 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	semantic::worker::sweep(&f.store).await.unwrap();
 	use aidash_application::ports::VectorIndex;
 	assert!(
-		!aidash_server::bootstrap::semantic_transport(&f.store)
-			.present(
-				&config.vector,
-				second["collection"].as_str().unwrap(),
-				second["tenant"].as_str().unwrap(),
-				&[serde_json::from_value(current_point.clone()).unwrap()]
-			)
-			.await
-			.unwrap()
+		!aidash_server::database::test_root(async |outside| {
+			aidash_server::bootstrap::semantic_transport(&f.store)
+				.present(
+					outside,
+					&config.vector,
+					second["collection"].as_str().unwrap(),
+					second["tenant"].as_str().unwrap(),
+					&[serde_json::from_value(current_point.clone()).unwrap()],
+				)
+				.await
+		})
+		.await
+		.unwrap()
 	);
 	// The private-network permission is not a hosted-model declaration. A
 	// Tenant that forbids Keyless endpoints stops query embeddings from their next send.
@@ -1735,7 +1836,12 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	configure(&f, &token, thread, &spec(&endpoint), 0).await;
 	let cars = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	semantic::worker::sweep(&f.store).await.unwrap();
@@ -1770,14 +1876,18 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	let auth = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let credential = auth
-		.credentials("acme")
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|c| c.subject == "alice")
-		.unwrap();
-	auth.revoke_credential("acme", credential.id).await.unwrap();
+	let credential =
+		aidash_server::database::test_root(async |outside| auth.credentials(outside, "acme").await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|c| c.subject == "alice")
+			.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		auth.revoke_credential(outside, "acme", credential.id).await
+	})
+	.await
+	.unwrap();
 	{
 		let query_bind_1 = Uuid::parse_str(cars["id"].as_str().unwrap()).unwrap();
 		sqlx::query(
@@ -1835,7 +1945,12 @@ async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut config = spec(&endpoint);
 	config.embedding.dimensions = 4; // Provider's actual width is three.
 	configure(&f, &token, thread, &config, 0).await;
@@ -1917,7 +2032,12 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	let endpoint = server.url.clone();
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	configure(&f, &token, thread, &spec(&embedding_endpoint), 0).await;
 	put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	let message = f
@@ -1950,7 +2070,12 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	};
 	worker.worker_once().await.unwrap();
 	worker.worker_once().await.unwrap();
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let context = captured.lock().unwrap()[0].clone();
 	assert_eq!(
@@ -2046,12 +2171,14 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	);
 	worker.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.control
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.control
+		.as_str(),
 		"PAUSED"
 	);
 	assert_eq!(captured.lock().unwrap().len(), 1);
@@ -2078,7 +2205,12 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	let server = embeddings;
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	configure(&f, &token, thread, &spec(&endpoint), 0).await;
 	assert_eq!(
 		common::post(
@@ -2122,16 +2254,16 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		)
 		.await
 		.unwrap();
-	let message = f
-		.store
-		.snapshot(&TEST_FIXTURE, thread)
-		.await
-		.unwrap()
-		.messages
-		.iter()
-		.find(|message| message.content == "Vehicle safety")
-		.unwrap()
-		.id;
+	let message = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &TEST_FIXTURE, thread).await
+	})
+	.await
+	.unwrap()
+	.messages
+	.iter()
+	.find(|message| message.content == "Vehicle safety")
+	.unwrap()
+	.id;
 	let mut ids = vec![];
 	for (key, id, agent) in [
 		("report", report.id, None),
@@ -2269,7 +2401,12 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 	let embedding = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &embedding).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let config = spec(&embedding);
 	let index = configure(&f, &token, thread, &config, 0).await;
 	let entry = put(
@@ -2515,7 +2652,12 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let config = spec(&endpoint);
 	configure(&f, &token, thread, &config, 0).await;
 	let entry = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;

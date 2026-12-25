@@ -30,7 +30,14 @@ pub async fn preferences(
 	Path(tenant): Path<String>,
 	Query(query): Query<NodeQuery>,
 ) -> ViewResult<Response> {
-	json(service.preferences(actor, origin, tenant, query.node).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.preferences(outside, actor, origin, tenant, query.node)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[put(
@@ -46,11 +53,14 @@ pub async fn update_preferences(
 	Query(query): Query<NodeQuery>,
 	Json(input): Json<PreferencesUpdate>,
 ) -> ViewResult<Response> {
-	json(
-		service
-			.update_preferences(actor, origin, tenant, query.node, input)
-			.await,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.update_preferences(outside, actor, origin, tenant, query.node, input)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -64,7 +74,10 @@ pub async fn rules(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	json(service.rules(actor, origin, tenant).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(service.rules(outside, actor, origin, tenant).await)
+	}))
+	.await
 }
 
 #[post(
@@ -79,11 +92,16 @@ pub async fn add_rule(
 	Path(tenant): Path<String>,
 	Json(input): Json<RuleInput>,
 ) -> ViewResult<Response> {
-	crate::http::json_status(
-		service.add_rule(actor, origin, tenant, input).await,
-		StatusCode::CREATED,
-	)
-	.map(|r| r.with_header("Cache-Control", "no-store"))
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json_status(
+			service
+				.add_rule(outside, actor, origin, tenant, input)
+				.await,
+			StatusCode::CREATED,
+		)
+		.map(|r| r.with_header("Cache-Control", "no-store"))
+	}))
+	.await
 }
 
 #[delete(
@@ -97,12 +115,15 @@ pub async fn delete_rule(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::status(
-		service
-			.delete_rule(actor, origin, tenant, id)
-			.await
-			.map(|()| StatusCode::NO_CONTENT),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(
+			service
+				.delete_rule(outside, actor, origin, tenant, id)
+				.await
+				.map(|()| StatusCode::NO_CONTENT),
+		)
+	}))
+	.await
 }
 
 #[get(
@@ -116,7 +137,14 @@ pub async fn settings_of(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, subject)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.settings_of(actor, origin, tenant, subject).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		json(
+			service
+				.settings_of(outside, actor, origin, tenant, subject)
+				.await,
+		)
+	}))
+	.await
 }
 
 #[get(

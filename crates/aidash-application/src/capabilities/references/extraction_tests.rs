@@ -77,7 +77,7 @@ fn shared(runner: Runner) -> Shared {
 
 #[async_trait]
 impl ReferenceRepository for Shared {
-	async fn snapshot(&self, _: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Record> {
 		Ok(self.0.lock().unwrap().record.clone())
 	}
 	async fn read_for_drive(
@@ -131,14 +131,18 @@ impl ReferenceRepository for Shared {
 		};
 		record_extraction(&mut scope, record, text).await
 	}
-	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
 		let state = self.0.lock().unwrap();
 		Ok(vec![(state.record.id, state.record.data.clone())])
 	}
-	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+	async fn acknowledge(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(id, state.record.id);
 		state.record.data["receipt_pending"] = json!(false);

@@ -56,7 +56,11 @@ fn leases() -> Leases {
 }
 #[async_trait]
 impl WorkerLeases for Leases {
-	async fn current_id(&self, _: Uuid) -> Result<Uuid> {
+	async fn current_id(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<Uuid> {
 		self.trace.lock().unwrap().push("lookup");
 		Err(Error::Conflict("worker lease lost".into()))
 	}
@@ -105,7 +109,11 @@ impl WorkerLeases for Leases {
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
+	async fn control(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<RunControl> {
 		assert_eq!(run, self.run);
 		self.trace.lock().unwrap().push("control");
 		self.controls
@@ -204,7 +212,11 @@ impl Drop for Scope {
 }
 #[async_trait]
 impl ExecutionRecoveryStore for Scope {
-	async fn leased_run(&self, token: Uuid) -> Result<Option<Run>> {
+	async fn leased_run(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<Option<Run>> {
 		assert_eq!(token, Uuid::nil());
 		self.trace.lock().unwrap().push("recover");
 		Ok(Some(self.run.clone()))
@@ -293,11 +305,15 @@ impl WorkerStep for Scope {
 		));
 		ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 	}
-	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
+	async fn cancel_scoped(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<bool> {
 		self.trace.lock().unwrap().push("cancel");
 		Ok(false)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
@@ -325,13 +341,21 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("finish");
 		result
 	}
-	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+	async fn defer_placement(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+		space: Uuid,
+	) -> Result<()> {
 		assert_eq!(token, Uuid::nil());
 		assert_eq!(self.placement, Some(space));
 		self.trace.lock().unwrap().push("defer");
 		Ok(())
 	}
-	async fn resume_visibility(&mut self) -> Result<()> {
+	async fn resume_visibility(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
 		self.trace.lock().unwrap().push("resume");
 		if self.resume_failed {
 			Err(Error::TransactionPending)
@@ -617,7 +641,11 @@ async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
 		Ok(RunControl::Cancelled),
 	]);
 	let started = Instant::now();
-	wait_for_cancellation(&leases, leases.run).await.unwrap();
+	aidash_application::OutsideTx::test_root(async |outside| {
+		wait_for_cancellation(outside, &leases, leases.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(started.elapsed(), Duration::from_millis(750));
 	assert_eq!(
 		*leases.trace.lock().unwrap(),
@@ -675,20 +703,32 @@ struct Burst(Mutex<VecDeque<RunMetadata>>);
 impl TerminalRepository for Burst {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(None)
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(self.0.lock().unwrap().front().cloned())
 	}
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<()> {
 		let delivered = self.0.lock().unwrap().pop_front();
 		assert_eq!(delivered.map(|delivered| delivered.id), Some(run.id));
 		Ok(())
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("a healthy delivery is never deferred")
 	}
 }
@@ -1492,14 +1532,14 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	fn target(&self) -> aidash_domain::TaskStatus {
 		aidash_domain::TaskStatus::Failed
 	}
-	async fn remote_grant(&mut self) -> Result<bool> {
+	async fn remote_grant(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
-	async fn deliver_inputs(&mut self) -> Result<()> {
+	async fn deliver_inputs(&mut self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.trace.lock().unwrap().push("deliver");
 		match &self.delivered {
 			Some(renewing) => {
@@ -1509,10 +1549,17 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 			None => std::future::pending().await,
 		}
 	}
-	async fn task(&mut self) -> Result<aidash_domain::Task> {
+	async fn task(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never reads the Task")
 	}
-	async fn transition(&mut self, _: aidash_domain::TaskStatus) -> Result<aidash_domain::Task> {
+	async fn transition(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: aidash_domain::TaskStatus,
+	) -> Result<aidash_domain::Task> {
 		panic!("a failed delivery never transitions the Task")
 	}
 	async fn finish_authority(
@@ -1539,18 +1586,30 @@ struct Claims(Mutex<Option<Box<dyn aidash_application::ports::execution::termina
 impl TerminalRepository for Claims {
 	async fn claim_failure(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: i32,
 	) -> Result<Option<Box<dyn aidash_application::ports::execution::terminal::FailureScope>>> {
 		Ok(self.0.lock().unwrap().take())
 	}
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>> {
+	async fn pending_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<RunMetadata>> {
 		Ok(None)
 	}
-	async fn deliver_inputs(&self, _: &RunMetadata) -> Result<()> {
+	async fn deliver_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &RunMetadata,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
-	async fn defer_inputs(&self, _: Uuid) -> Result<()> {
+	async fn defer_inputs(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		panic!("no terminal input is pending")
 	}
 }

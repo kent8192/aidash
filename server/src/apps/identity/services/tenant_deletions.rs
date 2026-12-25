@@ -101,11 +101,15 @@ impl Steward {
 
 	/// Whether this steward could be allowed to delete the Tenant, read before
 	/// the deletion waits for the Tenant's running work.
-	async fn may_delete(&self, pool: &crate::database::native::Pool) -> Result<bool> {
+	async fn may_delete(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+	) -> Result<bool> {
 		match self {
 			Self::DeploymentAdministrator(_) => Ok(true),
 			Self::TenantAdministrator(administrator) => {
-				administrator.may_change(pool, TENANT_DELETE).await
+				administrator.may_change(outside, pool, TENANT_DELETE).await
 			}
 		}
 	}
@@ -249,6 +253,7 @@ impl TenantDeletions {
 	/// revoked. Its Plan Connections are then retired at OpenAI.
 	pub(crate) async fn delete(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -262,7 +267,9 @@ impl TenantDeletions {
 				Steward::DeploymentAdministrator(origin)
 			}
 			(Actor::Subject(identity), Some(origin)) => {
-				identity.check_binding(&self.runtime.store.pool).await?;
+				identity
+					.check_binding(outside, &self.runtime.store.pool)
+					.await?;
 				Steward::TenantAdministrator(self.tenant_administrator(identity, &origin, &tenant)?)
 			}
 			_ => {
@@ -273,11 +280,11 @@ impl TenantDeletions {
 		};
 		let f = &self.runtime;
 		let grace_days = f.config.tenancy.deletion_grace_days;
-		let exclusive = steward.may_delete(&f.store.pool).await?;
+		let exclusive = steward.may_delete(outside, &f.store.pool).await?;
 		let result = f
 			.store
 			.pool
-			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 				let authorized = steward.authorize(tx, &tenant, false, exclusive).await?;
 				let deletion =
 					tenant_deletions::record(tx, &tenant, steward.actor(), grace_days).await?;
@@ -290,7 +297,7 @@ impl TenantDeletions {
 			})
 			.await;
 		let deletion = steward.finish(f, result).await?;
-		retire_plan_connections(f, &tenant, &steward.administration_actor()).await;
+		retire_plan_connections(outside, f, &tenant, &steward.administration_actor()).await;
 		Ok(deletion.into())
 	}
 
@@ -299,11 +306,12 @@ impl TenantDeletions {
 	/// context selector; it is checked against that Tenant's frozen policy.
 	pub(crate) async fn restore(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		tenant: String,
 	) -> Result<TenantDeletionView> {
 		aidash_domain::policy::identifier(&tenant)?;
-		let steward = self.restorer(&headers, &tenant).await?;
+		let steward = self.restorer(outside, &headers, &tenant).await?;
 		let f = &self.runtime;
 		let scope = TenancyScope::tenant(&tenant)?;
 		let exclusive = steward.may_restore(&f.store.pool, &tenant).await?;
@@ -311,8 +319,8 @@ impl TenantDeletions {
 		// separate Control capacity while the claim is held.
 		// Each inner `f.store.pool` operation runs on an isolated root so it
 		// never shares the caller task holding the restoration_pool claim (ADR 0234).
-		let mut serialization = f.store.restoration_pool.begin(&scope).await?;
-		tenant_deletions::lock_restore(&mut serialization, &tenant).await?;
+		let mut serialization = f.store.restoration_pool.begin_with(outside, &scope).await?;
+		tenant_deletions::lock_restore(&mut **serialization, &tenant).await?;
 		let result = async {
 			let scope = TenancyScope::tenant(&tenant)?;
 			// Retiring at OpenAI cannot be undone, so it waits until this caller
@@ -364,12 +372,21 @@ impl TenantDeletions {
 			// works again: no Plan Connection outlives its Tenant's deletion, and
 			// a failure leaves the Tenant deleted (ADR 0007).
 			if let Some(service) = &f.store.oauth_connections {
-				service.retire_tenant(&tenant).await?;
+				let (service, tenant) = (service.clone(), tenant.clone());
+				crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move { service.retire_tenant(outside, &tenant).await })
+				})
+				.await
+				.map_err(|error| Error::Conflict(error.to_string()))??;
 			}
 			if let Some(service) = &f.store.plan_connections {
-				service
-					.retire_tenant(&tenant, &steward.administration_actor().decision_actor())
-					.await?;
+				let (service, tenant) = (service.clone(), tenant.clone());
+				let actor = steward.administration_actor().decision_actor();
+				crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move { service.retire_tenant(outside, &tenant, &actor).await })
+				})
+				.await
+				.map_err(|error| Error::Conflict(error.to_string()))??;
 			}
 			let result = {
 				let f = f.clone();
@@ -442,6 +459,7 @@ impl TenantDeletions {
 	/// retention loop, and is started here without waiting for the next sweep.
 	pub(crate) async fn purge_now(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -458,7 +476,7 @@ impl TenantDeletions {
 		let result = f
 			.store
 			.pool
-			.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+			.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 				// A purge that already started, or a deadline already past, is
 				// what this asks for; only a finished purge is refused.
 				if tenant_deletions::ended(tx, &tenant).await? == Some("tenant_purged") {
@@ -476,14 +494,18 @@ impl TenantDeletions {
 		let deletion = steward.finish(f, result).await?;
 		let store = f.store.clone();
 		let audit_days = f.config.tenancy.audit_retention_days;
-		let _ = crate::database::provider_io::spawn_detached_under(
+		let _ = crate::database::provider_io::spawn_detached_root_under(
 			store.run_drains.service_slot("tenant_purge"),
-			async move {
-				if let Err(error) =
-					crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
-				{
-					tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
-				}
+			move |outside| {
+				Box::pin(async move {
+					if let Err(error) = crate::apps::identity::services::tenant_purge::sweep(
+						outside, &store, audit_days,
+					)
+					.await
+					{
+						tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
+					}
+				})
 			},
 		);
 		Ok(deletion.into())
@@ -492,15 +514,20 @@ impl TenantDeletions {
 	/// The Deployment Administrator bearer token, a browser session in the
 	/// `deployment_administrator` context, or a browser session naming its
 	/// Mapping in the deleted Tenant. Subject Credentials never restore.
-	async fn restorer(&self, headers: &HeaderMap, tenant: &str) -> Result<Steward> {
+	async fn restorer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		headers: &HeaderMap,
+		tenant: &str,
+	) -> Result<Steward> {
 		let f = &self.runtime;
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
-			let origin = super::deployment_administrator_token::origin(f, token).await?;
+			let origin = super::deployment_administrator_token::origin(outside, f, token).await?;
 			return Ok(Steward::DeploymentAdministrator(origin));
 		}
 		let config = required_config(f)?;
-		let session = session_from_headers(f, headers).await?;
+		let session = session_from_headers(outside, f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
@@ -529,7 +556,7 @@ impl TenantDeletions {
 		let mapping =
 			f.store
 				.pool
-				.atomic(&TenancyScope::Tenant(named), async |tx| {
+				.atomic_with(outside, &TenancyScope::Tenant(named), async |tx| {
 					DashboardMapping::find(tx, id).await
 				})
 				.await?
@@ -551,7 +578,7 @@ impl TenantDeletions {
 			tenant: mapping.tenant,
 			subject: mapping.subject,
 		};
-		identity.check_binding(&f.store.pool).await?;
+		identity.check_binding(outside, &f.store.pool).await?;
 		Ok(Steward::TenantAdministrator(
 			self.tenant_administrator(identity, &origin, tenant)?,
 		))
@@ -587,9 +614,14 @@ fn event<'a>(action: &'a str, tenant: &'a str) -> AdministrationEvent<'a> {
 /// 0007). The deletion already committed, so a failure is logged rather than
 /// reported; a connection left behind cannot serve calls while the Tenant is
 /// deleted, and a restore retires it before the Tenant works again.
-async fn retire_plan_connections(f: &Federation, tenant: &str, actor: &AdministrationActor) {
+async fn retire_plan_connections(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	actor: &AdministrationActor,
+) {
 	if let Some(service) = &f.store.oauth_connections
-		&& service.retire_tenant(tenant).await.is_err()
+		&& service.retire_tenant(outside, tenant).await.is_err()
 	{
 		tracing::warn!("OAuth Connections of a deleted Tenant were not all retired");
 	}
@@ -597,7 +629,7 @@ async fn retire_plan_connections(f: &Federation, tenant: &str, actor: &Administr
 		return;
 	};
 	if service
-		.retire_tenant(tenant, &actor.decision_actor())
+		.retire_tenant(outside, tenant, &actor.decision_actor())
 		.await
 		.is_err()
 	{

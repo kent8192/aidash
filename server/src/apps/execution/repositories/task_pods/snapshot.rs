@@ -99,9 +99,12 @@ impl Snapshot {
 		}
 	}
 
-	pub async fn entries(&self) -> Result<BTreeMap<String, Entry>> {
+	pub async fn entries(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<BTreeMap<String, Entry>> {
 		Ok(self
-			.archive()
+			.archive(outside)
 			.await?
 			.members()
 			.await?
@@ -112,27 +115,22 @@ impl Snapshot {
 
 	/// The Runner stages no copy, so the server spools the archive once and
 	/// reads members from the spool.
-	async fn archive(&self) -> Result<&VerifiedSpool> {
+	async fn archive(&self, outside: &mut aidash_application::OutsideTx) -> Result<&VerifiedSpool> {
 		self.archive
 			.get_or_try_init(|| async {
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| {
-						let reader = self
-							.runner
-							.snapshot_stream(
-								outside,
-								&aidash_application::ports::capabilities::runner::stint_snapshot(
-									self.id,
-									self.claim_uid.as_deref(),
-								),
-								&self.binding,
-							)
-							.await
-							.map_err(external)?;
-						VerifiedSpool::fill(self.budget.clone(), reader, None).await
-					},
-				))
-				.await
+				let reader = self
+					.runner
+					.snapshot_stream(
+						outside,
+						&aidash_application::ports::capabilities::runner::stint_snapshot(
+							self.id,
+							self.claim_uid.as_deref(),
+						),
+						&self.binding,
+					)
+					.await
+					.map_err(external)?;
+				VerifiedSpool::fill(self.budget.clone(), reader, None).await
 			})
 			.await
 	}

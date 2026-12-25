@@ -504,10 +504,10 @@ struct Repository {
 }
 #[async_trait::async_trait]
 impl PodOperationRepository for Repository {
-	async fn pending(&self) -> Result<Vec<Uuid>> {
+	async fn pending(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		Ok(vec![self.operation.lock().unwrap().id])
 	}
-	async fn load(&self, _: Uuid) -> Result<PodOperation> {
+	async fn load(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<PodOperation> {
 		Ok(self.operation.lock().unwrap().clone())
 	}
 	async fn context(&self, _: &mut crate::OutsideTx, _: &PodOperation) -> Result<PodContext> {

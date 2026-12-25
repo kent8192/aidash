@@ -23,3 +23,11 @@ for private calculations and the conditions for replacing a long lease.
 They qualify the original lifetime guarantee above. Keep the shared
 lease wherever withdrawal cannot be enforced and confirmed. Admission,
 connection accounting and ordered adoption still cover the entire batch.
+
+## Amendment on 2026-12-24 for steps without tool calls
+
+Only a step that calls tools, or takes up a call that waited for its operation, holds the lease. Every other step, the one that ends the Run with an answer included, commits its admission and proves the Run's authority again in each short transaction ([ADR 0234](0234-enforce-transaction-boundaries-and-task-isolation-at-compile-time.md)).
+
+Most calls run to their end under the lease, so a withdrawal waits for them. A call that first has to read stored bytes, embed a query or have a Pod placed gives the lease up for that work and proves the authority again when it takes the lease back. This was already so before this amendment. The other calls of its batch wait until the lease is back. A withdrawal can land during that work. The call is then refused, the Run pauses, and nothing of the call is adopted.
+
+A call that is itself a request to a service or the Runner gives the lease up as well, once it is admitted: a registered HTTP or MCP tool, `http_get`, page reading, an Agent Browser tool, a tool of a plugin's stdio server and a Journal Query. A withdrawal no longer waits for these calls, because no transaction may stay open around them ([ADR 0224](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md)). A withdrawal that lands meanwhile cannot take back what was sent. The Run pauses and does not adopt the answer, and the call stays recorded as started. When the Run goes on, a call that is safe to repeat is sent again; any other is settled as one whose outcome is unknown. A round with a plugin's remote MCP server still runs under the lease lent to its task.

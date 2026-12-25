@@ -508,7 +508,7 @@ pub async fn drive(
 	repository: &dyn ReferenceRepository,
 	id: Uuid,
 ) -> Result<()> {
-	let snapshot = repository.snapshot(id).await?;
+	let snapshot = repository.snapshot(outside, id).await?;
 	let (limits, mut record) = repository.read_for_drive(outside, &snapshot, id).await?;
 	let mut scope = Extraction {
 		repository,
@@ -757,7 +757,7 @@ pub async fn sweep(
 	repository: &dyn ReferenceRepository,
 	cursor: &mut Cursor,
 ) -> Result<()> {
-	let ids = repository.active(cursor.active).await?;
+	let ids = repository.active(outside, cursor.active).await?;
 	if ids.is_empty() {
 		cursor.active = Uuid::nil();
 	}
@@ -768,7 +768,7 @@ pub async fn sweep(
 			outside.continue_after(error)?;
 		}
 	}
-	let receipts = repository.receipts(cursor.receipt).await?;
+	let receipts = repository.receipts(outside, cursor.receipt).await?;
 	cursor.receipt = lifecycle::next_receipt_cursor(&receipts);
 	for (id, data) in receipts {
 		// One unreadable row must not hold back the rest of the batch.
@@ -807,7 +807,7 @@ pub async fn sweep(
 			_ => reacknowledge(outside, repository, operation, &path, Some(digest)).await,
 		};
 		if acknowledged {
-			repository.acknowledge(id).await?;
+			repository.acknowledge(outside, id).await?;
 		}
 	}
 	Ok(())

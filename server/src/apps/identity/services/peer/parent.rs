@@ -49,15 +49,19 @@ fn pinned(record: &Record, run: &RunMetadata) -> Result<Description> {
 /// The callback can itself inspect this deployment, including in process.
 /// Release the discovery read before asking. A missing or replaced admission
 /// cannot transfer this reply to another worker.
-pub(crate) async fn prepare(f: &Federation, run: &Run) -> Result<Option<Box<Prepared>>> {
+pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+) -> Result<Option<Box<Prepared>>> {
 	if !run.is_local(f.store.deployment.as_str()) {
 		return Ok(None);
 	}
-	let scope = f.store.run_tenancy(run.id).await?;
+	let scope = f.store.run_tenancy(outside, run.id).await?;
 	let candidate = f
 		.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let Some((card, id)) = teams::node_input_candidate(&mut **tx, &run.metadata()).await?
 			else {
 				return Ok(None);
@@ -70,7 +74,7 @@ pub(crate) async fn prepare(f: &Federation, run: &Run) -> Result<Option<Box<Prep
 		})
 		.await?;
 	match candidate {
-		Some(record) => Ok(Some(describe(f, record).await)),
+		Some(record) => Ok(Some(describe(outside, f, record).await)),
 		None => Ok(None),
 	}
 }
@@ -86,7 +90,11 @@ pub(crate) async fn discover(
 	Ok(record)
 }
 
-pub(crate) async fn describe(f: &Federation, record: Record) -> Box<Prepared> {
+pub(crate) async fn describe(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	record: Record,
+) -> Box<Prepared> {
 	let Record {
 		id: run,
 		node: receiver,
@@ -95,6 +103,7 @@ pub(crate) async fn describe(f: &Federation, record: Record) -> Box<Prepared> {
 		..
 	} = record;
 	let reply = admission::described(
+		outside,
 		&crate::bootstrap::peer_admission_repository(f),
 		&receiver,
 		&source,
@@ -311,7 +320,7 @@ pub(crate) async fn require(
 	};
 	let rejected = owner.reject_worker(error).await;
 	if let Some(id) = retire {
-		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
+		SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
 	}
 	Err(rejected.err().unwrap_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::AuthorityChanged,

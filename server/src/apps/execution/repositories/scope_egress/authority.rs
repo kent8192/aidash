@@ -79,6 +79,7 @@ impl ScratchAuthority {
 
 	async fn issue(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &'static str,
 		tenant: &str,
 		space: Uuid,
@@ -91,7 +92,7 @@ impl ScratchAuthority {
 		// ADR 0234).
 		self.store
 			.control_pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				credentials::Owner {
 					kind,
 					tenant,
@@ -110,6 +111,7 @@ impl ScratchAuthority {
 	/// The Run's credential this process holds, or a new one (#1822).
 	async fn reuse(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &'static str,
 		tenant: &str,
 		space: Uuid,
@@ -120,27 +122,37 @@ impl ScratchAuthority {
 		if let Some(credential) = cache.cached(&key, std::time::Instant::now()) {
 			return Ok(credential);
 		}
-		let credential = self.issue(kind, tenant, space, run).await?;
+		let credential = self.issue(outside, kind, tenant, space, run).await?;
 		Ok(cache.keep(key, credential, std::time::Instant::now()))
 	}
-	pub async fn credential(&self, tenant: &str, space: Uuid, run: Uuid) -> crate::Result<String> {
-		self.reuse(credentials::RUN, tenant, space, run).await
-	}
-	pub async fn browser_credential(
+	pub async fn credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 		run: Uuid,
 	) -> crate::Result<String> {
-		self.reuse(credentials::BROWSER, tenant, space, run).await
+		self.reuse(outside, credentials::RUN, tenant, space, run)
+			.await
+	}
+	pub async fn browser_credential(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		space: Uuid,
+		run: Uuid,
+	) -> crate::Result<String> {
+		self.reuse(outside, credentials::BROWSER, tenant, space, run)
+			.await
 	}
 	pub async fn preparation_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 		operation: Uuid,
 	) -> crate::Result<String> {
-		self.issue(credentials::PREPARATION, tenant, space, operation)
+		self.issue(outside, credentials::PREPARATION, tenant, space, operation)
 			.await
 	}
 

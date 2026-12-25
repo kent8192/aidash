@@ -11,12 +11,13 @@ use aidash_application::{
 	},
 	recovery::{ExecutionFailure, StepFailure},
 	repeats::{Repeats, Report},
-	task_group::{AdmittedRun, ChildContext, RunDrains},
+	task_group::{AdmittedRun, ChildContext, DrainSupervisor, RunDrains},
 };
 use futures_util::FutureExt as _;
 use std::{
 	future::Future,
 	panic::{AssertUnwindSafe, resume_unwind},
+	pin::Pin,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -225,7 +226,7 @@ pub async fn advance_admitted(
 ) -> Result<()> {
 	// Every line logged during the step names the Run and its Tenant, so an
 	// administrator can name both in a Safety Stop (ADR 0101).
-	let tenant = scope.tenant().await.unwrap_or_default();
+	let tenant = scope.tenant(outside).await.unwrap_or_default();
 	let (run_id, task_id, phase, step) = {
 		let metadata = scope.metadata();
 		(
@@ -313,12 +314,12 @@ async fn advance_step(
 	// A commit during the step has already failed it with Stale, or is reported
 	// here: either way the step's own result says what happened, and its
 	// recovery below must run from the fresh epoch (ADR 0153).
-	match scope.resume_visibility().await {
+	match scope.resume_visibility(outside).await {
 		Ok(()) | Err(Error::VisibilityChanged) => {}
 		Err(error) => return Err(error),
 	}
 	if let Some(busy) = placement {
-		scope.defer_placement(token, busy.space).await?;
+		scope.defer_placement(outside, token, busy.space).await?;
 		timings::outcome("placement_wait");
 		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
 		return Ok(());
@@ -352,8 +353,14 @@ async fn advance_step(
 				failure: scope.classify_failure(error),
 			}
 		};
-		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
-			.await?
+		if crate::recovery::recover(
+			outside,
+			scope.recovery_store(),
+			token,
+			failure,
+			chrono::Utc::now(),
+		)
+		.await?
 		{
 			metrics::counter!("aidash_worker_retries_total").increment(1);
 		}
@@ -368,10 +375,10 @@ pub async fn failure_once(
 	seconds: i32,
 ) -> Result<bool> {
 	let token = Uuid::new_v4();
-	let Some(mut scope) = repository.claim_failure(token, seconds).await? else {
+	let Some(mut scope) = repository.claim_failure(outside, token, seconds).await? else {
 		return Ok(false);
 	};
-	if terminal::finish_cancelled(scope.as_mut()).await? {
+	if terminal::finish_cancelled(outside, scope.as_mut()).await? {
 		return Ok(true);
 	}
 	let metadata = scope.metadata();
@@ -385,10 +392,10 @@ pub async fn failure_once(
 			outside,
 			admitted,
 			task_scope,
-			move |_child| {
+			move |child| {
 				Box::pin(async move {
 					scope.rebind_visibility();
-					let result = terminal::deliver(scope.as_mut()).await;
+					let result = terminal::deliver(child, scope.as_mut()).await;
 					Ok((scope, result))
 				})
 			},
@@ -417,7 +424,7 @@ async fn terminal_once(
 	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
-	terminal::pending(repository).await
+	terminal::pending(outside, repository).await
 }
 
 pub async fn deliver_terminal_until(
@@ -454,13 +461,18 @@ pub async fn deliver_terminal_until(
 const TERMINAL_IDLE: Duration = Duration::from_millis(250);
 
 /// A failed committed-state observation never cancels an inference request.
-pub async fn wait_for_cancellation(leases: &dyn WorkerLeases, run: Uuid) -> Result<()> {
+pub async fn wait_for_cancellation(
+	outside: &mut aidash_application::OutsideTx,
+	leases: &dyn WorkerLeases,
+	run: Uuid,
+) -> Result<()> {
 	loop {
-		match worker::cancellation_requested(leases, run).await {
+		match worker::cancellation_requested(outside, leases, run).await {
 			Ok(true) => return Ok(()),
 			Ok(false) => {}
 			Err(error) => {
-				tracing::warn!(run_id = %run, %error, "inference cancellation poll failed; retrying")
+				tracing::warn!(run_id = %run, %error, "inference cancellation poll failed; retrying");
+				outside.continue_after(error)?;
 			}
 		}
 		tokio::time::sleep(Duration::from_millis(250)).await;
@@ -489,7 +501,9 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(activation_sup.clone()),
-		move |child| Box::pin(run_activation.run(child, run_stopping)),
+		restarting(activation_sup.clone(), move |child| {
+			Box::pin(run_activation.clone().run(child, run_stopping.clone()))
+		}),
 	) {
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
 		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
@@ -499,15 +513,15 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(terminal_sup.clone()),
-		move |child| {
+		restarting(terminal_sup.clone(), move |child| {
 			Box::pin(deliver_terminal_until(
 				child,
-				terminal,
-				leases,
+				terminal.clone(),
+				leases.clone(),
 				seconds,
-				term_stopping,
+				term_stopping.clone(),
 			))
-		},
+		}),
 	) {
 		background.abort_and_join().await;
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
@@ -532,6 +546,49 @@ pub async fn run_worker(
 	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 	result
 }
+
+/// Child work that starts over on a task and token of its own when a database
+/// session of the last one ended unconfirmed. Each task is under `supervisor`,
+/// which the caller drains.
+fn restarting(
+	supervisor: DrainSupervisor,
+	work: impl for<'a> Fn(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + Sync + 'static,
+) -> impl for<'a> FnOnce(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + 'static {
+	let work = Arc::new(work);
+	move |outside| {
+		Box::pin(async move {
+			loop {
+				let work = Arc::clone(&work);
+				let mut group = TaskGroup::new();
+				group
+					.try_spawn_root_with_context(
+						outside,
+						ChildContext::new().abort_under(supervisor.clone()),
+						move |child| {
+							Box::pin(async move {
+								let ended = work(&mut *child).await;
+								(ended, child.is_usable())
+							})
+						},
+					)
+					.map_err(|error| Error::Conflict(error.to_string()))?;
+				let Some(output) = group.join_first_unless_draining().await else {
+					return Ok(());
+				};
+				output.apply_refusal_note();
+				match output.value {
+					(Err(error), false) => {
+						tracing::warn!(%error, "a database session ended unconfirmed; its loop starts over");
+						tokio::time::sleep(Duration::from_secs(1)).await;
+					}
+					(ended, _) => return ended,
+				}
+			}
+		})
+	}
+}
+
+type ChildWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 async fn stopped(receiver: &mut watch::Receiver<bool>) {
 	while !*receiver.borrow_and_update() {

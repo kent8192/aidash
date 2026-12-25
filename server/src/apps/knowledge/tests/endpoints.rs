@@ -3,6 +3,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::knowledge::models::{
 	SemanticCollection, SemanticEntry, SemanticHistory, SemanticIndexe, SemanticPoint,
 };
+use aidash_server::database::test_root;
 use aidash_server::semantic::worker;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
@@ -589,10 +590,29 @@ async fn corpus_digest_changes_with_entries_but_not_with_the_index_revision(
 	let index = format!("/api/threads/{thread}/semantic/index");
 	let participant = Some(Uuid::new_v4());
 	let digest = || {
-		aidash_server::semantic::services::corpus_digest(store, &TEST_FIXTURE, thread, participant)
+		test_root(async |outside| {
+			aidash_server::semantic::services::corpus_digest(
+				outside,
+				store,
+				&TEST_FIXTURE,
+				thread,
+				participant,
+			)
+			.await
+		})
 	};
-	let unbound =
-		|| aidash_server::semantic::services::corpus_digest(store, &TEST_FIXTURE, thread, None);
+	let unbound = || {
+		test_root(async |outside| {
+			aidash_server::semantic::services::corpus_digest(
+				outside,
+				store,
+				&TEST_FIXTURE,
+				thread,
+				None,
+			)
+			.await
+		})
+	};
 	let empty = digest().await.unwrap();
 	// Act
 	assert_json(member.post(&entries, &json!({"key":"memory","expected_revision":0,"source":{"kind":"memory","text":"first"},"metadata":{}}), "json").await.unwrap(), 200);

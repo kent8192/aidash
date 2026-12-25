@@ -1,8 +1,7 @@
 //! Requester-only OAuth loopback relay for External Agent sign-in (ADR 0187).
 
-use aidash_application::ports::{
-	authorization::ExecutionGrantRepository as _,
-	capabilities::{execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _},
+use aidash_application::ports::capabilities::{
+	execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _,
 };
 use aidash_domain::external_agent::{
 	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
@@ -24,7 +23,7 @@ use super::{
 use crate::{
 	Error, Result,
 	apps::identity::{
-		repositories::execution::Grants,
+		repositories::execution::Grant,
 		services::{access::Access, identity::Actor},
 	},
 	federation::Federation,
@@ -46,11 +45,7 @@ async fn authorize_request(
 			.await?
 			.filter(|row| row.kind == SIGN_IN_REQUEST_KIND)
 			.ok_or_else(|| Error::NotFound("External Agent sign-in unavailable".into()))?;
-		let grant = Grants {
-			store: &runtime.store,
-		}
-		.grant(row.run_id)
-		.await?;
+		let grant = Grant::lookup(&mut **access.tx, row.run_id).await?;
 		if grant
 			.filter(|grant| grant.tenant == identity.tenant)
 			.map(|grant| grant.root_subject)

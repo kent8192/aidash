@@ -1,6 +1,7 @@
 //! Fixtures create Tenants under fixed names, which the Tenant creation API
 //! never does: it assigns them (ADR 0050). These write the root record a
 //! Tenant needs before its first policy, as the API's creation steps would.
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 
 // Some isolated test binaries use just this fixture and others use both.
@@ -26,10 +27,16 @@ pub fn fixture_node(deployment: &str, tenant: &str) -> aidash_domain::nodes::Nod
 #[allow(dead_code)]
 pub async fn tenant_root(f: &Federation, name: &str) {
 	tenant_root_in(f.store.pool.fixture_driver(), name).await;
-	f.registry
-		.seed(&aidash_domain::tenancy::TenantName::new(name).unwrap())
-		.await
-		.expect("the built-in definitions are seeded");
+	aidash_server::database::test_root(async |outside| {
+		f.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(name).unwrap(),
+			)
+			.await
+	})
+	.await
+	.expect("the built-in definitions are seeded");
 }
 
 #[allow(dead_code)]
@@ -178,11 +185,14 @@ pub async fn tenant_scope(
 	)
 	.await
 	.expect("the Tenant policy is written");
-	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
-		.unwrap()
-		.seed(&tenant)
-		.await
-		.expect("the built-in definitions are seeded");
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+			.unwrap()
+			.seed(outside, &tenant)
+			.await
+	})
+	.await
+	.expect("the built-in definitions are seeded");
 	scope
 }
 
@@ -212,13 +222,12 @@ pub async fn local_run(
 		&agent.version,
 	);
 	if task.owner.as_deref() != Some(owner.as_str()) {
-		store
-			.claim(scope, task.id, task.revision, &owner, agent)
-			.await
+		test_root(async |outside| store
+			.claim(outside, scope, task.id, task.revision, &owner, agent)
+			.await).await
 			.expect("the local Run is queued; build the Store with `.with_cache_salt(Some(tenant_roots::cache_salt()))`");
 	}
-	store
-		.runs(scope)
+	test_root(async |outside| store.runs(outside, scope).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -369,10 +378,13 @@ async fn run_with_ids(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	store
-		.run(&aidash_application::tenancy::TEST_FIXTURE, id)
-		.await
-		.expect("the fixture Run is readable")
+	test_root(async |outside| {
+		store
+			.run(outside, &aidash_application::tenancy::TEST_FIXTURE, id)
+			.await
+	})
+	.await
+	.expect("the fixture Run is readable")
 }
 
 #[allow(dead_code)]
@@ -391,13 +403,16 @@ pub async fn subject_credential(
 	tenant: &str,
 	subject: &str,
 ) -> String {
-	aidash_server::apps::identity::services::subject_credential_command::issue(
+	test_root(async |outside| {
+		aidash_server::apps::identity::services::subject_credential_command::issue(outside,
 		&store.pool,
 		tenant,
 		subject,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LIFETIME_SECONDS,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LABEL,
 	)
+	.await
+	})
 	.await
 	.expect("the Subject Credential is issued")
 	.token
@@ -412,13 +427,16 @@ pub async fn issued_credential(
 	tenant: &str,
 	subject: &str,
 ) -> serde_json::Value {
-	let issued = aidash_server::apps::identity::services::subject_credential_command::issue(
+	let issued = test_root(async |outside| {
+		aidash_server::apps::identity::services::subject_credential_command::issue(outside,
 		&store.pool,
 		tenant,
 		subject,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LIFETIME_SECONDS,
 		aidash_server::apps::identity::services::subject_credential_command::DEFAULT_LABEL,
 	)
+	.await
+	})
 	.await
 	.expect("the Subject Credential is issued");
 	serde_json::to_value(issued).expect("the issued credential serializes")
@@ -470,7 +488,11 @@ pub async fn approve_agent_on(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot(tenant).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	let subject = aidash_server::domain::qualified_agent(node, &agent.id, &agent.version);
 	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
 	if bundle["subjects"].get(&subject).is_none() {
@@ -497,11 +519,13 @@ pub async fn approve_agent_on(
 		{
 			continue;
 		}
-		let entry = f
-			.registry
-			.get(&name, &reference.id, &reference.version)
-			.await
-			.expect("an approved graph is registered in its Tenant");
+		let entry = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(outside, &name, &reference.id, &reference.version)
+				.await
+		})
+		.await
+		.expect("an approved graph is registered in its Tenant");
 		pending.extend(
 			aidash_application::authorization::catalog::approvals::dependencies(
 				&entry,
@@ -512,14 +536,15 @@ pub async fn approve_agent_on(
 		order.push(reference);
 	}
 	for reference in order.into_iter().rev() {
-		let current = authorization
-			.catalog(tenant, &node.node)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|binding| {
-				binding.entry_id == reference.id && binding.entry_version == reference.version
-			});
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.catalog(outside, tenant, &node.node).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|binding| {
+			binding.entry_id == reference.id && binding.entry_version == reference.version
+		});
 		if current.as_ref().is_some_and(|binding| binding.enabled) {
 			continue;
 		}
@@ -552,13 +577,19 @@ pub async fn admitted_run(
 	subject_claim(f, tenant, task, agent)
 		.await
 		.expect("the subject admits the Run");
-	f.store
-		.runs(&aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap())
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task.id)
-		.expect("admission queues a Run")
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.runs(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task.id)
+	.expect("admission queues a Run")
 }
 
 /// The Tenant's subject `alice` claims `task` for `agent`, as the claim route does.
@@ -572,13 +603,20 @@ pub async fn subject_claim(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let token = authorization
-		.issue_credential(tenant, "alice", 3600, "deployment_administrator")
+	let token = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.token;
+	let aidash_server::authorization::identity::Actor::Subject(identity) =
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &token).await
+		})
 		.await
 		.unwrap()
-		.token;
-	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&token).await.unwrap()
 	else {
 		panic!("a Subject Credential authenticates a subject")
 	};
@@ -605,7 +643,11 @@ pub async fn replace_policy(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: store.pool.clone(),
 	};
-	let current = authorization.snapshot(tenant).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, tenant).await
+	})
+	.await
+	.unwrap();
 	let existing = serde_json::to_value(&current.bundle).unwrap();
 	for (name, subject) in existing["subjects"].as_object().unwrap() {
 		if subject["kind"] == "agent" && bundle["subjects"].get(name).is_none() {

@@ -88,12 +88,15 @@ async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_wo
 		"The Thread has ended and the draft could not be written."
 	);
 	assert_eq!(snapshot().await, before);
-	let after = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, ended.id)
-		.await
-		.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, ended.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.phase(), RunPhase::Completed);
 }
 
@@ -180,12 +183,15 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
 	assert_eq!(result["version"], "1.0.0");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let entry = scenario
-		.runtime
-		.registry
-		.get(&tenant, id, "1.0.0")
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.registry
+			.get(outside, &tenant, id, "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(entry.name["en"], "First draft name");
 	assert_eq!(entry.kind, "playbook");
 	let tasks = entry.config["tasks"].as_array().unwrap();

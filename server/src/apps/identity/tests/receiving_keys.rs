@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)] // This fixture verifies persisted key transitions.
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use common::{bootstrap, cleanup};
 use serde_json::{Value, json};
@@ -186,7 +187,10 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	assert_eq!(status, 200, "{first}");
 	let body = subject_first;
 
-	let before = f.receiving_keys(&owner).await.unwrap().unwrap();
+	let before = test_root(async |outside| f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 
 	let bad = token(
 		&next,
@@ -203,7 +207,13 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	)
 	.await;
 	assert_eq!(post(&app, &bad, &body).await.0, 401);
-	assert_eq!(f.receiving_keys(&owner).await.unwrap().unwrap(), before);
+	assert_eq!(
+		test_root(async |outside| f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
+		before
+	);
 	let raw = token(
 		&next,
 		&sender.to_string(),
@@ -220,15 +230,25 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	.await;
 	let (status, page) = post(&app, &raw, &body).await;
 	assert_eq!(status, 200, "{page}");
-	let learned = f.receiving_keys(&owner).await.unwrap().unwrap();
+	let learned = test_root(async |outside| f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(learned.keys.current.key_id.as_str(), next.kid());
 	assert_eq!(learned.keys_revision, before.keys_revision + 1);
 	assert_eq!(
-		f.registration(&TenantName::new("acme").unwrap(), &receiver.node, &sender)
-			.await
-			.unwrap()
-			.unwrap()
-			.revision,
+		test_root(async |outside| f
+			.registration(
+				outside,
+				&TenantName::new("acme").unwrap(),
+				&receiver.node,
+				&sender
+			)
+			.await)
+		.await
+		.unwrap()
+		.unwrap()
+		.revision,
 		1
 	);
 	// The same token again is a replay and is refused (#989). A fresh token
@@ -251,7 +271,13 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	.await;
 	let (status, page) = post(&app, &duplicate, &body).await;
 	assert_eq!(status, 200, "{page}");
-	assert_eq!(f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
+	assert_eq!(
+		test_root(async |outside| f.receiving_keys(outside, &owner).await)
+			.await
+			.unwrap()
+			.unwrap(),
+		learned
+	);
 	let history: i64 =
 		sqlx::query_scalar("SELECT count(*) FROM node_registration_history WHERE tenant='acme'")
 			.fetch_one(f.store.pool.fixture_driver())
@@ -289,16 +315,20 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 		path: "/scoped/discover",
 		body: body_bytes.as_bytes(),
 	};
-	let admitted = inbound::accept(
-		inbound::Inbound {
-			receiver: receiver.clone(),
-			sender: sender.clone(),
-			subject: "source-subject".into(),
-			proof: inbound::Proof::Token(raw),
-		},
-		&digest,
-		&clock,
-	)
+	let admitted = aidash_server::database::test_root(async |outside| {
+		inbound::accept(
+			outside,
+			inbound::Inbound {
+				receiver: receiver.clone(),
+				sender: sender.clone(),
+				subject: "source-subject".into(),
+				proof: inbound::Proof::Token(raw),
+			},
+			&digest,
+			&clock,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(admitted.sender, sender);
@@ -317,7 +347,8 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 	)
 	.await;
 	assert!(matches!(
-		inbound::accept(
+		aidash_server::database::test_root(async |outside| inbound::accept(
+			outside,
 			inbound::Inbound {
 				receiver: receiver.clone(),
 				sender: sender.clone(),
@@ -327,6 +358,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 			&digest,
 			&clock
 		)
+		.await)
 		.await,
 		Err(aidash_application::Error::Unauthorized)
 	));
@@ -352,7 +384,10 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 		node: source.receiver.node.clone(),
 		source_node: NodeAddress::parse(&source.address()).unwrap(),
 	};
-	let initial = f.receiving_keys(&owner).await.unwrap().unwrap();
+	let initial = test_root(async |outside| f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	let next = successor();
 	let mut candidate = initial.keys.clone();
 	candidate
@@ -368,16 +403,41 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 		)
 		.unwrap();
 	let (one, two) = tokio::join!(
-		f.advance_keys(&owner, initial.keys_revision, 1, &candidate),
-		f.advance_keys(&owner, initial.keys_revision, 1, &candidate)
-	);
-	assert_ne!(one.unwrap(), two.unwrap(), "exactly one CAS wins");
-	let current = f.receiving_keys(&owner).await.unwrap().unwrap();
-	assert_eq!(current.keys_revision, initial.keys_revision + 1);
-	assert!(
-		!f.advance_keys(&owner, initial.keys_revision, 1, &candidate)
+		async {
+			tokio::spawn({
+				let (f, owner, revision, candidate) = (
+					f.clone(),
+					owner.clone(),
+					initial.keys_revision,
+					candidate.clone(),
+				);
+				async move {
+					test_root(async |outside| {
+						f.advance_keys(outside, &owner, revision, 1, &candidate)
+							.await
+					})
+					.await
+				}
+			})
 			.await
 			.unwrap()
+		},
+		test_root(async |outside| f
+			.advance_keys(outside, &owner, initial.keys_revision, 1, &candidate)
+			.await)
+	);
+	assert_ne!(one.unwrap(), two.unwrap(), "exactly one CAS wins");
+	let current = test_root(async |outside| f.receiving_keys(outside, &owner).await)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(current.keys_revision, initial.keys_revision + 1);
+	assert!(
+		!test_root(async |outside| f
+			.advance_keys(outside, &owner, initial.keys_revision, 1, &candidate)
+			.await)
+		.await
+		.unwrap()
 	);
 
 	let name = NodeName::derived("permission-edit").to_string();
@@ -431,9 +491,12 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 	let owned_owner = edit_owner.clone();
 	let owned_candidate = candidate.clone();
 	let advancement = tokio::spawn(async move {
-		owned_f
-			.advance_keys(&owned_owner, 1, 1, &owned_candidate)
-			.await
+		test_root(async |outside| {
+			owned_f
+				.advance_keys(outside, &owned_owner, 1, 1, &owned_candidate)
+				.await
+		})
+		.await
 	});
 	common::wait_for_blocked(&f.store.pool, pid, 1).await;
 	let mut input = source.remote.registration(&name);
@@ -449,7 +512,10 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 	assert_eq!(edited["key_id"], next.kid());
 	assert_eq!(edited["revision"], 2);
 	assert_eq!(edited["atomic_transactions"], true);
-	let retained = f.receiving_keys(&edit_owner).await.unwrap().unwrap();
+	let retained = test_root(async |outside| f.receiving_keys(outside, &edit_owner).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(retained.keys.current.key_id.as_str(), next.kid());
 	assert_eq!(retained.keys_revision, 2);
 
@@ -482,14 +548,18 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 				.await
 				.unwrap();
 				assert!(
-					!f.advance_keys(&scoped_owner, 1, 1, &candidate)
-						.await
-						.unwrap()
+					!test_root(async |outside| f
+						.advance_keys(outside, &scoped_owner, 1, 1, &candidate)
+						.await)
+					.await
+					.unwrap()
 				);
 				assert!(
-					f.advance_keys(&scoped_owner, 1, 2, &candidate)
-						.await
-						.unwrap()
+					test_root(async |outside| f
+						.advance_keys(outside, &scoped_owner, 1, 2, &candidate)
+						.await)
+					.await
+					.unwrap()
 				);
 			}
 			"keys_revision" => {
@@ -501,14 +571,18 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 				.await
 				.unwrap();
 				assert!(
-					!f.advance_keys(&scoped_owner, 1, 1, &candidate)
-						.await
-						.unwrap()
+					!test_root(async |outside| f
+						.advance_keys(outside, &scoped_owner, 1, 1, &candidate)
+						.await)
+					.await
+					.unwrap()
 				);
 				assert!(
-					f.advance_keys(&scoped_owner, 2, 1, &candidate)
-						.await
-						.unwrap()
+					test_root(async |outside| f
+						.advance_keys(outside, &scoped_owner, 2, 1, &candidate)
+						.await)
+					.await
+					.unwrap()
 				);
 			}
 			_ => {
@@ -528,31 +602,46 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 				let owned_owner = scoped_owner.clone();
 				let owned_candidate = candidate.clone();
 				let stale = tokio::spawn(async move {
-					owned_f
-						.advance_keys(&owned_owner, 1, 1, &owned_candidate)
-						.await
+					test_root(async |outside| {
+						owned_f
+							.advance_keys(outside, &owned_owner, 1, 1, &owned_candidate)
+							.await
+					})
+					.await
 				});
 				common::wait_for_blocked(&f.store.pool, pid, 1).await;
 				writer.commit().await.unwrap();
 				assert!(!stale.await.unwrap().unwrap(), "{failure}");
 				if failure == "disable" {
 					assert!(
-						!f.advance_keys(&scoped_owner, 1, 2, &candidate)
-							.await
-							.unwrap()
+						!test_root(async |outside| f
+							.advance_keys(outside, &scoped_owner, 1, 2, &candidate)
+							.await)
+						.await
+						.unwrap()
 					);
 					assert_eq!(
-						f.receiving_keys(&scoped_owner).await.unwrap().unwrap().keys,
+						test_root(async |outside| f.receiving_keys(outside, &scoped_owner).await)
+							.await
+							.unwrap()
+							.unwrap()
+							.keys,
 						initial.keys
 					);
 				} else {
 					assert!(
-						!f.advance_keys(&scoped_owner, 2, 1, &candidate)
-							.await
-							.unwrap()
+						!test_root(async |outside| f
+							.advance_keys(outside, &scoped_owner, 2, 1, &candidate)
+							.await)
+						.await
+						.unwrap()
 					);
 					assert_eq!(
-						f.receiving_keys(&scoped_owner).await.unwrap().unwrap().keys,
+						test_root(async |outside| f.receiving_keys(outside, &scoped_owner).await)
+							.await
+							.unwrap()
+							.unwrap()
+							.keys,
 						quarantined
 					);
 				}

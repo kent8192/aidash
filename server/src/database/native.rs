@@ -165,6 +165,18 @@ impl Pool {
 	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
 		&self.cross_cell
 	}
+	/// A transaction that a rival of the test holds. It counts for a task of its
+	/// own, so the test may go on to call what needs its task free of transactions.
+	#[cfg(debug_assertions)]
+	pub async fn begin_elsewhere(
+		&self,
+		scope: &aidash_application::tenancy::TenancyScope,
+	) -> Result<Transaction> {
+		let (pool, scope) = (self.clone(), scope.clone());
+		tokio::spawn(async move { pool.begin(&scope).await })
+			.await
+			.expect("the rival's task")
+	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
 	/// [`super::scope::test_fixture_driver`].
@@ -983,7 +995,8 @@ pub(crate) async fn with_disposal_fence<T>(
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
 ) -> Result<T> {
 	outside
-		.require_disposed(operation)
+		.settle()
+		.await
 		.map_err(super::limits::refused_after_unconfirmed)?;
 	let fence = outside.disposal_fence(operation);
 	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
@@ -1299,6 +1312,9 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+mod open;
+pub use open::Open;
+pub(crate) use open::ended;
 /// A transaction [`beside`] a held one found no connection in time. The
 /// caller ends its own transaction before it tries again (ADR 0220).
 fn beside_admission_refused() -> Error {

@@ -167,7 +167,11 @@ fn known(start: i64, birth: i64, floor: i64) -> Result<()> {
 	Ok(())
 }
 
-pub(crate) async fn pod_time(pool: &Pool, event: PodTime) -> Result<()> {
+pub(crate) async fn pod_time(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	event: PodTime,
+) -> Result<()> {
 	let (start, end) = facts::span(event.started_at, event.ended_at)?;
 	if event.allocation.is_nil()
 		|| event.receipt_digest.len() != 64
@@ -182,7 +186,7 @@ pub(crate) async fn pod_time(pool: &Pool, event: PodTime) -> Result<()> {
 		));
 	}
 	let scope = TenancyScope::tenant(&event.tenant)?;
-	pool.atomic(&scope, async |tx| {
+	pool.atomic_with(outside, &scope, async |tx| {
 		let floor = retention(tx, false).await?;
 		if let Some(existing) = allocation(tx, event.allocation).await? {
 			return duplicate(&existing, &event, start, end);
@@ -276,7 +280,11 @@ pub(crate) async fn pod_time(pool: &Pool, event: PodTime) -> Result<()> {
 	.await
 }
 
-pub(crate) async fn storage_sampled(pool: &Pool, samples: Vec<StorageSample>) -> Result<()> {
+pub(crate) async fn storage_sampled(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	samples: Vec<StorageSample>,
+) -> Result<()> {
 	let mut tenants = BTreeMap::<String, Vec<StorageSample>>::new();
 	for sample in samples {
 		tenants
@@ -288,7 +296,7 @@ pub(crate) async fn storage_sampled(pool: &Pool, samples: Vec<StorageSample>) ->
 	// Tenant pass safely retries through the existing once-per-day identity.
 	for (tenant, samples) in tenants {
 		let scope = TenancyScope::tenant(&tenant)?;
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			let floor = retention(tx, false).await?;
 			let (birth, now) = lifecycle(tx, &tenant).await?;
 			for sample in samples {
@@ -357,6 +365,7 @@ pub(crate) async fn storage_sampled(pool: &Pool, samples: Vec<StorageSample>) ->
 }
 
 pub async fn account_usage(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	account: Uuid,
 	start: DateTime<Utc>,
@@ -403,7 +412,7 @@ pub async fn account_usage(
 	.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 	.to_owned();
 	let (segments, samples) = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			// Keep parents and coverage alive throughout both reads and clipping.
 			retention(tx, false).await?;
 			Ok((

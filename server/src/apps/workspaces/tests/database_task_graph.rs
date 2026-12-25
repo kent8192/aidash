@@ -1,5 +1,6 @@
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::apps::workspaces::models::{Task, TaskDependency};
+use aidash_server::database::test_root;
 use aidash_server::{Error, domain::NewTask, store::Store};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
@@ -64,7 +65,13 @@ async fn combined_parent_dependency_cycle_is_rejected_atomically(
 	let error = error.database_error().expect("native database constraint");
 	assert_eq!(error.code(), Some("23514"));
 	assert_eq!(error.constraint(), Some("tasks_dependency_cycle"));
-	assert_eq!(store.tasks(&scope, Some(thread.id)).await.unwrap().len(), 2);
+	assert_eq!(
+		test_root(async |outside| store.tasks(outside, &scope, Some(thread.id)).await)
+			.await
+			.unwrap()
+			.len(),
+		2
+	);
 }
 
 #[rstest]
@@ -123,8 +130,7 @@ async fn dependency_projection_is_atomic_and_idempotent(
 		.await;
 	assert!(matches!(rejected, Err(Error::Invalid(_))), "{rejected:?}");
 	assert!(
-		store
-			.tasks(&scope, Some(other.id))
+		test_root(async |outside| store.tasks(outside, &scope, Some(other.id)).await)
 			.await
 			.unwrap()
 			.is_empty()

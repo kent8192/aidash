@@ -77,20 +77,24 @@ impl Registry {
 	}
 	/// Writes the built-in definitions into one Tenant's Registry. Tenant
 	/// creation also preinstalls the Office Skills, which this does not.
-	pub async fn seed(&self, tenant: &TenantName) -> Result<()> {
+	pub async fn seed(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &TenantName,
+	) -> Result<()> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				seed_tenant(tx, self.deployment.as_str(), tenant).await
 			})
 			.await
 	}
 	/// Re-seeds the built-in definitions into every Tenant's Registry, one
 	/// Tenant per transaction (ADR 0033).
-	pub async fn seed_system(&self) -> Result<()> {
+	pub async fn seed_system(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let listing = TenancyScope::Deployment(DeploymentScopeReason::BuiltInSeeding);
 		let tenants = self
 			.pool
-			.atomic(&listing, async |tx| {
+			.atomic_with(outside, &listing, async |tx| {
 				// A Tenant restored within its grace period keeps working with
 				// current definitions, but a purged one must not be given back
 				// the rows its purge removed.
@@ -109,7 +113,7 @@ impl Registry {
 		for tenant in tenants {
 			let needs_subject =
 				self.pool
-					.atomic(&scope(&tenant), async |tx| {
+					.atomic_with(outside, &scope(&tenant), async |tx| {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
@@ -144,7 +148,7 @@ impl Registry {
 					.await?;
 			if needs_subject {
 				self.pool
-					.atomic(&scope(&tenant), async |tx| {
+					.atomic_with(outside, &scope(&tenant), async |tx| {
 						use crate::apps::identity::{
 							models::AuthorizationBundle, repositories::nodes,
 						};
@@ -192,7 +196,7 @@ impl Registry {
 					.await?;
 			}
 			self.pool
-				.scoped(&scope(&tenant), async |tx| {
+				.scoped_with(outside, &scope(&tenant), async |tx| {
 					// Configurator subjects were seeded above. Carrying other built-ins changes
 					// no policy: the shared hold keeps approvals from changing while
 					// sources are read, and never waits on the Tenant's running work.
@@ -246,9 +250,15 @@ impl Registry {
 			tenant_secrets: false,
 		})
 	}
-	pub async fn get(&self, tenant: &TenantName, id: &str, version: &str) -> Result<Entry> {
+	pub async fn get(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &TenantName,
+		id: &str,
+		version: &str,
+	) -> Result<Entry> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(OrmScope::new(tx, tenant).definition(id, version).await?)
 			})
 			.await
@@ -256,6 +266,7 @@ impl Registry {
 	/// The definition an External Agent seat's Run pins, in the Tenant of that Run.
 	pub(crate) async fn seat_definition(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		seat: &aidash_domain::registry::EntityRef,
 	) -> Result<Entry> {
@@ -270,14 +281,15 @@ impl Registry {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(self.pool.in_scope(&lookup))
+		.scalar_optional(self.pool.in_scope_with(outside, &lookup))
 		.await?;
 		let tenant = tenant.ok_or_else(|| crate::Error::NotFound("run".into()))?;
-		self.get(&TenantName::new(tenant)?, &seat.id, &seat.version)
+		self.get(outside, &TenantName::new(tenant)?, &seat.id, &seat.version)
 			.await
 	}
 	pub(crate) async fn get_for_run(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		run: impl Into<aidash_domain::RunMetadata>,
 		id: &str,
@@ -285,7 +297,7 @@ impl Registry {
 	) -> Result<Entry> {
 		let run = run.into();
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(aidash_application::registry::get_for_run(
 					&mut OrmScope::new(tx, tenant),
 					run,
@@ -296,9 +308,14 @@ impl Registry {
 			})
 			.await
 	}
-	pub async fn list(&self, tenant: &TenantName, search: &Search) -> Result<Vec<Entry>> {
+	pub async fn list(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &TenantName,
+		search: &Search,
+	) -> Result<Vec<Entry>> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(
 					aidash_application::registry::list(&mut OrmScope::new(tx, tenant), search)
 						.await?,
@@ -306,9 +323,14 @@ impl Registry {
 			})
 			.await
 	}
-	pub async fn register(&self, tenant: &TenantName, entry: Entry) -> Result<Entry> {
+	pub async fn register(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &TenantName,
+		entry: Entry,
+	) -> Result<Entry> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(aidash_application::registry::register(
 					&mut OrmScope::new(tx, tenant),
 					&self.validation(),
@@ -321,9 +343,14 @@ impl Registry {
 			})
 			.await
 	}
-	pub async fn validate_references(&self, tenant: &TenantName, entry: &Entry) -> Result<()> {
+	pub async fn validate_references(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &TenantName,
+		entry: &Entry,
+	) -> Result<()> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				validate_references_with(
 					tx,
 					tenant,
@@ -338,11 +365,12 @@ impl Registry {
 	/// The private documents an Agent's definition carries.
 	pub(crate) async fn private_documents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		entry: &Entry,
 	) -> Result<Value> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				private_documents(tx, tenant, entry).await
 			})
 			.await
@@ -351,12 +379,13 @@ impl Registry {
 	/// set too large to send whole becomes its table of contents (#624).
 	pub(crate) async fn automatic_documents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Value> {
 		let budget = aidash_application::registry::personal::reference_budget(snapshot)?;
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(aidash_application::registry::personal::automatic_documents(
 					&mut OrmScope::new(tx, tenant),
 					&snapshot.bindings,
@@ -369,12 +398,13 @@ impl Registry {
 	/// The `reference_documents` value for these private Sources under `budget`.
 	pub(crate) async fn deliver_documents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		sources: &[Entry],
 		budget: &aidash_domain::registry::knowledge::delivery::Budget,
 	) -> Result<Value> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				Ok(aidash_application::registry::personal::deliver(
 					&mut OrmScope::new(tx, tenant),
 					sources,
@@ -388,12 +418,13 @@ impl Registry {
 	/// texts when `texts` is set.
 	pub(crate) async fn reference_listed(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &TenantName,
 		sources: &[Entry],
 		texts: bool,
 	) -> Result<Vec<aidash_domain::registry::knowledge::delivery::Listed>> {
 		self.pool
-			.atomic(&scope(tenant), async |tx| {
+			.atomic_with(outside, &scope(tenant), async |tx| {
 				let mut scope = OrmScope::new(tx, tenant);
 				let mut listed =
 					aidash_application::registry::personal::listed(&mut scope, sources).await?;

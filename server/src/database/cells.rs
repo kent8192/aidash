@@ -591,7 +591,11 @@ impl Cells {
 		!self.groups.is_empty()
 	}
 
-	async fn refresh(&self, directory: &Pool) -> Result<()> {
+	async fn refresh(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		directory: &Pool,
+	) -> Result<()> {
 		use aidash_application::tenancy::DeploymentScopeReason;
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::CellRefresh);
 		let sql = Query::select()
@@ -606,7 +610,7 @@ impl Cells {
 			.and_where(Expr::col("cell").ne(Expr::col("home_cell")))
 			.to_string(PostgresQueryBuilder);
 		let rows = native::query(&sql)
-			.fetch_all(directory.in_scope(&scope))
+			.fetch_all(directory.in_scope_with(outside, &scope))
 			.await?;
 		// One unavailable Cell must not consume every other Node's five-second
 		// lease. Run the independent renewals in isolated tasks and bound each.
@@ -629,9 +633,12 @@ impl Cells {
 						cells.named(&home).await?.recovery.clone()
 					};
 					let to = cells.pool(&directory, &cell).await?;
-					crate::apps::identity::services::node_purge::copy::shared::refresh(
-						&from, &to, &tenant, &node,
-					)
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						crate::apps::identity::services::node_purge::copy::shared::refresh(
+							outside, &from, &to, &tenant, &node,
+						)
+						.await
+					}))
 					.await
 				};
 				match tokio::time::timeout(std::time::Duration::from_secs(2), update).await {
@@ -660,7 +667,8 @@ impl Cells {
 /// Renew the verified policy leases of Nodes served outside their Tenant home.
 pub async fn follow(store: crate::store::Store) -> Result<()> {
 	loop {
-		if let Err(error) = store.cells.refresh(&store.pool).await {
+		let pass = super::run_root(async |outside| store.cells.refresh(outside, &store.pool).await);
+		if let Err(error) = super::run_owner(pass).await {
 			tracing::warn!(%error,"Cell Directory refresh unavailable");
 		}
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -982,10 +990,13 @@ mod tests {
 				.unwrap()
 		};
 		assert!(!can_write().await);
-		tokio::time::timeout(std::time::Duration::from_secs(4), cells.refresh(&directory))
-			.await
-			.unwrap()
-			.unwrap();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(4),
+			crate::database::test_root(async |outside| cells.refresh(outside, &directory).await),
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		assert!(can_write().await);
 		let history = Query::select()
 			.column("document")

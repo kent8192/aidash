@@ -14,17 +14,18 @@ use aidash_domain::identity::tenancy::TENANT_UPDATE;
 impl TenantAdministrations {
 	pub(crate) async fn embedding_settings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		update: Option<Update>,
 	) -> Result<Response> {
-		let administrator = self.administrator(actor, origin, &tenant).await?;
+		let administrator = self.administrator(outside, actor, origin, &tenant).await?;
 		let result = self
 			.runtime
 			.store
 			.pool
-			.atomic(&administrator.scope()?, async |tx| {
+			.atomic_with(outside, &administrator.scope()?, async |tx| {
 				// The decision uses current authority without changing policy.
 				// The Tenant row serializes it with admission and activation.
 				// An exclusive policy lock would wait for in-flight source reads.

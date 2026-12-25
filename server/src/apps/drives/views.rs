@@ -708,9 +708,15 @@ pub async fn upload(
 	Json(spec): Json<transfer::UploadSpec>,
 ) -> ViewResult<Response> {
 	let result = async {
-		crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), spec.upload_id).await?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
+				crate::apps::uploads::views::ensure_assembled(
+					outside,
+					&f,
+					actor.clone(),
+					spec.upload_id,
+				)
+				.await?;
 				with_subject(&f, outside, actor, async |access| {
 					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, true).await?;
 					transfer::publish(access, &drive, &grant, spec).await

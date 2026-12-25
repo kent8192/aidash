@@ -7,6 +7,7 @@
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
+use crate::database::test_root;
 use aidash_domain::app_api::{
 	AidashDataKind, AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,
 };
@@ -107,14 +108,18 @@ async fn seed_catalog_request(env: &TestEnv, node: &str, alice: &BrowserPerson) 
 			"operation":"invoke","default_alias":"review_tool","tier":"integration","narrow":{},
 			"transport":{"transport":"http","endpoint":"https://tools.example/review",
 				"replay":"read_only"}}});
-	env.federation
-		.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new(tenant.as_str()).unwrap(),
-			serde_json::from_value(tool).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		env.federation
+			.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(tenant.as_str()).unwrap(),
+				serde_json::from_value(tool).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let id = create_catalog_request(env, node, alice, "review-tool").await;
 	// Also keep a stale closure and an unreviewable root open. Neither is actionable.
@@ -497,15 +502,19 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		json!([{"id":drive_version_id}]),
 		"{history}"
 	);
-	let evidence = super::aidash_data::load_evidence_drive_versions(
-		&env.federation,
-		&bob.identity,
-		&aidash_domain::app_api::AppCallerScope::browser_session(),
-		&alpha,
-		&[aidash_domain::collections::EvidenceRef::DriveVersion {
-			drive_version_id: private_version,
-		}],
-	)
+	let evidence = test_root(async |outside| {
+		super::aidash_data::load_evidence_drive_versions(
+			outside,
+			&env.federation,
+			&bob.identity,
+			&aidash_domain::app_api::AppCallerScope::browser_session(),
+			&alpha,
+			&[aidash_domain::collections::EvidenceRef::DriveVersion {
+				drive_version_id: private_version,
+			}],
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(evidence.is_empty());

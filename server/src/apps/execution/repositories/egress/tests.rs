@@ -4,6 +4,7 @@ pub(crate) mod settings;
 #[path = "../../tests/support/statements.rs"]
 pub(crate) mod statements;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
 use crate::tenant_roots;
 
 use crate::apps::execution::capabilities::models::egress::{RequestRecord, RunRevocation};
@@ -67,18 +68,22 @@ async fn register_config(
 	config: serde_json::Value,
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	f.registry
-		.register(
-			&tenant,
-			serde_json::from_value(json!({
-				"id": id, "version": version, "kind": "external_service",
-				"name": {"en": id}, "description": {"en": "Fixture service"},
-				"config": config,
-			}))
-			.unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&tenant,
+				serde_json::from_value(json!({
+					"id": id, "version": version, "kind": "external_service",
+					"name": {"en": id}, "description": {"en": "Fixture service"},
+					"config": config,
+				}))
+				.unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 }
 
 pub(crate) async fn set_approval(
@@ -91,12 +96,13 @@ pub(crate) async fn set_approval(
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let current = authorization
-		.catalog("acme", node)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|binding| binding.entry_id == id && binding.entry_version == version);
+	let current = crate::database::test_root(async |outside| {
+		authorization.catalog(outside, "acme", node).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|binding| binding.entry_id == id && binding.entry_version == version);
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
 			authorization
@@ -256,7 +262,11 @@ async fn lowered_egress_limits_are_reflected_in_settings_and_task_instructions(
 		Err(crate::Error::Invalid(reason)) if reason == "External service limits exceed Deployment ceilings"
 	));
 
-	let actor = authorization.authenticate(&token).await.unwrap();
+	let actor = crate::database::test_root(async |outside| {
+		authorization.authenticate(outside, &token).await
+	})
+	.await
+	.unwrap();
 	let view = scratch::execute(&f, actor, scratch::Operation::Read(space))
 		.await
 		.unwrap();
@@ -302,28 +312,36 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		.unwrap();
 	tenant_roots::tenant_scope(&f.store, "acme").await;
 	let encrypted = Arc::new(
-		crate::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			crate::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
 	let secrets = tenant_secrets(&f, encrypted.clone(), None);
-	secrets
-		.put(
-			"acme",
-			"image-key",
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("scratch-space-secret-canary".into()),
-				hosts: Some(vec!["secure.example.test".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				"acme",
+				"image-key",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("scratch-space-secret-canary".into()),
+					hosts: Some(vec!["secure.example.test".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.store.tenant_secrets = Some(secrets);
 	f.registry = f.registry.clone().with_tenant_secrets(true);
 	register(&f, "images", "1.0.0", "https://v1.example.test/", None).await;
@@ -666,11 +684,15 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	f.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
 
 	let encrypted = Arc::new(
-		crate::apps::identity::repositories::secret_store::PostgresStore::new(
-			f.store.control_pool.clone(),
-			"11".repeat(32).into(),
-			vec![],
-		)
+		test_root(async |outside| {
+			crate::apps::identity::repositories::secret_store::PostgresStore::new(
+				outside,
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -678,33 +700,41 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	let secrets = tenant_secrets(&f, encrypted, Some(calls.clone()));
 	// A shared and a personal secret for alice. The owner recorded when the job
 	// was sent decides which of them every later call carries.
-	let shared = secrets
-		.put(
-			"acme",
-			CLAUDE_API_KEY_SECRET,
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("sk-ant-shared".into()),
-				hosts: Some(vec!["api.anthropic.com".into()]),
-			},
-			"admin",
-		)
-		.await
-		.unwrap();
-	let personal = secrets
-		.put_owned(
-			"acme",
-			Some("alice"),
-			CLAUDE_API_KEY_SECRET,
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some("sk-ant-personal-alice".into()),
-				hosts: Some(vec!["api.anthropic.com".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	let shared = crate::database::test_root(async |outside| {
+		secrets
+			.put(
+				outside,
+				"acme",
+				CLAUDE_API_KEY_SECRET,
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("sk-ant-shared".into()),
+					hosts: Some(vec!["api.anthropic.com".into()]),
+				},
+				"admin",
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	let personal = test_root(async |outside| {
+		secrets
+			.put_owned(
+				outside,
+				"acme",
+				Some("alice"),
+				CLAUDE_API_KEY_SECRET,
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some("sk-ant-personal-alice".into()),
+					hosts: Some(vec!["api.anthropic.com".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.store.tenant_secrets = Some(secrets);
 
 	let op_id = Uuid::new_v4();

@@ -119,11 +119,13 @@ async fn bind_source(p: &Pair, source: &Value) -> (EntityRef, EntityRef) {
 
 async fn receiver_agent(p: &Pair) -> aidash_domain::registry::Entry {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry =
+	let mut entry = aidash_server::database::test_root(async |outside| {
 		p.b.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	entry.id = "receiver-research".into();
 	entry.binding_normalization = None;
 	entry.config["remove_default"] = json!([]);
@@ -634,12 +636,18 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	}
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let delivered = snapshot
 		.messages
 		.iter()
@@ -718,12 +726,12 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	let home = p.a.store.pool.fixture_driver();
 	let recipient = receiving_card.then(Uuid::new_v4);
 	if let Some(run) = recipient {
-		let thread =
-			p.a.store
-				.task(&TEST_FIXTURE, p.task)
-				.await
-				.unwrap()
-				.thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		aidash_server::database::lock_order::execute_update_for_mode(
 			tx.as_mut(),
@@ -844,7 +852,11 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 			.await
 			.unwrap();
 	assert!(!exists, "reclamation must erase the provisional object");
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let thread = task.thread_id;
 	let (status, history) = common::get(
 		&p.aa,
@@ -1014,7 +1026,11 @@ async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_ref
 ) {
 	let p = scoped_pair;
 	let run = p.run().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let unrelated_thread = Uuid::new_v4();
 	{
 		let mut calls = p.model.material_calls.lock().await;

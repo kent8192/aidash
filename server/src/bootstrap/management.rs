@@ -140,7 +140,11 @@ async fn run(compatibility: bool) {
 	);
 	let provider = ProjectProvider;
 
-	if let Some(result) = crate::bootstrap::migrations::manage(&provider).await {
+	let managed = crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::bootstrap::migrations::manage(outside, &provider).await
+	}))
+	.await;
+	if let Some(result) = managed {
 		if let Err(error) = result {
 			eprintln!("Error: {error}");
 			exit(command_error_exit_code(&error));

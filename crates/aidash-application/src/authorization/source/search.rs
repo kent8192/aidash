@@ -3,7 +3,10 @@ use crate::{
 	Error, OutsideTx, Result,
 	generation::dispatch,
 	ports::authorization::source::search::{SemanticSearchRepository, SemanticSearchScope},
-	semantic::{remote_journal as journal, retrieval::PreparedSearch},
+	semantic::{
+		remote_journal as journal,
+		retrieval::{PreparedSearch, query_points},
+	},
 };
 use aidash_domain::{
 	ForbiddenReason, Task,
@@ -66,7 +69,22 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 	let (mut access, description) = repository
 		.description(outside, node, operation.grant_id)
 		.await?;
-	let reading = Box::pin(read(repository, &mut access, node, &operation, description)).await;
+	let admitted = admitted_query(&mut access, &operation, &description)
+		.await
+		.map(drop);
+	access.finish_phase(admitted).await?;
+	// The Receiver answers over the network, so no lease is held meanwhile. The
+	// next one checks the authority and the inputs again.
+	if !repository
+		.verify_operation(outside, node, &operation)
+		.await?
+	{
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+	}
+	let (mut access, description) = repository
+		.description(outside, node, operation.grant_id)
+		.await?;
+	let reading = Box::pin(read(&mut access, node, &operation, description)).await;
 	let reading = access.finish_phase(reading).await?;
 	journal::prepare(
 		repository.journal(),
@@ -97,6 +115,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 							.await?;
 					if let Some(input) = preparing {
 						let _ = dispatch::finish(
+							outside,
 							repository.dispatch(),
 							repository.settlement(),
 							&input,
@@ -117,18 +136,12 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 	access.finish(Ok(receipt)).await
 }
 
-/// Check the caller's authority and inputs, then read what the search may use.
-async fn read<R, S>(
-	repository: &R,
+/// The Task and the query that the caller's authority and inputs admit now.
+async fn admitted_query<S: SemanticSearchScope>(
 	access: &mut S,
-	node: &str,
 	operation: &Operation,
-	description: Description,
-) -> Result<Reading>
-where
-	R: SemanticSearchRepository + ?Sized,
-	S: SemanticSearchScope,
-{
+	description: &Description,
+) -> Result<(Task, QueryMaterial)> {
 	if description.semantic.disabled() {
 		return Err(Error::RemoteSemantic(Failure::Configuration));
 	}
@@ -150,9 +163,17 @@ where
 	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
-	if !repository.verify_operation(node, operation).await? {
-		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
-	}
+	Ok((task, authorized))
+}
+
+/// Check the caller's authority and inputs, then read what the search may use.
+async fn read<S: SemanticSearchScope>(
+	access: &mut S,
+	node: &str,
+	operation: &Operation,
+	description: Description,
+) -> Result<Reading> {
+	let (task, authorized) = admitted_query(access, operation, &description).await?;
 	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
 	// Read the corpus before the candidates: a change in between leaves an
 	// older digest on the operation, so reuse fails closed into a new
@@ -292,7 +313,7 @@ async fn claim<R: SemanticSearchRepository + ?Sized>(
 				confirm(repository, outside, node, operation, reading).await?;
 				repository
 					.journal()
-					.expire_cached(operation.id, fence)
+					.expire_cached(outside, operation.id, fence)
 					.await?;
 				expired = true;
 			}
@@ -360,7 +381,10 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	attempt: &Attempt,
 	preparing: &mut Option<Input>,
 ) -> Result<SearchResult> {
-	reading.search.check_points(repository.vector()).await?;
+	reading
+		.search
+		.check_points(outside, repository.vector())
+		.await?;
 	let Binding::RequiredHome {
 		embedding,
 		execution_lineage,
@@ -384,7 +408,9 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	};
 	dispatch::prepare(repository.dispatch(), &admission, node).await?;
 	*preparing = Some(admission.clone());
-	let mut reservations = repository.receiver_reservations(node, &admission).await?;
+	let mut reservations = repository
+		.receiver_reservations(outside, node, &admission)
+		.await?;
 	remote::verify_receipts(execution_lineage, &reservations, &admission.usage)?;
 	let (mut access, _) = repository
 		.description(outside, node, operation.grant_id)
@@ -397,7 +423,7 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	// Commit the Home's reservation before the admission names it. Until
 	// `admitted`, aborting the attempt refunds both owners.
 	reservations.extend(access.finish_phase(reserved).await?);
-	dispatch::admitted(repository.dispatch(), &admission, &reservations).await?;
+	dispatch::admitted(outside, repository.dispatch(), &admission, &reservations).await?;
 	// Only a PREPARING attempt can be aborted.
 	*preparing = None;
 	journal::dispatched(repository.journal(), outside, attempt, &json!(reservations)).await?;
@@ -412,6 +438,7 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 	// A successful provider response is billable even if the grant was revoked
 	// while no lease was held.
 	dispatch::finish(
+		outside,
 		repository.dispatch(),
 		repository.settlement(),
 		&admission,
@@ -420,12 +447,22 @@ async fn retrieve<R: SemanticSearchRepository + ?Sized>(
 		},
 	)
 	.await?;
+	// The candidates were read under the grant. The lease below refuses the
+	// points if any candidate has changed since.
+	let points = query_points(
+		outside,
+		repository.vector(),
+		&reading.search,
+		&embedding.vector,
+		true,
+	)
+	.await?;
 	let (mut access, _) = repository
 		.description(outside, node, operation.grant_id)
 		.await?;
 	let result = async {
 		let current = recheck(&mut access, operation, reading).await?;
-		access.finish_search(current, &embedding.vector).await
+		access.finish_search(current, points).await
 	}
 	.await;
 	access.finish_phase(result).await

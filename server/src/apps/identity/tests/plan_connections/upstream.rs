@@ -253,7 +253,11 @@ async fn chatgpt_plan_registration_enforces_reported_max_context_window_and_keep
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("alpha").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap();
 	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"] = json!([{"id":"plan-reg","effect":"allow","subjects":{"any":true},
 		"actions":["*"],"resources":{"kinds":["*"]}}]);

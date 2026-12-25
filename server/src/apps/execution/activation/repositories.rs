@@ -61,10 +61,13 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		self.harness.federation.config.lease_seconds
 	}
-	async fn visibility(&self) -> aidash_application::Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(Visibility {
 			harness: self.harness.clone(),
-			visibility: VisibilityEpoch::begin_for(&self.harness.federation.store, "step")
+			visibility: VisibilityEpoch::begin_for(outside, &self.harness.federation.store, "step")
 				.await
 				.map_err(|e| self.noted(e))?,
 		}))
@@ -141,9 +144,10 @@ impl ActivationRepository for Repository {
 		outside: &mut aidash_application::OutsideTx,
 		after: RecoveryCursor,
 	) -> aidash_application::Result<ReconcilePage> {
-		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
-			.await
-			.map_err(|e| self.noted(e))?;
+		let visibility =
+			VisibilityEpoch::begin_for(outside, &self.harness.federation.store, "activation")
+				.await
+				.map_err(|e| self.noted(e))?;
 		let page = durable::reconcile(outside, &self.harness.federation.store, after)
 			.await
 			.map_err(|e| self.noted(e))?;

@@ -324,20 +324,21 @@ impl ProviderAccess for KeylessAccess {
 /// Reads only one explicitly pinned version of Key Material.
 #[async_trait]
 pub trait KeyMaterialReader: Send + Sync {
-	async fn read(&self, tenant: &str, resource: &str, version: &str) -> Result<SecretString>;
-	/// Capability-bound read for ADR 0234 callers. Database-backed stores
-	/// override this to execute through `Pool::scoped_with`.
-	async fn read_with(
+	async fn read(
 		&self,
 		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		resource: &str,
 		version: &str,
-	) -> Result<SecretString> {
-		outside
-			.exclusive(async || self.read(tenant, resource, version).await)
-			.await
-	}
+	) -> Result<SecretString>;
+	/// [`Self::read`] on a root of its own, for a caller that cannot have the
+	/// token: a transport refreshes its secret route in a task it owns.
+	async fn read_isolated(
+		&self,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString>;
 }
 
 /// Worker-local minting port. It receives validated metadata, never Key Material.
@@ -446,7 +447,7 @@ impl ProviderAccess for TenantAccess {
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("credential broker not configured".into()))?;
 		let bearer = reader
-			.read_with(outside, &context.tenant, &row.secret_resource, &version)
+			.read(outside, &context.tenant, &row.secret_resource, &version)
 			.await?;
 		Ok(Access {
 			endpoint: row.provider.base_url().into(),

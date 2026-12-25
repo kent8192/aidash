@@ -3,6 +3,7 @@
 use super::*;
 use aidash_domain::identity::tenancy::TenancyRules;
 use aidash_domain::offering::Offering;
+use aidash_server::database::test_root;
 
 use aidash_server::apps::identity::services::deployment_administrator_token::{self, Issued};
 
@@ -155,9 +156,17 @@ impl Deployment {
 			.execute(self.federation.store.pool.fixture_driver())
 			.await
 			.unwrap();
-		deployment_administrator_token::issue(&self.federation.store.pool, person.identity, 3600)
+		test_root(async |outside| {
+			deployment_administrator_token::issue(
+				outside,
+				&self.federation.store.pool,
+				person.identity,
+				3600,
+			)
 			.await
-			.unwrap()
+		})
+		.await
+		.unwrap()
 	}
 
 	async fn host_token(&self) -> &Issued {
@@ -247,10 +256,13 @@ impl Deployment {
 	/// The Tenant's policy revision history, read from the host: a Deployment
 	/// Administrator may not read it over HTTP (#484).
 	async fn revisions(&self, tenant: &str) -> Vec<Value> {
-		aidash_server::authorization::Authorization {
-			pool: self.federation.store.pool.clone(),
-		}
-		.revisions(tenant, 0, 50)
+		test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.federation.store.pool.clone(),
+			}
+			.revisions(outside, tenant, 0, 50)
+			.await
+		})
 		.await
 		.unwrap()
 	}
@@ -1445,9 +1457,12 @@ async fn a_pending_invitation_request_keeps_the_display_attributes_its_administr
 	unconfigured.config.oidc = None;
 	let (stop, stopping) = tokio::sync::watch::channel(false);
 	stop.send(true).unwrap();
-	aidash_server::dashboard_auth::enforce_display_retention(unconfigured, stopping)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::dashboard_auth::enforce_display_retention(outside, unconfigured, stopping)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let (_, pending) = d
 		.as_person(
@@ -1792,15 +1807,27 @@ async fn host_token_names_tenant_creator_and_stops_when_its_authority_ends(
 	let person = d.person("host-administrator-lifecycle").await;
 	let pool = &d.federation.store.pool;
 	assert!(
-		deployment_administrator_token::issue(pool, person.identity, 3600)
-			.await
-			.is_err()
+		test_root(async |outside| deployment_administrator_token::issue(
+			outside,
+			pool,
+			person.identity,
+			3600
+		)
+		.await)
+		.await
+		.is_err()
 	);
 	let issued = d.issue_host_token(&person).await;
 	assert!(
-		deployment_administrator_token::issue(pool, person.identity, 3601)
-			.await
-			.is_err()
+		test_root(async |outside| deployment_administrator_token::issue(
+			outside,
+			pool,
+			person.identity,
+			3601
+		)
+		.await)
+		.await
+		.is_err()
 	);
 	let (status, created, _) = d
 		.send(

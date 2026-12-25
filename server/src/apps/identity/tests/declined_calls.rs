@@ -74,12 +74,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			f.registry
-				.register(
+			aidash_server::database::test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -142,10 +142,13 @@ impl World {
 	/// `subjects` may not read the listed definition, which the Run has read. Since #769 a
 	/// withdrawn Catalog Approval no longer hides what a Run read; a denied `registry.read` does.
 	async fn keep_definition_from(&self, subjects: &[&str]) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
@@ -351,7 +354,11 @@ impl World {
 
 impl World {
 	async fn script_call(&self, run_id: Uuid, epoch: i64, task: Uuid) -> String {
-		let run = self.f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 		let mut recovery = run.recovery;
 		recovery.declined_calls.clear();
 		let node =
@@ -411,7 +418,11 @@ impl World {
 		let authorization = aidash_server::authorization::Authorization {
 			pool: self.f.store.pool.clone(),
 		};
-		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut policy = serde_json::to_value(snapshot.bundle).unwrap();
 		policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-delegation","effect":"deny","subjects":{"any":true},"actions":["task.delegate"],"resources":{"kinds":["task"]}}));
 		common::replace_policy(&self.f.store, "acme", policy).await;
@@ -464,7 +475,11 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 		.unwrap();
 	assert_eq!(event.1["rest_of_run"], true);
 	assert_eq!(w.row().await.unwrap().0, "COMPLETED");
-	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, w.run).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		run.recovery
 			.standing_declines
@@ -474,7 +489,11 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 	w.deny_delegation().await;
 	let key = w.script_call(w.run, EPOCH + 1, w.task.id).await;
 	w.worker().await;
-	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, w.run).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control, aidash_domain::RunControl::Active);
 	let row: (String, Option<Value>) =
 		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
@@ -548,14 +567,14 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 		delegation.1.as_ref().unwrap().get("error").is_none(),
 		"{delegation:?}"
 	);
-	let child_run =
-		w.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == child.id)
-			.expect("parent delegation admitted the child Run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		w.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == child.id)
+	.expect("parent delegation admitted the child Run");
 	assert!(child_run.recovery.standing_declines.is_empty());
 	let mut tx =
 		w.f.store
@@ -583,7 +602,11 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 	w.deny_delegation().await;
 	let child_key = w.script_call(child_run.id, EPOCH + 2, child.id).await;
 	w.worker().await;
-	let stopped = w.f.store.run(&TEST_FIXTURE, child_run.id).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		w.f.store.run(outside, &TEST_FIXTURE, child_run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		stopped.control,
 		aidash_domain::RunControl::Paused,
@@ -789,10 +812,13 @@ async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
 
 impl World {
 	async fn edit_policy(&self, edit: impl FnOnce(&mut Value)) {
-		let current = aidash_server::authorization::Authorization {
-			pool: self.f.store.pool.clone(),
-		}
-		.snapshot("acme")
+		let current = aidash_server::database::test_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: self.f.store.pool.clone(),
+			}
+			.snapshot(outside, "acme")
+			.await
+		})
 		.await
 		.unwrap();
 		let mut bundle = serde_json::to_value(&current.bundle).unwrap();

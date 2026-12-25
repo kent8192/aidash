@@ -213,6 +213,7 @@ impl Environment<'_> {
 
 	pub(super) async fn registry_skill_block(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		binding: &ResolvedBinding,
 	) -> Result<String> {
@@ -225,7 +226,7 @@ impl Environment<'_> {
 				authority
 					.guard
 					.authority()
-					.release_skill_loaded(run, binding)
+					.release_skill_loaded(outside, run, binding)
 					.await?
 			} else {
 				false
@@ -272,14 +273,14 @@ impl Environment<'_> {
 						.bindings
 					{
 						if Slot::RegistrySkills.matches(binding) {
-							text.push_str(&self.registry_skill_block(run, binding).await?);
+							text.push_str(&self.registry_skill_block(outside, run, binding).await?);
 						}
 					}
 					Ok(Some(json!(text)))
 				}
 				.await
 			}
-			Slot::References => self.documents(frame.entry).await.map(Some),
+			Slot::References => self.documents(outside, frame.entry).await.map(Some),
 			Slot::ReferenceImages => {
 				async {
 					let authority = self.authority.as_ref().ok_or(
@@ -297,10 +298,17 @@ impl Environment<'_> {
 				}
 				.await
 			}
-			Slot::Skills => self.skill_context(run).await.map(|text| Some(json!(text))),
+			Slot::Skills => self
+				.skill_context(outside, run)
+				.await
+				.map(|text| Some(json!(text))),
 			Slot::Observation => self
 				.home(run)
-				.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+				.step_observation(
+					outside,
+					0,
+					aidash_domain::context::observation::DEFAULT_LIMIT,
+				)
 				.await
 				.map(Some),
 			Slot::Semantic => {

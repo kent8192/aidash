@@ -75,9 +75,11 @@ async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
 		let (f, run) = (p.f.clone(), run.clone());
 		let mut image = tokio::spawn(aidash_server::database::run_owner(
 			aidash_server::database::run_root(async move |outside| {
-				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
-					.await
-					.unwrap();
+				let step = aidash_server::authorization::services::execution::Step::begin(
+					outside, &f, &run,
+				)
+				.await
+				.unwrap();
 				step.scratch_image(outside, &f.store, "chart.png").await
 			}),
 		));
@@ -161,7 +163,11 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		};
 		loop {
 			let worked = harness.worker_once().await.unwrap();
-			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+			})
+			.await
+			.unwrap();
 			if current.control == RunControl::Paused || current.phase().is_terminal() {
 				break current;
 			}

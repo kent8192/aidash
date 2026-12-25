@@ -17,11 +17,13 @@ async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[futu
 
 	let p = pod.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let shell =
+	let shell = aidash_server::database::test_root(async |outside| {
 		p.f.registry
-			.get(&tenant, "aidash.shell", "1.1.0")
+			.get(outside, &tenant, "aidash.shell", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let mut other = shell.clone();
 	other
 		.description
@@ -65,7 +67,16 @@ async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[futu
 		.await,
 		403,
 	);
-	assert!(p.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(
+		aidash_server::database::test_root(async |outside| p
+			.f
+			.store
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
+	);
 
 	approval(true, 2).await;
 	let single = expect(get(&p.app, &p.token, path).await, 200);
@@ -81,10 +92,13 @@ async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[futu
 	assert_eq!(pinned.definition, shell);
 	assert_eq!(pinned.digest, digest(&json!(shell)));
 	assert_eq!(
-		p.f.registry
-			.get(&tenant, &shell.id, &shell.version)
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| p
+			.f
+			.registry
+			.get(outside, &tenant, &shell.id, &shell.version)
+			.await)
+		.await
+		.unwrap(),
 		other
 	);
 	p.close().await;
@@ -797,7 +811,11 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		id: "research".into(),
 		version: "1.2.0".into(),
 	};
-	let mut author = p.f.registry.get(&tenant, &agent.id, "1.1.0").await.unwrap();
+	let mut author = aidash_server::database::test_root(async |outside| {
+		p.f.registry.get(outside, &tenant, &agent.id, "1.1.0").await
+	})
+	.await
+	.unwrap();
 	author.version.clone_from(&agent.version);
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -816,10 +834,13 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		.await;
 	assert_eq!(status, 200, "{approved}");
 	let topology = common::fixture_topology(&p.f, &agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: p.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: p.f.store.pool.clone(),
+		})
+		.authenticate(outside, &p.token)
+		.await
 	})
-	.authenticate(&p.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");
@@ -860,7 +881,11 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 			}]
 		}));
 		for _ in 0..80 {
-			let run = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) = run
 				.context
 				.history
@@ -969,10 +994,13 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		version: "1.1.0".into(),
 	};
 	let topology = common::fixture_topology(&p.f, &agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: p.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: p.f.store.pool.clone(),
+		})
+		.authenticate(outside, &p.token)
+		.await
 	})
-	.authenticate(&p.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");
@@ -1017,7 +1045,11 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		}));
 		let operation_id = 'wait_op: {
 			for _ in 0..80 {
-				let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+				let current = aidash_server::database::test_root(async |outside| {
+					p.f.store.run(outside, &TEST_FIXTURE, run).await
+				})
+				.await
+				.unwrap();
 				if let RunState::Waiting(wait) = &current.state
 					&& let WaitingState::Operation { operation_id, .. } = wait.as_ref()
 				{
@@ -1047,7 +1079,11 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 		// the Run's Operation wait; a loaded runner can take a while to get there.
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 		while tokio::time::Instant::now() < deadline {
-			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) =
 				current
 					.context
@@ -1115,11 +1151,13 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 
 	let p = pod.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut bound =
+	let mut bound = aidash_server::database::test_root(async |outside| {
 		p.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	bound.version = "1.2.0".into();
 	bound.binding_normalization = None;
 	let mut bindings = bound.config["bindings"]
@@ -1150,11 +1188,13 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 	.await;
 	assert_eq!(status, 200, "{approved}");
 	// Verify explicit binding preserves `aidash.skill-creator@1.0.0`.
-	let saved =
+	let saved = aidash_server::database::test_root(async |outside| {
 		p.f.registry
-			.get(&tenant, "research", "1.2.0")
+			.get(outside, &tenant, "research", "1.2.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(
 		saved.config["bindings"]
 			.as_array()
@@ -1171,10 +1211,13 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 		version: "1.2.0".into(),
 	};
 	let topology = common::fixture_topology(&p.f, &agent).await;
-	let Actor::Subject(identity) = (Authorization {
-		pool: p.f.store.pool.clone(),
+	let Actor::Subject(identity) = aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: p.f.store.pool.clone(),
+		})
+		.authenticate(outside, &p.token)
+		.await
 	})
-	.authenticate(&p.token)
 	.await
 	.unwrap() else {
 		panic!("fixture subject credential");
@@ -1217,7 +1260,11 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 			}]
 		}));
 		for _ in 0..80 {
-			let current = p.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if let Some(result) =
 				current
 					.context
@@ -1292,7 +1339,11 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 	let driven = tokio::time::timeout(Duration::from_secs(150), async {
 		loop {
 			let worked = worker.worker_once().await.unwrap();
-			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+			})
+			.await
+			.unwrap();
 			if current.control == aidash_domain::RunControl::Paused || current.phase().is_terminal()
 			{
 				break current;
@@ -1304,7 +1355,11 @@ async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[fu
 	})
 	.await;
 	let Ok(current) = driven else {
-		let stuck = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let stuck = aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap();
 		panic!(
 			"the Run did not pause: {:?} {:?}",
 			stuck.phase(),

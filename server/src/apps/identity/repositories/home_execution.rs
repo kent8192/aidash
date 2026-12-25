@@ -48,7 +48,11 @@ pub(crate) struct Repository {
 }
 impl Repository {
 	/// The Node a Thread of the acting subject's Tenant belongs to.
-	async fn thread_node(&self, thread: Uuid) -> NativeResult<aidash_domain::nodes::NodeName> {
+	async fn thread_node(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> NativeResult<aidash_domain::nodes::NodeName> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
 			return Err(NativeError::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
@@ -58,7 +62,7 @@ impl Repository {
 			.runtime
 			.store
 			.pool
-			.scoped(&identity.tenancy()?, async |tx| {
+			.scoped_with(outside, &identity.tenancy()?, async |tx| {
 				crate::database::native::query_scalar::<String>(
 					&Query::select()
 						.column(Alias::new("node"))
@@ -799,12 +803,16 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	async fn node_address(&self, thread: Uuid) -> Result<String> {
+	async fn node_address(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<String> {
 		Ok(self
 			.runtime
 			.config
 			.deployment
-			.node(self.thread_node(thread).await?)
+			.node(self.thread_node(outside, thread).await?)
 			.to_string())
 	}
 	fn identity(&self) -> Option<ExecutionPrincipal> {
@@ -903,6 +911,7 @@ impl HomeRepository for Repository {
 	}
 	fn with_description<'o>(
 		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		node: String,
 		grant: Uuid,
 		work: Box<
@@ -916,12 +925,21 @@ impl HomeRepository for Repository {
 	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		Box::pin(async move {
 			let (mut access, description) =
-				crate::authorization::remote::description_lease(&self.runtime, &node, grant)
-					.await?;
+				crate::database::native::Open::lending(outside, async |outside| {
+					crate::authorization::remote::description_lease(
+						outside,
+						&self.runtime,
+						&node,
+						grant,
+					)
+					.await
+				})
+				.await?
+				.split();
 			let result = {
 				let mut scope = Scope {
 					runtime: self.runtime.clone(),
-					access: &mut access,
+					access: &mut *access,
 					chain: None,
 				};
 				work(&mut scope, description)
@@ -933,6 +951,7 @@ impl HomeRepository for Repository {
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		node: &str,
 		path: &str,
@@ -949,7 +968,7 @@ impl HomeRepository for Repository {
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&self.runtime,
 			&aidash_domain::federation::route::Sender {
-				node: Some(self.thread_node(thread).await?),
+				node: Some(self.thread_node(outside, thread).await?),
 				..crate::authorization::peer::node_sender(&identity.tenant)?
 			},
 			node,
@@ -959,10 +978,17 @@ impl HomeRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn prepare(&self, task: Uuid, input: PrepareInput) -> Result<Prepared> {
+	async fn prepare(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
 		if self.worker.is_some() {
-			return aidash_application::authorization::source::grants::prepare(self, task, input)
-				.await;
+			return aidash_application::authorization::source::grants::prepare(
+				outside, self, task, input,
+			)
+			.await;
 		}
 		let Some(actor) = self.actor.clone() else {
 			return Err(NativeError::ForbiddenBecause(
@@ -973,17 +999,18 @@ impl HomeRepository for Repository {
 		crate::authorization::remote::RemoteGrants {
 			runtime: self.runtime.clone(),
 		}
-		.prepare(actor, task, input)
+		.prepare(outside, actor, task, input)
 		.await
 		.map_err(Into::into)
 	}
 	async fn semantic_status(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		grant: Uuid,
 		binding: &Binding,
 		reason: Option<Failure>,
 	) -> Result<Status> {
-		crate::semantic::remote::status::load(&self.runtime.store, grant, binding, reason)
+		crate::semantic::remote::status::load(outside, &self.runtime.store, grant, binding, reason)
 			.await
 			.map_err(Into::into)
 	}

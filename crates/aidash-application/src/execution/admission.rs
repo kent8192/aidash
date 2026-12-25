@@ -3,6 +3,7 @@ use crate::{Result, ports::execution::admission::InferenceAdmissionRepository};
 use aidash_domain::provider::ModelRequest;
 use uuid::Uuid;
 pub async fn admit<R: Send>(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn InferenceAdmissionRepository<R>,
 	attempt: Uuid,
 	request: &ModelRequest,
@@ -10,6 +11,7 @@ pub async fn admit<R: Send>(
 	if repository.remote() {
 		let reservation = repository
 			.admit_remote(
+				outside,
 				attempt,
 				request.inference_digest(),
 				request.response_format.as_ref()
@@ -18,7 +20,7 @@ pub async fn admit<R: Send>(
 			.await?;
 		return Ok(Some(reservation));
 	}
-	repository.local_attribution(attempt).await
+	repository.local_attribution(outside, attempt).await
 }
 #[cfg(test)]
 mod tests;

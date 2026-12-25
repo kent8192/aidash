@@ -21,18 +21,22 @@ impl Home {
 	/// between requests: a delivery the Run abandons is expired by the Home.
 	pub(crate) async fn deliver(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		purpose: &Purpose,
 		files: &aidash_application::capabilities::files::MessageFiles,
 	) -> Result<Value> {
-		let grant =
-			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?;
+		let grant = crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let sender = self
-			.admitted_sender("home_delivery", &json!({"key":key}))
+			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;
 		let manifest: Vec<File> = files
 			.files
@@ -65,12 +69,7 @@ impl Home {
 		for (index, (file, _)) in files.files.iter().enumerate() {
 			let mut offset = 0_u64;
 			while offset < file.size {
-				let bytes = crate::database::provider_io::run_owner(
-					crate::database::provider_io::run_root(async |outside| {
-						files.part(outside, index, offset).await
-					}),
-				)
-				.await?;
+				let bytes = files.part(outside, index, offset).await?;
 				if bytes.len() as u64 > CHUNK_BYTES {
 					return Err(Error::Conflict("DELIVERY_PART_TOO_LARGE".into()));
 				}
@@ -124,39 +123,53 @@ impl Home {
 	/// `outbound_get`: the Home's person at the root of the chain is asked to allow the fetch.
 	pub(crate) async fn forward_outbound_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
 		self.command(
+			outside,
 			"outbound_request",
 			json!({"run_id":self.run.id,"key":key,"prompt":prompt}),
 		)
 		.await
 	}
 	/// The state of the request put to the Home's person, whether answered, and how.
-	pub(crate) async fn forward_outbound_read(&self, id: Uuid) -> Result<HumanRequest> {
-		self.command("outbound_read", json!({"run_id":self.run.id,"id":id}))
-			.await
+	pub(crate) async fn forward_outbound_read(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<HumanRequest> {
+		self.command(
+			outside,
+			"outbound_read",
+			json!({"run_id":self.run.id,"id":id}),
+		)
+		.await
 	}
 }
 
 impl Home {
 	pub(crate) async fn deliver_completion_attachments(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		message: Uuid,
 		attachments: &[crate::apps::execution::repositories::deliverables::Attachment],
 	) -> Result<Vec<Uuid>> {
 		use tokio::io::AsyncReadExt as _;
 		let key = format!("completion:{message}");
-		let grant =
-			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?;
+		let grant = crate::authorization::peer::admission::run_grant(
+			outside,
+			&self.federation.store,
+			&self.run,
+		)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		let sender = self
-			.admitted_sender("home_delivery", &json!({"key":key}))
+			.admitted_sender(outside, "home_delivery", &json!({"key":key}))
 			.await?;
 		let manifest: Vec<File> = attachments
 			.iter()

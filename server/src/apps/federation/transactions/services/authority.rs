@@ -24,11 +24,13 @@ pub(in crate::apps::federation::transactions) async fn preflight(
 }
 
 pub(in crate::apps::federation::transactions) async fn issue(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	state: &Status,
 	node: &str,
 ) -> Result<()> {
 	application::issue(
+		outside,
 		Arc::new(crate::bootstrap::transaction_authority_repository(f)),
 		state,
 		node,
@@ -38,11 +40,13 @@ pub(in crate::apps::federation::transactions) async fn issue(
 }
 
 pub(in crate::apps::federation::transactions) async fn ticket(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: &Admitted,
 	id: Uuid,
 ) -> Result<Preflight> {
 	application::ticket(
+		outside,
 		Arc::new(crate::bootstrap::transaction_authority_repository_as(
 			f, admitted,
 		)),
@@ -55,6 +59,7 @@ pub(in crate::apps::federation::transactions) async fn ticket(
 }
 
 pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 'static>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
@@ -65,7 +70,8 @@ pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 
 		Some(admitted) => crate::bootstrap::transaction_authority_repository_as(f, admitted),
 		None => crate::bootstrap::transaction_authority_repository(f),
 	};
-	let Some(bound) = application::prepare_admission(&repository, caller, share).await? else {
+	let Some(bound) = application::prepare_admission(outside, &repository, caller, share).await?
+	else {
 		return Ok(None);
 	};
 	let caller_owned = caller.to_owned();
@@ -93,11 +99,13 @@ pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 
 }
 
 pub(in crate::apps::federation::transactions) async fn read_access(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	admitted: &Admitted,
 	input: &Preflight,
 ) -> Result<()> {
 	application::read_access(
+		outside,
 		Arc::new(crate::bootstrap::transaction_authority_repository_as(
 			f, admitted,
 		)),

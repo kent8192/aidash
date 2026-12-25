@@ -393,15 +393,19 @@ fn refuse_fake_baseline_rollback(
 }
 
 /// The standalone local migration binary holds its issuing key for the full command.
-pub async fn run_local(context: &CommandContext) -> Result<()> {
+pub async fn run_local(
+	outside: &mut aidash_application::OutsideTx,
+	context: &CommandContext,
+) -> Result<()> {
 	let settings = crate::config::startup::load_settings()?;
 	let _issuer = super::workload::prepare_migration(&settings).await?;
-	run(context).await
+	outside.exclusive(async || run(context).await).await
 }
 
 /// Reuse Reinhardt's argument grammar and selected settings. Other management
 /// commands, including their help and static discovery paths, use the generated driver.
 pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
+	outside: &mut aidash_application::OutsideTx,
 	provider: &P,
 ) -> Option<reinhardt::commands::CommandResult<()>> {
 	use clap::Parser;
@@ -507,9 +511,12 @@ pub async fn manage<P: reinhardt::commands::CapabilityProvider>(
 				.map_err(|err| CommandError::ExecutionError(err.to_string()))?;
 			for (alias, url) in targets {
 				context.set_option("database".into(), url);
-				run(&context).await.map_err(|error| {
-					CommandError::ExecutionError(format!("migration on {alias}: {error}"))
-				})?;
+				outside
+					.exclusive(async || run(&context).await)
+					.await
+					.map_err(|error| {
+						CommandError::ExecutionError(format!("migration on {alias}: {error}"))
+					})?;
 			}
 			Ok(())
 		}

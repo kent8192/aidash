@@ -77,7 +77,11 @@ impl Harness {
 			.await
 			.unwrap();
 		let cursor = Self::latest_generation(&store, record.id).await;
-		let mut decoded = store.run(&TEST_FIXTURE, record.id).await.unwrap();
+		let mut decoded = crate::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, record.id).await
+		})
+		.await
+		.unwrap();
 		decoded.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: Utc::now() + Duration::hours(1),
 			cursor,
@@ -149,12 +153,16 @@ impl Harness {
 	}
 
 	async fn page(&self, run: &Run, after: i64) -> WaitEvents {
-		ExecutionStore::wait_events(
-			&self.store.for_run(TEST_FIXTURE),
-			run,
-			after,
-			&WaitFilter::from_recovery(&run.recovery),
-		)
+		crate::database::test_root(async |outside| {
+			ExecutionStore::wait_events(
+				&self.store.for_run(TEST_FIXTURE),
+				outside,
+				run,
+				after,
+				&WaitFilter::from_recovery(&run.recovery),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 	}

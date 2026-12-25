@@ -75,13 +75,15 @@ pub(crate) async fn require_live_participant_in(
 }
 
 pub(crate) async fn require_live_participant(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	share: &Share,
 ) -> crate::Result<()> {
 	runtime
 		.store
 		.control_pool
-		.atomic(
+		.atomic_with(
+			outside,
 			&aidash_application::tenancy::TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::AtomicParticipant,
 			),
@@ -301,8 +303,11 @@ impl ParticipantRepository for Repository {
 	fn receiver(&self) -> Option<&str> {
 		self.receiver.as_deref()
 	}
-	async fn begin(&self) -> Result<Box<dyn ParticipantScope>> {
-		let tx = AtomicParticipant::begin(&self.runtime.store.control_pool).await?;
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn ParticipantScope>> {
+		let tx = AtomicParticipant::begin(outside, &self.runtime.store.control_pool).await?;
 		Ok(Box::new(Scope {
 			transaction: Transaction::Standalone(tx),
 			interruptions: Vec::new(),
@@ -310,6 +315,7 @@ impl ParticipantRepository for Repository {
 	}
 	async fn with_admission(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		caller: &str,
 		share: &Share,
 		work: Box<
@@ -318,6 +324,7 @@ impl ParticipantRepository for Repository {
 		>,
 	) -> Result<Option<LocalStatus>> {
 		let outcome = authority::with_admission(
+			outside,
 			&self.runtime,
 			self.admitted.as_ref(),
 			caller,
@@ -339,8 +346,11 @@ impl ParticipantRepository for Repository {
 			row
 		}))
 	}
-	async fn pending(&self) -> Result<Box<dyn PendingParticipants>> {
-		let rows = plumbing(&self.runtime, async |tx| {
+	async fn pending(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn PendingParticipants>> {
+		let rows = plumbing(outside, &self.runtime, async |tx| {
 			AtomicParticipant::pending(tx).await
 		})
 		.await?

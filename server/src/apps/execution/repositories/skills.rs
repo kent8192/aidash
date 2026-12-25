@@ -84,14 +84,15 @@ impl SkillScope for Scope<'_> {
 }
 pub(crate) struct Headroom<'a> {
 	pub(crate) store: &'a Store,
+	pub(crate) outside: &'a mut aidash_application::OutsideTx,
 }
 #[async_trait]
 impl SkillHeadroom for Headroom<'_> {
 	async fn pinned_data(&mut self, id: Uuid) -> Result<Option<Value>> {
 		let result: NativeResult<Option<Value>> = async {
-			let scope = self.store.run_tenancy(id).await?;
+			let scope = self.store.run_tenancy(self.outside, id).await?;
 			crate::database::native::query_scalar(&pinned_query(id))
-				.scalar_optional(self.store.pool.in_scope(&scope))
+				.scalar_optional(self.store.pool.in_scope_with(self.outside, &scope))
 				.await
 		}
 		.await;
@@ -122,9 +123,13 @@ fn pinned_query(run: Uuid) -> String {
 }
 /// Current revision of a Run's pinned Skill record. A plain read: reuse of the
 /// Skill context it keys is rechecked against current authority.
-pub(crate) async fn revision(store: &Store, run: Uuid) -> Result<Option<i64>> {
+pub(crate) async fn revision(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: Uuid,
+) -> Result<Option<i64>> {
 	let revision: NativeResult<Option<i64>> = async {
-		let scope = store.run_tenancy(run).await?;
+		let scope = store.run_tenancy(outside, run).await?;
 		crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("revision"))
@@ -133,7 +138,7 @@ pub(crate) async fn revision(store: &Store, run: Uuid) -> Result<Option<i64>> {
 				.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("skills")))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(store.pool.in_scope(&scope))
+		.scalar_optional(store.pool.in_scope_with(outside, &scope))
 		.await
 	}
 	.await;

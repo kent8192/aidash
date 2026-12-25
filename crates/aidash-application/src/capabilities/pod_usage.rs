@@ -104,7 +104,7 @@ pub async fn sweep(
 	let mut failure = None;
 	let mut failed = 0usize;
 	for (receipt, event) in page.receipts.iter().zip(events) {
-		if let Err(error) = repository.deliver_allocation(event).await {
+		if let Err(error) = repository.deliver_allocation(outside, event).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
 				Error::upstream(

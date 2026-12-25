@@ -11,6 +11,7 @@ mod policy_assets;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+use aidash_server::database::test_root;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
@@ -1858,18 +1859,24 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let alice = auth
-		.issue_credential("acme", "alice", 3600, "operator")
-		.await
-		.unwrap();
-	let bob = auth
-		.issue_credential("acme", "bob", 3600, "operator")
-		.await
-		.unwrap();
-	let reader = auth
-		.issue_credential("acme", "local-reader", 2 * 86400, "operator")
-		.await
-		.unwrap();
+	let alice = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let reader = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "local-reader", 2 * 86400, "operator")
+			.await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(context.clone())

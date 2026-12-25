@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::models::event_records;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::database::test_root;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::{collections::BTreeSet, time::Duration as Timeout};
@@ -51,7 +52,17 @@ async fn concurrent_publishers_claim_disjoint_bounded_batches(
 	let fixture = queued_events.await;
 	let pool = fixture.database.pool().await;
 	// Act
-	let (first, second) = tokio::join!(Event::claim_outbox(&pool), Event::claim_outbox(&pool));
+	let (first, second) = tokio::join!(
+		async {
+			tokio::spawn({
+				let pool = pool.clone();
+				async move { test_root(async |outside| Event::claim_outbox(outside, &pool).await).await }
+			})
+			.await
+			.unwrap()
+		},
+		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+	);
 	let first = first.unwrap();
 	let second = second.unwrap();
 	// Assert
@@ -63,7 +74,12 @@ async fn concurrent_publishers_claim_disjoint_bounded_batches(
 	let ids: BTreeSet<_> = first.iter().chain(&second).map(|event| event.id).collect();
 	assert_eq!(ids.len(), first.len() + second.len());
 	assert_eq!(ids, fixture.events.iter().map(|event| event.id).collect());
-	assert!(Event::claim_outbox(&pool).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]
@@ -96,10 +112,13 @@ async fn a_locked_event_does_not_stall_the_next_publisher(#[future] queued_event
 			.await
 			.unwrap();
 			// Act
-			let claimed = tokio::time::timeout(Timeout::from_secs(3), Event::claim_outbox(&pool))
-				.await
-				.expect("SKIP LOCKED must not wait for this transaction")
-				.unwrap();
+			let claimed = tokio::time::timeout(
+				Timeout::from_secs(3),
+				test_root(async |outside| Event::claim_outbox(outside, &pool).await),
+			)
+			.await
+			.expect("SKIP LOCKED must not wait for this transaction")
+			.unwrap();
 			// Assert
 			assert_eq!(claimed.len(), 2);
 			assert!(claimed.iter().all(|event| event.id != locked_id));
@@ -107,7 +126,9 @@ async fn a_locked_event_does_not_stall_the_next_publisher(#[future] queued_event
 		})
 		.await
 		.unwrap();
-	let remaining = Event::claim_outbox(&pool).await.unwrap();
+	let remaining = test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		remaining.iter().map(|event| event.id).collect::<Vec<_>>(),
 		[locked_id]
@@ -125,15 +146,25 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 	let fixture = queued_events.await;
 	let pool = fixture.database.pool().await;
 	let mut connection = fixture.database.lease.handle();
-	let first = Event::claim_outbox(&pool).await.unwrap().pop().unwrap();
+	let first = test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
 	// Act
 	assert!(
-		first
-			.finish_publication(&pool, Some("broker unavailable".into()))
+		crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, Some("broker unavailable".into()))
+			.await)
+		.await
+		.unwrap()
+	);
+	assert!(
+		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
 			.await
 			.unwrap()
+			.is_empty()
 	);
-	assert!(Event::claim_outbox(&pool).await.unwrap().is_empty());
 	let saved = Event::objects()
 		.filter(Event::field_id().eq(first.id))
 		.get_with_db(&mut connection)
@@ -153,14 +184,31 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 		)
 		.await
 		.unwrap();
-	let retry = Event::claim_outbox(&pool).await.unwrap().pop().unwrap();
-	assert!(!first.finish_publication(&pool, None).await.unwrap());
-	assert!(retry.finish_publication(&pool, None).await.unwrap());
+	let retry = test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
 	assert!(
-		!first
-			.finish_publication(&pool, Some("stale failure".into()))
-			.await
-			.unwrap()
+		!crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, None)
+			.await)
+		.await
+		.unwrap()
+	);
+	assert!(
+		crate::database::test_root(async |outside| retry
+			.finish_publication(outside, &pool, None)
+			.await)
+		.await
+		.unwrap()
+	);
+	assert!(
+		!crate::database::test_root(async |outside| first
+			.finish_publication(outside, &pool, Some("stale failure".into()))
+			.await)
+		.await
+		.unwrap()
 	);
 	// Assert
 	let saved = Event::objects()
@@ -171,7 +219,12 @@ async fn retry_retains_payload_and_fences_late_publication_results(
 	assert!(saved.published_at.is_some());
 	assert_eq!(saved.publish_error, None);
 	assert_eq!(saved.data, first.data);
-	assert!(Event::claim_outbox(&pool).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| Event::claim_outbox(outside, &pool).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]
@@ -185,13 +238,27 @@ async fn concurrent_duplicate_receipts_have_one_durable_winner(
 	let pool = database.pool().await;
 	let id = Uuid::new_v4();
 	// Act
-	let (first, second) = tokio::join!(Inbox::receive(&pool, id), Inbox::receive(&pool, id));
+	let (first, second) = tokio::join!(
+		async {
+			tokio::spawn({
+				let pool = pool.clone();
+				async move { test_root(async |outside| Inbox::receive(outside, &pool, id).await).await }
+			})
+			.await
+			.unwrap()
+		},
+		test_root(async |outside| Inbox::receive(outside, &pool, id).await)
+	);
 	// Assert
 	assert_eq!(
 		usize::from(first.unwrap()) + usize::from(second.unwrap()),
 		1
 	);
-	assert!(!Inbox::receive(&pool, id).await.unwrap());
+	assert!(
+		!test_root(async |outside| Inbox::receive(outside, &pool, id).await)
+			.await
+			.unwrap()
+	);
 	let inbox = Inbox::objects()
 		.all()
 		.all_with_db(&mut connection)
