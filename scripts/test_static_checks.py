@@ -976,6 +976,26 @@ class SharedManifestTests(unittest.TestCase):
                 self.assertIn(f"at {where} ", error)
 
 
+class CargoLockTests(unittest.TestCase):
+    def test_every_lock_file_names_what_a_shared_crate_needs(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("Cargo.toml", "[workspace.dependencies]\nweb = { version = '1', package = 'real-web' }\n")
+        tree.write(
+            "crates/shared/Cargo.toml",
+            "[package]\nname = 'shared'\n[dependencies]\nflate2 = '1'\nweb.workspace = true\n"
+            "extra = { version = '1', optional = true }\n[dev-dependencies]\nrstest = '1'\n",
+        )
+        lock = "[[package]]\nname = 'shared'\nversion = '0.1.0'\ndependencies = ['real-web 1.0.0'{}]\n"
+        tree.write("Cargo.lock", lock.format(", 'flate2'"))
+        tree.write("enterprise/Cargo.lock", lock.format(", 'flate2'"))
+        tree.commit()
+        self.assertEqual(static_checks.check_cargo_locks(tree.root), [])
+        tree.write("enterprise/Cargo.lock", lock.format(""))
+        [error] = static_checks.check_cargo_locks(tree.root)
+        self.assertIn("enterprise/Cargo.lock: shared needs flate2", error)
+
+
 class RunnerDockerManifestTests(unittest.TestCase):
     def setUp(self):
         self.tree = Tree()

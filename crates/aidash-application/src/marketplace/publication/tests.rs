@@ -46,7 +46,7 @@ struct Fixture {
 	grants: BTreeMap<String, Audience>,
 	revisions: BTreeMap<String, Revision>,
 	lineage: BTreeSet<ConsentEdge>,
-	replay: Option<Replay>,
+	replay: Option<(Uuid, Replay)>,
 	kind: Option<String>,
 	calls: Vec<String>,
 	authority: Vec<(String, i64)>,
@@ -256,20 +256,27 @@ impl PublicationScope for Fixture {
 	async fn provenance(&mut self, _: &Entry) -> Result<BTreeSet<ConsentEdge>> {
 		Ok(self.lineage.clone())
 	}
-	async fn publication_replay(&mut self, _: Uuid) -> Result<Option<Replay>> {
-		Ok(self.replay.clone())
+	async fn publication_replay(&mut self, asked: Uuid) -> Result<Option<Replay>> {
+		Ok(self
+			.replay
+			.clone()
+			.filter(|(key, _)| *key == asked)
+			.map(|(_, replay)| replay))
 	}
 	async fn remember_publication(
 		&mut self,
-		_: Uuid,
+		key: Uuid,
 		fingerprint: String,
 		result: Value,
 	) -> Result<()> {
 		self.record("remember_publication")?;
-		self.replay = Some(Replay {
-			fingerprint,
-			result,
-		});
+		self.replay = Some((
+			key,
+			Replay {
+				fingerprint,
+				result,
+			},
+		));
 		Ok(())
 	}
 	async fn package_kind(&mut self, _: &str, _: &str) -> Result<Option<String>> {
@@ -310,8 +317,9 @@ async fn publication_keeps_immutable_bytes_and_orders_version_event_and_replay()
 			"remember_publication"
 		]
 	);
-	assert_eq!(scope.replay.as_ref().unwrap().fingerprint, key(&command));
-	assert_eq!(scope.replay.as_ref().unwrap().result, result);
+	let (_, replay) = scope.replay.as_ref().unwrap();
+	assert_eq!(replay.fingerprint, key(&command));
+	assert_eq!(replay.result, result);
 }
 
 #[rstest]
