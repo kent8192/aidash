@@ -2767,7 +2767,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		let closed = authority
 			.guard
 			.authority()
-			.outside_transaction(close(outside))
+			.outside_transaction(outside, close)
 			.await;
 		if let Err(error) = closed {
 			tracing::warn!(%run, %error, "authority was not taken back after closing sessions");
