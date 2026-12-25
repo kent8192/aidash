@@ -40,10 +40,10 @@ function encodeTrigger(payload: HtmxTriggerPayload): string {
 export async function documentResponse(
   edit: (shell: string) => string = (shell) => shell,
 ): Promise<Response> {
-  const shell = await Deno.readTextFile(
-    new URL("../static/index.html", import.meta.url),
-  );
-  return new Response(edit(shell), { headers: { ...DEFAULT_HTML_HEADERS } });
+  const { readPage } = await import("./page.ts");
+  return new Response(edit(await readPage()), {
+    headers: { ...DEFAULT_HTML_HEADERS },
+  });
 }
 
 /** Whether the browser itself opens this URL as a page, rather than htmx. */

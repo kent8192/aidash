@@ -6115,6 +6115,7 @@ TENANT_APP_TEMPLATE_REQUIRED_FILES = (
     "server.ts",
     "lib/html.ts",
     "lib/htmx.ts",
+    "lib/page.ts",
     "lib/router.ts",
     "lib/app_api.ts",
     "lib/forms.ts",
@@ -6138,7 +6139,7 @@ TENANT_APP_TEMPLATE_REQUIRED_FILES = (
 # The helpers a built-in app copies from the template. They are the same bytes in
 # every app, so that a fix to one of them reaches all. An app's own helpers live beside.
 SHARED_TENANT_APP_LIBS = (
-    "html.ts", "htmx.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
+    "html.ts", "htmx.ts", "page.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
 )
 MAX_TENANT_APP_SERVER_LINES = 400
 

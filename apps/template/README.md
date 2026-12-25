@@ -27,6 +27,7 @@ scripts/new-app.sh my-app --name "My App" --source marketplace --dir private/app
   lib/                  # Shared zero-dependency app utilities (copy with template)
     html.ts             # SafeHtml + auto-escaping html`...`, raw(), joinHtml(), attrs()
     htmx.ts             # htmlResponse(), htmxResponse(), oobSwap(), clearSlot()
+    page.ts             # Reads static/index.html for `GET /`
     router.ts           # URLPattern-based Router with Viewer Token & error handling
     app_api.ts          # AppApiClient (GraphQL, token redaction, error mapping, pagination)
     forms.ts            # FormParser (422 validation for FormData)
