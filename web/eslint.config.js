@@ -40,4 +40,9 @@ export default tseslint.config(
     extends: [js.configs.recommended],
     languageOptions: { globals: globals.node },
   },
+  {
+    // The scripts that apps serve run in the browser (#1658).
+    files: ["apps/**/static/**/*.js"],
+    languageOptions: { globals: globals.browser },
+  },
 );
