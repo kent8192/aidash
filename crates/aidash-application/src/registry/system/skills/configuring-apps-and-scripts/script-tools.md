@@ -61,6 +61,7 @@ A Script tool reads and writes in the Node its Run works on. To use data of anot
 - After reading another Node, the Run may write only to destinations approved for **every** source it read. Everything else is refused: log lines, calls of other tools, other Collections and topics. Read only the Nodes an output needs, and use one call per output when approvals differ.
 - The call must then return nothing: `null`, `[]`, `{}`, or `{"action": "act"}` / `{"action": "drop"}` from a Router. Any other result ends the call as failed and is not kept.
 - `coverage: "complete"` is for a number about the whole Tenant. Read with `tasks(coverage="COMPLETE")`, all pages, without `node`, `filter` or `sort`. It fails with `UNPROCESSABLE` when anything is hidden or not approved; record a failure then and never a number from the visible part.
+- The call sees no files of its Task Pod: `/work`, `/scratch` and `/tmp` are empty and vanish when it ends, and everything else is read-only. Keep state in Records.
 - A tool with data flows cannot declare `external:`, `model:` or `agent:` effects. The flows apply when the call runs alone: as a Duty's Router or Watcher tool, or called by another script; not from an Agent's own Pod or an app's screen.
 
 ## `replay` and idempotency (ADR 0106)

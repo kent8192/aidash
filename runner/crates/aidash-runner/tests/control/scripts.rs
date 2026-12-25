@@ -206,6 +206,19 @@ async fn a_script_without_effects_gets_no_credential() {
 	let commands = supervised(&rig.cluster, &operation);
 	assert_eq!(commands.len(), 1);
 	assert!(!commands[0].iter().any(|s| s == "proxy-stdin"));
+	assert!(!commands[0].iter().any(|s| s == "private-files"));
+}
+
+#[tokio::test]
+async fn a_script_with_private_files_sees_only_its_own_folder() {
+	let rig = Rig::new().await;
+	let (path, mut body, operation) = call();
+	body["private_files"] = json!(true);
+	rig.end(&operation, exited(0, &frame(1)));
+	rig.ended(&path, &body).await;
+	let commands = supervised(&rig.cluster, &operation);
+	let folder = format!("/tmp/aidash-script-{operation}");
+	assert!(commands[0].ends_with(&["private-files".to_owned(), folder]));
 }
 
 #[tokio::test]

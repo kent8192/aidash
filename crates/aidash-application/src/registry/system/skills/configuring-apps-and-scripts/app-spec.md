@@ -73,7 +73,7 @@ The Preview Gateway serves reserved paths under `/_aidash/`:
 - `/_aidash/bridge.js`: the parent-frame bridge, and the only script most apps need. It sets the theme and language, and does what these attributes ask:
   - `data-open-target`, `data-open-id`, `data-open-params='{"node":"sales"}'` on a button: ask the dashboard to open it (`aidash:open` below; `aidashBridge.open(target, id, params)` does the same).
   - `<details data-section-id="...">`: stays as the viewer left it across swaps; `data-fold="narrow"` starts it closed on a narrow screen.
-  - `<p data-aidash-notice role="alert"></p>`: says when a request got no answer. Hide it while `:empty`.
+  - `<p data-aidash-notice></p>`: says when a request got no answer. Hide it while `:empty`.
   - `HX-Trigger: aidash:close` on the answer to a form: closes the `<dialog>` the form is in.
 - **CSP / no inline JS:** Never use inline `<script>` blocks or `onclick=`/`onchange=` attributes. Drive interactions with HTMX (`hx-get`, `hx-post`, `hx-target`, `hx-swap`, `hx-swap-oob`, `HX-Trigger`) and plain HTML and CSS: `<dialog>` with `command`/`commandfor` for a drawer, `popover` for a menu, `form:has(...)` for fields that depend on a choice. Add a script of your own, as a static file, only for what none of these can do, such as drag and drop.
 - **Parent-frame messages:**
