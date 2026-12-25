@@ -27,6 +27,9 @@ pub(crate) async fn run(
 			}
 			sweep_at = tokio::time::Instant::now() + Duration::from_secs(60);
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())

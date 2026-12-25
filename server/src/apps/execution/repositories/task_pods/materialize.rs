@@ -195,6 +195,7 @@ pub(super) async fn worker_with(
 				false
 			}
 		};
+		outside.require_disposed("the next pass")?;
 		if !worked {
 			let _ = tokio::time::timeout(timing.idle, WAKE.notified()).await;
 		}
@@ -228,6 +229,7 @@ pub(super) async fn heartbeat_with(
 				"Checkpoint Tree claim renewal failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(timing.heartbeat, stopping.changed()).await;
 	}
 	Ok(())
@@ -252,6 +254,7 @@ pub(crate) async fn maintenance(
 				"Checkpoint Tree maintenance failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(Timing::PRODUCTION.maintenance, stopping.changed()).await;
 	}
 	Ok(())

@@ -167,6 +167,9 @@ pub(crate) async fn resume_deliveries(
 				Duration::from_secs(5)
 			}
 		};
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		if tokio::time::timeout(delay, stopping.changed())
 			.await
 			.is_ok()

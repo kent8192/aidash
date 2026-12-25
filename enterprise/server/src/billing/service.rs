@@ -38,6 +38,7 @@ enum TierChangeFailure {
 }
 use TierChangeFailure::{Settled, UnknownOutcome};
 
+#[derive(Clone)]
 pub struct Billing {
 	pub pool: Pool,
 	pub settings: Arc<Settings>,

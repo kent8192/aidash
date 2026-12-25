@@ -103,12 +103,13 @@ pub async fn recover_once(
 }
 pub async fn run(f: Federation) -> Result<()> {
 	let (active, aborted) = crate::bootstrap::transaction_recovery_coordinators(&f).await?;
-	crate::database::provider_io::try_isolated_root(move |child| {
+	crate::database::provider_io::run_service("transaction coordinator", move |outside| {
+		let (active, aborted) = (active.clone(), aborted.clone());
 		Box::pin(async move {
-			aidash_runtime::transactions::run_coordinator(child, active, aborted).await
+			aidash_runtime::transactions::run_coordinator(outside, active, aborted)
+				.await
+				.map_err(Into::into)
 		})
 	})
 	.await
-	.map_err(|_| crate::Error::Unavailable("transaction coordinator draining".into()))?
-	.map_err(Into::into)
 }

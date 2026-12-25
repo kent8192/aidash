@@ -54,6 +54,9 @@ pub(crate) async fn release(
 				break;
 			}
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		tokio::select! {
 			_ = stopping.changed() => {},
 			_ = tokio::time::sleep(SWEEP) => {},
@@ -74,6 +77,9 @@ pub(crate) async fn run(
 		if let Err(error) = resume_assemblies(outside, &store).await {
 			tracing::warn!(%error, "unassembled upload sweep failed");
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		let _ = tokio::time::timeout(SWEEP, stopping.changed()).await;
 	}
 	Ok(())
