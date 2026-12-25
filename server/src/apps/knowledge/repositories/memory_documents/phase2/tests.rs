@@ -1680,9 +1680,14 @@ async fn a_section_outlives_the_source_of_its_confirmation(#[future] database: D
 	)
 	.await
 	.unwrap();
-	crate::database::test_root(async |outside| sweep(outside, &pool).await)
-		.await
-		.unwrap();
+	// On a task of its own: this one holds the unsharing.
+	let sweeping = pool.clone();
+	tokio::spawn(crate::database::test_root(async move |outside| {
+		sweep(outside, &sweeping).await
+	}))
+	.await
+	.unwrap()
+	.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	assert!(active(&mut tx, &target).await.is_err());
 	let waiting = documents(&mut tx, TENANT, vec![shown.id])

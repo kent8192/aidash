@@ -254,15 +254,17 @@ async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 		.await
 		.unwrap();
 	let next = Uuid::new_v4();
+	// On a task of its own: this one holds the ending.
 	let start = || {
-		test_root(async |outside| {
-			stint::start_task(outside, &rig.store, task.id, "acme", next).await
-		})
+		let store = rig.store.clone();
+		tokio::spawn(test_root(async move |outside| {
+			stint::start_task(outside, &store, task.id, "acme", next).await
+		}))
 	};
-	let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
+	let busy = timeout(LIMIT, start()).await.unwrap().unwrap().unwrap_err();
 	assert!(busy.has_database_code("55P03"), "{busy:?}");
 	ending.commit().await.unwrap();
-	assert!(start().await.unwrap().is_empty());
+	assert!(start().await.unwrap().unwrap().is_empty());
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let retained = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(binding.layer_id))
