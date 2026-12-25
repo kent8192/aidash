@@ -215,8 +215,9 @@ pub(crate) async fn close_for_cancelled_run(
 /// Keeps the Threads of Cards open while a stop writes them. The caller holds
 /// their Card heads, which keep every other writer of a Card out. A settlement
 /// that stops part of its own Card already shares that Thread
-/// ([`settlement::lock_card_thread`]). Sharing is enough to keep it open, and
-/// the shared lock cannot be raised (ADR 0256), so it is left as it is.
+/// ([`settlement::lock_card_thread`]), and a Conductor that completes its Task
+/// holds it in the weakest mode. Any mode keeps an archive and a deletion out,
+/// and a held lock cannot be raised (ADR 0256), so it is left as it is.
 pub(super) async fn hold_card_threads(
 	tx: &mut dyn TransactionExecutor,
 	threads: &crate::database::lock_order::SortedIds<Uuid>,
@@ -226,7 +227,7 @@ pub(super) async fn hold_card_threads(
 		&mut *tx,
 		LockResource::Threads,
 		threads.iter().copied().map(LockKey::Uuid).collect(),
-		LockMode::Share,
+		LockMode::KeyShare,
 	)
 	.await?;
 	if open.is_empty() {
