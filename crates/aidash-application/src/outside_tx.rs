@@ -1276,8 +1276,10 @@ mod tests {
 									OutsideTx::with_root(
 										|_| {},
 										async |child| {
-											assert!(child.deadline_passed());
 											arrived.notify_one();
+											if !child.deadline_passed() {
+												sent.store(true, Ordering::SeqCst);
+											}
 											futures_util::future::select(
 												Box::pin(exchange_may_continue()),
 												Box::pin(child.exclusive(async || {})),
