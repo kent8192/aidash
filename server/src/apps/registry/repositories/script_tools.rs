@@ -66,8 +66,12 @@ pub struct ScriptToolTestReceipt {
 pub enum InvocationStatus {
 	Running,
 	Succeeded,
+	/// It never started, so it changed nothing.
+	Refused,
 	Failed,
 	Cancelled,
+	/// It was sent, and how it ended is not known. `replay` says whether it may
+	/// be made again.
 	Uncertain,
 }
 
@@ -76,6 +80,7 @@ impl InvocationStatus {
 		match self {
 			Self::Running => "running",
 			Self::Succeeded => "succeeded",
+			Self::Refused => "refused",
 			Self::Failed => "failed",
 			Self::Cancelled => "cancelled",
 			Self::Uncertain => "uncertain",
@@ -86,6 +91,7 @@ impl InvocationStatus {
 		match raw {
 			"running" => Ok(Self::Running),
 			"succeeded" => Ok(Self::Succeeded),
+			"refused" => Ok(Self::Refused),
 			"failed" => Ok(Self::Failed),
 			"cancelled" => Ok(Self::Cancelled),
 			"uncertain" => Ok(Self::Uncertain),
@@ -532,12 +538,13 @@ pub(crate) async fn start_invocation(
 					"this idempotency_key was already used with a different input".into(),
 				));
 			}
-			if record.status == InvocationStatus::Uncertain
-				|| (record.replay == ScriptReplay::Unsafe
-					&& matches!(
-						record.status,
-						InvocationStatus::Failed | InvocationStatus::Cancelled
-					)) {
+			if record.replay == ScriptReplay::Unsafe
+				&& matches!(
+					record.status,
+					InvocationStatus::Failed
+						| InvocationStatus::Cancelled
+						| InvocationStatus::Uncertain
+				) {
 				return Ok(StartInvocationOutcome::UncertainConflict(record));
 			}
 			return Ok(StartInvocationOutcome::Deduplicated(record));
@@ -889,6 +896,8 @@ pub(crate) struct AgentCall {
 	pub caller_subject: String,
 	/// The Generation Policy and draft a Generated Agent was asked for with.
 	pub draft_digest: Option<String>,
+	/// All that was asked, so that a key names one request.
+	pub request_digest: String,
 	pub output_schema: Option<Value>,
 	/// The key `agent.completed` carries; set exactly for detached calls.
 	pub event_key: Option<String>,
@@ -898,7 +907,7 @@ pub(crate) struct AgentCall {
 	pub created_at: DateTime<Utc>,
 }
 
-const AGENT_CALL_COLUMNS: [&str; 13] = [
+const AGENT_CALL_COLUMNS: [&str; 14] = [
 	"task_id",
 	"tenant",
 	"node",
@@ -907,6 +916,7 @@ const AGENT_CALL_COLUMNS: [&str; 13] = [
 	"caller_task_id",
 	"caller_subject",
 	"draft_digest",
+	"request_digest",
 	"output_schema",
 	"event_key",
 	"detached",
@@ -925,6 +935,7 @@ impl From<ScriptToolAgentCallRow> for AgentCall {
 			caller_task_id: row.caller_task_id,
 			caller_subject: row.caller_subject,
 			draft_digest: row.draft_digest,
+			request_digest: row.request_digest,
 			event_key: row.event_key,
 			detached: row.detached,
 			stopped_at: row.stopped_at,
@@ -954,6 +965,7 @@ pub(crate) async fn record_agent_call(
 					.expr(Expr::value(call.caller_task_id))
 					.expr(Expr::value(call.caller_subject.as_str()))
 					.expr(Expr::value(call.draft_digest.clone()))
+					.expr(Expr::value(call.request_digest.as_str()))
 					.expr(Expr::value(call.output_schema.clone()))
 					.expr(Expr::value(call.event_key.clone()))
 					.expr(Expr::value(call.detached))

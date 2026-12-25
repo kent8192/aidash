@@ -1232,6 +1232,9 @@ async fn require_new_version(
 	.await
 }
 
+/// The package file that holds the manifest.
+const MANIFEST_FILE: &str = "app.json";
+
 /// A text file of a package whose files are UTF-8 text or `base64:` bytes.
 pub(crate) fn package_text(
 	files: &BTreeMap<String, String>,
@@ -1248,6 +1251,24 @@ pub(crate) fn package_text(
 			String::from_utf8(bytes).map_err(|_| refuse("must be UTF-8 text"))
 		}
 	}
+}
+
+/// Makes `app.json` say what the checked `manifest` says. The App Pod reads the
+/// file, so one that says something else would run what nobody checked. A file
+/// that already agrees keeps its own layout.
+fn settle_manifest_file(
+	manifest: &AppManifest,
+	files: &mut BTreeMap<String, String>,
+) -> aidash_domain::Result<()> {
+	let packaged = package_text(files, MANIFEST_FILE)
+		.ok()
+		.and_then(|text| serde_json::from_str::<AppManifest>(&text).ok());
+	if packaged.as_ref() != Some(manifest) {
+		let text = serde_json::to_string_pretty(manifest)
+			.map_err(|error| aidash_domain::Error::Invalid(error.to_string()))?;
+		files.insert(MANIFEST_FILE.into(), format!("{text}\n"));
+	}
+	Ok(())
 }
 
 /// Checks a package's manifest, its file list and its Duty templates.
@@ -1282,7 +1303,7 @@ pub(super) async fn store_app_package(
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
 	cdn_allowlist: &[String],
-	bundle: MarketplacePackageBundle,
+	mut bundle: MarketplacePackageBundle,
 	listing: Option<ListingOrigin>,
 ) -> TenantAppsResult<TenantAppSummaryDto> {
 	let validated = check_package(
@@ -1292,6 +1313,8 @@ pub(super) async fn store_app_package(
 		AppSource::Marketplace,
 	)
 	.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
+	settle_manifest_file(&validated.manifest, &mut bundle.files)
+		.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
 
 	let static_prefix = format!("{}/", validated.manifest.static_dir);
 	let mut static_assets_b64 = BTreeMap::new();
@@ -2120,6 +2143,35 @@ pub async fn warm_recent_placements(
 mod tests {
 	use super::*;
 	use aidash_domain::app_api::PlacementScope;
+
+	#[test]
+	fn the_packaged_manifest_says_what_was_checked() {
+		let manifest: AppManifest = serde_json::from_value(serde_json::json!({
+			"schema_version": 1, "id": "acme.board", "version": "1.0.0", "name": "Board",
+			"source": "marketplace", "entry": "server.ts", "declared_effects": ["records:read"],
+			"settings_schema": { "type": "object" },
+		}))
+		.unwrap();
+		let settled = |text: Option<String>| {
+			let mut files: BTreeMap<_, _> = text
+				.map(|text| (MANIFEST_FILE.to_owned(), text))
+				.into_iter()
+				.collect();
+			settle_manifest_file(&manifest, &mut files).unwrap();
+			files.remove(MANIFEST_FILE).unwrap()
+		};
+		let same = serde_json::to_string(&manifest).unwrap();
+		assert_eq!(settled(Some(same.clone())), same);
+		let other = same.replace("records:read", "records:write");
+		assert_ne!(other, same);
+		for packaged in [None, Some("{}".into()), Some(other)] {
+			let text = settled(packaged);
+			assert_eq!(
+				serde_json::from_str::<AppManifest>(&text).unwrap(),
+				manifest
+			);
+		}
+	}
 
 	#[test]
 	fn viewer_token_round_trips_and_strips_write_effects_for_reads() {

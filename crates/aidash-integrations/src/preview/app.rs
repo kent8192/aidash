@@ -531,16 +531,31 @@ fn notice_frames(notice: &AppNotice) -> String {
 		.collect()
 }
 
-/// Builds a long-lived SSE response body emitting `ready_frame` immediately,
-/// then the notices of `changes`, with `: keepalive\n\n` comments while nothing
+/// The frames that make a page refetch all it shows, in the names it may
+/// listen to.
+fn catch_up_frames(stream: &AppEventStream) -> String {
+	std::iter::once(DATA_CHANGE_EVENT)
+		.chain(stream.declared_kinds.iter().map(|kind| kind.as_str()))
+		.map(|event| format!("event: {event}\ndata: {{\"catch_up\":true}}\n\n"))
+		.collect()
+}
+
+/// Builds a long-lived SSE response body emitting `ready_frame` immediately and
+/// `catch_up` after the first look: that look only remembers where the data
+/// stands, and changes before it, such as those while the page was
+/// disconnected, are told by no notice. Then come the notices of `changes`, with `: keepalive\n\n` comments while nothing
 /// changes. It ends when the viewer may no longer look.
 pub(super) fn app_events_stream(
-	ready_frame: Bytes,
+	(ready_frame, catch_up): (Bytes, Bytes),
 	(poll, keepalive): (Duration, Duration),
 	mut changes: Box<dyn AppChangeFeed>,
 ) -> Body {
 	let stream = async_stream::stream! {
 		yield Ok::<_, BoxError>(Frame::data(ready_frame));
+		if changes.next().await.is_err() {
+			return;
+		}
+		yield Ok(Frame::data(catch_up));
 		let mut quiet_since = tokio::time::Instant::now();
 		loop {
 			tokio::time::sleep(poll).await;
@@ -606,7 +621,7 @@ fn app_events_response(
 			.header("x-content-type-options", "nosniff")
 			.header("referrer-policy", "no-referrer")
 			.body(app_events_stream(
-				Bytes::from(frame),
+				(Bytes::from(frame), Bytes::from(catch_up_frames(stream))),
 				(EVENTS_POLL_INTERVAL, EVENTS_KEEPALIVE_INTERVAL),
 				changes,
 			))

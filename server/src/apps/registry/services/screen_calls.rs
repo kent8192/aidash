@@ -4,8 +4,11 @@ use super::super::repositories::script_tools::{
 	self, Ending, InvocationStatus, NewInvocation, StartInvocationOutcome,
 };
 use super::script_calls::{Call, check_input, runnable, script_config, visible};
+use super::script_deps::ValidatedDependencyLock;
 use crate::apps::collections::scope_token;
-use crate::apps::execution::repositories::tools::script::completion::matches_schema;
+use crate::apps::execution::repositories::tools::script::{
+	command::dependency_files, completion::matches_schema,
+};
 use crate::apps::tenant_apps::{pod_runtime, trials};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use crate::federation::Federation;
@@ -43,6 +46,7 @@ pub(crate) struct ScreenCall {
 	pub call: Call,
 	config: ScriptToolConfig,
 	effects: DeclaredEffects,
+	bundles: Vec<(ValidatedDependencyLock, String)>,
 }
 
 /// Records the call, or finds the one `key` already names.
@@ -66,7 +70,7 @@ pub(crate) async fn start(
 	scope.require_bundled_app(config.bundled_app.as_ref())?;
 	let effects = effects_within(scope, &config)?;
 	check_input(input, &config)?;
-	runnable(&mut **access.tx, &tenant, tool, &config).await?;
+	let bundles = runnable(&mut **access.tx, &tenant, tool, &config).await?;
 	let started = script_tools::start_invocation(
 		&mut **access.tx,
 		NewInvocation {
@@ -113,6 +117,7 @@ pub(crate) async fn start(
 		},
 		config,
 		effects,
+		bundles,
 	})
 }
 
@@ -210,6 +215,9 @@ async fn run_in_pod(
 	pod_runtime::ready(outside, &f.store, &package, always_on)
 		.await
 		.map_err(unsent)?;
+	let dependencies = dependency_files(outside, &f.store, &record.tenant, &started.bundles)
+		.await
+		.map_err(unsent)?;
 	let token = scope_token::mint(
 		f,
 		&AppTokenClaims {
@@ -250,6 +258,7 @@ async fn run_in_pod(
 		&package,
 		(name, &record.input),
 		(token, &record.node),
+		dependencies,
 	)
 	.await
 	.map_err(sent)?;

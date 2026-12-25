@@ -121,7 +121,7 @@ function TenantAppFrame({
       ? { status: "error", kind: "withdrawn" }
       : { status: "loading" },
   );
-  const [frameLoaded, setFrameLoaded] = useState(false);
+  const [frameLoads, setFrameLoads] = useState(0);
   const [showCookieHint, setShowCookieHint] = useState(false);
   const [frameCookieDropped, setFrameCookieDropped] = useState(false);
   const [cookieDropPath, setCookieDropPath] = useState<string | null>(null);
@@ -243,23 +243,25 @@ function TenantAppFrame({
   }, [placement.origin]);
 
   useEffect(() => {
-    if (!frameLoaded) return;
+    if (frameLoads === 0) return;
     bridgeRef.current?.sendContext({
       theme,
       locale,
       node,
       placementId: placement.id,
     });
-  }, [frameLoaded, theme, locale, node, placement.id]);
+  }, [frameLoads, theme, locale, node, placement.id]);
 
   const handleLoad = () => {
-    setFrameLoaded(true);
+    // Each document in the frame, such as the app after its waiting page, gets
+    // the context itself.
+    setFrameLoads((count) => count + 1);
   };
 
   const retryTicket = () => {
     if (placement.pod_status === "withdrawn") return;
     issuedRef.current = null;
-    setFrameLoaded(false);
+    setFrameLoads(0);
     setShowCookieHint(false);
     setFrameCookieDropped(false);
     setCookieDropPath(null);
@@ -435,7 +437,7 @@ function TenantAppFrame({
           </div>
         ) : ticket.status === "ready" ? (
           <>
-            {(!frameLoaded || placement.pod_status === "starting") && (
+            {(frameLoads === 0 || placement.pod_status === "starting") && (
               <div
                 role="status"
                 className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-raised/70 px-4 py-2 text-xs text-muted-foreground"

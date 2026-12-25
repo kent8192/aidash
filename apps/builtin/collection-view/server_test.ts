@@ -1,4 +1,9 @@
-import { buildMergePatch, createHandler, escapeHtml } from "./server.ts";
+import {
+  buildMergePatch,
+  coerceFieldValue,
+  createHandler,
+  escapeHtml,
+} from "./server.ts";
 
 const RECORD_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -467,7 +472,7 @@ Deno.test(
     assertEquals(mock.calls.length, 0, "the document reads no data");
 
     const second = await open("/view?offset=50", page);
-    assert(second.includes('hx-get="/view?offset=50"'));
+    assert(second.includes('data-offset="50"'));
 
     const part = await open("/view", { "hx-request": "true", accept: "*/*" });
     assert(!part.includes("<!doctype html>"));
@@ -566,5 +571,182 @@ Deno.test(
     assertEquals(unchanged.status, 200);
     assert((await unchanged.text()).includes("Nothing was changed."));
     assertEquals(patches.length, 2);
+  },
+);
+
+/** Runs `static/board.js` over a stand-in document and returns its handlers. */
+async function boardHandlers(main: unknown, form: unknown = null) {
+  const script = await Deno.readTextFile(
+    new URL("./static/board.js", import.meta.url),
+  );
+  // deno-lint-ignore no-explicit-any
+  const handlers: Record<string, (event: any) => void> = {};
+  class Form {
+    constructor(private inputs: unknown[]) {}
+    querySelectorAll = () => this.inputs;
+  }
+  new Function("document", "HTMLFormElement", script)(
+    {
+      // deno-lint-ignore no-explicit-any
+      addEventListener: (name: string, run: (event: any) => void) =>
+        (handlers[name] = run),
+      getElementById: () => main,
+      querySelector: () => form,
+    },
+    Form,
+  );
+  return { handlers, Form };
+}
+
+Deno.test("a refresh asks for the page that is shown", async () => {
+  const at = (offset: string) => ({
+    dataset: { offset: "0" },
+    querySelector: () => ({ dataset: { offset } }),
+  });
+  for (const [shown, asked, path] of [
+    ["50", "/view", "/view?offset=50"],
+    ["0", "/view", "/view"],
+    ["50", "/view?offset=0", "/view?offset=0"],
+  ]) {
+    const { handlers } = await boardHandlers(at(shown));
+    const detail = { path: asked, elt: {}, parameters: {} };
+    handlers["htmx:configRequest"]({ detail });
+    assertEquals(detail.path, path);
+  }
+});
+
+Deno.test("a live change does not clear a form being filled in", async () => {
+  for (const [form, type, stopped] of [
+    [{}, "sse:data_change", true],
+    [null, "sse:data_change", false],
+    [{}, "click", false],
+  ] as const) {
+    const { handlers } = await boardHandlers(null, form);
+    let prevented = false;
+    handlers["htmx:configRequest"]({
+      preventDefault: () => (prevented = true),
+      detail: { path: "/view", elt: {}, triggeringEvent: { type } },
+    });
+    assertEquals(prevented, stopped);
+  }
+});
+
+Deno.test(
+  "a picked time is sent as an instant, an unedited one as shown",
+  async () => {
+    const { handlers, Form } = await boardHandlers(null);
+    const local = "2026-12-24T13:45";
+    const parameters: Record<string, string> = {
+      "f:due": local,
+      "f:kept": local,
+      "o:kept": local,
+      "f:empty": "",
+    };
+    const inputs = ["due", "kept", "empty"].map((name) => ({
+      name: `f:${name}`,
+      value: parameters[`f:${name}`],
+    }));
+    handlers["htmx:configRequest"]({
+      detail: { path: "/records", elt: new Form(inputs), parameters },
+    });
+    assertEquals(parameters["f:due"], new Date(local).toISOString());
+    assertEquals(parameters["f:kept"], local);
+    assertEquals(parameters["f:empty"], "");
+    assertEquals(
+      coerceFieldValue(parameters["f:due"], "datetime"),
+      parameters["f:due"],
+    );
+    let refused = "";
+    try {
+      coerceFieldValue(local, "datetime");
+    } catch (error) {
+      refused = String(error);
+    }
+    assert(refused.includes("time zone"));
+  },
+);
+
+Deno.test(
+  "a board shows every page and moves to any column it shows",
+  async () => {
+    const all = Array.from({ length: 26 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      version: 1,
+      data: {
+        title: `card-${index}`,
+        status: index === 25 ? "blocked" : "todo",
+      },
+    }));
+    let total = all.length;
+    const patches: unknown[] = [];
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "board",
+          collection: "tasks",
+          board: {
+            column_field: "status",
+            columns: ["todo", "done"],
+            allow_unknown_column: true,
+          },
+        },
+      },
+      (query, variables) => {
+        if (query.includes("updateRecord")) {
+          patches.push(variables.patch);
+          return Response.json({ data: { updateRecord: { version: 2 } } });
+        }
+        const offset = variables.offset as number;
+        const limit = variables.limit as number;
+        return Response.json({
+          data: {
+            records: {
+              records: all.slice(0, total).slice(offset, offset + limit),
+              total,
+              limit,
+              offset,
+            },
+          },
+        });
+      },
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const ask = async (path: string, body?: FormData) => {
+      const response = await handler(
+        new Request(`http://app.local${path}`, {
+          method: body ? "POST" : "GET",
+          headers: VIEWER,
+          body,
+        }),
+      );
+      return { status: response.status, html: await response.text() };
+    };
+
+    const first = await ask("/view");
+    assert(first.html.includes('hx-get="/view?offset=25"'));
+    assert(!first.html.includes("card-25"));
+    const second = await ask("/view?offset=25");
+    assert(second.html.includes("card-25"));
+    assert(second.html.includes('data-offset="25"'));
+    const action = `/records/${all[25].id}/move?offset=25`;
+    assert(second.html.includes(`hx-post="${action}"`));
+
+    const move = new FormData();
+    move.set("expected_version", "1");
+    move.set("column", "blocked");
+    const moved = await ask(action, move);
+    assertEquals(moved.status, 200);
+    assertEquals(patches, [{ status: "blocked" }]);
+    assert(moved.html.includes("card-25"), "the viewer stays on the page");
+
+    // The page emptied: the last one that has records is shown.
+    total = 25;
+    const back = await ask("/view?offset=25");
+    assert(back.html.includes("card-24"));
+    assert(back.html.includes('data-offset="0"'));
   },
 );

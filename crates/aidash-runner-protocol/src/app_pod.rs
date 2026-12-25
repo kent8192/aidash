@@ -3,7 +3,7 @@
 //! The server names a Pod by [`AppPodKey`] and repeats [`EnsureAppPod`] until it
 //! is [`AppPodState::Ready`]. Kubernetes holds all state, so a repeated request
 //! finds the same Pod, also after the Runner started again.
-use crate::EgressCredential;
+use crate::{EgressCredential, script::ScriptArtifact};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -109,6 +109,9 @@ pub struct CallAppTool {
 	/// The Node the tool works in, when the caller chose one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub node: Option<String>,
+	/// The verified files of the packages the tool declares.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub dependencies: Vec<ScriptArtifact>,
 	pub seconds: u32,
 }
 

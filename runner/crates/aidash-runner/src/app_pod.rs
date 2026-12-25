@@ -251,7 +251,8 @@ impl Controller {
 				},
 				"volumes": [
 					{"name": "package", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}},
-					{"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}},
+					// A bundled tool's packages unpack here, up to 128 MiB of them.
+					{"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "192Mi"}},
 				],
 				"initContainers": [{
 					"name": PACKAGE,
@@ -524,6 +525,7 @@ impl AppPodControl for Controller {
 			"token": call.token,
 			"node": call.node,
 			"seconds": call.seconds,
+			"dependencies": call.dependencies,
 		}))
 		.map_err(|_| bad())?;
 		let ran = self

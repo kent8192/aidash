@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { Badge, type BadgeProps } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -12,6 +18,7 @@ import {
   TableRow,
 } from "./components/ui/table";
 import { Alert, Hint, Loading } from "./components/patterns";
+import { followInvocation, type InvocationStatus } from "./script-invocation";
 import { apiFetch, ApiError } from "./transport";
 import { useI18n } from "./ui";
 
@@ -60,7 +67,7 @@ export interface ScriptToolInvocationItem {
   output: unknown;
   idempotency_key: string | null;
   replay: "read_only" | "idempotent" | "unsafe";
-  status: "running" | "succeeded" | "failed" | "cancelled" | "uncertain";
+  status: InvocationStatus;
   error: string | null;
   logs: Array<{
     ts?: string;
@@ -80,7 +87,7 @@ export interface ScriptToolInvocationsResponse {
 
 export interface TryScriptToolResponse {
   invocation_id: string;
-  status: string;
+  status: InvocationStatus;
   deduplicated: boolean;
   tool: { id: string; version: string };
   agent: { id: string; version: string };
@@ -118,6 +125,7 @@ function invocationTone(
   switch (status) {
     case "succeeded":
       return "success";
+    case "refused":
     case "failed":
     case "cancelled":
       return "danger";
@@ -169,6 +177,14 @@ export function ScriptToolPanel({
     null,
   );
   const [expandedLogsId, setExpandedLogsId] = useState<string | null>(null);
+  // The try whose end this panel waits for. A newer try or a closed panel ends the wait.
+  const followed = useRef<object | null>(null);
+  useEffect(
+    () => () => {
+      followed.current = null;
+    },
+    [basePath],
+  );
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -252,6 +268,8 @@ export function ScriptToolPanel({
       return;
     }
 
+    const turn = {};
+    followed.current = turn;
     setRunning(true);
     try {
       const payload: {
@@ -274,12 +292,33 @@ export function ScriptToolPanel({
           body: JSON.stringify(payload),
         },
       );
+      if (followed.current !== turn) return;
       setRunResult(response);
-      await refreshInvocations();
+      const ended = await followInvocation({
+        id: response.invocation_id,
+        load: async () =>
+          (
+            await apiFetch<ScriptToolInvocationsResponse>(
+              `${basePath}/invocations?limit=200&offset=0`,
+            )
+          ).invocations,
+        onPage: (page) => setInvocations(page.slice(0, 50)),
+        active: () => followed.current === turn,
+        wait: () => new Promise((resolve) => setTimeout(resolve, 1000)),
+      });
+      if (ended)
+        setRunResult({
+          ...response,
+          status: ended.status,
+          image_digest: ended.image_digest,
+          output: ended.output,
+          error: ended.error,
+          logs: ended.logs,
+        });
     } catch (err) {
-      setRunError(errorText(err));
+      if (followed.current === turn) setRunError(errorText(err));
     } finally {
-      setRunning(false);
+      if (followed.current === turn) setRunning(false);
     }
   };
 
@@ -474,7 +513,9 @@ export function ScriptToolPanel({
         {runResult && (
           <div className="grid gap-1 rounded-md border border-border bg-raised p-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="brand">{runResult.status}</Badge>
+              <Badge tone={invocationTone(runResult.status)}>
+                {runResult.status}
+              </Badge>
               {runResult.deduplicated && (
                 <Badge tone="neutral">
                   {isJa ? "重複排除済み" : "deduplicated"}
@@ -489,7 +530,7 @@ export function ScriptToolPanel({
                 image: {runResult.image_digest}
               </div>
             )}
-            {runResult.output !== null && runResult.output !== undefined && (
+            {runResult.status === "succeeded" && (
               <pre className="max-h-40 overflow-auto rounded bg-surface p-2 font-mono text-[11px]">
                 {JSON.stringify(runResult.output, null, 2)}
               </pre>
@@ -539,6 +580,11 @@ export function ScriptToolPanel({
                       <Badge tone={invocationTone(inv.status)}>
                         {inv.status}
                       </Badge>
+                      {inv.error && (
+                        <div className="mt-1 text-xs text-destructive">
+                          {inv.error}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="text-xs">{inv.caller_kind}</TableCell>
                     <TableCell className="text-xs">{inv.node}</TableCell>

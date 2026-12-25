@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 const TENANT: &str = "acme";
 const APP: &str = "acme.board";
+const BUILT_IN: &str = "aidash.collection-view";
 const DOMAIN: &str = "preview.test";
 const ORIGIN: &str = "https://127.0.0.1:8080";
 
@@ -189,7 +190,7 @@ fn claims(placement: &Value, subject: &str) -> AppTokenClaims {
 		caller_kind: AppCallerKind::ViewerToken,
 		app_version_id: Some(Uuid::now_v7()),
 		app: Some(EntityRef {
-			id: APP.into(),
+			id: placement["app_id"].as_str().unwrap_or(APP).into(),
 			version: "1.0.0".into(),
 		}),
 		placement: Some(PlacementScope::Tenant {
@@ -499,4 +500,28 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 		(400, &json!("VIEWERS_NOT_APPROVED")),
 		"{body}"
 	);
+
+	// No approval bounds a built-in app, but its Placement does: a token serves
+	// only whom it admits, where it is, and only while it is there.
+	let view = json!({
+		"app_id": BUILT_IN, "scope": "node", "node": b, "name": "Invoices",
+		"settings": { "view": "table", "collection": "invoices" },
+	});
+	let (status, shown) = place(&env, &alice, view.clone()).await;
+	assert_eq!(status, 201, "{shown}");
+	assert_eq!(records(&env, &shown, "bob", &b).await, Ok(1));
+	records(&env, &shown, "carol", &a).await.unwrap_err();
+	let id = shown["id"].as_str().unwrap();
+	sqlx::query("UPDATE app_placements SET viewer_restriction = $2 WHERE id = $1::uuid")
+		.bind(id)
+		.bind(json!({ "subjects": ["carol"], "groups": [] }))
+		.execute(env.driver())
+		.await
+		.unwrap();
+	records(&env, &shown, "bob", &b).await.unwrap_err();
+	assert_eq!(records(&env, &shown, "carol", &b).await, Ok(1));
+	let path = format!("/api/app-placements/{id}");
+	let (status, body) = call(&env, &alice, Method::DELETE, &path, Value::Null).await;
+	assert!((200..300).contains(&status), "{status} {body}");
+	records(&env, &shown, "carol", &b).await.unwrap_err();
 }

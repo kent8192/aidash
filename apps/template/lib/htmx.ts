@@ -32,6 +32,17 @@ function encodeTrigger(payload: HtmxTriggerPayload): string {
 }
 
 /**
+ * Serve `static/index.html`, the document that loads the scripts and then asks
+ * for `/view`. `/` must answer with it: the gateway serves only files by name.
+ */
+export async function documentResponse(): Promise<Response> {
+  const shell = await Deno.readTextFile(
+    new URL("../static/index.html", import.meta.url),
+  );
+  return new Response(shell, { headers: { ...DEFAULT_HTML_HEADERS } });
+}
+
+/**
  * Build a standard HTML fragment response (`no-store`).
  */
 export function htmlResponse(

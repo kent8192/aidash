@@ -35,7 +35,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AIDASH_APP_PKG_DIR=/app/pkg \
     AIDASH_API_URL=http://api.aidash.internal/
 
-COPY runner/script_exec.py /opt/aidash/
+COPY runner/script_exec.py runner/script_launch.py /opt/aidash/
 COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash
 COPY runner/sdk/ts /opt/aidash/sdk/ts
 COPY runner/app_pod/supervisor.py runner/app_pod/host.ts runner/app_pod/receive.py runner/app_pod/call_tool.py /opt/aidash/app_pod/

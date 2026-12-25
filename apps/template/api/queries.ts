@@ -36,7 +36,7 @@ export const VIEWER_CONTEXT_QUERY = `
 
 export const LIST_RECORDS_QUERY = `
   query ListRecords($node: String!, $collection: String!, $limit: Int!, $offset: Int!) {
-    records(node: $node, collection: $collection, limit: $limit, offset: $offset) {
+    records(node: $node, collectionName: $collection, limit: $limit, offset: $offset) {
       records {
         id
         version
@@ -55,14 +55,16 @@ export const LIST_RECORDS_QUERY = `
 
 export const INSERT_RECORD_MUTATION = `
   mutation InsertRecord($node: String!, $collection: String!, $data: JSON!) {
-    insertRecord(node: $node, collection: $collection, data: $data) {
-      id
-      version
-      data
-      createdBy
-      createdAt
-      updatedBy
-      updatedAt
+    insertRecord(node: $node, collectionName: $collection, data: $data) {
+      record {
+        id
+        version
+        data
+        createdBy
+        createdAt
+        updatedBy
+        updatedAt
+      }
     }
   }
 `;

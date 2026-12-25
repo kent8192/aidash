@@ -561,6 +561,13 @@ function toGqlAggregates(
   });
 }
 
+// What a Collection's datetime rule accepts.
+const RFC3339_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i;
+/** A date picker shows nothing for any other value, and would clear it. */
+const DATE_PICKER_RE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?)?$/;
+
 export function coerceFieldValue(
   raw: string,
   valueType: ValueType | undefined,
@@ -594,8 +601,17 @@ export function coerceFieldValue(
       }
       return parsed;
     }
-    case "datetime":
-      return raw.trim();
+    case "datetime": {
+      const time = raw.trim();
+      if (!RFC3339_RE.test(time) || Number.isNaN(Date.parse(time))) {
+        throw new AppApiError(
+          `A time needs a date, a time and a time zone, as in 2026-12-24T13:45:00Z: ${raw}`,
+          "INVALID",
+          400,
+        );
+      }
+      return time;
+    }
     case "text":
     default:
       return raw;
@@ -709,6 +725,23 @@ function renderViewHeader(
   `;
 }
 
+function renderPager(page: RecordPage): string {
+  const start = page.records.length === 0 ? 0 : page.offset + 1;
+  const end = Math.min(page.offset + page.records.length, page.total);
+  const turn = (offset: number, label: string) =>
+    `<button type="button" class="cv-btn cv-btn-sm" hx-get="/view?offset=${offset}" hx-target="#app-content" hx-swap="innerHTML">${label}</button>`;
+  const nextOffset = page.offset + page.limit;
+  return `
+    <footer class="cv-pager">
+      <span class="tabular">Showing ${start}-${end} of ${page.total}</span>
+      <div class="cv-pager-actions">
+        ${page.offset > 0 ? turn(Math.max(0, page.offset - page.limit), "Previous") : ""}
+        ${nextOffset < page.total ? turn(nextOffset, "Next") : ""}
+      </div>
+    </footer>
+  `;
+}
+
 function renderTableView(
   placement: PlacementEnvelope,
   page: RecordPage,
@@ -766,36 +799,21 @@ function renderTableView(
       </div>
     `;
 
-  const start = page.total === 0 ? 0 : page.offset + 1;
-  const end = Math.min(page.offset + page.records.length, page.total);
-  const prevOffset = Math.max(0, page.offset - page.limit);
-  const nextOffset = page.offset + page.limit;
-  const hasPrev = page.offset > 0;
-  const hasNext = nextOffset < page.total;
-
   return `
-    <section class="cv-root" data-view="table" data-collection="${escapeHtml(placement.settings.collection)}">
+    <section class="cv-root" data-view="table" data-offset="${page.offset}" data-collection="${escapeHtml(placement.settings.collection)}">
       ${renderViewHeader(placement, "Table", `${page.total} records`)}
       <div class="cv-surface">
         ${content}
-        <footer class="cv-pager">
-          <span class="tabular">Showing ${start}-${end} of ${page.total}</span>
-          <div class="cv-pager-actions">
-            ${
-              hasPrev
-                ? `<button type="button" class="cv-btn cv-btn-sm" hx-get="/view?offset=${prevOffset}" hx-target="#app-content" hx-swap="innerHTML">Previous</button>`
-                : ""
-            }
-            ${
-              hasNext
-                ? `<button type="button" class="cv-btn cv-btn-sm" hx-get="/view?offset=${nextOffset}" hx-target="#app-content" hx-swap="innerHTML">Next</button>`
-                : ""
-            }
-          </div>
-        </footer>
+        ${renderPager(page)}
       </div>
     </section>
   `;
+}
+
+/** Whether the board shows and accepts columns its settings do not list. */
+function allowsUnknownColumns(board: BoardSettings): boolean {
+  const configured = board.columns ?? [];
+  return configured.length === 0 || board.allow_unknown_column === true;
 }
 
 function deriveBoardColumns(
@@ -811,8 +829,7 @@ function deriveBoardColumns(
       ordered.push(key);
     }
   }
-  const allowUnknown = board.allow_unknown_column ?? ordered.length === 0;
-  if (allowUnknown || ordered.length === 0) {
+  if (allowsUnknownColumns(board)) {
     for (const rec of records) {
       const key = columnKeyFromValue(
         getNestedValue(rec.data, board.column_field),
@@ -911,7 +928,7 @@ function renderBoardView(
                 <form
                   class="cv-move-form"
                   data-move-form
-                  hx-post="/records/${escapeHtml(urlId)}/move"
+                  hx-post="/records/${escapeHtml(urlId)}/move?offset=${page.offset}"
                   hx-target="#app-content"
                   hx-swap="innerHTML"
                 >
@@ -940,12 +957,13 @@ function renderBoardView(
     .join("");
 
   return `
-    <section class="cv-root" data-view="board" data-collection="${escapeHtml(placement.settings.collection)}">
+    <section class="cv-root" data-view="board" data-offset="${page.offset}" data-collection="${escapeHtml(placement.settings.collection)}">
       ${renderViewHeader(placement, "Board", `${page.total} records`)}
       ${bannerHtml}
       <div class="cv-board">
         ${columnHtml || `<div class="cv-empty">No columns configured yet.</div>`}
       </div>
+      ${page.total > page.records.length ? renderPager(page) : ""}
     </section>
   `;
 }
@@ -958,7 +976,7 @@ function renderFormField(field: FormFieldConfig): string {
     ? ` placeholder="${escapeHtml(field.placeholder)}"`
     : "";
   const defaultStr = formatInputValue(field.default_value);
-  const inputType =
+  const configuredType =
     field.input_type ||
     (field.value_type === "boolean"
       ? "checkbox"
@@ -967,6 +985,10 @@ function renderFormField(field: FormFieldConfig): string {
         : field.value_type === "datetime"
           ? "datetime-local"
           : "text");
+  const inputType =
+    configuredType === "datetime-local" && !DATE_PICKER_RE.test(defaultStr)
+      ? "text"
+      : configuredType;
   const requiredMark = field.required
     ? ` <span aria-hidden="true">*</span>`
     : "";
@@ -1246,14 +1268,10 @@ function renderRecordDrawer(
           </div>
         `;
       }
-      // A date picker shows nothing for a value with a zone, and would clear it.
       const inputType =
         valueType === "integer" || valueType === "number"
           ? "number"
-          : valueType === "datetime" &&
-              /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?)?$/.test(
-                shown,
-              )
+          : valueType === "datetime" && DATE_PICKER_RE.test(shown)
             ? "datetime-local"
             : "text";
       // An inferred whole number may become a fraction.
@@ -1539,7 +1557,7 @@ async function documentShell(url: URL): Promise<string> {
   );
   const offset = parseNonNegativeInt(url.searchParams.get("offset"), 0);
   return offset > 0
-    ? shell.replace('hx-get="/view"', `hx-get="/view?offset=${offset}"`)
+    ? shell.replace('data-offset="0"', `data-offset="${offset}"`)
     : shell;
 }
 
@@ -1705,6 +1723,12 @@ export function createHandler(
         offset,
       },
     );
+    const { records, total } = data.records;
+    // The last page may have emptied since the viewer opened it.
+    if (records.length === 0 && total > 0 && offset > 0) {
+      const last = Math.floor((total - 1) / limit) * limit;
+      if (last < offset) return fetchRecordsPage(viewerToken, placement, last);
+    }
     return data.records;
   }
 
@@ -1720,7 +1744,7 @@ export function createHandler(
         return htmlResponse(renderTableView(placement, page));
       }
       case "board": {
-        const page = await fetchRecordsPage(viewerToken, placement, 0);
+        const page = await fetchRecordsPage(viewerToken, placement, offset);
         return htmlResponse(renderBoardView(placement, page, bannerHtml));
       }
       case "form": {
@@ -1847,9 +1871,8 @@ export function createHandler(
             : rawColumn;
         if (
           targetValue !== null &&
-          board.columns &&
-          board.columns.length > 0 &&
-          !board.columns.includes(targetValue)
+          !allowsUnknownColumns(board) &&
+          !board.columns?.includes(targetValue)
         ) {
           return htmlResponse(
             renderAlertBanner(`Unknown target column: ${targetValue}.`),
@@ -1865,7 +1888,11 @@ export function createHandler(
           expectedVersion,
           patch,
         });
-        const page = await fetchRecordsPage(viewerToken, placement, 0);
+        const page = await fetchRecordsPage(
+          viewerToken,
+          placement,
+          parseNonNegativeInt(url.searchParams.get("offset"), 0),
+        );
         return htmlResponse(renderBoardView(placement, page));
       }
 

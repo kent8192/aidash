@@ -61,7 +61,7 @@ interface RawRecordsResponse {
 }
 
 interface RawInsertResponse {
-  insertRecord: RawRecordRow;
+  insertRecord: { record: RawRecordRow };
 }
 
 export class TemplateApi {
@@ -156,6 +156,6 @@ export class TemplateApi {
         },
       },
     );
-    return toTemplateItem(res.insertRecord);
+    return toTemplateItem(res.insertRecord.record);
   }
 }

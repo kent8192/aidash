@@ -105,6 +105,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("caller_task_id", FieldType::Uuid),
 				ColumnDefinition::new("caller_subject", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("draft_digest", FieldType::Text),
+				ColumnDefinition::new("request_digest", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("output_schema", FieldType::Jsonb),
 				ColumnDefinition::new("event_key", FieldType::Text),
 				ColumnDefinition::new("detached", FieldType::Boolean).with_not_null(true),

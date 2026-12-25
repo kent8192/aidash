@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 mod keyed;
+pub(crate) mod request_keys;
 pub use keyed::{KeyedOperation, WriteKey};
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
@@ -1810,6 +1811,7 @@ async fn apply_restore_in_tx(
 	rules: &[CollectionRule],
 	locked_collections: &BTreeMap<Uuid, CollectionRow>,
 ) -> CollectionsResult<DataChangeNotice> {
+	keyed::use_up_restore(&mut *tx, tenant, node, meta).await?;
 	if row.deleted_at.is_none() {
 		return Err(CollectionsError::invalid("record is not deleted"));
 	}

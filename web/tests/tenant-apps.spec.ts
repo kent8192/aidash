@@ -458,6 +458,27 @@ test("embedded Tenant App enforces iframe sandbox and syncs theme and locale wit
   });
   expect("settings" in latest).toBe(false);
 
+  // A page the frame loads later, such as the app after its waiting page, gets
+  // the context too.
+  await frame.locator("body").evaluate(() => {
+    document.title = "first";
+    window.location.reload();
+  });
+  await expect
+    .poll(async () =>
+      frame
+        .locator("body")
+        .evaluate(
+          () =>
+            document.title !== "first" &&
+            (
+              (window as unknown as { __receivedContext?: unknown[] })
+                .__receivedContext ?? []
+            ).length > 0,
+        ),
+    )
+    .toBe(true);
+
   // Toggle dashboard theme and verify bridge re-syncs without settings.
   await page
     .getByRole("button", { name: /Switch to (light|dark) theme/ })

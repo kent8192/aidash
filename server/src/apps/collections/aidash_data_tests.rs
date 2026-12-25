@@ -574,18 +574,8 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 
 	// Node Placement Viewer Token reaches ONLY `alpha`, backed by a real
 	// `app_placements` row so live `placementSettings` lookup matches `valid_caller`.
-	let alpha_placement_id = Uuid::now_v7();
-	sqlx::query(
-		"INSERT INTO app_placements (id, tenant, app_id, source, scope, node, allowed_nodes, name, settings, viewer_restriction, revision, created_by, created_at, updated_by, updated_at) \
-		 VALUES ($1, $2, 'collection-view', 'builtin', 'node', $3, NULL, 'Alpha View', $4, NULL, 1, 'alice', now(), 'alice', now())",
-	)
-	.bind(alpha_placement_id)
-	.bind(tenant)
-	.bind(&alpha)
-	.bind(json!({ "theme": "compact" }))
-	.execute(env.driver())
-	.await
-	.unwrap();
+	let alpha_placement_id =
+		board_placement(&env, tenant, Some(&alpha), json!({ "theme": "compact" })).await;
 	let viewer_claims = AppTokenClaims {
 		tenant: tenant.into(),
 		subject: "alice".into(),
@@ -730,6 +720,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert!(bell_mark_denied["errors"].is_array(), "{bell_mark_denied}");
 
 	// Undeclared kind is refused, and every denial inserts an audit row (never coalesced).
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let tasks_only_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -739,7 +730,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: Some(BTreeSet::from([NodeName::parse(&alpha).unwrap()])),
 			}),
 			placement_settings: json!({}),
@@ -1069,6 +1060,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(denied.status().as_u16(), 403);
 
 	// Viewer Token reads record NO Run reads.
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let viewer_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1078,7 +1070,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
@@ -1138,6 +1130,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	}
 	seed_drive_file(&env, tenant, &alpha, "large.bin", &payload, &alice).await;
 
+	let in_alpha = board_placement(&env, tenant, Some(&alpha), json!({})).await;
 	let drive_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1147,7 +1140,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Node {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(in_alpha),
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({}),
@@ -1216,6 +1209,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 
 	// V5: `notify` reaches ONLY the acting person's bell (`myNotifications`) under BOTH
 	// ViewerToken and ScriptRun (Run/Duty) contexts.
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let notify_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1225,7 +1219,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
@@ -1262,7 +1256,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 				app_version_id: Some(Uuid::now_v7()),
 				app: Some(board_app()),
 				placement: Some(PlacementScope::Tenant {
-					placement_id: Some(Uuid::now_v7()),
+					placement_id: Some(everywhere),
 					allowed_nodes: None,
 				}),
 				placement_settings: json!({}),
@@ -1484,6 +1478,32 @@ fn board_app() -> aidash_domain::registry::EntityRef {
 		id: "aidash.collection-view".into(),
 		version: "1.0.0".into(),
 	}
+}
+
+/// Places `board_app` in one Node or in the whole Tenant. A Viewer Token works
+/// only while the Placement it names is there.
+async fn board_placement(
+	env: &TestEnv,
+	tenant: &str,
+	node: Option<&str>,
+	settings: serde_json::Value,
+) -> Uuid {
+	let id = Uuid::now_v7();
+	sqlx::query(
+		"INSERT INTO app_placements (id, tenant, app_id, source, scope, node, name, settings, \
+		 revision, created_by, created_at, updated_by, updated_at) \
+		 VALUES ($1, $2, $3, 'builtin', $4, $5, 'Board', $6, 1, 'alice', now(), 'alice', now())",
+	)
+	.bind(id)
+	.bind(tenant)
+	.bind(board_app().id)
+	.bind(if node.is_some() { "node" } else { "tenant" })
+	.bind(node)
+	.bind(settings)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	id
 }
 
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
@@ -1810,6 +1830,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let (_, consumer) = env.seed_run(tenant, &beta, &alice).await;
 
 	let query = "query($node: String!) { workReport(node: $node) }";
+	let in_alpha = board_placement(&env, tenant, Some(&alpha), json!({})).await;
 	let token = |effects: DeclaredEffects| {
 		scope_token::mint(
 			&env.federation,
@@ -1819,7 +1840,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				caller_kind: AppCallerKind::ViewerToken,
 				app_version_id: Some(Uuid::now_v7()),
 				placement: Some(PlacementScope::Node {
-					placement_id: Some(Uuid::now_v7()),
+					placement_id: Some(in_alpha),
 					node: NodeName::parse(&alpha).unwrap(),
 				}),
 				placement_settings: json!({}),

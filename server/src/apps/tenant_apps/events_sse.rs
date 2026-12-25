@@ -13,7 +13,8 @@ use aidash_domain::app_api::AidashDataKind;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	TableRef,
+	SelectStatement, TableRef,
+	types::{OrderExpr, WindowStatement},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +23,10 @@ use uuid::Uuid;
 /// A row is written before its transaction commits, so each look goes back this
 /// far and leaves out what it already told.
 const LOOK_BACK_SECONDS: i64 = 30;
-const LOOK_BACK_EVENTS: i64 = 1_000;
-const MAX_ROWS: u64 = 1_000;
+const LOOK_BACK_EVENTS: i64 = 10_000;
+/// The newest rows one look reads of each Node's work, and of each Collection.
+/// The bound is for each of them, so a busy one never hides another's change.
+const MAX_ROWS: i64 = 1_000;
 
 /// The data every event of a Node's work may have changed.
 const WORK: [AidashDataKind; 5] = [
@@ -106,11 +109,11 @@ impl Position {
 		}
 		if stream.declared_kinds.contains(&AidashDataKind::Duties) {
 			let rows = stamps(tx, duty_edits(stream, &nodes)).await?;
-			changed.extend(self.moved(AidashDataKind::Duties, rows));
+			changed.extend(self.moved(AidashDataKind::Duties, &nodes, &rows));
 		}
 		if stream.declared_kinds.contains(&AidashDataKind::Drive) {
 			let rows = stamps(tx, drive_heads(stream, &nodes)).await?;
-			changed.extend(self.moved(AidashDataKind::Drive, rows));
+			changed.extend(self.moved(AidashDataKind::Drive, &nodes, &rows));
 		}
 		if AUTHORITY
 			.iter()
@@ -119,7 +122,7 @@ impl Position {
 			let revision = revision(tx, stream).await?;
 			for kind in AUTHORITY {
 				let rows = nodes.iter().map(|node| (node.clone(), revision)).collect();
-				changed.extend(self.moved(kind, rows));
+				changed.extend(self.moved(kind, &nodes, &rows));
 			}
 		}
 		let mut notices: Vec<AppNotice> = changed
@@ -144,38 +147,53 @@ impl Position {
 		nodes: &[String],
 		now: DateTime<Utc>,
 	) -> Result<BTreeSet<String>> {
+		// Read before the rows: one committed in between is looked at now or next time.
+		let newest: Option<i64> = native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("MAX(sequence)"))
+				.from(Alias::new("events"))
+				.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
 		// orm-query-exception: the ORM reads whole rows, and `data` of 1,000 events is large
 		let mut query = Query::select();
 		query
 			.columns(["sequence", "node"].map(Alias::new))
+			.expr_as(
+				Expr::row_number().over(WindowStatement {
+					partition_by: vec![Expr::col("node").into()],
+					order_by: vec![OrderExpr::new("sequence").order(Order::Desc)],
+					frame: None,
+				}),
+				Alias::new("place"),
+			)
 			.from(Alias::new("events"))
 			.and_where(Expr::col("tenant").eq(Expr::value(stream.tenant.as_str())))
+			.and_where(Expr::col("node").is_in(nodes.to_vec()))
 			.and_where(
 				Expr::col("created_at").gt(Expr::value(now - Duration::seconds(LOOK_BACK_SECONDS))),
-			)
-			.order_by(Alias::new("sequence"), Order::Desc)
-			.limit(MAX_ROWS);
+			);
 		if let Some(newest) = self.sequence {
 			query.and_where(Expr::col("sequence").gt(Expr::value(newest - LOOK_BACK_EVENTS)));
 		}
-		let rows: Vec<WorkRow> = native::query_as(&query.to_string(PostgresQueryBuilder))
+		let rows: Vec<WorkRow> = native::query_as(&newest_of_each(query, &["sequence", "node"]))
 			.columns(&["sequence", "node"])
 			.fetch_all(&mut *tx)
 			.await?;
-		let newest = rows.first().map_or(0, |row| row.sequence);
 		let mut changed = BTreeSet::new();
 		let mut told = BTreeSet::new();
 		for row in rows {
 			if !self.told_events.contains(&row.sequence)
 				&& let Some(node) = row.node
-				&& nodes.contains(&node)
 			{
 				changed.insert(node);
 			}
 			told.insert(row.sequence);
 		}
 		self.told_events = told;
-		self.sequence = Some(self.sequence.unwrap_or(0).max(newest));
+		self.sequence = Some(self.sequence.unwrap_or(0).max(newest.unwrap_or(0)));
 		Ok(changed)
 	}
 
@@ -190,7 +208,8 @@ impl Position {
 		let version = |name: &'static str| Expr::col((Alias::new("v"), Alias::new(name)));
 		let collection = |name: &'static str| Expr::col((Alias::new("c"), Alias::new(name)));
 		// Through its Collections, so the versions are found by their index.
-		let query = Query::select()
+		let mut query = Query::select();
+		query
 			.columns(
 				[
 					"id",
@@ -203,6 +222,16 @@ impl Position {
 				.map(|name| (Alias::new("v"), Alias::new(name))),
 			)
 			.expr_as(collection("name"), Alias::new("collection"))
+			.expr_as(
+				Expr::row_number().over(WindowStatement {
+					partition_by: vec![version("collection_id").into()],
+					order_by: vec![
+						OrderExpr::new_table_column("v", "changed_at").order(Order::Desc),
+					],
+					frame: None,
+				}),
+				Alias::new("place"),
+			)
 			.from_as(Alias::new("collections"), Alias::new("c"))
 			.inner_join(
 				TableRef::table_alias(Alias::new("collection_record_versions"), Alias::new("v")),
@@ -213,20 +242,18 @@ impl Position {
 			)
 			.and_where(collection("tenant").eq(Expr::value(stream.tenant.as_str())))
 			.and_where(collection("node").is_in(nodes.to_vec()))
-			.and_where(version("changed_at").gt(Expr::value(since)))
-			.order_by((Alias::new("v"), Alias::new("changed_at")), Order::Desc)
-			.limit(MAX_ROWS)
-			.to_string(PostgresQueryBuilder);
-		let rows: Vec<RecordRow> = native::query_as(&query)
-			.columns(&[
-				"id",
-				"node",
-				"record_id",
-				"version",
-				"change_kind",
-				"changed_at",
-				"collection",
-			])
+			.and_where(version("changed_at").gt(Expr::value(since)));
+		const COLUMNS: [&str; 7] = [
+			"id",
+			"node",
+			"record_id",
+			"version",
+			"change_kind",
+			"changed_at",
+			"collection",
+		];
+		let rows: Vec<RecordRow> = native::query_as(&newest_of_each(query, &COLUMNS))
+			.columns(&COLUMNS)
 			.fetch_all(&mut *tx)
 			.await?;
 		self.told_records.retain(|_, at| *at > since);
@@ -249,22 +276,36 @@ impl Position {
 		Ok(notices)
 	}
 
-	/// The Nodes whose mark is another one than at the last look.
+	/// Those of `nodes` whose mark is another one than at the last look. A Node
+	/// without a row has the mark 0, so its last Duty or Drive leaves a trace.
 	fn moved(
 		&mut self,
 		kind: AidashDataKind,
-		rows: Vec<(String, i64)>,
+		nodes: &[String],
+		marks: &BTreeMap<String, i64>,
 	) -> Vec<(AidashDataKind, String)> {
-		rows.into_iter()
-			.filter_map(|(node, stamp)| {
-				let key = (kind, node);
+		nodes
+			.iter()
+			.filter_map(|node| {
+				let stamp = marks.get(node).copied().unwrap_or(0);
+				let key = (kind, node.clone());
 				(self.stamps.insert(key.clone(), stamp) != Some(stamp)).then_some(key)
 			})
 			.collect()
 	}
 }
 
-async fn stamps(tx: &mut Transaction, query: String) -> Result<Vec<(String, i64)>> {
+/// The rows of `ranked` whose `place` is within [`MAX_ROWS`], newest first.
+fn newest_of_each(ranked: SelectStatement, columns: &[&'static str]) -> String {
+	Query::select()
+		.columns(columns.iter().map(|name| Alias::new(*name)))
+		.from_subquery(ranked, Alias::new("ranked"))
+		.and_where(Expr::col("place").lte(Expr::value(MAX_ROWS)))
+		.order_by(Alias::new("place"), Order::Asc)
+		.to_string(PostgresQueryBuilder)
+}
+
+async fn stamps(tx: &mut Transaction, query: String) -> Result<BTreeMap<String, i64>> {
 	let rows: Vec<StampRow> = native::query_as(&query)
 		.columns(&["node", "stamp"])
 		.fetch_all(&mut *tx)
@@ -332,12 +373,16 @@ mod tests {
 
 	#[test]
 	fn a_mark_is_told_once_for_each_change() {
+		let nodes = ["alpha".to_owned()];
 		let mut position = Position::default();
-		let mut moved = |stamp| {
-			position
-				.moved(AidashDataKind::Drive, vec![("alpha".into(), stamp)])
-				.len()
+		let mut moved = |stamp: Option<i64>| {
+			let marks = stamp
+				.map(|stamp| ("alpha".into(), stamp))
+				.into_iter()
+				.collect();
+			position.moved(AidashDataKind::Drive, &nodes, &marks).len()
 		};
-		assert_eq!([moved(1), moved(1), moved(2), moved(2)], [1, 0, 1, 0]);
+		let seen = [Some(1), Some(1), Some(2), Some(2), None, None, Some(2)].map(&mut moved);
+		assert_eq!(seen, [1, 0, 1, 0, 1, 0, 1]);
 	}
 }

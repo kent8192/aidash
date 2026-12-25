@@ -1367,7 +1367,8 @@ impl application::Authority for Gateway {
 	}
 }
 
-/// Looks between two checks of the viewer's session, Placement and version.
+/// Looks between two checks of the viewer's session, Placement and version while
+/// nothing changes. A change is never told without a check after it was read.
 const LOOKS_PER_CHECK: u32 = 6;
 
 /// One open app page's changes, checked against the viewer's current authority.
@@ -1380,6 +1381,21 @@ struct AppChanges {
 	looks: u32,
 }
 
+impl AppChanges {
+	/// Asks again what the viewer may look at now. It fails when that is nothing.
+	async fn check(&mut self) -> aidash_application::Result<()> {
+		self.looks = 0;
+		self.stream = aidash_application::preview::Authority::app_events(
+			&self.gateway,
+			&self.host,
+			&self.cookie,
+		)
+		.await?
+		.ok_or_else(|| aidash_application::Error::NotFound("app placement not found".into()))?;
+		Ok(())
+	}
+}
+
 #[async_trait::async_trait]
 impl aidash_application::preview::AppChangeFeed for AppChanges {
 	async fn next(
@@ -1387,25 +1403,25 @@ impl aidash_application::preview::AppChangeFeed for AppChanges {
 	) -> aidash_application::Result<Vec<aidash_application::preview::AppNotice>> {
 		self.looks += 1;
 		if self.looks >= LOOKS_PER_CHECK {
-			self.looks = 0;
-			self.stream = aidash_application::preview::Authority::app_events(
-				&self.gateway,
-				&self.host,
-				&self.cookie,
-			)
-			.await?
-			.ok_or_else(|| aidash_application::Error::NotFound("app placement not found".into()))?;
+			self.check().await?;
 		}
 		let tenant = aidash_application::tenancy::TenancyScope::tenant(&self.stream.tenant)?;
 		let (stream, position) = (&self.stream, &mut self.position);
-		Ok(self
+		let mut notices = self
 			.gateway
 			.store
 			.pool
 			.scoped(&tenant, async |tx| {
 				position.look(tx, stream, chrono::Utc::now()).await
 			})
-			.await?)
+			.await?;
+		if !notices.is_empty() {
+			// This check begins after the changes were read. Whoever lost a Node
+			// before one of them was committed is therefore not told of it.
+			self.check().await?;
+			notices.retain(|notice| self.stream.admits(notice));
+		}
+		Ok(notices)
 	}
 }
 
