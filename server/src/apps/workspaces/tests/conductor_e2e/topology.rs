@@ -1584,8 +1584,14 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	};
 	let mut asked = false;
 	for _ in 0..200 {
-		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
-		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		// The worker ticks on a task of its own: this one holds the Cards (ADR 0224).
+		let federation = scenario.runtime.clone();
+		let ticked = tokio::time::timeout(
+			std::time::Duration::from_secs(30),
+			tokio::spawn(async move { tick(&Harness { federation }).await }),
+		)
+		.await;
+		ticked.expect("a worker waited for the busy Card").unwrap();
 		if count("SELECT count(*) FROM settle_requests").await > 0 {
 			asked = true;
 			break;
