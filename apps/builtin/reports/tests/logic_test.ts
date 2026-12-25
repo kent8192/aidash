@@ -1,4 +1,8 @@
-import { evaluatePace, resolvePeriodBounds } from "../domain/logic.ts";
+import {
+  type Direction,
+  evaluatePace,
+  resolvePeriodBounds,
+} from "../domain/logic.ts";
 import { assertEquals } from "./support/harness.ts";
 
 Deno.test(
@@ -85,6 +89,23 @@ Deno.test(
       now: midMonth,
     });
     assertEquals(latestLowerOver.status, "over_pace");
+
+    // A total below a target of zero is off pace as a latest value is.
+    for (const aggregation of ["sum", "latest"] as const) {
+      const ofZero = (current: number, direction: Direction) =>
+        evaluatePace({
+          target: 0,
+          current,
+          direction,
+          period: "month",
+          aggregation,
+          now: midMonth,
+        }).status;
+      assertEquals(ofZero(-10, "higher_is_better"), "behind_pace");
+      assertEquals(ofZero(10, "higher_is_better"), "on_track");
+      assertEquals(ofZero(10, "lower_is_better"), "over_pace");
+      assertEquals(ofZero(-10, "lower_is_better"), "on_track");
+    }
 
     // An average does not add up either: half the month does not halve it.
     const average = (current: number) =>

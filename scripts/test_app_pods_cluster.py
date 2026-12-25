@@ -111,13 +111,13 @@ class Cluster:
             time.sleep(0.25)
         raise SystemExit("the app did not open within 120 seconds")
 
-    def fetch(self, pod, address):
+    def fetch(self, pod, address, path="/"):
         """What a Pod of the application namespace gets from the App Pod."""
         program = ("import sys, urllib.request as u, urllib.error as e\n"
-                   "r = u.Request('http://' + sys.argv[1] + '/', headers={'x-aidash-viewer-token': 'aidash_app_check'})\n"
+                   "r = u.Request('http://' + sys.argv[1], headers={'x-aidash-viewer-token': 'aidash_app_check'})\n"
                    "try: print(u.urlopen(r, timeout=20).read().decode())\n"
                    "except e.HTTPError as answer: print(answer.read().decode())")
-        done = self.kubectl("-n", GATEWAYS, "exec", pod, "--", "python3", "-I", "-c", program, address, check=False)
+        done = self.kubectl("-n", GATEWAYS, "exec", pod, "--", "python3", "-I", "-c", program, address + path, check=False)
         return done.stdout.strip() if done.returncode == 0 else None
 
     def policy(self):
@@ -179,11 +179,13 @@ def main():
         time.sleep(1)
     ended = time.monotonic() - asked
 
-    # The shipped Reports app starts too. Its page passes on the 404 of the stub (#1868).
+    # The shipped Reports app starts too. Its Report passes on the 404 of the stub (#1868).
     archive = shipped("reports")
     key = {"tenant": "acme", "app": "aidash.reports", "version": "1.0.0", "package": hashlib.sha256(archive).hexdigest()}
     address, reports = cluster.opened(key, archive)
     page = cluster.fetch("preview", address)
+    assert page and 'id="app-content"' in page, page
+    page = cluster.fetch("preview", address, "/view")
     assert page and 'class="rp-alert"' in page and "404" in page, page
     reply = cluster.post("/v3/app-pods/tools/call", dict(
         key, tool="report-clock", input={}, token="aidash_app_check", seconds=30))

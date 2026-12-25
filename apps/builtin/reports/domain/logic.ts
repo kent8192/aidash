@@ -490,8 +490,9 @@ export interface ReportInputs {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
-  /** Those deleted since the previous Report, which still counted in it. */
-  deletedMeasurements?: RecordEntry<MeasurementData>[];
+  /** Those that counted in the previous Report and were deleted or made
+   * unusable since. */
+  goneMeasurements?: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords?: IgnoredRecord[];
   decisions: DecisionItem[];
@@ -1256,10 +1257,10 @@ export function evaluatePace(params: {
   const expected = params.target * elapsedShare;
 
   if (expected === 0) {
-    const worse =
-      params.direction === "lower_is_better" ? params.current > 0 : false;
+    const behind = params.direction === "higher_is_better";
+    const worse = behind ? params.current < 0 : params.current > 0;
     return {
-      status: worse ? "over_pace" : "on_track",
+      status: worse ? (behind ? "behind_pace" : "over_pace") : "on_track",
       expected: 0,
       elapsedShare: roundMetric(elapsedShare),
       deltaRatio: worse ? 1 : 0,
@@ -1835,6 +1836,7 @@ function previousValueOf(
     const at = asOf(measurement, previousAt);
     if (at === null) continue;
     if (at === "unknown") return null;
+    if (recordProblem("measurement", { ...at.data })) continue;
     // Its first versions are gone, and with them who wrote the number.
     const oldest = at.versions[at.versions.length - 1];
     if (
@@ -1867,7 +1869,7 @@ export function buildReport(input: ReportInputs): FullReport {
   const measurements = input.measurements.filter(inView);
   const measuredThen = [
     ...measurements,
-    ...(input.deletedMeasurements ?? []).filter(inView),
+    ...(input.goneMeasurements ?? []).filter(inView),
   ];
   // What was deleted since an older Report may be gone without a trace.
   const comparedAt =

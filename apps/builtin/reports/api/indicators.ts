@@ -27,7 +27,7 @@ interface IndicatorRecords {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
-  deletedMeasurements: RecordEntry<MeasurementData>[];
+  goneMeasurements: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords: IgnoredRecord[];
 }
@@ -46,7 +46,7 @@ export async function readIndicatorRecords(
     kgis: [],
     kpis: [],
     measurements: [],
-    deletedMeasurements: [],
+    goneMeasurements: [],
     certifications: [],
     ignoredRecords: [],
   };
@@ -123,32 +123,46 @@ export async function readIndicatorRecords(
         )),
       );
       if (previous === null) return;
-      const countedThen = rawMeasurements.filter(
-        ({ data, createdAt, deletedAt }) =>
-          deletedAt !== null &&
-          Date.parse(deletedAt) > previous.getTime() &&
-          Date.parse(createdAt) <= previous.getTime() &&
-          data.recordKind !== MARKER_RECORD_KIND &&
-          data.recordKind !== MEASURING_RECORD_KIND &&
-          recordProblem("measurement", data) === null,
+      // Those deleted or made unusable since still counted in that Report.
+      const gone = rawMeasurements.filter(
+        (record) =>
+          changedSince(record, previous) &&
+          record.data.recordKind !== MARKER_RECORD_KIND &&
+          record.data.recordKind !== MEASURING_RECORD_KIND &&
+          (record.deletedAt !== null ||
+            recordProblem("measurement", record.data) !== null),
       );
-      result.deletedMeasurements.push(
-        ...((await withHistories(
-          client,
-          node,
-          measured.id,
-          countedThen,
-          true,
-        )) as unknown as RecordEntry<MeasurementData>[]),
+      const histories = await Promise.all(
+        [true, false].map((deleted) =>
+          withHistories(
+            client,
+            node,
+            measured.id,
+            gone.filter((record) => (record.deletedAt !== null) === deleted),
+            deleted,
+          ),
+        ),
+      );
+      result.goneMeasurements.push(
+        ...(histories.flat() as unknown as RecordEntry<MeasurementData>[]),
       );
     }),
   );
   return result;
 }
 
+/** Whether a Record that was there at `moment` has changed since. */
+function changedSince(record: RawRecord, moment: Date): boolean {
+  return (
+    Date.parse(record.createdAt) <= moment.getTime() &&
+    Date.parse(record.updatedAt) > moment.getTime()
+  );
+}
+
 /**
  * Measurements with their histories, for the Records a Report can use: those in
- * the periods it shows, and before them as many as it takes to find each
+ * the periods it shows, those changed since the previous Report, whose dates of
+ * then only their histories tell, and before them as many as it takes to find each
  * indicator's last good value. Thirteen months of values stay unread.
  */
 async function readMeasurements(
@@ -196,6 +210,12 @@ async function readMeasurements(
       ),
     ),
   );
+
+  const { previous } = scope;
+  if (previous) {
+    const changed = records.filter((record) => changedSince(record, previous));
+    await load(new Set(changed.map((record) => record.id)));
+  }
 
   const byIndicator = new Map<string, RecordEntry<MeasurementData>[]>();
   for (const record of unverified) {

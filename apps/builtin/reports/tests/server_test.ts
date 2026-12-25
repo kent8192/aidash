@@ -1515,6 +1515,39 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "a measurement corrected out of what it counted in is a change",
+  async () => {
+    const corrected = async (patch: object) => {
+      const api = createFakeTenant();
+      const kgi = addKgi(api, "eng");
+      const moved = addMeasurement(api, "eng", kgi, 10, script("bob"));
+      // More newer ones than are read to find the last good value.
+      for (let time = 0; time < 25; time += 1) {
+        addMeasurement(
+          api,
+          "eng",
+          kgi,
+          1,
+          script("bob"),
+          "2026-12-11T03:00:00.000Z",
+        );
+      }
+      const open = async () =>
+        card((await visit(api, "dave").post("/open")).html, "kgi", kgi);
+      assertIncludes(await open(), "35 <small>tasks</small>");
+      api.now = new Date("2026-12-16T13:00:00Z");
+      api.update(moved, patch, viaReports("bob"));
+      const after = await open();
+      assertIncludes(after, "25 <small>tasks</small>");
+      assertIncludes(after, "-10 since the last Report");
+    };
+    await corrected({ measuredAt: "2026-11-10T03:00:00.000Z" });
+    // One that is no usable measurement any more counted then, too.
+    await corrected({ measuredAt: "no time" });
+  },
+);
+
 Deno.test("the app opens as a page that loads its Report", async () => {
   const { status, html } = await visit(createFakeTenant(), "bob").get("/");
   assertEquals(status, 200);
