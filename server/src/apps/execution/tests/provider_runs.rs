@@ -314,7 +314,7 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	let run = s.settle().await;
 	assert_eq!(s.sent(), 6);
 	assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
-	let error = run.causes.wait_detail().unwrap_or_default().to_owned();
+	let error = run.causes.end_detail().unwrap_or_default().to_owned();
 	assert!(!error.is_empty(), "{run:?}");
 	if matches!(failure, Answer::Status(_) | Answer::Limited) {
 		assert!(
