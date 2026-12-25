@@ -73,6 +73,7 @@ impl ExecutionPodControl for Controller {
 			kind: "shell",
 			client_digest: None,
 			session: None,
+			staged: None,
 		};
 		at.submit(request, start).await
 	}

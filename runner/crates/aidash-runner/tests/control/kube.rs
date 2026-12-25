@@ -53,6 +53,28 @@ async fn pass(gate: &Gate) {
 	}
 }
 
+/// What the container runtime reports for a Task Pod's image and for the
+/// Runner's own.
+pub const TASK_IMAGE: &str =
+	"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub const RUNNER_IMAGE: &str =
+	"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// How the isolated launcher of a Script tool's example test ends.
+#[derive(Clone, Default)]
+pub enum Example {
+	/// It runs until the exec's deadline.
+	#[default]
+	Endless,
+	Exit(i64, Vec<u8>),
+	/// The connection breaks at once.
+	Lost,
+}
+
+/// How a program ends, made when it runs.
+pub type Ending = fn() -> Execution;
+/// A Pod and what the launcher in it read.
+type Launched = (Pod, Vec<u8>);
 type HeldResult = Arc<Mutex<Option<(String, Arc<Hold>)>>>;
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
@@ -88,7 +110,7 @@ pub struct Cluster {
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
 	/// How the next document programs end instead of succeeding.
-	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
+	pub document_failure: Arc<Mutex<Option<Ending>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -98,6 +120,15 @@ pub struct Cluster {
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
+	/// How a supervised command ended, by its operation ID.
+	pub ends: Arc<Mutex<HashMap<String, Value>>>,
+	/// The files staged for a Script tool, by their folder.
+	pub staged: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+	pub example: Arc<Mutex<Example>>,
+	/// Hold the next example launcher before returning its outcome.
+	pub example_launch: Gate,
+	/// What the isolated launchers read, and the Pods they ran in.
+	pub examples: Arc<Mutex<Vec<Launched>>>,
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
@@ -141,6 +172,37 @@ pub struct Cluster {
 	pub created: Arc<Mutex<Vec<Value>>>,
 }
 impl Cluster {
+	/// A command's result signed like the helper's.
+	fn signed(&self, id: &str, run: &str, key: &str, fields: &Value) -> Value {
+		let mut result = json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run});
+		for (name, value) in fields.as_object().unwrap() {
+			result[name] = value.clone();
+		}
+		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+		result
+	}
+	async fn launch(&self, r: Exec) -> Execution {
+		let pod = self.pods.lock().unwrap()[&r.pod].clone();
+		self.examples.lock().unwrap().push((pod, r.input));
+		let example = self.example.lock().unwrap().clone();
+		pass(&self.example_launch).await;
+		match example {
+			Example::Endless => {
+				tokio::time::sleep(r.deadline).await;
+				lost("exec deadline elapsed")
+			}
+			Example::Lost => lost("connection reset"),
+			Example::Exit(0, stdout) => output(stdout),
+			Example::Exit(code, stdout) => Execution {
+				outcome: Outcome::Remote(Box::new(
+					serde_json::from_value(json!({"status":"Failure","reason":"NonZeroExitCode",
+						"details":{"causes":[{"reason":"ExitCode","message":code.to_string()}]}}))
+					.unwrap(),
+				)),
+				..output(stdout)
+			},
+		}
+	}
 	/// Hold the next call at `gate`.
 	pub fn arm(gate: &Gate) -> Arc<Hold> {
 		let hold = Arc::new(Hold::default());
@@ -307,11 +369,27 @@ fn api_error(code: u16) -> anyhow::Error {
 	}))
 	.into()
 }
+fn lost(reason: &str) -> Execution {
+	Execution {
+		stdout: Output::default(),
+		stderr: Output::default(),
+		outcome: Outcome::Unknown(reason.into()),
+	}
+}
 fn ready(mut pod: Pod) -> Pod {
+	let image = if pod.name_any().starts_with("operation-") {
+		format!("registry/runner@{RUNNER_IMAGE}")
+	} else {
+		"runner".into()
+	};
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
 	pod.spec.get_or_insert_default().node_name = Some("test".into());
-	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
+	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":image,"state":{"running":{}}}]})).unwrap());
+	// Kubernetes reports only the containers a Pod has.
+	if pod.spec.iter().any(|s| s.init_containers.is_some()) {
+		pod.status.get_or_insert_default().init_container_statuses = Some(serde_json::from_value(json!([{"name":"image-root","ready":true,"restartCount":0,"image":"test/image","imageID":format!("docker.io/test/image@{TASK_IMAGE}")}])).unwrap());
+	}
 	pod
 }
 /// A deleted Pod that a finalizer still holds: its containers have ended.
@@ -644,6 +722,20 @@ impl KubeTransport for Cluster {
 		unfence(&mut r.command);
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
+		if cmd.contains("script_launch.py") && r.command.last().is_some_and(|s| s == "stdin") {
+			return self.launch(r).await;
+		}
+		if r.command.get(1).is_some_and(|s| s == "guest-exec")
+			&& let Some(folder) = r.command.last().filter(|s| s.contains("aidash-script-"))
+		{
+			let mut staged = self.staged.lock().unwrap();
+			if r.input.is_empty() {
+				staged.remove(folder);
+			} else {
+				staged.insert(folder.clone(), r.input.clone());
+			}
+			return output(vec![]);
+		}
 		let result = if self.incompatible_peer.is_some_and(|peer| {
 			cmd.contains(peer)
 				&& (cmd.ends_with("--capabilities") || cmd.ends_with("-helper manifest"))
@@ -802,6 +894,14 @@ impl KubeTransport for Cluster {
 			let ended = proofs
 				.get_mut(id)
 				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
+			// Processes a script left behind are supervised under its own key.
+			let parent = id
+				.strip_suffix(".left")
+				.filter(|parent| self.ends.lock().unwrap().contains_key(*parent))
+				.and_then(|parent| proofs.get(parent).cloned());
+			if let Some((run, key, _)) = parent {
+				proofs.insert(id.clone(), (run, key, true));
+			}
 			if leaves && !ended {
 				let (run, key, _) = proofs[id].clone();
 				proofs.insert(left.clone(), (run, key, false));
@@ -831,7 +931,16 @@ impl KubeTransport for Cluster {
 			if self.fail_result_for.lock().unwrap().as_ref() == Some(id) {
 				return failed();
 			}
-			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
+			let ended = {
+				let ends = self.ends.lock().unwrap();
+				let proofs = self.proofs.lock().unwrap();
+				ends.get(id)
+					.zip(proofs.get(id))
+					.map(|(end, (run, key, _))| self.signed(id, run, key, end))
+			};
+			if let Some(ended) = ended {
+				ended
+			} else if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
 				if self.hang_after_result_of.lock().unwrap().as_ref() == Some(id) {
 					self.pod_reads_hang.store(true, Ordering::SeqCst);
 				}

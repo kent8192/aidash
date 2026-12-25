@@ -7,7 +7,7 @@ use aidash_domain::{
 	TaskStatus,
 	duties::{
 		Definition, Duty,
-		scripts::{Invocation, Language, OpenTask, Role, Script, TaskScript, Version},
+		scripts::{Invocation, Language, OpenTask, Program, Role, Script, TaskScript, Version},
 	},
 };
 use chrono::{DateTime, Utc};
@@ -35,33 +35,54 @@ fn version_of(row: DutyScriptVersionRecord) -> Result<Version> {
 		id: row.id,
 		duty_id: row.duty_id,
 		role: Role::parse(&row.role)?,
-		script: Script {
-			language: Language::parse(&row.language)?,
-			source: row.source,
-		},
+		script: row
+			.language
+			.zip(row.source)
+			.map(|(language, source)| {
+				Ok::<_, Error>(Script {
+					language: Language::parse(&language)?,
+					source,
+				})
+			})
+			.transpose()?,
+		tool: row.tool,
 		every_seconds: row.every_seconds,
 		author: row.author,
 		created_at: row.created_at,
 	})
 }
 
+/// The code columns and the tool column of a row that records `program`.
+fn columns(program: Program<'_>) -> (Option<String>, Option<String>, Option<String>) {
+	match program {
+		Program::Inline(script) => (
+			Some(script.language.as_str().to_owned()),
+			Some(script.source.clone()),
+			None,
+		),
+		Program::Tool(tool) => (None, None, Some(tool.to_owned())),
+	}
+}
+
 async fn insert_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
-	(role, script, every_seconds): (Role, &Script, Option<i64>),
+	(role, program, every_seconds): (Role, Program<'_>, Option<i64>),
 	(author, now): (&str, DateTime<Utc>),
 ) -> Result<()> {
+	let (language, source, tool) = columns(program);
 	let row = DutyScriptVersionRecord::build()
 		.id(Uuid::now_v7())
 		.tenant(tenant.to_owned())
 		.duty(duty)
 		.role(role.as_str().to_owned())
-		.language(script.language.as_str().to_owned())
-		.source(script.source.clone())
+		.language(language)
+		.source(source)
 		.every_seconds(every_seconds)
 		.author(author.to_owned())
 		.created_at(now)
+		.tool(tool)
 		.finish();
 	DutyScriptVersionRecord::objects()
 		.insert_with_executor(tx, &row)
@@ -72,7 +93,8 @@ async fn insert_version(
 
 /// Keeps every script `duty` now has that `before` did not, as a version saved
 /// by `author` (#1011): a new Router, or a Watcher whose script or interval
-/// changed. A removal saves no version.
+/// changed, whether it is code or names a Script tool version (#1657). A removal
+/// saves no version.
 pub(crate) async fn save_versions(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -81,8 +103,8 @@ pub(crate) async fn save_versions(
 	(author, now): (&str, DateTime<Utc>),
 ) -> Result<()> {
 	let definition = &duty.definition;
-	if let Some(router) = &definition.router
-		&& before.and_then(|before| before.router.as_ref()) != Some(router)
+	if let Some(router) = definition.router_program()
+		&& before.and_then(Definition::router_program) != Some(router)
 	{
 		insert_version(
 			tx,
@@ -93,14 +115,14 @@ pub(crate) async fn save_versions(
 		)
 		.await?;
 	}
-	if let Some(watcher) = &definition.watcher
-		&& before.and_then(|before| before.watcher.as_ref()) != Some(watcher)
+	if let Some((watcher, every_seconds)) = definition.watcher_program()
+		&& before.and_then(Definition::watcher_program) != Some((watcher, every_seconds))
 	{
 		insert_version(
 			tx,
 			tenant,
 			duty.id,
-			(Role::Watcher, &watcher.script, Some(watcher.every_seconds)),
+			(Role::Watcher, watcher, Some(every_seconds)),
 			(author, now),
 		)
 		.await?;
@@ -135,7 +157,9 @@ pub(crate) struct NewRun<'a> {
 	pub role: Role,
 	/// The event a Router decides about.
 	pub event: Option<Uuid>,
-	pub invocation: &'a Invocation,
+	pub program: Program<'a>,
+	/// What an inline script reads. A Script tool's invocation holds its input.
+	pub stdin: Option<String>,
 	pub now: DateTime<Utc>,
 }
 
@@ -145,32 +169,38 @@ pub(crate) async fn insert_run(
 	run: NewRun<'_>,
 ) -> Result<()> {
 	// The Task keeps that it runs a script after the row goes with its Duty,
-	// so its Run fails instead of asking a model (see workspaces 0062).
-	crate::database::lock_order::execute_update_for_mode(
-		&mut *tx,
-		crate::database::lock_order::LockResource::Tasks,
-		vec![crate::database::lock_order::LockKey::Uuid(run.task)],
-		crate::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value(Alias::new("duty_script"), true)
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(Expr::value(run.task)));
-		},
-	)
-	.await?;
+	// so its Run fails instead of asking a model (see workspaces 0062). A
+	// Script tool's invocation outlives the Duty and says so itself, and its
+	// commands must not get an inline script's App API credential.
+	if matches!(run.program, Program::Inline(_)) {
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(run.task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("duty_script"), true)
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(run.task)));
+			},
+		)
+		.await?;
+	}
+	let (language, source, tool) = columns(run.program);
 	let row = DutyScriptRunRecord::build()
 		.task_id(run.task)
 		.tenant(tenant.to_owned())
 		.duty(run.duty)
 		.role(run.role.as_str().to_owned())
 		.event_id(run.event)
-		.language(run.invocation.language.as_str().to_owned())
-		.source(run.invocation.source.clone())
-		.stdin(run.invocation.stdin.clone())
+		.language(language)
+		.source(source)
+		.stdin(run.stdin)
 		.created_at(run.now)
 		.settled_at(None)
+		.tool(tool)
 		.finish();
 	DutyScriptRunRecord::objects()
 		.insert_with_executor(tx, &row)
@@ -233,52 +263,18 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	let cancelled = crate::database::lock_order::execute_ordered_update_ids(
-		&mut *tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		crate::database::lock_order::LockMode::Update,
-		|runs| {
-			runs.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(
-					Expr::col("task_id").in_subquery(
-						Query::select()
-							.column(Alias::new("task_id"))
-							.from(Alias::new("duty_script_runs"))
-							.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-							.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
-							.and_where(Expr::col("settled_at").is_null())
-							.to_owned(),
-					),
-				)
-				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-				.and_where(Expr::col("control").ne("CANCELLED"));
-		},
-		|update| {
-			update
-				.value(Alias::new("control"), "CANCELLED")
-				.value(
-					Alias::new("control_source"),
-					aidash_domain::entities::ControlSource::System.as_str(),
-				)
-				.value_expr(
-					Alias::new("control_revision"),
-					Expr::col("control_revision").add(Expr::value(1_i64)),
-				)
-				.value_expr(Alias::new("updated_at"), Expr::current_timestamp());
-		},
+	crate::apps::execution::repositories::run_stops::stop_runs(
+		tx,
+		tenant,
+		Query::select()
+			.column(Alias::new("task_id"))
+			.from(Alias::new("duty_script_runs"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+			.and_where(Expr::col("settled_at").is_null())
+			.to_owned(),
 	)
-	.await?;
-	for run in cancelled {
-		crate::apps::execution::repositories::interventions::transition(
-			tx,
-			run,
-			aidash_domain::intervention::Recovery::Automatic,
-			"",
-		)
-		.await?
-		.defer_to_sweep();
-	}
-	Ok(())
+	.await
 }
 
 /// Whether the Duty's previous Watcher run is still under way.
@@ -413,12 +409,18 @@ pub(crate) async fn settle(
 }
 
 /// What a script Task left behind: the text of its result, or why its Run
-/// failed.
+/// failed. A Script tool's is the output its invocation recorded (#1657).
 pub(crate) async fn outcome(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	task: Uuid,
 ) -> Result<(Option<String>, Option<String>)> {
+	if let Some(call) =
+		crate::apps::registry::repositories::script_tools::invocation_of_task(tx, tenant, task)
+			.await?
+	{
+		return Ok((call.output.map(|output| output.to_string()), call.error));
+	}
 	let content: Option<String> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("content"))

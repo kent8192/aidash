@@ -644,6 +644,7 @@ async fn unresolved(
 		.from(Alias::new("tasks"))
 		.and_where(Expr::col("parent_id").eq(Expr::value(task)))
 		.and_where(Expr::col("status").is_not_in(["COMPLETED", "ABANDONED"]))
+		.and_where(crate::apps::workspaces::models::child_flags::script_made().not())
 		.to_owned();
 	if !abandon.is_empty() {
 		open.and_where(Expr::col("id").is_not_in(abandon.iter().map(|id| Expr::value(*id))));

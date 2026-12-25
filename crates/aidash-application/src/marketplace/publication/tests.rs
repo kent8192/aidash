@@ -705,6 +705,9 @@ mod duty_templates {
 				source: "print('{\"action\":\"task\"}')".into(),
 			}),
 			watcher: None,
+			router_tool: None,
+			watcher_tool: None,
+			allowed_script_tools: vec![],
 		};
 		Template::from_duty(
 			&duty,

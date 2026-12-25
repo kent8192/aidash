@@ -85,7 +85,11 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 			agent["id"].as_str().unwrap()
 		})
 		.collect();
-	let mut expected = BTreeSet::from([conductor::ID, configurator::ID]);
+	let mut expected = BTreeSet::from([
+		conductor::ID,
+		configurator::ID,
+		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+	]);
 	expected.extend(
 		aidash_domain::registry::bindings::builtin_agents::IDS
 			.iter()

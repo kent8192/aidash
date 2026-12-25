@@ -32,6 +32,7 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
 		// These routes share the 60 s stop loop.
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
+		script::STOP_PATH => 75,
 		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
 		// Pod creation includes the 1800 s readiness wait (ADR 0113).
@@ -351,18 +352,18 @@ impl RunnerHttp {
 		fields.remove("confirmed_layer_owner");
 		let deadline_at =
 			if let Some(directory) = &self.directory {
-				let cleanup = matches!(
-					path,
-					"/v2/pods/delete"
-						| "/v2/pods/stop" | "/v2/files/clear-status"
-						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
-						| "/v2/background/ended"
-						| "/v2/layer/checkpoint"
-						| "/v2/layer/release"
-						| "/v2/layer/prune"
-						| "/v2/layer/prune-chunk"
-						| "/v2/files/usage"
-				);
+				let cleanup =
+					matches!(
+						path,
+						"/v2/pods/delete"
+							| "/v2/pods/stop" | "/v2/files/clear-status"
+							| "/v2/runs/stop" | "/v2/runs/stop_sessions"
+							| script::STOP_PATH | "/v2/background/ended"
+							| "/v2/layer/checkpoint"
+							| "/v2/layer/release" | "/v2/layer/prune"
+							| "/v2/layer/prune-chunk"
+							| "/v2/files/usage"
+					);
 				let expires = directory.expires_at(binding, cleanup).await?;
 				// An ended handed-over Layer is pruned and its replaced Pods are
 				// searched with the same confirmed owner (#1710).
@@ -660,6 +661,20 @@ impl ExecutionPodRuntime for RunnerHttp {
 			&json!({"operation_id":operation_id,"scratch_space_id":scratch_space_id,"run_id":run_id}),
 		)
 		.await
+	}
+	async fn script_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &script::ScriptRun,
+	) -> Result<script::ScriptReceipt> {
+		self.pod_call(outside, script::RUN_PATH, request).await
+	}
+	async fn script_stop(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &script::ScriptStop,
+	) -> Result<script::ScriptReceipt> {
+		self.pod_call(outside, script::STOP_PATH, request).await
 	}
 	async fn cancel_waiting(
 		&self,

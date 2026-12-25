@@ -60,10 +60,15 @@ pub fn route(name: &str) -> Option<Route> {
 			"/api/tenants/{tenant}/subjects/{subject}/groups",
 			"Replace a member's Assignable Groups at the given policy revision.",
 		),
-		"registry_create" | "tool_add" | "mcp_server_add" => (
+		"registry_create" | "mcp_server_add" => (
 			"POST",
 			"/api/registry",
 			"Register an immutable definition. For a tool or MCP server supply its tool definition.",
+		),
+		"tool_add" => (
+			"POST",
+			"/api/registry",
+			"Register an immutable Tool or Script tool version (every Script tool example test must pass). See skill configuring-apps-and-scripts and run `aidash help` in the Pod for SDK usage.",
 		),
 		"catalog_review_approve" => (
 			"POST",

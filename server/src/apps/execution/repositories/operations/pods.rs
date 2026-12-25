@@ -156,6 +156,27 @@ async fn run_revoked(
 		.is_some())
 }
 
+/// Whether the Task runs a Duty's Router or Watcher script. Its commands get
+/// the credential the App API answers with Records only (#1657 d10).
+async fn runs_duty_script(
+	executor: impl crate::database::native::Executor,
+	tenant: &str,
+	task: Uuid,
+) -> NativeResult<bool> {
+	// orm-query-exception: a scoped pool, which takes no ORM query, may run it too
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(task)))
+		.and_where(Expr::col("duty_script").eq(true))
+		.to_string(PostgresQueryBuilder);
+	Ok(crate::database::native::query_scalar::<Uuid>(&sql)
+		.scalar_optional(executor)
+		.await?
+		.is_some())
+}
+
 /// Classify only a lock acquisition in allocation itself. Pool admission and
 /// the Atomic Transaction gate can report the same code for other reasons.
 async fn abort_placement<T>(
@@ -576,9 +597,20 @@ async fn context(
 	// to see it Running in its prepared step (#1731), not here, where the
 	// caller holds the Scratch Space.
 	crate::apps::execution::repositories::task_pods::outbox::wake();
-	let credential = ScratchAuthority::new(store.clone(), policy.clone())
-		.credential(tenant, space.id, run)
+	let inline = store
+		.control_pool
+		.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+			runs_duty_script(&mut **tx, tenant, task).await
+		})
 		.await?;
+	let authority = ScratchAuthority::new(store.clone(), policy.clone());
+	let credential = if inline {
+		authority
+			.inline_script_credential(tenant, space.id, run)
+			.await?
+	} else {
+		authority.credential(tenant, space.id, run).await?
+	};
 	let runner = crate::apps::execution::repositories::task_pods::bound_runner(
 		store,
 		tenant,
@@ -1050,8 +1082,11 @@ pub(crate) async fn recheck_attachment_space(
 			}
 			other => other.into(),
 		})?;
-	if owner.kind != egress_credentials::RUN
-		|| owner.tenant != access.identity.tenant
+	if !matches!(
+		owner.kind.as_str(),
+		egress_credentials::RUN
+			| crate::apps::execution::repositories::tools::script::INLINE_SCRIPT
+	) || owner.tenant != access.identity.tenant
 		|| owner.run_id() != Some(run.id)
 		|| owner.owner_id != run.id
 		|| owner

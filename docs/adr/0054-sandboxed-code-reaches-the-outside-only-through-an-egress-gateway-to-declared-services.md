@@ -42,3 +42,7 @@ Each Egress request runs the Continuation Check, and no longer walks what the Ru
 ## Amendment (2026-11-16, #738)
 
 ADR 0137: code in an Execution Pod reaches an External service as `http://services.aidash.internal/<service>/<path>` through its own proxy. The `/v1/<operation-token>` route, its per-operation budgets and its Continuation Check are removed. A request is admitted for the newest version that a Catalog Approval for everyone on the Scratch Space's Node covers, and it is stopped while running when that approval is withdrawn.
+
+## Amendment (2026-12-19, #1657)
+
+[ADR 0249](0249-script-tools-and-the-script-sdk.md): registered Script tools, inline Routers and Watchers, App Servers and drafts under test may call Aidash's static App API through the Egress gateway at `http://api.aidash.internal/` using the Script SDK (`aidash`). The gateway attaches the Run and command identity (or the App Pod uses its Viewer Token), so the script holds no secret. Ad-hoc code an Agent writes on the spot remains unable to call Aidash; opening it waits for #1668.

@@ -15,15 +15,18 @@ ARG NODE_SHA256_ARM64=a44aeb94849a299b22df10b9e622ec2f605c2183501bc40590705131de
 ARG UV_VERSION=0.13.1
 ARG UV_SHA256_AMD64=eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
 ARG UV_SHA256_ARM64=9041c73c99fdc5892cf128140beb354eca9231d502068cc36e6cb53a8e59ad14
-# Node.js LTS (npm, npx) and uv (uvx) run against the image's Python only.
+ARG DENO_VERSION=2.9.8
+ARG DENO_SHA256_AMD64=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
+ARG DENO_SHA256_ARM64=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905
+# Node.js LTS (npm, npx), uv (uvx), and Deno run against the image's Python only.
 # poppler-utils draws `file_read` page images (sandbox tools, #1168); poppler-data
 # carries the CJK character maps those pages need.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl git xz-utils poppler-utils poppler-data libreoffice-writer libreoffice-impress libreoffice-calc python3-uno fonts-liberation fonts-noto-cjk fonts-dejavu-core; \
     case "${TARGETARCH}" in \
-        amd64) node_arch=x64; node_sha="${NODE_SHA256_AMD64}"; uv_arch=x86_64; uv_sha="${UV_SHA256_AMD64}" ;; \
-        arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}"; uv_arch=aarch64; uv_sha="${UV_SHA256_ARM64}" ;; \
+        amd64) node_arch=x64; node_sha="${NODE_SHA256_AMD64}"; uv_arch=x86_64; uv_sha="${UV_SHA256_AMD64}"; deno_arch=x86_64; deno_sha="${DENO_SHA256_AMD64}" ;; \
+        arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}"; uv_arch=aarch64; uv_sha="${UV_SHA256_ARM64}"; deno_arch=aarch64; deno_sha="${DENO_SHA256_ARM64}" ;; \
         *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     mkdir -p /tmp/download /opt/node; \
@@ -37,6 +40,10 @@ RUN set -eux; \
     echo "${uv_sha}  /tmp/download/uv.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/download/uv.tar.gz -C /tmp/download --strip-components=1; \
     install -m 0755 /tmp/download/uv /tmp/download/uvx /usr/local/bin/; \
+    curl -fsSLo /tmp/download/deno.zip "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${deno_arch}-unknown-linux-gnu.zip"; \
+    echo "${deno_sha}  /tmp/download/deno.zip" | sha256sum -c -; \
+    python -c "import zipfile; zipfile.ZipFile('/tmp/download/deno.zip').extractall('/tmp/download')"; \
+    install -m 0755 /tmp/download/deno /usr/local/bin/deno; \
     rm -rf /tmp/download; \
     apt-get purge -y --auto-remove curl xz-utils; \
     rm -rf /var/lib/apt/lists/*
@@ -78,7 +85,20 @@ COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/
 # Accept probe.py or admission_probe.py from the selected sandbox source.
 COPY runner/[ap]*robe.py /opt/aidash/
 RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid
-COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
+COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/script_launch.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
+ENV PYTHONPATH=/opt/aidash/sdk/python
+ENV DENO_DIR=/opt/aidash/deno-cache
+COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash
+COPY runner/sdk/ts /opt/aidash/sdk/ts
+COPY runner/sdk/bin/aidash /opt/aidash/sdk/bin/aidash
+RUN set -eux; \
+    site_packages="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
+    cp -r /opt/aidash/sdk/python/aidash "${site_packages}/aidash"; \
+    chmod 0755 /opt/aidash/sdk/bin/aidash; \
+    ln -sf /opt/aidash/sdk/bin/aidash /usr/local/bin/aidash; \
+    mkdir -p "${DENO_DIR}"; \
+    deno cache /opt/aidash/sdk/ts/aidash/mod.ts; \
+    chmod -R a+rX /opt/aidash/sdk "${DENO_DIR}" "${site_packages}/aidash"
 WORKDIR /work
 USER 10000:10000
 # Task Pods, admission and isolated profiles supply their own command.

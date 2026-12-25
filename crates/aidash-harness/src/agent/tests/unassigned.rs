@@ -399,6 +399,26 @@ async fn a_conflict_from_complete_reaches_the_same_decision(mut fixture: Fixture
 }
 
 #[rstest]
+#[tokio::test]
+async fn an_answer_the_task_refuses_goes_back_to_the_agent(mut fixture: Fixture) {
+	// The caller asked for JSON of a certain shape (#1657 d21).
+	answer(&mut fixture.run, "All done.");
+	*fixture.backend.0.complete_error.lock().unwrap() = Some(Error::Unprocessable(
+		"the final answer must be only JSON".into(),
+	));
+	advance_sources(&mut fixture).await.unwrap();
+	let (_, saved) = last_write(&fixture);
+	assert_eq!(saved.phase(), RunPhase::Thinking);
+	assert!(saved.context.final_completion.is_none());
+	assert!(saved.context.events().any(|event| matches!(
+		event,
+		ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused { reason },
+		} if reason == "the final answer must be only JSON"
+	)));
+}
+
+#[rstest]
 #[case::a_task_of_its_own(true, 3600)]
 #[case::only_other_childrens_tasks(false, 300)]
 #[tokio::test]

@@ -723,6 +723,14 @@ It uses a private kubeconfig, a new kind cluster and upstream gVisor, and delete
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
 
+### App API token key
+
+The Egress gateway signs the App API tokens of Script tools. Put a random
+`AIDASH_APP_API_TOKEN_KEY` of at least 32 bytes in the server's Secret (and in the
+worker's when it has its own). The chart gives the gateway this entry and no other
+one. Without it, Script tools cannot call the App API: the gateway warns at startup,
+and the server refuses its tokens.
+
 ### External Agent jobs
 
 Build the ACP worker from `runner/acp.Dockerfile` and set

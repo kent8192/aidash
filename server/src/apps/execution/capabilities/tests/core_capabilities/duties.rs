@@ -2623,6 +2623,253 @@ async fn deleting_a_duty_cancels_its_open_script_tasks(#[future] capability_fixt
 	c.close().await;
 }
 
+/// Registers `id@1.0.0` as a passed, read-only Script tool approved for the
+/// Node. Its examples ran elsewhere: no Runner answers here.
+async fn approved_script_tool(c: &CoreFixture, id: &str) {
+	use aidash_application::tenancy::TenancyScope;
+	use aidash_domain::tenancy::TenantName;
+	use aidash_server::apps::registry::repositories::script_tools::{
+		ScriptToolTestReceipt, record_test_receipt,
+	};
+	let entry = serde_json::from_value(json!({
+		"id": id, "version": "1.0.0", "kind": "tool",
+		"name": {"en": id}, "description": {"en": "Routes an event"},
+		"schema": {"type": "object"},
+		"config": {
+			"registry_deployment": c.f.config.deployment,
+			"provider": "integration.script@1", "operation": "invoke",
+			"default_alias": id.replace('-', "_"), "tier": "integration",
+			"transport": {
+				"transport": "script", "language": "python",
+				"source": "import json\nprint(json.dumps({'action': 'drop'}))",
+				"declared_effects": [], "replay": "read_only",
+				"input_schema": {"type": "object"}, "output_schema": {},
+				"examples": [{"name": "drops", "input": {}, "expected_output": {"action": "drop"}}],
+			},
+		},
+	}))
+	.unwrap();
+	c.f.registry
+		.register(&TenantName::new("acme").unwrap(), entry)
+		.await
+		.unwrap();
+	c.f.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			record_test_receipt(
+				&mut *tx,
+				&ScriptToolTestReceipt {
+					tenant: "acme".into(),
+					tool_id: id.to_owned(),
+					tool_version: "1.0.0".into(),
+					name: "drops".into(),
+					passed: true,
+					output_digest: None,
+					error: None,
+					image_digest: format!("sha256:{}", "a".repeat(64)),
+					ran_at: Utc::now(),
+				},
+			)
+			.await
+		})
+		.await
+		.unwrap();
+	let (status, approved) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node": aidash_domain::nodes::NodeName::derived("acme"), "entry": {"id": id, "version": "1.0.0"}, "expected_revision": 0, "enabled": true, "scope": "node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+}
+
+/// A Duty may name an exact Script tool version as its Router (#1657 d3). It is
+/// checked when it is named, kept as a version, and each event becomes one
+/// recorded call by the Requester in the Run of the Duty's own Agent.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_runs_the_script_tool_it_names_as_its_router(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	approved_script_tool(&c, "route-ci").await;
+	let thread = thread(&c).await;
+	let mut body = definition("CI router", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	body["router_tool"] = json!("route-ci@1.0.0");
+	let mut unknown = body.clone();
+	unknown["router_tool"] = json!("route-ci@2.0.0");
+	// Act: a version nobody approved is refused before the Duty exists.
+	let duties = format!("/api/threads/{thread}/duties");
+	let (status, refused) = request(&c.app, &c.token, "POST", &duties, unknown).await;
+	assert!((400..500).contains(&status), "{status} {refused}");
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	assert_eq!(duty["router_tool"], "route-ci@1.0.0");
+	let (status, detail) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/duties/{id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["script_versions"][0]["tool"], "route-ci@1.0.0");
+	assert!(detail["script_versions"][0].get("source").is_none());
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"check_run":{"conclusion":"failure"}}"#,
+	)
+	.await;
+	// Assert
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+	let (task, tool, stdin): (Uuid, String, Option<String>) = sqlx::query_as(
+		"SELECT task_id, tool, stdin FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!((tool.as_str(), stdin), ("route-ci@1.0.0", None));
+	let (kind, called_for, status, input, bound): (String, Uuid, String, Value, bool) =
+		sqlx::query_as(
+			"SELECT i.caller_kind, i.duty_id, i.status, i.input, e.task_id = i.task_id FROM script_tool_invocations i JOIN task_executions e ON e.id = i.run_id WHERE i.task_id = $1",
+		)
+		.bind(task)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		(kind.as_str(), called_for, status.as_str(), bound),
+		("duty", id, "running", true)
+	);
+	assert_eq!(input["event"]["check_run"]["conclusion"], "failure");
+	assert_eq!(input["trigger"]["kind"], "webhook");
+	// Whoever follows one call asks for it by its ID, and an unknown one or one
+	// of another tool is simply not there.
+	approved_script_tool(&c, "route-cd").await;
+	let call: Uuid =
+		sqlx::query_scalar("SELECT id FROM script_tool_invocations WHERE task_id = $1")
+			.bind(task)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	for (tool, asked, found) in [
+		("route-ci", call, vec![call]),
+		("route-ci", Uuid::new_v4(), vec![]),
+		("route-cd", call, vec![]),
+	] {
+		let path = format!("/api/registry/{tool}/1.0.0/script/invocations?invocation={asked}");
+		let (status, page) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		assert_eq!(status, 200, "{page}");
+		let ids: Vec<Uuid> = page["invocations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|record| serde_json::from_value(record["id"].clone()).unwrap())
+			.collect();
+		assert_eq!(ids, found, "{tool} {page}");
+	}
+	c.close().await;
+}
+
+async fn app_api(c: &CoreFixture, query: &str, variables: Value) -> Value {
+	let body = json!({"query": query, "variables": variables});
+	let (status, answer) = request(&c.app, &c.token, "POST", "/api/app", body).await;
+	assert_eq!(status, 200, "{answer}");
+	answer
+}
+
+/// Every Duty an event reaches is locked before the Tenant's storage quota,
+/// also when the quota is limited and so has to be locked (ADR 0256).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_app_event_reaches_two_duties_of_a_tenant_with_a_storage_limit(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").into_string();
+	let thread = thread(&c).await;
+	let mut duties = vec![];
+	for title in ["Subscriber A", "Subscriber B"] {
+		let mut body = definition(title, 3600);
+		body.as_object_mut().unwrap().remove("trigger");
+		let duty = register(&c, thread, body).await;
+		let duty: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+		let on = json!({"kind": "topic", "node": node, "topic": "board.changed"});
+		add_trigger(&c, duty, on).await;
+		duties.push(duty);
+	}
+	intake_fixtures::set_retained_bytes_limit(&c, Some(1_000)).await;
+	let sent = app_api(
+		&c,
+		"mutation($n: String!) { emitEvent(node: $n, topic: \"board.changed\", payload: {ok: true}) { receivers } }",
+		json!({"n": node}),
+	)
+	.await;
+	assert_eq!(sent["data"]["emitEvent"]["receivers"], 2, "{sent}");
+	for duty in duties {
+		assert_eq!(events_of(&c, duty).await.len(), 1);
+	}
+	c.close().await;
+}
+
+/// A key names one Agent request of its caller, whichever Thread it is made in,
+/// and the Agent is told the schema its answer is checked against.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_agent_request_happens_once_under_its_key(#[future] capability_fixture: CoreFixture) {
+	let c = capability_fixture.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").into_string();
+	let (first, second) = (
+		intake_fixtures::fresh_empty_thread(&c).await,
+		intake_fixtures::fresh_empty_thread(&c).await,
+	);
+	let start = async |thread: Uuid, schema: Value| {
+		app_api(
+			&c,
+			"mutation($i: ScriptAgentCallInput!) { startAgent(input: $i) { taskId status } }",
+			json!({"i": {
+				"node": node, "agent": "research@1.1.0", "title": "Add", "prompt": "Add them up.",
+				"outputSchema": schema, "eventKey": "sum", "threadId": thread, "idempotencyKey": "k",
+			}}),
+		)
+		.await
+	};
+	let schema = json!({"type": "object", "required": ["total"]});
+	let started = start(first, schema.clone()).await;
+	let task = started["data"]["startAgent"]["taskId"].clone();
+	assert!(task.is_string(), "{started}");
+	assert_eq!(start(first, schema.clone()).await, started);
+	for other in [
+		start(second, schema.clone()).await,
+		start(first, json!({"type": "array"})).await,
+	] {
+		assert_eq!(
+			other["errors"][0]["extensions"]["code"], "CONFLICT",
+			"{other}"
+		);
+	}
+	let made: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE thread_id = ANY($1)")
+		.bind([first, second])
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(made, 1);
+	let shown = intake_fixtures::task_description(&c, serde_json::from_value(task).unwrap()).await;
+	assert!(shown.starts_with("Add them up."), "{shown}");
+	assert!(shown.contains(&schema.to_string()), "{shown}");
+	c.close().await;
+}
+
 /// A signed webhook request sent again starts nothing: the same body is the
 /// same delivery whatever delivery id it carries, and so is the same delivery
 /// id. Each repeat is answered 200 with the first event's receipt. After the

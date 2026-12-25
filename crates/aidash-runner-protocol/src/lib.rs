@@ -375,6 +375,7 @@ pub mod control;
 pub mod isolated;
 pub mod job;
 pub use isolated::*;
+pub mod script;
 pub mod task;
 pub mod version;
 

@@ -209,6 +209,7 @@ async fn host_debit_replays_a_cumulative_target_after_its_answer_is_lost(
 	tenant_roots::tenant_root(&federation, "acme").await;
 	let scope = ScopeSettings {
 		run_id: None,
+		services: None,
 		id: ScopeId {
 			tenant: "acme".into(),
 			node: tenant_roots::fixture_node_name("acme").to_string(),
@@ -775,6 +776,7 @@ async fn durable_scope_serializes_daily_budget_and_persists_stop_event(
 	tenant_roots::tenant_root(&federation, "beta").await;
 	let scope = ScopeSettings {
 		run_id: None,
+		services: None,
 		id: ScopeId {
 			tenant: "acme".into(),
 			node: tenant_roots::fixture_node_name("acme").to_string(),
@@ -1122,6 +1124,7 @@ async fn concurrent_first_admissions_of_a_day_write_no_counter_and_all_pass(
 	tenant_roots::tenant_root(&federation, "acme").await;
 	let scope = ScopeSettings {
 		run_id: None,
+		services: None,
 		id: ScopeId {
 			tenant: "acme".into(),
 			node: tenant_roots::fixture_node_name("acme").to_string(),

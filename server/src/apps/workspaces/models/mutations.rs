@@ -207,6 +207,7 @@ impl Task {
 		.ok_or_else(|| Error::Conflict("task unavailable".into()))
 	}
 
+	/// Whether a child still has to be resolved before `id` may end.
 	pub(crate) async fn unfinished_children(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -216,6 +217,7 @@ impl Task {
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("parent_id").eq(Expr::value(id)))
 			.and_where(Expr::col("status").is_not_in(["COMPLETED", "ABANDONED"]))
+			.and_where(super::child_flags::script_made().not())
 			.to_owned();
 		let (sql, values) = Query::select()
 			.expr_as(Expr::exists(children), Alias::new("pending"))

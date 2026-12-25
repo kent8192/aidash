@@ -543,16 +543,19 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		subject: "alice".into(),
 		caller_kind: AppCallerKind::ViewerToken,
 		app_version_id: Some(Uuid::now_v7()),
+		app: Some(board_app()),
 		placement: Some(PlacementScope::Node {
 			placement_id: Some(Uuid::now_v7()),
 			node: NodeName::parse(&alpha).unwrap(),
 		}),
 		placement_settings: json!({ "theme": "compact" }),
+		node: None,
 		declared_effects: all_aidash_effects(),
 		run_id: None,
 		run_task_id: None,
 		duty_id: None,
 		script_tool_version: None,
+		invocation_id: None,
 		exp: future_exp(),
 	};
 	for invalid in [
@@ -683,16 +686,19 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: Some(BTreeSet::from([NodeName::parse(&alpha).unwrap()])),
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Aidash(AidashDataKind::Tasks)]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -781,13 +787,16 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "bob".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&alpha).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run_beta.id),
 			run_task_id: Some(run_beta.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -800,6 +809,18 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	)
 	.await;
 	assert!(read_res["errors"].is_null(), "{read_res}");
+	// A command reaches only its own Node, though Bob may read both.
+	let (_st, elsewhere) = graphql_token(
+		&env,
+		&run_token,
+		r#"query($n: String!) { tasks(node: $n) { total } }"#,
+		json!({ "n": beta }),
+	)
+	.await;
+	assert_eq!(
+		elsewhere["errors"][0]["extensions"]["code"], "FORBIDDEN",
+		"{elsewhere}"
+	);
 
 	// V3: Read recorded in `app_run_reads`.
 	let app_reads = env
@@ -866,13 +887,16 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "bob".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&beta).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(filtered_run.id),
 			run_task_id: Some(filtered_run.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1001,16 +1025,19 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: all_aidash_effects(),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1067,16 +1094,19 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Node {
 				placement_id: Some(Uuid::now_v7()),
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Aidash(AidashDataKind::Drive)]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1142,16 +1172,19 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
+			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
 				placement_id: Some(Uuid::now_v7()),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
+			node: None,
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Notify]),
 			run_id: None,
 			run_task_id: None,
 			duty_id: None,
 			script_tool_version: None,
+			invocation_id: None,
 			exp: future_exp(),
 		},
 	)
@@ -1173,13 +1206,16 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(NodeName::parse(&alpha).unwrap()),
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Notify]),
 			run_id: Some(run_alpha.id),
 			run_task_id: Some(run_alpha.task_id),
 			duty_id: Some(duty_id),
 			script_tool_version: Some("report.router@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1243,6 +1279,8 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		.iter()
 		.map(|f| f["name"].as_str().unwrap())
 		.collect();
+	// Stage 2 (#1657) adds `runAgent` for Script-tool Agent delegation; it is
+	// not an Aidash-data mutation on Runs.
 	for forbidden in [
 		"task", "run", "drive", "person", "people", "duty", "duties", "decision", "spend",
 		"setting",
@@ -1250,6 +1288,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		assert!(
 			mutation_names
 				.iter()
+				.filter(|m| **m != "runAgent")
 				.all(|m| !m.to_lowercase().contains(forbidden)),
 			"unexpected Aidash data mutation in schema: {mutation_names:?}"
 		);
@@ -1326,6 +1365,13 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
 }
 
+fn board_app() -> aidash_domain::registry::EntityRef {
+	aidash_domain::registry::EntityRef {
+		id: "board".into(),
+		version: "1.0.0".into(),
+	}
+}
+
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
 	scope_token::mint(
 		&env.federation,
@@ -1334,13 +1380,16 @@ fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::R
 			subject: owner.identity.subject.clone(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
+			app: None,
 			placement: None,
 			placement_settings: json!({}),
+			node: Some(run.node.clone()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run.id),
 			run_task_id: Some(run.task_id),
 			duty_id: None,
 			script_tool_version: Some("tool@1".into()),
+			invocation_id: Some(Uuid::now_v7()),
 			exp: future_exp(),
 		},
 	)
@@ -1665,6 +1714,9 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				run_task_id: None,
 				duty_id: None,
 				script_tool_version: None,
+				app: None,
+				node: None,
+				invocation_id: None,
 				exp: future_exp(),
 			},
 		)

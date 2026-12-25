@@ -32,7 +32,7 @@ fn a_script_has_source_within_64_kib_and_no_nul(#[case] script: Script, #[case] 
 #[case(super::super::MAX_INTERVAL_SECONDS + 1, false)]
 fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] valid: bool) {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds,
 		while_busy: super::super::events::WhileBusy::Skip,
 	};
@@ -42,7 +42,7 @@ fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] v
 #[rstest]
 fn a_watcher_refuses_latest_per_key() {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds: 60,
 		while_busy: super::super::events::WhileBusy::LatestPerKey,
 	};
@@ -99,16 +99,14 @@ fn anything_else_a_router_prints_is_refused_with_a_reason(#[case] stdout: &str) 
 
 #[rstest]
 fn a_router_reads_the_event_its_trigger_and_the_open_tasks() {
-	let stdin = router_stdin(
+	let value = router_input(
 		&json!({"conclusion":"failure"}),
 		(Uuid::from_u128(7), "webhook"),
 		&[OpenTask {
 			task_id: Uuid::from_u128(9),
 			title: "Fix CI".into(),
 		}],
-	)
-	.unwrap();
-	let value: Value = serde_json::from_str(&stdin).unwrap();
+	);
 	assert_eq!(value["event"]["conclusion"], "failure");
 	assert_eq!(value["trigger"]["kind"], "webhook");
 	assert_eq!(value["trigger"]["id"], Uuid::from_u128(7).to_string());
@@ -164,6 +162,7 @@ fn decode_writes(commands: &[String], name: &str) -> Vec<u8> {
 #[rstest]
 #[case(Language::Shell)]
 #[case(Language::Python)]
+#[case(Language::TypeScript)]
 fn a_small_script_runs_in_one_call(#[case] language: Language) {
 	let invocation = Invocation {
 		language,
@@ -237,6 +236,7 @@ fn only_the_scripts_own_stdout_is_its_output(
 #[rstest]
 #[case(Language::Python, "code_interpreter", "code")]
 #[case(Language::Shell, "shell", "command")]
+#[case(Language::TypeScript, "shell", "command")]
 fn each_language_names_its_operation_and_code_field(
 	#[case] language: Language,
 	#[case] operation: &str,
@@ -244,4 +244,81 @@ fn each_language_names_its_operation_and_code_field(
 ) {
 	assert_eq!(language.operation(), operation);
 	assert_eq!(language.code_field(), field);
+}
+
+#[rstest]
+fn script_tool_references_require_exact_unique_versions() {
+	assert_eq!(
+		script_tool("normalize-invoice@1.2.0").unwrap(),
+		crate::registry::EntityRef {
+			id: "normalize-invoice".into(),
+			version: "1.2.0".into(),
+		}
+	);
+	validate_allowed_script_tools(&["reports.summary@1.0.0".into()]).unwrap();
+	for bad in [
+		"normalize-invoice",
+		"normalize-invoice@latest",
+		"normalize-invoice@^1.0.0",
+		"@1.0.0",
+		"bad name@1.0.0",
+	] {
+		assert!(validate_script_tool_ref(bad).is_err(), "{bad}");
+	}
+	assert!(
+		validate_allowed_script_tools(&[
+			"normalize-invoice@1.0.0".into(),
+			"normalize-invoice@1.0.0".into(),
+		])
+		.is_err()
+	);
+	assert_eq!(
+		serde_json::to_value(Language::TypeScript).unwrap(),
+		json!("typescript")
+	);
+	assert_eq!(
+		Language::from(ScriptLanguage::TypeScript),
+		Language::TypeScript
+	);
+	assert_eq!(
+		ScriptLanguage::from(Language::TypeScript),
+		ScriptLanguage::TypeScript
+	);
+}
+
+/// The variables Deno may read are the ones the TypeScript SDK reads, and the
+/// same as for a registered Script tool.
+#[rstest]
+fn an_inline_typescript_script_may_read_what_the_sdk_reads() {
+	let invocation = Invocation {
+		language: Language::TypeScript,
+		source: "console.log('[]')".into(),
+		stdin: String::new(),
+	};
+	let command = plan(&invocation, &directory(Uuid::nil())).concat();
+	let allowed: Vec<&str> = command
+		.split_once("--allow-env=")
+		.and_then(|(_, rest)| rest.split(['"', ' ']).next())
+		.unwrap()
+		.split(',')
+		.collect();
+	assert_eq!(
+		allowed,
+		[
+			"HTTP_PROXY",
+			"NO_PROXY",
+			"AIDASH_API_URL",
+			"AIDASH_APP_TOKEN",
+			"AIDASH_NODE",
+			"AIDASH_SDK_MOCK_MODELS",
+		]
+	);
+	let sdk = include_str!("../../../../../runner/sdk/ts/aidash/client.ts");
+	let runner = include_str!("../../../../../runner/script_exec.py");
+	for name in allowed.iter().filter(|name| name.starts_with("AIDASH_")) {
+		assert!(sdk.contains(&format!("\"{name}\"")), "{name}");
+	}
+	for name in allowed {
+		assert!(runner.contains(&format!("    \"{name}\",\n")), "{name}");
+	}
 }

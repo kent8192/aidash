@@ -171,7 +171,9 @@ impl ExecutionTool for BoundTool {
 			})?;
 		match transport {
 			ToolConfig::Http { endpoint, .. } | ToolConfig::Mcp { endpoint, .. } => Some(endpoint),
-			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => None,
+			ToolConfig::Native { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => {
+				None
+			}
 		}
 	}
 	fn replay_safe(&self) -> bool {

@@ -84,6 +84,22 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "forward_app_api",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Pure egress App API upload/downstream streams racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "forward_app_api",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress App API response bridge task; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_service",
       "kind": "mux",
       "count": 5,
@@ -140,7 +156,7 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "spawn_gateway_monitor",
+      "site": "spawn_monitor",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
@@ -2249,6 +2265,22 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/collections/app_api_script/model.rs",
+      "site": "generate_with_model",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The answer is paid for even when the caller hangs up, so asking and charging run on a task root of their own that outlives the request (#1657)."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/tools/script/completion.rs",
+      "site": "may_receive",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Checks the caller's current authority beside the completing transaction, admitted by native::beside (ADR 0220, #1657)."
     }
   ]
 }

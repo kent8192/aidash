@@ -1441,6 +1441,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 			"operation polling is unavailable".into(),
 		))
 	}
+	/// Runs the Script tool call this Run was made for and returns its output
+	/// (#1657 d9). A repeated step gets the same call's answer. The caller holds
+	/// no authority transaction while it waits.
+	async fn run_script_tool(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Script tools are unavailable to this Run".into(),
+		))
+	}
 	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {
 		Ok(None)
 	}

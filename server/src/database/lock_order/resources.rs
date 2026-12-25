@@ -155,6 +155,8 @@ resources! {
 	MarketplacePluginRecalls = 1290 => "marketplace_plugin_recalls",
 	MarketplacePlaybookRecalls = 1295 => "marketplace_playbook_recalls",
 	Registry = 1300 => "registry",
+	ScriptToolTests = 1302 => "script_tool_tests",
+	ScriptToolDependencies = 1304 => "script_tool_dependencies",
 	RegistryRequests = 1310 => "registry_requests",
 	RegistryAgentModelRefs = 1320 => "registry_agent_model_refs",
 	RegistryAgentResourceRefs = 1330 => "registry_agent_resource_refs",
@@ -185,6 +187,15 @@ resources! {
 	AdvisoryCoreShare = 1505 => "@core_share core-share:{tenant}",
 	AdvisorySession = 1510 => "@session core:{tenant}:{subject}:{key}",
 	AdvisoryThreadWait = 1540 => "@thread_wait hash(aidash:thread-wait:{run},71500644)",
+	// A script's request holds its own call, then the key of what it starts,
+	// before the Thread, Task and Run it makes. An ending comes from those and
+	// takes a call only with NOWAIT.
+	ScriptToolInvocations = 1542 => "script_tool_invocations",
+	AdvisoryScriptToolCall = 1543 => "@script_tool_call hash([script_tool_invocation,tenant,node,caller,tool,version,key],0)",
+	ScriptToolAgentCalls = 1544 => "script_tool_agent_calls",
+	// A keyed request takes its key before what it does. A Record write takes it
+	// later, but only after `AdvisoryRecordWrite`, so it waits for nobody here.
+	AppRequestKeys = 1546 => "app_request_keys",
 	CardHeads = 1550 => "card_heads",
 	Threads = 1560 => "threads",
 	AuthorizationThreads = 1570 => "authorization_threads",
@@ -318,6 +329,7 @@ resources! {
 	DriveReadDependencies = 2580 => "drive_read_dependencies",
 	DriveRunReads = 2590 => "drive_run_reads",
 	AdvisoryDriveDeletion = 2595 => "@drive_deletion hash(drive-deletion:{drive},0)",
+	AdvisoryRecordWrite = 2598 => "@record_write hash(record-write:{tenant}:{key},0)",
 	DriveTrash = 2600 => "drive_trash",
 	WorkspaceDeliverableLineageEvents = 2601 => "workspace_deliverable_lineage_events",
 	Collections = 2602 => "collections",

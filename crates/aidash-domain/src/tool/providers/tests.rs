@@ -202,3 +202,76 @@ fn exposure_and_skill_asset_operations_are_builtin_core_operations() {
 		);
 	}
 }
+
+#[test]
+fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() {
+	for (replay, effect, approval, safe) in [
+		(
+			crate::tool::script::ScriptReplay::ReadOnly,
+			ToolEffect::ReadOnly,
+			false,
+			true,
+		),
+		(
+			crate::tool::script::ScriptReplay::Idempotent,
+			ToolEffect::Idempotent(Settles::Person),
+			true,
+			true,
+		),
+		(
+			crate::tool::script::ScriptReplay::Unsafe,
+			ToolEffect::Unsafe(Settles::Person),
+			true,
+			false,
+		),
+	] {
+		let descriptor = ToolDescriptor {
+			registry_deployment: "aidash://node-a".into(),
+			provider: "integration.script@1".into(),
+			operation: "invoke".into(),
+			default_alias: "normalize_invoice".into(),
+			tier: ToolTier::Integration,
+			narrow: Narrowing::default(),
+			lifecycle: None,
+			transport: Some(ToolConfig::Script {
+				language: crate::tool::script::ScriptLanguage::Python,
+				source: "print('{}')".into(),
+				dependencies: vec![],
+				declared_effects: vec![],
+				replay,
+				input_schema: json!({"type":"object"}),
+				output_schema: json!({"type":"object"}),
+				examples: vec![crate::tool::script::ScriptExampleTest {
+					name: "basic".into(),
+					input: json!({}),
+					expected_output: Some(json!({})),
+					expected_error: None,
+					mock_models: std::collections::BTreeMap::new(),
+				}],
+				bundled_app: None,
+				image: None,
+			}),
+		};
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: "aidash://node-a".into(),
+				id: "normalize-invoice".into(),
+				version: "1.0.0".into(),
+			})
+			.unwrap();
+		assert_eq!(contract.behavior.effect, effect);
+		assert_eq!(contract.behavior.tool_call_approval, approval);
+		assert_eq!(contract.replay_safe(), safe);
+		let mut wrong_tier = descriptor.clone();
+		wrong_tier.tier = ToolTier::Preinstalled;
+		assert!(
+			wrong_tier
+				.declared_contract(QualifiedRef {
+					registry_deployment: "aidash://node-a".into(),
+					id: "normalize-invoice".into(),
+					version: "1.0.0".into(),
+				})
+				.is_err()
+		);
+	}
+}

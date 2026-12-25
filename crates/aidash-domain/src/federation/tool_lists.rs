@@ -75,7 +75,7 @@ pub fn registry_operation(config: &ToolConfig) -> &str {
 	match config {
 		ToolConfig::Mcp { tool_name, .. } => tool_name,
 		ToolConfig::Native { operation, .. } => operation,
-		ToolConfig::Http { .. } | ToolConfig::Agent { .. } => "invoke",
+		ToolConfig::Http { .. } | ToolConfig::Agent { .. } | ToolConfig::Script { .. } => "invoke",
 	}
 }
 

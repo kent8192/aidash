@@ -212,11 +212,18 @@ async fn read_wait_events(
 #[async_trait]
 impl ExecutionStore for RunStore {
 	async fn duty_script(&self, run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		use crate::apps::registry::repositories::script_tools::invocation_of_task;
 		let task = run.task_id;
+		let tenant = self.scope.tenant_name();
 		Ok(self
 			.store
 			.pool
 			.scoped(&self.scope, async |tx| {
+				if let Some(tenant) = tenant
+					&& let Some(call) = invocation_of_task(&mut **tx, tenant.as_str(), task).await?
+				{
+					return Ok(aidash_domain::duties::scripts::TaskScript::Tool(call.id));
+				}
 				crate::apps::workspaces::repositories::duty_scripts::invocation(&mut **tx, task)
 					.await
 			})
@@ -2194,6 +2201,40 @@ impl ExecutionEnvironment for Environment<'_> {
 			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
+	}
+	async fn run_script_tool(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		invocation: Uuid,
+	) -> Result<Value> {
+		use super::tools::script::command::{ScriptEnd, execute};
+		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_application::Error;
+		if run.id != self.step_run.id {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let home = self.native_home();
+		let authority = home.authority.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+		let call = ScriptCall::Own(invocation);
+		match execute(outside, &self.federation.store, authority, run, call)
+			.await
+			.map_err(Error::from)
+		{
+			Ok(ScriptEnd::Succeeded(output)) => Ok(output),
+			Ok(
+				ScriptEnd::Refused(reason)
+				| ScriptEnd::Failed(reason)
+				| ScriptEnd::Uncertain { reason, .. },
+			) => Err(Error::Invalid(reason)),
+			// The Pod could not be reached, so nothing ran and the step is retried.
+			Err(Error::ToolNotDelivered { message, .. }) => Err(Error::Unavailable(message)),
+			Err(error) => Err(error),
+		}
 	}
 	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
 		if task.id != run.task_id || run.id != self.step_run.id {

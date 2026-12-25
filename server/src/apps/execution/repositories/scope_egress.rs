@@ -4,7 +4,7 @@ use std::sync::Arc;
 use aidash_application::egress::{
 	ConnectionRecord, DebitRefusal, Direction, EgressScopes, ExternalAdmission,
 	ExternalAgentGatewayAdmission, Meter, RefusalTally, RequestTimes, ScopeAuthority,
-	ScopeSettings,
+	ScopeSettings, ServiceRefusal,
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::egress::{ScopeId, price::EgressPrices};
@@ -85,6 +85,7 @@ pub struct DurableScopes {
 	store: Store,
 	authority: Arc<dyn ScopeAuthority>,
 	prices: EgressPrices,
+	app_api_signing_key: Vec<u8>,
 	/// Scopes whose state row this process has made sure of, so that a new
 	/// connection writes nothing before it holds a Host connection limit (#845).
 	/// A row that is gone again (Node purged) fails the scope's next charge.
@@ -96,12 +97,18 @@ impl DurableScopes {
 			store,
 			authority,
 			prices: EgressPrices::default(),
+			app_api_signing_key: Vec::new(),
 			initialized: Arc::default(),
 		}
 	}
 
 	pub(crate) fn with_prices(mut self, prices: EgressPrices) -> Self {
 		self.prices = prices;
+		self
+	}
+
+	pub(crate) fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
+		self.app_api_signing_key = key;
 		self
 	}
 
@@ -612,7 +619,8 @@ impl EgressScopes for CallerTask {
 		// The Space's own settings carry no Run; the Home's hosts and the credential's
 		// all-hosts choice (the Agent Browser's, ADR 0163) come from the credential.
 		current.allowed_hosts.home_ceiling = scope.allowed_hosts.home_ceiling;
-		if authority::is_browser_credential(credential) {
+		current.services = scope.services;
+		if authority::decides_hosts(credential) {
 			current.allowed_hosts.allow_all = scope.allowed_hosts.allow_all;
 			current.allowed_hosts.hosts = scope.allowed_hosts.hosts;
 		}
@@ -628,6 +636,12 @@ impl EgressScopes for CallerTask {
 	) -> aidash_application::Result<ExternalAdmission> {
 		let settings = self.resolve(credential).await?;
 		let settings = self.check_active(&settings, credential).await?;
+		if !settings.permits_service(service) {
+			return Ok(ExternalAdmission::Refused(ServiceRefusal {
+				code: aidash_domain::egress::SERVICE_NOT_DECLARED,
+				available: vec![],
+			}));
+		}
 		let mut admission = match self
 			.authority
 			.admit_external(&settings, service, method, path, digest)
@@ -715,7 +729,8 @@ impl EgressScopes for CallerTask {
 		// Re-read on every check, so the 5 s tunnel monitor also ends a connection the Home's
 		// hosts no longer name, as far as the admission has seen the change.
 		current.allowed_hosts.home_ceiling = authenticated.allowed_hosts.home_ceiling;
-		if authority::is_browser_credential(credential) {
+		current.services = authenticated.services;
+		if authority::decides_hosts(credential) {
 			current.allowed_hosts.allow_all = authenticated.allowed_hosts.allow_all;
 			current.allowed_hosts.hosts = authenticated.allowed_hosts.hosts;
 		}
@@ -1099,6 +1114,37 @@ impl EgressScopes for CallerTask {
 		tenant: &str,
 	) -> aidash_application::Result<()> {
 		super::egress::external_agent_gateway_active(&self.store, operation_id, tenant).await
+	}
+	async fn admit_app_api(
+		&self,
+		credential: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<aidash_application::egress::AppApiAdmission> {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				super::tools::script::admit_app_api(
+					outside,
+					&self.store,
+					&self.app_api_signing_key,
+					credential,
+					method,
+					path,
+				)
+				.await
+			},
+		))
+		.await
+		.map_err(application_error)
+	}
+	async fn app_api_active(&self, credential: &str) -> aidash_application::Result<()> {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				super::tools::script::app_api_active(outside, &self.store, credential).await
+			},
+		))
+		.await
+		.map_err(application_error)
 	}
 }
 /// What one side of a debit has taken ahead of a charge both sides have

@@ -1592,3 +1592,106 @@ async fn a_remote_runs_assignment_may_generate_an_agent_there(validation: Defini
 	);
 	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
 }
+
+#[rstest]
+#[tokio::test]
+async fn script_caller_refuses_policy_requiring_human_approval(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = true;
+	let result = assign_in_drafted_with_options(
+		&mut scope,
+		Uuid::from_u128(2),
+		"policy",
+		"script call",
+		&validation,
+		AssignmentOptions {
+			script: Some(ScriptCaller::default()),
+			..Default::default()
+		},
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+	assert!(scope.created.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn script_caller_allows_policy_without_human_approval(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	let job = generated(
+		assign_in_drafted_with_options(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"script call",
+			&validation,
+			AssignmentOptions {
+				script: Some(ScriptCaller::default()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_never_gets_another_agent_of_the_catalog(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	scope.ordinary("ordinary", true, SubjectKind::Agent);
+	let job = generated(
+		assign_in_drafted_with_options(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"script call",
+			&validation,
+			AssignmentOptions {
+				script: Some(ScriptCaller {
+					reuse: None,
+					depth_above: 1,
+				}),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.depth, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_gets_the_agent_made_for_its_draft_again(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	scope.ordinary("other", true, SubjectKind::Agent);
+	scope.ordinary("drafted", true, SubjectKind::Agent);
+	let drafted = EntityRef {
+		id: "drafted".into(),
+		version: "1.0.0".into(),
+	};
+	let Assignment::Existing { delegation } = assign_in_drafted_with_options(
+		&mut scope,
+		Uuid::from_u128(2),
+		"policy",
+		"script call",
+		&validation,
+		AssignmentOptions {
+			script: Some(ScriptCaller {
+				reuse: Some(&drafted),
+				depth_above: 0,
+			}),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap() else {
+		panic!("the drafted Agent is used again")
+	};
+	assert_eq!(delegation.agent_id, "drafted");
+}

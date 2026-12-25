@@ -97,6 +97,15 @@ pub enum OutsideRefusal {
 	OutboundUrlRefused,
 	OutboundOriginDenied,
 	ExternalAgent(external_agent::Admission),
+	/// A Script tool's program was refused before it started.
+	ScriptNotStarted {
+		words: String,
+	},
+	/// A Script tool's program was sent and nobody knows how it ended.
+	ScriptEndUnknown {
+		words: String,
+		read_only: bool,
+	},
 }
 
 /// How a call that names its refusal in a receipt ended.
@@ -181,7 +190,9 @@ impl OutsideRefusal {
 			| Self::WebResponseNotKept { .. }
 			| Self::OutboundUrlRefused
 			| Self::OutboundOriginDenied
-			| Self::ExternalAgent(_) => false,
+			| Self::ExternalAgent(_)
+			| Self::ScriptNotStarted { .. }
+			| Self::ScriptEndUnknown { .. } => false,
 		}
 	}
 
@@ -520,6 +531,38 @@ impl Explain for OutsideRefusal {
 				FailsAgain,
 			),
 			Self::ExternalAgent(refusal) => refusal.explain(),
+			Self::ScriptNotStarted { words } => quoting(
+				Explanation::new(
+					agent_code!("script_not_started"),
+					statement!("The script did not start; the reason is quoted here."),
+					Unknown,
+				),
+				QuoteAuthor::Node,
+				words,
+			),
+			// Another call gets another key, so only a script that changes nothing is safe
+			// to call again (ADR 0106).
+			Self::ScriptEndUnknown { words, read_only } => quoting(
+				if *read_only {
+					Explanation::new(
+						agent_code!("script_end_unknown"),
+						statement!(
+							"How the script ended is not known. It only reads, so it can be called again."
+						),
+						MaySucceed,
+					)
+				} else {
+					Explanation::new(
+						agent_code!("script_end_unknown"),
+						statement!(
+							"How the script ended is not known, and it may have changed something."
+						),
+						Unknown,
+					)
+				},
+				QuoteAuthor::Node,
+				words,
+			),
 		}
 	}
 }

@@ -725,7 +725,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.len(),
-		1 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
+		2 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
 	);
 	let mut other = policy.clone();
 	other["tenant"] = json!("other");

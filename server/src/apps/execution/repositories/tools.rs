@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 mod configurator;
+pub mod script;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 impl Operations {
 	/// Run `work`, which begins transactions of its own, without the step's lease.
@@ -312,6 +313,57 @@ impl ToolOperations for Operations {
 			input,
 		)
 		.await
+	}
+	async fn script_tool(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		tool: &EntityRef,
+		input: Value,
+	) -> Result<Value> {
+		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_domain::tool::{
+			outside::{Ended, OutsideRefusal},
+			script::ScriptReplay,
+		};
+		use script::command::{ScriptEnd, execute};
+		let authority = self.0.home.authority.as_ref().ok_or_else(|| {
+			aidash_application::Error::Invalid(
+				"a Script tool runs only on the Deployment that owns its Run".into(),
+			)
+		})?;
+		let call = ScriptCall::Bound {
+			key,
+			tool,
+			input: &input,
+		};
+		match execute(outside, &self.0.store, authority, &self.0.run, call).await? {
+			// The program's own words never read as a failure of the call.
+			ScriptEnd::Succeeded(output) => Ok(aidash_domain::agent_result::outside_body(output)),
+			// The Agent reads why and may call again with another input.
+			ScriptEnd::Failed(reason) => Ok(json!({"is_error": true, "error": reason})),
+			ScriptEnd::Refused(words) => {
+				Ok(OutsideRefusal::ScriptNotStarted { words }.receipt(Ended::Refused))
+			}
+			// The harness then asks a person, as for any lost answer.
+			ScriptEnd::Uncertain {
+				reason,
+				replay: ScriptReplay::Unsafe,
+			} => Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"run Script tool",
+				reason,
+			)),
+			// The invocation keeps this answer, so a repeated step reads the same.
+			ScriptEnd::Uncertain {
+				reason: words,
+				replay: replay @ (ScriptReplay::ReadOnly | ScriptReplay::Idempotent),
+			} => Ok(OutsideRefusal::ScriptEndUnknown {
+				words,
+				read_only: replay.is_read_only(),
+			}
+			.receipt(Ended::Uncertain)),
+		}
 	}
 
 	async fn connection_person(&self) -> Result<bool> {

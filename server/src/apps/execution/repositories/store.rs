@@ -2901,10 +2901,8 @@ impl Store {
 		parent: Option<&Attempt>,
 	) -> Result<Task> {
 		let id = task.id;
-		let active_children: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
+		let active_children =
+			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
 		if active_children {
 			return Err(Error::Conflict(
 				"resolve or abandon this task's children first".into(),
@@ -3507,6 +3505,9 @@ impl Store {
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
 		}
+		if !impossible {
+			super::tools::script::completion::accept(self, &mut **tx, &t, &completion.text).await?;
+		}
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
 		// completion below, which rolls these abandonments back with it.
@@ -3528,10 +3529,8 @@ impl Store {
 				.report
 				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
-		let unresolved: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
+		let unresolved =
+			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
 		if unresolved {
 			return Err(Error::Conflict("task has unresolved children".into()));
 		}
@@ -5602,6 +5601,8 @@ tx.as_mut(),
 			&& !task.status.is_terminal()
 		{
 			finalization::after_runs(tx, task).await?;
+		} else {
+			super::tools::script::settlement::task_ended(tx.as_mut(), run.task_id).await?;
 		}
 		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
 		let saved: crate::domain::run_state::RawRun = crate::database::query_as(

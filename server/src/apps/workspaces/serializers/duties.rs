@@ -49,6 +49,12 @@ pub(crate) struct DutyView {
 	pub router: Option<Script>,
 	/// The script that polls an outside service on its own interval.
 	pub watcher: Option<Watcher>,
+	/// The exact Script tool version that is its Router (#1657).
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions its inline scripts may call.
+	pub allowed_script_tools: Vec<String>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
 	/// space (#1274).
 	pub scratch_space_id: Option<Uuid>,
@@ -114,6 +120,9 @@ impl DutyView {
 			pause_after_failures: definition.pause_after_failures,
 			router: definition.router,
 			watcher: definition.watcher,
+			router_tool: definition.router_tool,
+			watcher_tool: definition.watcher_tool,
+			allowed_script_tools: definition.allowed_script_tools,
 			scratch_space_id: definition.scratch_space_id,
 			watcher_next_at: duty.watcher_next_at,
 			status,

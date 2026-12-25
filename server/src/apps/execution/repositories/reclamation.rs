@@ -255,7 +255,7 @@ let ids: Vec<Uuid> = {
 
 /// Every table and column whose rows keep a Tenant blob by its digest. A blob
 /// none of them names is collected.
-pub(crate) const BLOB_OWNERS: [(&str, &str); 13] = [
+pub(crate) const BLOB_OWNERS: [(&str, &str); 14] = [
 	("execution_layer_captures", "digest"),
 	("execution_layer_checkpoints", "digest"),
 	("execution_space_base_versions", "digest"),
@@ -269,6 +269,7 @@ pub(crate) const BLOB_OWNERS: [(&str, &str); 13] = [
 	("core_tus_uploads", "digest"),
 	("core_tus_upload_parts", "digest"),
 	("run_context_journals", "archive_digest"),
+	("script_tool_dependencies", "digest"),
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.
@@ -514,6 +515,7 @@ impl ReclamationScope for Scope<'_, '_> {
 		// The object row fences new FK references until the caller's erase.
 		// Do not wait behind a publisher that may itself need this record.
 		let object = || {
+			// orm-query-exception: `lock_order` adds the row lock to this query
 			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("core_objects"))

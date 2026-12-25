@@ -237,16 +237,24 @@ async fn release_objects(
 ) -> Result<()> {
 	let tenant = deletion.tenant.as_str();
 	// The Tenant is already inaccessible. Drop revision and receipt references
-	// before erasing its logical objects.
+	// before erasing its logical objects, and the Script tools' bundles, which
+	// name their blobs by foreign key.
 	store
 		.pool
 		.scoped_with(outside, &scope(), async |tx| {
 			tenant_purge::hold(&mut **tx, deletion).await?;
+			// Unbounded until #744 splits them into batches.
 			let (sql, values) = Query::delete()
 				.from_table(Alias::new("core_blob_references"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 				.build(PostgresQueryBuilder);
-			// Unbounded until #744 splits it into batches.
+			crate::database::limits::execute_unlimited(&mut **tx, &sql, convert_values(values))
+				.await?;
+			// orm-query-exception: a purge runs without the statement time limit
+			let (sql, values) = Query::delete()
+				.from_table(Alias::new("script_tool_dependencies"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.build(PostgresQueryBuilder);
 			crate::database::limits::execute_unlimited(&mut **tx, &sql, convert_values(values))
 				.await?;
 			Ok(())

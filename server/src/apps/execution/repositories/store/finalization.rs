@@ -242,7 +242,8 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 	)
 	.await?;
 	wakes(tx, task.id).await?;
-	super::super::task_pods::lock_for_finalization(tx, task).await
+	super::super::task_pods::lock_for_finalization(tx, task).await?;
+	super::super::tools::script::settlement::task_ended(tx, task.id).await
 }
 
 /// A new Task's conducted Thread must stay open until the insert commits.

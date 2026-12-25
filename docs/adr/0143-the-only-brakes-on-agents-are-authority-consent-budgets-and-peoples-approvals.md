@@ -45,3 +45,7 @@ Lead's calls made while building Budgets:
 ## Amendment (2026-11-24, #1117)
 
 ADR 0146: every other limit, on threads, connections, counts, pages or waits, names what it protects, counts at that scope and says so when hit, or is removed.
+
+## Amendment (2026-12-19, #1657)
+
+[ADR 0249](0249-script-tools-and-the-script-sdk.md): a registered Script tool declaring `agent:<name|policy>` may run or start an approved Registry Agent or a **Generated Agent** through a Generation Policy using `aidash.agent.run` or `aidash.agent.start`. The Generation Policy's bounds and no-approval mark apply unchanged: a policy requiring human approval refuses the script's request, and no second bypass around per-agent approval is introduced. Child Runs are recorded under the Script tool call without adding a Topology Participant, with no new depth or concurrency cap; cycles are refused and Budgets bound cost and JSON Schema retries.

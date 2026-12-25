@@ -165,5 +165,59 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(
+		document,
+		views::script_tools::effects,
+		&["String", "String"],
+	)?;
+	contracts.response::<_, views::script_tools::ScriptEffectsResponse>(
+		document,
+		views::script_tools::effects,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::script_tools::tests, &["String", "String"])?;
+	contracts.response::<_, views::script_tools::ScriptTestsResponse>(
+		document,
+		views::script_tools::tests,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::script_tools::invocations,
+		&["String", "String"],
+	)?;
+	contracts.query::<_, views::script_tools::InvocationsQuery>(
+		document,
+		views::script_tools::invocations,
+	)?;
+	contracts.response::<_, views::script_tools::ScriptInvocationsResponse>(
+		document,
+		views::script_tools::invocations,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::script_tools::try_script,
+		&["String", "String"],
+	)?;
+	contracts.request::<_, views::script_tools::TryScriptToolRequest>(
+		document,
+		views::script_tools::try_script,
+	)?;
+	contracts.response::<_, views::script_tools::TryScriptToolResponse>(
+		document,
+		views::script_tools::try_script,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, views::script_tools::TryScriptToolResponse>(
+		document,
+		views::script_tools::try_script,
+		202,
+		"application/json",
+	)?;
 	Ok(())
 }

@@ -2267,6 +2267,20 @@ impl<'a> Executor<'a> {
 						timings::outcome("duty_script");
 						return self.start_duty_script(run, token, &invocation).await;
 					}
+					TaskScript::Tool(invocation) => {
+						timings::outcome("script_tool");
+						return self
+							.script_tool_step(
+								outside,
+								run,
+								token,
+								home.as_ref(),
+								guard,
+								visibility,
+								invocation,
+							)
+							.await;
+					}
 					TaskScript::Gone => return Err(duty_script::gone()),
 					TaskScript::Model => {}
 				}
@@ -2300,6 +2314,11 @@ impl<'a> Executor<'a> {
 					TaskScript::Script(_) => {
 						return Err(Error::Invalid(
 							"a Duty script Run never calls a model".into(),
+						));
+					}
+					TaskScript::Tool(_) => {
+						return Err(Error::Invalid(
+							"a Script tool Run never calls a model".into(),
 						));
 					}
 					TaskScript::Gone => return Err(duty_script::gone()),
@@ -4182,6 +4201,9 @@ impl<'a> Executor<'a> {
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
+						Err(Error::Unprocessable(reason)) => {
+							return self.correct_answer(run, token, &reason).await;
+						}
 						// A Conductor Request opened while the completion was in flight
 						// (ADR 0240 §6): the model was already heard, so think again.
 						Err(Error::ConductorWaitDenied(denial)) => {
@@ -4681,6 +4703,9 @@ impl<'a> Executor<'a> {
 							}
 							// The Card Writer ends this Run; the worker no longer holds it.
 							Err(Error::Settling) => return Ok(()),
+							Err(Error::Unprocessable(reason)) => {
+								return self.correct_answer(run, token, &reason).await;
+							}
 							// A Conductor Request opened since the check above (ADR 0240
 							// §6). The answer is in the Model Turn; think again.
 							Err(Error::ConductorWaitDenied(denial)) => {
@@ -6877,7 +6902,10 @@ async fn invoke_sequential(
 		guard.release().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
-	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
+	} else if contract.is_web_request()
+		|| pod_file_call(run, &contract.identity, &call.arguments)
+		|| script_tool_call(run, &contract.identity)
+	{
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.
 		visibility.suspend().await?;
@@ -6941,6 +6969,22 @@ fn validate_call_arguments(
 			})?;
 	}
 	Ok(())
+}
+
+/// Whether the call runs a registered Script tool, which works in the Pod for
+/// up to its whole time limit.
+fn script_tool_call(run: &Run, identity: &ToolIdentity) -> bool {
+	run.context
+		.binding_snapshot
+		.as_ref()
+		.and_then(|snapshot| {
+			snapshot.bindings.iter().find(|binding| match identity {
+				ToolIdentity::Registry(reference) => binding.identity.local() == *reference,
+				ToolIdentity::Descriptor(identity) => binding.identity == *identity,
+				ToolIdentity::Builtin(_) | ToolIdentity::AgentPlugin(_) => false,
+			})
+		})
+		.is_some_and(|binding| binding.definition.config["transport"]["transport"] == "script")
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {

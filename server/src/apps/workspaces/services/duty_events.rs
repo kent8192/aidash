@@ -1150,8 +1150,7 @@ pub async fn emit(
 		}));
 	}
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
-	let mut wake_duties = Vec::new();
-	let (tenant, receivers, unreceived) = with_caller_access(
+	let (tenant, delivered) = with_caller_access(
 		outside,
 		&f.store,
 		run,
@@ -1162,90 +1161,66 @@ pub async fn emit(
 			let existing =
 				repository::count_by_event_id(&mut **access.tx, &tenant, event_id).await?;
 			if existing > 0 {
-				return Ok((tenant, existing, false));
+				let known = repository::Delivered {
+					receivers: existing,
+					wake: Vec::new(),
+				};
+				return Ok((tenant, known));
 			}
 			let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
-			let mut subscribers =
-				repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
-			subscribers
-				.retain(|sub| cause.cause_duty_id != Some(sub.duty_id) || sub.allow_own_events);
-			let receivers = lock_receivers(&mut **access.tx, &tenant, subscribers).await?;
-			if !receivers.is_empty() {
-				repository::lock_retained_quota_if_capped(&mut **access.tx, &tenant).await?;
-			}
-			let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
-			let mut delivered_count = 0_usize;
-			for (sub, duty) in receivers {
-				if repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await? {
-					delivered_count += 1;
-					continue;
-				}
-				let row = DutyEvent {
-					id: Uuid::now_v7(),
-					duty_id: duty.id,
-					trigger_id: sub.trigger_id,
-					seq: 0,
-					source: EventSource::Topic,
-					topic: Some(topic.to_owned()),
-					event_key: key.clone(),
+			let delivered = repository::deliver_topic(
+				&mut **access.tx,
+				&tenant,
+				&repository::TopicEvent {
+					node: &node,
+					topic,
+					key: key.as_deref(),
 					event_id,
-					cause_task_id: cause.cause_task_id,
-					cause_duty_id: cause.cause_duty_id,
-					chain_depth: cause.chain_depth,
-					redelivered_from: None,
-					attempts: 0,
-					next_retry_at: None,
+					payload: &input.payload,
+					source: EventSource::Topic,
 					received_at: now,
-					payload: input.payload.clone(),
-					payload_visible: false,
-					outcome: if too_deep {
-						EventOutcome::Skipped
-					} else {
-						EventOutcome::Pending
-					},
-					reason: too_deep
-						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
-					task_id: None,
-					router: None,
-				};
-				repository::insert_event(
-					&mut **access.tx,
-					&tenant,
-					duty.thread_id,
-					&row,
-					None,
-					repository::StorageCheck::Refuse,
-				)
-				.await?;
-				delivered_count += 1;
-				if !too_deep {
-					wake_duties.push(duty.id);
-				}
-			}
-			Ok((tenant, delivered_count, delivered_count == 0))
+					storage: repository::StorageCheck::Refuse,
+				},
+				&cause,
+			)
+			.await?;
+			Ok((tenant, delivered))
 		},
 	)
 	.await?;
-	if unreceived {
+	let receivers = delivered.receivers;
+	after_topic(outside, f, &tenant, event_id, delivered).await;
+	Ok(json!({"event_id": event_id, "receivers": receivers}))
+}
+
+/// Counts an event nobody took, or starts what its receivers do now. Events are
+/// never delivered inside the sender's transaction (Section E); one that fails
+/// here stays pending.
+pub(crate) async fn after_topic(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	event_id: Uuid,
+	delivered: repository::Delivered,
+) {
+	if delivered.receivers == 0 {
 		metrics::counter!("aidash_duty_unreceived_events_total", "source" => "topic").increment(1);
-	} else {
-		// Section E: never deliver inside the sender's tx; try best-effort after commit.
-		for duty_id in wake_duties {
-			if let Err(error) = process_duty(outside, f, &tenant, duty_id, Utc::now()).await {
-				tracing::warn!(
-					%error,
-					%duty_id,
-					%event_id,
-					"topic event delivery deferred; staying pending",
-				);
-				if !outside.is_usable() {
-					break;
-				}
+		return;
+	}
+	for duty_id in delivered.wake {
+		if let Err(error) = process_duty(outside, f, tenant, duty_id, Utc::now()).await {
+			tracing::warn!(
+				%error,
+				%duty_id,
+				%event_id,
+				"topic event delivery deferred; staying pending",
+			);
+			if !outside.is_usable() {
+				break;
 			}
 		}
-		f.notify.notify_waiters();
 	}
-	Ok(json!({"event_id": event_id, "receivers": receivers}))
+	f.notify.notify_waiters();
 }
 
 /// `event_cancel`: cancels a scheduled Delayed Event identified by `(node,
@@ -1313,23 +1288,6 @@ pub(super) async fn deliver_due_delayed(
 	Ok(fired)
 }
 
-/// Locks the live Duties that receive a topic event, in `duty_id` order, so that
-/// `seq` follows the commit order per Duty and `latest_per_key` cannot race. The
-/// Tenant's quota and the events themselves come after (ADR 0256).
-async fn lock_receivers(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	subscribers: Vec<repository::TopicSubscriber>,
-) -> Result<Vec<(repository::TopicSubscriber, aidash_domain::duties::Duty)>> {
-	let mut receivers = Vec::with_capacity(subscribers.len());
-	for sub in subscribers {
-		if let Some(duty) = duty_repository::load(&mut *tx, tenant, sub.duty_id, true).await? {
-			receivers.push((sub, duty));
-		}
-	}
-	Ok(receivers)
-}
-
 async fn fire_delayed_event(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -1350,7 +1308,7 @@ async fn fire_delayed_event(
 			};
 			let subscribers =
 				repository::topic_subscribers(&mut **tx, tenant, &node, &topic).await?;
-			let receivers = lock_receivers(&mut **tx, tenant, subscribers).await?;
+			let receivers = repository::lock_receivers(&mut **tx, tenant, subscribers).await?;
 			let Some(delayed) = repository::take_delayed_event(
 				&mut **tx,
 				tenant,
@@ -1365,56 +1323,28 @@ async fn fire_delayed_event(
 			if !receivers.is_empty() {
 				repository::lock_retained_quota_if_capped(&mut **tx, tenant).await?;
 			}
-			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
-			let mut delivered_count = 0_usize;
-			for (sub, duty) in receivers {
-				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
-					continue;
-				}
-				if repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await? {
-					delivered_count += 1;
-					continue;
-				}
-				let row = DutyEvent {
-					id: Uuid::now_v7(),
-					duty_id: duty.id,
-					trigger_id: sub.trigger_id,
-					seq: 0,
-					source: EventSource::Delayed,
-					topic: Some(delayed.topic.clone()),
-					event_key: Some(delayed.event_key.clone()),
+			let delivered = repository::deliver_to(
+				&mut **tx,
+				tenant,
+				receivers,
+				&repository::TopicEvent {
+					node: &delayed.node,
+					topic: &delayed.topic,
+					key: Some(&delayed.event_key),
 					event_id: delayed.event_id,
+					payload: &delayed.payload.0,
+					source: EventSource::Delayed,
+					received_at: delayed.deliver_at,
+					storage: repository::StorageCheck::Unchecked,
+				},
+				&repository::EventCause {
 					cause_task_id: delayed.cause_task_id,
 					cause_duty_id: delayed.cause_duty_id,
 					chain_depth: delayed.chain_depth,
-					redelivered_from: None,
-					attempts: 0,
-					next_retry_at: None,
-					received_at: delayed.deliver_at,
-					payload: delayed.payload.0.clone(),
-					payload_visible: false,
-					outcome: if too_deep {
-						EventOutcome::Skipped
-					} else {
-						EventOutcome::Pending
-					},
-					reason: too_deep
-						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
-					task_id: None,
-					router: None,
-				};
-				repository::insert_event(
-					&mut **tx,
-					tenant,
-					duty.thread_id,
-					&row,
-					None,
-					repository::StorageCheck::Unchecked,
-				)
-				.await?;
-				delivered_count += 1;
-			}
-			Ok((true, delivered_count == 0))
+				},
+			)
+			.await?;
+			Ok((true, delivered.receivers == 0))
 		})
 		.await?;
 	if unreceived {
@@ -1758,7 +1688,7 @@ async fn skip_behind_held_head(
 		let Some(duty) = duty_repository::load(lease.tx(), tenant, duty_id, true).await? else {
 			return Ok(0);
 		};
-		if duty.definition.router.is_some() {
+		if duty.definition.router_program().is_some() {
 			return Ok(0);
 		}
 		// The same checks, in the same order, as the head path.
@@ -2202,7 +2132,7 @@ async fn advance_head_event(
 				event.outcome = EventOutcome::Skipped;
 				event.reason = Some(format!("the Duty is {}", duty.status()));
 			// Section D (2): Router (one at a time)
-			} else if let Some(router) = &duty.definition.router {
+			} else if let Some(router) = duty.definition.router_program() {
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
 					return Ok(HeadStep::Hold);
 				}

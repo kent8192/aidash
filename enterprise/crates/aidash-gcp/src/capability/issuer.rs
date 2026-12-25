@@ -130,6 +130,18 @@ impl TokenIssuer for CapabilityIssuer {
 				"invalid Capability Token inference scope".into(),
 			));
 		}
+		if context.maintenance == Some(MaintenancePurpose::ScriptTool) {
+			let valid_scope = match (request.operations.as_slice(), request.max_output_tokens) {
+				([Operation::Chat], Some(n)) => n > 0,
+				([Operation::Discovery], Some(1)) => true,
+				_ => false,
+			};
+			if !valid_scope || request.cache_breakpoints || !request.provider_tools.is_empty() {
+				return Err(Error::Invalid(
+					"invalid Script tool Capability Token inference scope".into(),
+				));
+			}
+		}
 		let resource = format!(
 			"projects/{}/secrets/aidash-{}-cred-{}",
 			self.project, self.configuration.audience, credential.id
@@ -163,6 +175,7 @@ impl TokenIssuer for CapabilityIssuer {
 					MaintenancePurpose::MemoryRetention => Maintenance::MemoryRetention,
 					MaintenancePurpose::MemoryReflection => Maintenance::MemoryReflection,
 					MaintenancePurpose::MemoryRetrieval => Maintenance::MemoryRetrieval,
+					MaintenancePurpose::ScriptTool => Maintenance::ScriptTool,
 				},
 				tenant: context.tenant.clone(),
 			},

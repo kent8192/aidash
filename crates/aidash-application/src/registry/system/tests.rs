@@ -1975,3 +1975,40 @@ async fn each_builtin_agent_is_seeded_and_canonical() {
 		);
 	}
 }
+
+#[tokio::test]
+async fn script_runner_is_seeded_model_less_and_binds_only_sandbox_interpreters() {
+	use aidash_domain::registry::bindings::{AgentBindings, builtin_skills};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE).await.unwrap();
+	let entry = writer
+		.definition(agents::SCRIPT_RUNNER_ID, agents::SCRIPT_RUNNER_VERSION)
+		.await
+		.unwrap();
+	assert!(is_builtin(&entry));
+	assert!(builtin_reference(&EntityRef {
+		id: agents::SCRIPT_RUNNER_ID.into(),
+		version: agents::SCRIPT_RUNNER_VERSION.into(),
+	}));
+	let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
+	assert!(config.model.is_none());
+	assert!(config.exposure_policy().is_deferred());
+	let aliases: Vec<_> = config
+		.bindings
+		.iter()
+		.filter_map(|binding| binding.alias.as_deref())
+		.collect();
+	assert_eq!(aliases, ["shell", "code_interpreter"]);
+	for skill_id in builtin_skills::IDS {
+		assert!(config.remove_default.iter().any(|name| name == skill_id));
+	}
+	assert!(
+		agent_subjects().any(|(id, version)| id == agents::SCRIPT_RUNNER_ID
+			&& version == agents::SCRIPT_RUNNER_VERSION)
+	);
+	let mut changed = entry;
+	changed.config["instructions"] = json!("Different instructions");
+	assert!(!is_builtin(&changed));
+}

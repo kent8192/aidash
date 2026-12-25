@@ -31,6 +31,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod keyed;
+pub(crate) mod request_keys;
+pub use keyed::{KeyedOperation, WriteKey};
+
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
 }
@@ -305,6 +309,8 @@ pub enum CollectionRuleSpec {
 pub struct WriteMeta {
 	pub provenance: WriteProvenance,
 	pub evidence: Vec<EvidenceRef>,
+	/// Set when the caller gave an idempotency key.
+	pub keyed: Option<KeyedOperation>,
 }
 
 /// Result of a write operation along with subscribed Duty IDs to wake post-commit.
@@ -1439,7 +1445,10 @@ async fn insert_version_row(
 	let changed_fields_json = serde_json::to_value(changed_fields).map_err(Error::from)?;
 	let evidence_json = serde_json::to_value(&meta.evidence).map_err(Error::from)?;
 	let row = RecordVersionRow::build()
-		.id(Uuid::now_v7())
+		.id(meta
+			.keyed
+			.as_ref()
+			.map_or_else(Uuid::now_v7, KeyedOperation::version_id))
 		.tenant(tenant.to_owned())
 		.node(node.to_owned())
 		.collection(collection_id)
@@ -1549,7 +1558,11 @@ async fn apply_insert_in_tx(
 	duty_events::enforce_retained_quota(&mut *tx, tenant, bytes.saturating_add(version_bytes))
 		.await
 		.map_err(CollectionsError::from)?;
-	let record_id = id.unwrap_or_else(Uuid::now_v7);
+	let record_id = id.unwrap_or_else(|| {
+		meta.keyed
+			.as_ref()
+			.map_or_else(Uuid::now_v7, KeyedOperation::record_id)
+	});
 	let row = RecordRow::build()
 		.id(record_id)
 		.tenant(tenant.to_owned())
@@ -1837,6 +1850,14 @@ pub(crate) async fn insert_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let (row, notice) = apply_insert_in_tx(
@@ -1881,6 +1902,14 @@ pub(crate) async fn update_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -1932,6 +1961,14 @@ pub(crate) async fn delete_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, _rules, _locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -1979,6 +2016,14 @@ pub(crate) async fn restore_record(
 	cause: Option<&EventCause>,
 ) -> CollectionsResult<WriteOutcome<RecordView>> {
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(&mut *tx, tenant, node, collection_id, 1, meta).await?
+		&& let Some(outcome) = done.into_iter().next()
+	{
+		return Ok(WriteOutcome {
+			value: outcome.record,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut ids = BTreeSet::new();
@@ -2035,6 +2080,21 @@ pub(crate) async fn batch_write(
 		));
 	}
 	let watching = lock_watching_duties(&mut *tx, tenant, node, collection_id, cause).await?;
+	if let Some(done) = keyed::earlier(
+		&mut *tx,
+		tenant,
+		node,
+		collection_id,
+		operations.len(),
+		base_meta,
+	)
+	.await?
+	{
+		return Ok(WriteOutcome {
+			value: done,
+			affected_duties: vec![],
+		});
+	}
 	let (collection, rules, locked_collections) =
 		load_collection_and_rules_locked(&mut *tx, tenant, node, collection_id).await?;
 	let mut record_ids = BTreeSet::new();
@@ -2053,7 +2113,7 @@ pub(crate) async fn batch_write(
 	let mut outcomes = Vec::with_capacity(operations.len());
 	let mut notices = Vec::with_capacity(operations.len());
 
-	for op in operations {
+	for (index, op) in operations.iter().enumerate() {
 		let op_evidence = match op {
 			BatchOp::Insert { evidence, .. }
 			| BatchOp::Update { evidence, .. }
@@ -2065,6 +2125,7 @@ pub(crate) async fn batch_write(
 		let meta = WriteMeta {
 			provenance: base_meta.provenance.clone(),
 			evidence,
+			keyed: base_meta.keyed.as_ref().map(|keyed| keyed.at(index)),
 		};
 		match op {
 			BatchOp::Insert { id, data, .. } => {

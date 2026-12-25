@@ -354,3 +354,36 @@ mod endpoints {
 			.unwrap();
 	}
 }
+
+#[rstest]
+fn script_tool_validation_accepts_valid_and_rejects_invalid_configs() {
+	let valid = json!({
+		"transport": "script",
+		"language": "python",
+		"source": "import json, sys\nprint(sys.stdin.read())",
+		"declared_effects": [],
+		"replay": "read_only",
+		"input_schema": {"type": "object"},
+		"output_schema": {"type": "object"},
+		"examples": [{
+			"name": "echo",
+			"input": {"raw": "INV-1"},
+			"expected_output": {"raw": "INV-1"}
+		}]
+	});
+	validation().validate_tool(&valid).unwrap();
+
+	let mut bundled_shell = valid.clone();
+	bundled_shell["language"] = json!("shell");
+	bundled_shell["bundled_app"] = json!({"id": "reports", "version": "1.0.0"});
+	assert!(validation().validate_tool(&bundled_shell).is_err());
+
+	let mut bundled_agent = valid.clone();
+	bundled_agent["bundled_app"] = json!({"id": "reports", "version": "1.0.0"});
+	bundled_agent["declared_effects"] = json!(["agent:policy:triage"]);
+	assert!(validation().validate_tool(&bundled_agent).is_err());
+
+	let mut no_examples = valid;
+	no_examples["examples"] = json!([]);
+	assert!(validation().validate_tool(&no_examples).is_err());
+}

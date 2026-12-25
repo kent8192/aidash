@@ -291,11 +291,12 @@ impl Plugin {
 		self.contract().replay_safe()
 	}
 
-	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// A tool that leaves Aidash, or runs an author's program, is read by what its
+	/// transport knows; `echo` and a
 	/// delegation answer in Aidash's own fixed shape.
 	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
 		match &self.config {
-			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } | ToolConfig::Script { .. } => {
 				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
@@ -533,6 +534,11 @@ impl Plugin {
 						words,
 					}
 				})
+			}
+			ToolConfig::Script { .. } => {
+				ctx.operations
+					.script_tool(outside, key, &EntityRef::from(&self.entry), input)
+					.await
 			}
 		}
 	}

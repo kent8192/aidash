@@ -18,6 +18,8 @@ pub(super) struct Owner<'a> {
 	pub space: Option<Uuid>,
 	pub run: Option<Uuid>,
 	pub id: Uuid,
+	/// The Script tool call a command credential is for (#1657).
+	pub invocation: Option<Uuid>,
 	pub subject: Option<&'a str>,
 	/// Whose API key the Gateway injects for an External Agent.
 	pub key_owner: Option<aidash_domain::external_agent::SecretOwnerScope>,
@@ -53,6 +55,7 @@ impl Owner<'_> {
 					.and_then(|owner| owner.as_str().map(str::to_owned)),
 			)
 			.expires(self.expires)
+			.invocation_id(self.invocation)
 			.finish();
 		EgressCredential::objects()
 			.insert_with_executor(&mut **tx, &row)
@@ -140,7 +143,8 @@ async fn lookup_parsed(
 				// gateway's Run revocation check still apply.
 				!matches!(r.phase, RunPhase::Failed | RunPhase::Cancelled)
 					&& r.control != RunControl::Cancelled
-					&& (r.phase != RunPhase::Completed || kind == RUN)
+					&& (r.phase != RunPhase::Completed
+						|| kind == RUN || kind == super::tools::script::INLINE_SCRIPT)
 			});
 		if !active {
 			return Err(Error::ForbiddenBecause(
