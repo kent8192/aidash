@@ -114,7 +114,7 @@ def check_migrations(root):
     return errors
 
 
-# Historical state-only migration predating the naming convention (ADR 0264).
+# Historical state-only migration predating the naming convention (ADR 0265).
 LEGACY_STATE_ONLY_NAMES = frozenset({
     ("identity", "0009_desktop_sessions"),
 })
@@ -122,7 +122,7 @@ STATE_ONLY_SUFFIXES = ("_state", "_merge", "_relation", "_relations")
 
 
 def check_state_only_migrations(root, graph):
-    """Enforce naming and no-RunSQL discipline on .state_only(true) migrations (ADR 0264)."""
+    """Enforce naming and no-RunSQL discipline on .state_only(true) migrations (ADR 0265)."""
     errors = []
     for (app, name), (_, is_state_only) in sorted(graph.items()):
         if not is_state_only:
@@ -130,13 +130,13 @@ def check_state_only_migrations(root, graph):
         if (app, name) not in LEGACY_STATE_ONLY_NAMES and not name.endswith(STATE_ONLY_SUFFIXES):
             errors.append(
                 f"server/migrations/{app}/{name}.rs: .state_only(true) migration must end with "
-                f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0264)"
+                f"{', '.join(STATE_ONLY_SUFFIXES)} (ADR 0265)"
             )
         path = root / "server" / "migrations" / app / f"{name}.rs"
         if path.exists() and re.search(r"\bOperation\s*::\s*RunSQL\b", _scan_rust_lex(path.read_text())[1]):
             errors.append(
                 f"server/migrations/{app}/{name}.rs: .state_only(true) migration must not contain "
-                "Operation::RunSQL (ADR 0264)"
+                "Operation::RunSQL (ADR 0265)"
             )
     return errors
 
@@ -213,7 +213,7 @@ def check_tenant_references(root):
 
 
 def check_migrations_test(root, graph, by_app):
-    """Reject merge-colliding global literal pins in migrations.rs (ADR 0264)."""
+    """Reject merge-colliding global literal pins in migrations.rs (ADR 0265)."""
     path = root / MIGRATIONS_TEST
     if not path.exists():
         return []
@@ -221,7 +221,7 @@ def check_migrations_test(root, graph, by_app):
     for app, name in re.findall(r'assert_eq!\(head\("(\w+)"\),\s*\["([^"]+)"\]\);', text):
         errors.append(
             f'{MIGRATIONS_TEST}: do not pin literal head("{app}") == "{name}"; '
-            "assert single linear heads per app structurally (ADR 0264)"
+            "assert single linear heads per app structurally (ADR 0265)"
         )
     for count in re.findall(
         r"assert_eq!\(\s*migrations\s*\.iter\(\)\s*\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*,?\s*\)",
@@ -229,13 +229,93 @@ def check_migrations_test(root, graph, by_app):
     ):
         errors.append(
             f"{MIGRATIONS_TEST}: do not pin an exact state_only count ({count}); "
-            "use a floor (>=) and structural migration invariants (ADR 0264)"
+            "use a floor (>=) and structural migration invariants (ADR 0265)"
         )
     for probe in re.findall(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text):
         errors.append(
             f"{MIGRATIONS_TEST}: do not hardcode {probe}_policy_probe; "
-            "derive the next execution migration number dynamically (ADR 0264)"
+            "derive the next execution migration number dynamically (ADR 0265)"
         )
+    for probe in re.findall(r'migrations/marketplace/(\d{4})_reversible_probe\.rs', text):
+        errors.append(
+            f"{MIGRATIONS_TEST}: do not hardcode {probe}_reversible_probe; "
+            "derive the next marketplace migration number dynamically (ADR 0265)"
+        )
+    return errors
+
+
+# Pre-existing duplicate ADR filenames predating ADR 0264 (frozen; no new collisions allowed).
+LEGACY_DUPLICATE_ADR_FILES = frozenset({
+    "0010-loaded-capabilities-are-native-tools.md",
+    "0010-staged-context-recovery.md",
+    "0010-tool-batches-share-one-authority-lease.md",
+    "0014-inference-progress-is-stored-apart-from-the-event-journal.md",
+    "0014-load-state-source-follows-exposure-policy.md",
+    "0021-gcip-auth-helper-proxied-at-the-edge.md",
+    "0021-tenant-administrators-are-a-policy-permission.md",
+    "0083-aidash-accounts-share-authentication-while-product-authority-stays-local.md",
+    "0083-chatgpt-native-turns-do-not-retain-provider-reasoning.md",
+    "0083-home-recovery-ledger-loss-preserves-the-never-rewind-guarantee.md",
+    "0083-node-deletion-is-recoverable-and-releases-capacity-before-purge.md",
+    "0083-research-journals-retain-content-addressed-references-and-purges-remove-the-owned-bytes.md",
+    "0084-default-compaction-bindings-cut-over-with-the-undeployed-schema.md",
+    "0084-linked-sign-in-methods-retain-their-own-authority.md",
+    "0084-normal-deployment-key-rollover-is-proven-by-the-currently-trusted-key.md",
+    "0085-live-preview-pods-use-the-execution-pod-time-meter-until-they-stop.md",
+    "0085-product-sessions-have-local-logout-and-online-revocation-checks.md",
+    "0085-shadow-approval-observation-is-independent-of-auto-enforcement.md",
+    "0086-context-selection-uses-bounded-noul-candidates-and-explicit-enforcement.md",
+    "0086-identity-links-and-upstream-disablement-have-separate-scopes.md",
+    "0095-catalog-approval-restrictions-name-the-direct-user-and-never-deny.md",
+    "0095-cloud-tenant-secret-calls-pass-an-in-cluster-gateway-and-a-separate-broker-identity.md",
+    "0095-referenced-file-versions-are-retained-by-hold-not-copied.md",
+    "0096-a-catalog-approval-request-grants-its-requester-nothing.md",
+    "0096-on-cloud-a-tenant-secrets-hosts-are-sealed-with-its-value.md",
+    "0102-a-deployment-administrators-role-grants-no-tenant-content-authority.md",
+    "0102-a-run-starts-only-once-its-compaction-decider-is-approved.md",
+    "0108-image-retrieval-uses-versioned-pointers.md",
+    "0108-thread-attachments-reach-a-model-only-when-its-agent-selects-them.md",
+    "0137-a-scratch-space-reaches-its-external-services-through-its-proxy.md",
+    "0137-the-data-protection-level-is-what-aidash-asks-of-openrouter.md",
+    "0151-each-transaction-participant-receives-only-its-own-part.md",
+    "0151-the-tenant-configurator-acts-with-its-tenant-administrators-full-authority.md",
+    "0152-oauth-connections-for-external-services-and-http-tools.md",
+    "0152-tenant-work-shares-database-connections-during-a-shortage.md",
+    "0169-agents-can-read-worksheets-by-cell-range-or-printed-page.md",
+    "0169-reply-room-and-provider-output.md",
+    "0187-aidash-agents-call-external-harnesses-over-acp.md",
+    "0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md",
+    "0188-a-preinstalled-tool-asks-for-sign-in-only-when-a-call-is-refused.md",
+    "0188-exposure-changes-are-appended-in-the-conversation-not-in-the-request-head.md",
+    "0195-a-waiting-conductor-wakes-only-for-its-tasks.md",
+    "0195-space-base-staging-counts-as-a-runner-observation.md",
+    "0195-telemetry-leaves-through-otlp.md",
+    "0196-built-in-memory-learns-from-versioned-sources-and-shares-facts-within-a-node.md",
+    "0196-outside-failures-are-typed-not-flattened.md",
+    "0201-scope-conductor-discovery-to-the-searching-run.md",
+    "0201-the-server-receives-plan-connection-callbacks-on-its-own-loopback.md",
+    "0202-native-keeps-the-run-message-summary-after-history.md",
+    "0202-system-declarations-follow-the-running-build.md",
+})
+
+
+def check_adr_numbers(root):
+    """Forbid new duplicate 4-digit ADR numbers across docs/adr/ (ADR 0264)."""
+    adr_dir = root / "docs" / "adr"
+    if not adr_dir.is_dir():
+        return []
+    by_number = {}
+    for entry in sorted(adr_dir.glob("*.md")):
+        match = re.match(r"^(\d{4})-", entry.name)
+        if match:
+            by_number.setdefault(match.group(1), []).append(entry.name)
+    errors = []
+    for number, names in sorted(by_number.items()):
+        if len(names) > 1 and not all(name in LEGACY_DUPLICATE_ADR_FILES for name in names):
+            errors.append(
+                f"docs/adr/: duplicate ADR number {number} ({', '.join(names)}); "
+                "allocate a unique 4-digit ADR number"
+            )
     return errors
 
 
@@ -6624,6 +6704,7 @@ CHECKS = {
     "insert-values": check_insert_values,
     "terminal-writes": check_terminal_writes,
     "migrations": check_migrations,
+    "adr-numbers": check_adr_numbers,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
     "orm-queries": check_orm_queries,

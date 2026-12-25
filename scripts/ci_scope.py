@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Determine the CI mode, required jobs, and Rust partitions for a workflow run (ADR 0263).
+"""Determine the CI mode, required jobs, and Rust partitions for a workflow run (ADR 0264).
 
 Modes:
 - main:        main branch push or dispatch; runs release verification only.
 - release:     release/* PR targeting main; runs release verification only.
 - noop:        PR closed or body/title-only edit; runs no jobs.
 - lightweight: Draft PR or stacked PR targeting a non-release branch; runs scope + Trunk only
-               and leaves CI Success skipped so it cannot race a ready-for-review merge.
+               and fails CI Success explicitly so it cannot satisfy branch protection.
 - full:        develop/** push (Release CI), non-main dispatch, or PR changing shared core
                paths / unknown paths; runs every required job and full LLVM coverage.
 - scoped:      Ready PR targeting develop/** (or non-release PR targeting main) whose changed
@@ -266,7 +266,9 @@ def compute_scope(
     target_partitions = None
 
     for raw in changed_files:
-        path = raw.strip().lstrip("./")
+        path = raw.strip()
+        while path.startswith("./"):
+            path = path.removeprefix("./")
         if not path:
             continue
         if _is_full_trigger(path):
@@ -280,7 +282,8 @@ def compute_scope(
             jobs.update({"collaboration-ui", "infrastructure-tests"})
             continue
         if path.startswith("web/"):
-            jobs.update({"collaboration-ui", "browser"})
+            # enterprise/web builds ../../web/src with Enterprise slot overrides.
+            jobs.update({"collaboration-ui", "browser", "enterprise-web"})
             continue
         if path.startswith("runner/"):
             jobs.update({"runner-rust", "isolated-runner", "infrastructure-tests"})
@@ -295,8 +298,9 @@ def compute_scope(
             jobs.add("rust-lint")
             continue
         if path.startswith(".github/workflows/"):
-            # Workflows outside the core full-trigger list still run lint/licensing;
-            # desktop/deployment workflows trigger infra/gcp checks where relevant.
+            # Workflows outside the core full-trigger list still run lint, licensing,
+            # and infrastructure contract tests; deployment workflows also run gcp checks.
+            jobs.add("infrastructure-tests")
             if path in (
                 ".github/workflows/deployment-notifications.yml",
                 ".github/workflows/deployment-certificate.yml",

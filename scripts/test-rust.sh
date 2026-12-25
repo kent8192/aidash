@@ -37,8 +37,10 @@ if [[ -n "$archive_mode" ]]; then
     exit 2
   fi
   archive="$PWD/rust-tests-$partition.tar.gz"
-  # A failed-job rerun can outlive the successful producer's artifact.
-  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ${GITHUB_RUN_ATTEMPT:-1} -gt 1 ]]; then
+  # A queued job or failed-job rerun can outlive the producer's artifact.
+  # Only allow rebuild fallback when explicitly authorized by
+  # restore-rust-partition.sh (or a rerun attempt).
+  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ( ${GITHUB_RUN_ATTEMPT:-1} -gt 1 || ${AIDASH_ALLOW_ARCHIVE_REBUILD:-0} == 1 ) ]]; then
     echo "Archive expired. Rebuilding $partition for shard $shard with locked dependencies."
     archive_mode=
   fi
@@ -61,7 +63,7 @@ else
   export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 fi
 if [[ "$partition" != foundation ]]; then
-  # Bound concurrent code generation for every aidash-server partition (ADR 0263, #1865).
+  # Bound concurrent code generation for every aidash-server partition (ADR 0264, #1865).
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
   printf 'Server partition (%s) compiler jobs: %s\n' "$partition" "$CARGO_BUILD_JOBS"
 fi

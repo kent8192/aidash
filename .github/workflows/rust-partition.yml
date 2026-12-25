@@ -53,19 +53,11 @@ jobs:
           path: ${{ runner.temp }}/rust-partition
       - name: Restore the matching test archive and optional coverage tool
         run: |
-          archive="$RUNNER_TEMP/rust-partition/rust-tests-${{ inputs.partition }}.tar.gz"
-          tool="$RUNNER_TEMP/rust-partition/cargo-llvm-cov"
-          if [[ ! -e "$archive" && "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
-            scripts/install-ci-protoc.sh
-            if [[ "${{ inputs.coverage }}" == true ]]; then
-              command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-            fi
-            exit 0
-          fi
-          if [[ "${{ inputs.coverage }}" == true ]]; then
-            install -m 755 "$tool" "$HOME/.cargo/bin/cargo-llvm-cov"
-          fi
-          mv "$archive" .
+          scripts/restore-rust-partition.sh \
+            "$RUNNER_TEMP/rust-partition" \
+            '${{ inputs.partition }}' \
+            '${{ github.sha }}' \
+            '${{ inputs.coverage }}'
       - name: Test the selected partition with disposable services
         # A retry whose archive expired builds here.
         run: |

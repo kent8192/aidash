@@ -1,4 +1,4 @@
-"""Unit tests for scripts/prune-ci-queue.py (ADR 0263)."""
+"""Unit tests for scripts/prune-ci-queue.py (ADR 0264)."""
 
 import importlib.util
 import json

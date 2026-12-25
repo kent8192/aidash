@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Restore shared server release binaries (`aidash` and `manage`) from an
+# uploaded artifact, verifying BUILD_SHA and SHA256SUMS strictly (ADR 0264).
+#
+# - Partial downloads, checksum corruption, or SHA mismatches are always fatal.
+# - Only a completely absent/empty artifact directory (expired artifact on
+#   attempt 1 or rerun) falls back to building the exact checkout with
+#   CARGO_BUILD_JOBS=1 and swap.
+#
+# Usage: scripts/restore-server-release.sh <artifact-dir> <expected-sha>
+set -euo pipefail
+
+dir="${1:?artifact directory is required}"
+expected_sha="${2:?expected git SHA is required}"
+
+sha256_verify() {
+	local sums_file="$1"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -c "$sums_file"
+	else
+		shasum -a 256 -c "$sums_file"
+	fi
+}
+
+sha256_write() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$@"
+	else
+		shasum -a 256 "$@"
+	fi
+}
+
+has_entries=false
+if [[ -d "$dir" ]] && find "$dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+	has_entries=true
+fi
+
+if "$has_entries"; then
+	for required in BUILD_SHA SHA256SUMS aidash manage; do
+		if [[ ! -f "$dir/$required" ]]; then
+			echo "Incomplete server-release-binaries artifact in $dir: missing $required" >&2
+			exit 1
+		fi
+	done
+	actual_sha=$(tr -d '[:space:]' < "$dir/BUILD_SHA")
+	if [[ "$actual_sha" != "$expected_sha" ]]; then
+		echo "server-release-binaries SHA mismatch: artifact=$actual_sha expected=$expected_sha" >&2
+		exit 1
+	fi
+	(cd "$dir" && sha256_verify SHA256SUMS)
+	chmod +x "$dir/aidash" "$dir/manage"
+	echo "Verified shared server release binaries for $expected_sha."
+	exit 0
+fi
+
+echo "Shared server-release-binaries artifact absent or expired; rebuilding exact tree for $expected_sha."
+export RUSTC_WRAPPER=""
+export CARGO_INCREMENTAL="0"
+export CARGO_PROFILE_RELEASE_DEBUG="0"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
+
+if [[ -x scripts/free-ci-runner-disk.sh && ${GITHUB_ACTIONS:-} == true ]]; then
+	scripts/free-ci-runner-disk.sh
+fi
+if [[ -x scripts/setup-ci-swap.sh && ${GITHUB_ACTIONS:-} == true ]]; then
+	scripts/setup-ci-swap.sh
+fi
+if [[ -x scripts/install-ci-protoc.sh && ${GITHUB_ACTIONS:-} == true ]]; then
+	scripts/install-ci-protoc.sh
+fi
+
+cargo build --locked --release -p aidash-server --bin aidash --bin manage
+release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
+mkdir -p "$dir"
+cp "$release/aidash" "$release/manage" "$dir/"
+printf '%s\n' "$expected_sha" > "$dir/BUILD_SHA"
+(cd "$dir" && sha256_write aidash manage > SHA256SUMS)
+chmod +x "$dir/aidash" "$dir/manage"
+echo "Rebuilt server release binaries for $expected_sha."

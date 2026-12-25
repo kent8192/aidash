@@ -1291,11 +1291,24 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(any(error.startswith("migration dependency cycle") for error in errors), errors)
 
     def test_global_literal_pins_in_migrations_test_are_rejected(self):
-        pinned = MIGRATIONS_TEST_PINNED.format(head="0002_b_state", count=1, probe="0003")
+        pinned = MIGRATIONS_TEST_PINNED.format(head="0002_b_state", count=1, probe="0003") + (
+            '\nlet _ = "migrations/marketplace/0014_reversible_probe.rs";\n'
+        )
         errors = static_checks.check_migrations(self.tree(test_source=pinned).root)
         self.assertTrue(any('do not pin literal head("execution")' in e for e in errors), errors)
         self.assertTrue(any("do not pin an exact state_only count (1)" in e for e in errors), errors)
         self.assertTrue(any("do not hardcode 0003_policy_probe" in e for e in errors), errors)
+        self.assertTrue(any("do not hardcode 0014_reversible_probe" in e for e in errors), errors)
+
+    def test_duplicate_adr_numbers_are_rejected(self):
+        tree = self.tree()
+        tree.write("docs/adr/0263-a.md", "# A\n")
+        tree.write("docs/adr/0264-b.md", "# B\n")
+        self.assertEqual(static_checks.check_adr_numbers(tree.root), [])
+        tree.write("docs/adr/0263-collision.md", "# Collision\n")
+        errors = static_checks.check_adr_numbers(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("duplicate ADR number 0263", errors[0])
 
     def test_state_only_migrations_enforce_naming(self):
         tree = self.tree()
@@ -1315,7 +1328,7 @@ class MigrationTests(unittest.TestCase):
                 run_sql = f'.add_operation({operation} {{ sql: "SELECT 1".into(), reverse_sql: None }})'
                 tree.write(path, source.replace("\n}", f"\n{run_sql}\n}}"))
                 self.assertEqual(static_checks.check_migrations(tree.root), [
-                    f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0264)"
+                    f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0265)"
                 ])
 
     def test_state_only_migrations_ignore_run_sql_in_comments_and_strings(self):

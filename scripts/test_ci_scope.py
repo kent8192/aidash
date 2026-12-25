@@ -1,4 +1,4 @@
-"""Unit tests for scripts/ci_scope.py (ADR 0263)."""
+"""Unit tests for scripts/ci_scope.py (ADR 0264)."""
 
 import importlib.util
 import json
@@ -61,7 +61,7 @@ class CIScopeTests(unittest.TestCase):
             head_ref="feat/x",
             pr_action="edited",
             pr_base_changed=True,
-            changed_files=["docs/adr/0263-x.md"],
+            changed_files=["docs/adr/0264-x.md"],
         )
         self.assertEqual(base_edit["mode"], "scoped")
 
@@ -105,7 +105,7 @@ class CIScopeTests(unittest.TestCase):
             ref="refs/pull/99/merge",
             base_ref="develop/0.1.0",
             head_ref="docs/note",
-            changed_files=["docs/adr/0263-example.md", "README.md"],
+            changed_files=["docs/adr/0264-example.md", "README.md"],
         )
         self.assertEqual(out["mode"], "scoped")
         self.assertEqual(json.loads(out["required_jobs"]), ["lint", "licensing"])
@@ -203,8 +203,12 @@ class CIScopeTests(unittest.TestCase):
             self.assertEqual(scope["run_rust_tests"], "true")
 
     def test_execution_production_and_shared_test_support_select_persistence(self):
-        for path in ("server/src/apps/execution/repositories/capability_objects.rs",
-                     "server/src/apps/execution/tests/support/fixtures.rs"):
+        for path in (
+            "server/src/apps/execution/repositories/capability_objects.rs",
+            "server/src/apps/execution/tests/support/fixtures.rs",
+            "server/src/apps/execution/tests/postgres/typed_state.rs",
+            "server/src/apps/execution/tests/gateway_row_locks.rs",
+        ):
             with self.subTest(path=path):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
@@ -219,6 +223,47 @@ class CIScopeTests(unittest.TestCase):
                 self.assertEqual(scope["run_isolated_runner"], "true")
                 self.assertIn("isolated-runner", json.loads(scope["required_jobs"]))
 
+    def test_leading_dot_files_and_workflows_preserve_dots_when_normalized(self):
+        for path in (".gitignore", "./.gitignore"):
+            with self.subTest(path=path):
+                out = ci_scope.compute_scope(
+                    event_name="pull_request",
+                    ref="refs/pull/107/merge",
+                    base_ref="develop/0.1.0",
+                    changed_files=[path],
+                )
+                self.assertEqual(out["mode"], "scoped")
+                self.assertEqual(json.loads(out["required_jobs"]), ["lint", "licensing"])
+
+        for path in (
+            ".github/workflows/deployment-notifications.yml",
+            "./.github/workflows/deployment-notifications.yml",
+        ):
+            with self.subTest(path=path):
+                out = ci_scope.compute_scope(
+                    event_name="pull_request",
+                    ref="refs/pull/108/merge",
+                    base_ref="develop/0.1.0",
+                    changed_files=[path],
+                )
+                self.assertEqual(out["mode"], "scoped")
+                self.assertEqual(
+                    set(json.loads(out["required_jobs"])),
+                    {"lint", "licensing", "gcp-infrastructure", "infrastructure-tests"},
+                )
+
+        lifecycle = ci_scope.compute_scope(
+            event_name="pull_request",
+            ref="refs/pull/109/merge",
+            base_ref="develop/0.1.0",
+            changed_files=[".github/workflows/pr-lifecycle.yml"],
+        )
+        self.assertEqual(lifecycle["mode"], "scoped")
+        self.assertEqual(
+            set(json.loads(lifecycle["required_jobs"])),
+            {"lint", "licensing", "infrastructure-tests"},
+        )
+
     def test_web_runner_and_enterprise_paths_isolate_subsystems(self):
         web = ci_scope.compute_scope(
             event_name="pull_request",
@@ -228,7 +273,10 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["web/src/App.tsx"],
         )
         self.assertEqual(web["mode"], "scoped")
-        self.assertEqual(set(json.loads(web["required_jobs"])), {"lint", "licensing", "build-server-release", "collaboration-ui", "browser"})
+        self.assertEqual(
+            set(json.loads(web["required_jobs"])),
+            {"lint", "licensing", "build-server-release", "collaboration-ui", "browser", "enterprise-web"},
+        )
 
         runner = ci_scope.compute_scope(
             event_name="pull_request",

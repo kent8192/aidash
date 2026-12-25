@@ -1,0 +1,84 @@
+name: PR lifecycle cleanup
+on:
+  pull_request:
+    types: [closed, edited]
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
+# Dedicated lifecycle workflow with no required status check (`CI Success`) and
+# no PR code checkout (ADR 0264). Cancels stale CI and Desktop runs when a PR
+# closes, merges, or retargets its base branch without touching Release CI or
+# publishing a replacement required check on title/body edits.
+jobs:
+  cancel-stale-pr-runs:
+    name: Cancel obsolete PR runs
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'closed' ||
+       (github.event.action == 'edited' && github.event.changes.base != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel active CI and Desktop runs for this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_ACTION: ${{ github.event.action }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPO"]
+          pr_number = int(os.environ["PR_NUMBER"])
+          head_repo_id = int(os.environ["HEAD_REPO_ID"])
+          target_workflows = {"CI", "Desktop"}
+
+          seen = {}
+          for status in ("queued", "pending", "in_progress", "waiting"):
+              page = 1
+              while page <= 10:
+                  out = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/actions/runs?status={status}&per_page=100&page={page}"],
+                      text=True,
+                  )
+                  items = json.loads(out).get("workflow_runs", [])
+                  for run in items:
+                      seen[int(run["id"])] = run
+                  if len(items) < 100:
+                      break
+                  page += 1
+
+          cancelled = 0
+          for run in seen.values():
+              if run.get("name") not in target_workflows or run.get("event") != "pull_request":
+                  continue
+              run_repo_id = (run.get("head_repository") or {}).get("id")
+              if run_repo_id != head_repo_id:
+                  continue
+              associations = run.get("pull_requests") or []
+              if not any(
+                  pr.get("number") == pr_number
+                  and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
+                  for pr in associations
+              ):
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode == 0:
+                  cancelled += 1
+                  print(f"Cancelled {run['name']} run {run['id']} for PR #{pr_number} ({os.environ['PR_ACTION']})")
+              else:
+                  print(f"Skipped {run['name']} run {run['id']}: {(proc.stderr or proc.stdout).strip()}")
+
+          print(f"PR #{pr_number} cleanup finished: cancelled={cancelled}")
+          PY

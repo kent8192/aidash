@@ -259,7 +259,7 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
                                   for line in records[0].splitlines() if line.startswith("DA:")},
                                  shard_hits[shard - 1])
 
-            # Plain (uninstrumented) shared archive mode for partial-partition PRs (ADR 0263).
+            # Plain (uninstrumented) shared archive mode for partial-partition PRs (ADR 0264).
             plain_shared = root / "plain-shared"
             env["AIDASH_ARCHIVE_TARGET_DIR"] = str(plain_shared)
             env["GITHUB_RUN_ATTEMPT"] = "1"

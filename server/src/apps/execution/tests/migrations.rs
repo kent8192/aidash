@@ -2693,6 +2693,53 @@ async fn makemigrations_writes_only_to_the_requested_directory(
 	);
 }
 
+fn single_app_head(migrations: &[Migration], app: &str) -> String {
+	let key = |m: &Migration| (m.app_label.clone(), m.name.clone());
+	let by_key = migrations
+		.iter()
+		.map(|m| (key(m), m))
+		.collect::<BTreeMap<_, _>>();
+	let mut ancestors: BTreeMap<(String, String), BTreeSet<(String, String)>> = Default::default();
+	for migration in migrations {
+		let mut seen = BTreeSet::new();
+		let mut stack = migration.dependencies.clone();
+		while let Some(dependency) = stack.pop() {
+			if seen.insert(dependency.clone())
+				&& let Some(parent) = by_key.get(&dependency)
+			{
+				stack.extend(parent.dependencies.iter().cloned());
+			}
+		}
+		ancestors.insert(key(migration), seen);
+	}
+	let heads = migrations
+		.iter()
+		.filter(|m| m.app_label == app)
+		.filter(|m| {
+			!migrations
+				.iter()
+				.any(|later| later.app_label == app && ancestors[&key(later)].contains(&key(m)))
+		})
+		.map(|m| m.name.clone())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		heads.len(),
+		1,
+		"app {app} must have a single linear migration head, got {heads:?}"
+	);
+	heads[0].clone()
+}
+
+fn next_migration_prefix(migrations: &[Migration], app: &str) -> u32 {
+	migrations
+		.iter()
+		.filter(|m| m.app_label == app)
+		.map(|m| m.name[..4].parse::<u32>().unwrap())
+		.max()
+		.unwrap()
+		+ 1
+}
+
 #[rstest]
 #[tokio::test]
 async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
@@ -2724,49 +2771,11 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		.all_migrations()
 		.await
 		.unwrap();
-	let by_key = before_migrations
-		.iter()
-		.map(|m| ((m.app_label.clone(), m.name.clone()), m))
-		.collect::<BTreeMap<_, _>>();
-	let mut ancestors: BTreeMap<(String, String), BTreeSet<(String, String)>> = Default::default();
-	for migration in &before_migrations {
-		let mut seen = BTreeSet::new();
-		let mut stack = migration.dependencies.clone();
-		while let Some(dependency) = stack.pop() {
-			if seen.insert(dependency.clone())
-				&& let Some(parent) = by_key.get(&dependency)
-			{
-				stack.extend(parent.dependencies.iter().cloned());
-			}
-		}
-		ancestors.insert((migration.app_label.clone(), migration.name.clone()), seen);
-	}
-	let execution_heads = before_migrations
-		.iter()
-		.filter(|m| m.app_label == "execution")
-		.filter(|m| {
-			let k = (m.app_label.clone(), m.name.clone());
-			!before_migrations.iter().any(|later| {
-				later.app_label == "execution"
-					&& ancestors[&(later.app_label.clone(), later.name.clone())].contains(&k)
-			})
-		})
-		.map(|m| m.name.clone())
-		.collect::<Vec<_>>();
-	assert_eq!(
-		execution_heads.len(),
-		1,
-		"expected single execution head before policy_probe, got {execution_heads:?}"
+	let execution_head = single_app_head(&before_migrations, "execution");
+	let expected_probe = format!(
+		"{:04}_policy_probe",
+		next_migration_prefix(&before_migrations, "execution")
 	);
-	let execution_head = execution_heads[0].clone();
-	let next_num = before_migrations
-		.iter()
-		.filter(|m| m.app_label == "execution")
-		.map(|m| m.name[..4].parse::<u32>().unwrap())
-		.max()
-		.unwrap()
-		+ 1;
-	let expected_probe = format!("{next_num:04}_policy_probe");
 	// Act
 	let output = command.output().await.unwrap();
 	// Assert
@@ -3298,12 +3307,10 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 				})
 		})
 		.unwrap();
+	let workspaces_head = single_app_head(&before, "workspaces");
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0156_queue_limit_tombstones".to_owned()
-		)]
+		vec![("workspaces".to_owned(), workspaces_head)]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -5482,37 +5489,44 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let before = recorded_keys(&fixture.connection).await;
+	let baseline = FilesystemSource::new(fixture.directory.path().join("migrations"))
+		.all_migrations()
+		.await
+		.unwrap();
+	let marketplace_head = single_app_head(&baseline, "marketplace");
+	let probe_name = format!(
+		"{:04}_reversible_probe",
+		next_migration_prefix(&baseline, "marketplace")
+	);
 	std::fs::write(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0014_reversible_probe.rs"),
-		r#"
+			.join(format!("migrations/marketplace/{probe_name}.rs")),
+		format!(
+			r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
-pub(super) fn migration() -> Migration {
-    Migration::new("0014_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0013_merge_topology_and_model_relations")
-        .add_operation(Operation::CreateTable {
+pub(super) fn migration() -> Migration {{
+    Migration::new("{probe_name}", "marketplace")
+        .add_dependency("marketplace", "{marketplace_head}")
+        .add_operation(Operation::CreateTable {{
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
             constraints: vec![], without_rowid: None, interleave_in_parent: None, partition: None,
-        })
-}
-"#,
+        }})
+}}
+"#
+		),
 	)
 	.unwrap();
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0014_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), probe_name)));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0013_merge_topology_and_model_relations",
-	]);
+	command.args(["migrate", "marketplace", &marketplace_head]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await

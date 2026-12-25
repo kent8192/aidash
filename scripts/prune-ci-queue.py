@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safely identify and optionally cancel stale queued/in-progress CI runs (ADR 0263).
+"""Safely identify and optionally cancel stale queued/in-progress CI runs (ADR 0264).
 
 Defaults to dry-run mode; pass --execute to cancel selected runs via `gh api`.
 

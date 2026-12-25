@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The gate to run on the exact tree before `gh pr merge --admin` (#1200, ADR 0263).
+# The gate to run on the exact tree before `gh pr merge --admin` (#1200, ADR 0264).
 #
 # An admin merge skips hosted CI, so these are the checks that caught merge
 # breakage in past sweeps: static checks and their tests, CI scope/aggregate
@@ -47,7 +47,13 @@ target_dir() {
 
 step "static checks" python3 scripts/static_checks.py all
 step "static check tests" python3 -m unittest scripts/test_static_checks.py
-step "CI contract tests" python3 -m unittest scripts/test_ci_scope.py scripts/test_ci_success_aggregate.py scripts/test_prune_ci_queue.py
+step "CI contract tests" python3 -m unittest \
+	scripts/test_ci_scope.py \
+	scripts/test_ci_success_aggregate.py \
+	scripts/test_prune_ci_queue.py \
+	scripts/test_setup_ci_swap.py \
+	scripts/test_admin_merge.py \
+	scripts/test_artifact_restore.py
 step "cargo check" cargo check --workspace --all-targets --locked --message-format short
 step "runner check" cargo check --manifest-path runner/Cargo.toml --workspace --all-targets --locked --message-format short
 step "enterprise lockfile" cargo metadata --format-version 1 --locked --manifest-path enterprise/Cargo.toml --no-deps -q >/dev/null

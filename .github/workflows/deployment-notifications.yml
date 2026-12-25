@@ -18,10 +18,17 @@ on:
 permissions:
   contents: read
 
-# Keep at most one pending check behind an active notification run so the
-# 15-minute retry cron cannot flood the shared runner queue (ADR 0263).
+# Coalesce automatic schedule/workflow_run checks behind an active run so the
+# 15-minute cron cannot flood the shared runner queue, while keeping explicit
+# manual `workflow_dispatch` runs (such as `retry_blocked=true`) in their own
+# group so a subsequent cron tick can never evict manual recovery (ADR 0264).
 concurrency:
-  group: deployment-notifications
+  group: >-
+    ${{
+      github.event_name == 'workflow_dispatch' &&
+      format('deployment-notifications-manual-{0}', github.run_id) ||
+      'deployment-notifications'
+    }}
   cancel-in-progress: false
 
 # Credential exposure is restricted by the deployment-notifications Environment

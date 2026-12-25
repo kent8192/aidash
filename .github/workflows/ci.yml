@@ -2,22 +2,20 @@ name: CI
 on:
   workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited, closed]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  # Body/title-only PR edits route to a run-scoped group so they never cancel an
-  # active run; base-branch edits and PR close enter the PR's group and cancel
-  # stale work immediately (ADR 0263).
+  # Always key pull_request runs by PR number, never github.ref, so PR runs can
+  # never enter ci-develop or cancel Release CI. PR close and base-branch edits
+  # are handled by pr-lifecycle.yml without publishing a CI Success check (ADR 0264).
   group: >-
     ${{
       github.event_name == 'pull_request' &&
-      github.event.action == 'edited' &&
-      github.event.changes.base == null &&
-      format('ci-noop-{0}', github.run_id) ||
+      format('ci-pr-{0}', github.event.pull_request.number) ||
       (startsWith(github.ref, 'refs/heads/develop/') && 'ci-develop' || format('ci-{0}', github.ref))
     }}
   cancel-in-progress: true
@@ -30,12 +28,6 @@ env:
 jobs:
   scope:
     name: CI scope and release verification
-    if: >-
-      ${{
-        !(github.event_name == 'pull_request' &&
-          (github.event.action == 'closed' ||
-           (github.event.action == 'edited' && github.event.changes.base == null)))
-      }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -216,7 +208,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Keep the backend and enterprise server library and test targets from compiling together (ADR 0263).
+          # Keep the backend and enterprise server library and test targets from compiling together (ADR 0264).
           if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
@@ -234,7 +226,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
-      # Serialize the server build on 16 GiB hosted runners (ADR 0263, #1865).
+      # Serialize the server build on 16 GiB hosted runners (ADR 0264, #1865).
       CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -254,12 +246,14 @@ jobs:
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
           mkdir -p ci-server-release
           cp "$release/aidash" "$release/manage" ci-server-release/
+          printf '%s\n' '${{ github.sha }}' > ci-server-release/BUILD_SHA
+          (cd ci-server-release && sha256sum aidash manage > SHA256SUMS)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: server-release-binaries
           path: ci-server-release/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
   collaboration-ui:
@@ -274,9 +268,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: server-release-binaries
+          pattern: server-release-binaries
+          merge-multiple: true
           path: ci-server-release
-      - run: chmod +x ci-server-release/manage
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -401,7 +397,7 @@ jobs:
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
     runs-on: ubuntu-latest
     # Compiles aidash_server once and streams per-partition archives to keep
-    # peak disk bounded by a single partition's test binaries (ADR 0263).
+    # peak disk bounded by a single partition's test binaries (ADR 0264).
     timeout-minutes: 300
     env:
       CARGO_INCREMENTAL: "0"
@@ -445,14 +441,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
           mkdir -p ci-partition-foundation
           mv rust-tests-foundation.tar.gz ci-partition-foundation/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-foundation/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-foundation/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-foundation/
+            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz cargo-llvm-cov > rust-tests-foundation.sha256)
+          else
+            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz > rust-tests-foundation.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
         with:
           name: rust-tests-foundation
           path: ci-partition-foundation/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean foundation staging archive
@@ -466,14 +468,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
           mkdir -p ci-partition-server-unit
           mv rust-tests-server-unit.tar.gz ci-partition-server-unit/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-server-unit/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-server-unit/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-server-unit/
+            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz cargo-llvm-cov > rust-tests-server-unit.sha256)
+          else
+            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz > rust-tests-server-unit.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
         with:
           name: rust-tests-server-unit
           path: ci-partition-server-unit/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean server-unit staging archive
@@ -487,14 +495,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-archive --clean-test-binaries
           mkdir -p ci-partition-identity
           mv rust-tests-identity.tar.gz ci-partition-identity/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-identity/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-identity/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-identity/
+            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz cargo-llvm-cov > rust-tests-identity.sha256)
+          else
+            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz > rust-tests-identity.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
         with:
           name: rust-tests-identity
           path: ci-partition-identity/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean identity staging archive
@@ -508,14 +522,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
           mkdir -p ci-partition-execution
           mv rust-tests-execution.tar.gz ci-partition-execution/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-execution/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-execution/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-execution/
+            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz cargo-llvm-cov > rust-tests-execution.sha256)
+          else
+            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz > rust-tests-execution.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
         with:
           name: rust-tests-execution
           path: ci-partition-execution/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean execution staging archive
@@ -529,14 +549,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition persistence --build-archive --clean-test-binaries
           mkdir -p ci-partition-persistence
           mv rust-tests-persistence.tar.gz ci-partition-persistence/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-persistence/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-persistence/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-persistence/
+            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz cargo-llvm-cov > rust-tests-persistence.sha256)
+          else
+            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz > rust-tests-persistence.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
         with:
           name: rust-tests-persistence
           path: ci-partition-persistence/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean persistence staging archive
@@ -550,14 +576,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition collaboration --build-archive --clean-test-binaries
           mkdir -p ci-partition-collaboration
           mv rust-tests-collaboration.tar.gz ci-partition-collaboration/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-collaboration/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-collaboration/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-collaboration/
+            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz cargo-llvm-cov > rust-tests-collaboration.sha256)
+          else
+            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz > rust-tests-collaboration.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
         with:
           name: rust-tests-collaboration
           path: ci-partition-collaboration/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean collaboration staging archive
@@ -571,14 +603,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
           mkdir -p ci-partition-federation
           mv rust-tests-federation.tar.gz ci-partition-federation/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-federation/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-federation/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-federation/
+            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz cargo-llvm-cov > rust-tests-federation.sha256)
+          else
+            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz > rust-tests-federation.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
         with:
           name: rust-tests-federation
           path: ci-partition-federation/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean federation staging archive
@@ -592,14 +630,20 @@ jobs:
           scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition knowledge-marketplace --build-archive --clean-test-binaries
           mkdir -p ci-partition-knowledge-marketplace
           mv rust-tests-knowledge-marketplace.tar.gz ci-partition-knowledge-marketplace/
-          [[ -x ./cargo-llvm-cov ]] && cp ./cargo-llvm-cov ci-partition-knowledge-marketplace/ || true
+          printf '%s\n' '${{ github.sha }}' > ci-partition-knowledge-marketplace/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-knowledge-marketplace/
+            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz cargo-llvm-cov > rust-tests-knowledge-marketplace.sha256)
+          else
+            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz > rust-tests-knowledge-marketplace.sha256)
+          fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
         with:
           name: rust-tests-knowledge-marketplace
           path: ci-partition-knowledge-marketplace/
           compression-level: 0
-          retention-days: 1
+          retention-days: 5
           overwrite: true
           if-no-files-found: error
       - name: Clean knowledge-marketplace staging archive
@@ -918,6 +962,9 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_ci_scope.py
       - run: python3 -m unittest discover -s scripts -p test_ci_success_aggregate.py
       - run: python3 -m unittest discover -s scripts -p test_prune_ci_queue.py
+      - run: python3 -m unittest discover -s scripts -p test_setup_ci_swap.py
+      - run: python3 -m unittest discover -s scripts -p test_admin_merge.py
+      - run: python3 -m unittest discover -s scripts -p test_artifact_restore.py
       - run: python3 -m unittest discover -s scripts -p test_develop_red.py
       - run: python3 -m unittest discover -s scripts -p test_measure_server_rustc.py
       - run: python3 -m unittest discover -s scripts -p test_e2e_coverage_gate.py
@@ -1001,7 +1048,7 @@ jobs:
       - name: Install REUSE
         run: python3 -m pip install 'reuse[charset-normalizer]==6.2.0'
       - name: Install cargo-deny
-        uses: taiki-e/install-action@1e29709c0ec3babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-deny@0.19.9
       - name: Install cargo-about
@@ -1052,9 +1099,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: server-release-binaries
+          pattern: server-release-binaries
+          merge-multiple: true
           path: ci-server-release
-      - run: chmod +x ci-server-release/aidash ci-server-release/manage
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -1086,9 +1135,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: server-release-binaries
+          pattern: server-release-binaries
+          merge-multiple: true
           path: ci-server-release
-      - run: chmod +x ci-server-release/aidash ci-server-release/manage
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -1122,9 +1173,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: server-release-binaries
+          pattern: server-release-binaries
+          merge-multiple: true
           path: ci-server-release
-      - run: chmod +x ci-server-release/aidash ci-server-release/manage
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -1183,17 +1236,10 @@ jobs:
       ]
     # `always()` stays true after cancellation, so a run superseded by a newer head
     # kept this job queued. `!cancelled()` still runs after failed or skipped
-    # prerequisites. Draft, stacked, closed, and body-only edited PRs leave
-    # CI Success skipped so lightweight checks never pass the merge gate (ADR 0263).
-    if: >-
-      ${{
-        !cancelled() &&
-        !(github.event_name == 'pull_request' &&
-          (github.event.action == 'closed' ||
-           (github.event.action == 'edited' && github.event.changes.base == null))) &&
-        needs.scope.outputs.mode != 'lightweight' &&
-        needs.scope.outputs.mode != 'noop'
-      }}
+    # prerequisites. GitHub treats a skipped required job as passing, so
+    # lightweight runs (Draft/stacked PRs) MUST execute this job and fail
+    # explicitly rather than skipping (ADR 0264).
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1209,8 +1255,14 @@ jobs:
           scope = needs.pop("scope", {})
           outputs = scope.get("outputs", {})
           mode = outputs.get("mode")
-          if scope.get("result") != "success" or mode not in {"full", "scoped", "release", "main"} or not needs:
+          if scope.get("result") != "success":
               raise SystemExit("CI scope and release verification did not succeed")
+          if mode == "lightweight":
+              raise SystemExit(
+                  "Lightweight PR checks ran, but CI Success requires a ready PR targeting develop/** or main (ADR 0264)."
+              )
+          if mode not in {"full", "scoped", "release", "main"} or not needs:
+              raise SystemExit(f"CI scope mode not merge-eligible: {mode!r}")
           if mode == "scoped":
               raw_required = outputs.get("required_jobs")
               if not raw_required:

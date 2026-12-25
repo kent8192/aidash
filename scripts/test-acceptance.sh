@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export RUSTC_WRAPPER=
-# Bound the release compiler concurrency on the CI runner (ADR 0263).
+# Bound the release compiler concurrency on the CI runner (ADR 0264).
 # Local callers can choose another limit.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 # Two Nodes, their workers, PostgreSQL and Chromium share one CI runner. A

@@ -75,6 +75,13 @@ class CISuccessTests(unittest.TestCase):
         no_declared["scope"]["outputs"].pop("required_jobs")
         self.assertNotEqual(self.gate(no_declared, develop=False).returncode, 0)
 
+    def test_lightweight_pr_mode_fails_required_ci_success(self):
+        needs = {name: {"result": "success" if name == "lint" else "skipped"} for name in self.jobs}
+        needs["scope"] = {"result": "success", "outputs": {"mode": "lightweight", "required_jobs": '["lint"]'}}
+        result = self.gate(needs, develop=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Lightweight PR checks ran", result.stderr)
+
     def test_lightweight_gate_requires_successful_verification_and_skipped_full_jobs(self):
         needs = self.outcomes("release")
         for scope in ({"result": "failure", "outputs": {"mode": "release"}},

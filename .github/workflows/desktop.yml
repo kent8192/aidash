@@ -2,7 +2,7 @@ name: Desktop
 on:
   workflow_call:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited, closed]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "desktop/**"
       - "web/**"
@@ -21,16 +21,14 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Body/title-only PR edits route to a run-scoped group so they never cancel an
-  # active run; base-branch edits and PR close enter the PR's group and cancel
-  # stale work immediately (ADR 0263).
+  # Key PR runs by PR number (never github.ref). PR closure and base retargets
+  # are cancelled by pr-lifecycle.yml so title/body edits never cancel active runs
+  # (ADR 0264).
   group: >-
     ${{
       github.event_name == 'pull_request' &&
-      github.event.action == 'edited' &&
-      github.event.changes.base == null &&
-      format('desktop-noop-{0}', github.run_id) ||
-      format('desktop-{0}', github.event.pull_request.number || github.ref)
+      format('desktop-pr-{0}', github.event.pull_request.number) ||
+      format('desktop-{0}', github.ref)
     }}
   cancel-in-progress: true
 env:
@@ -38,7 +36,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # Serialize aidash_server builds on 16 GiB hosted runners (ADR 0263, #1865).
+  # Serialize aidash_server builds on 16 GiB hosted runners (ADR 0264, #1865).
   CARGO_BUILD_JOBS: "1"
   # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
   CARGO_NET_RETRY: "10"
@@ -49,13 +47,11 @@ jobs:
     # Standard hosted runners are free for public repositories. Do not silently
     # incur compute charges if this repository's visibility changes.
     # Release PRs reuse the tested source under the required CI verification and
-    # staging gates. Draft, stacked, closed, and body-only edited PRs skip here
-    # to avoid crowding the shared runner queue (ADR 0263).
+    # staging gates. Draft and stacked PRs skip here to avoid crowding the
+    # shared runner queue (ADR 0264).
     if: >-
       github.event.repository.private == false &&
       (github.event_name != 'pull_request' || (
-        github.event.action != 'closed' &&
-        (github.event.action != 'edited' || github.event.changes.base != null) &&
         github.event.pull_request.draft == false &&
         (startsWith(github.base_ref, 'develop/') || github.base_ref == 'main') &&
         !(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))
@@ -88,7 +84,7 @@ jobs:
         with:
           name: desktop-web-assets
           path: web/dist/
-          retention-days: 1
+          retention-days: 5
           if-no-files-found: error
   native:
     name: Native desktop (${{ matrix.os }})

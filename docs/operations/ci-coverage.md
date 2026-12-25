@@ -63,7 +63,7 @@ execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
 In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
-`CARGO_BUILD_JOBS=1` and runner swap per ADR 0263) and streams each selected
+`CARGO_BUILD_JOBS=1` and runner swap per ADR 0264) and streams each selected
 partition with `--build-archive --clean-test-binaries`. Full 8-partition runs
 (shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
 bundle the instrumented test executables and `cargo-llvm-cov`, and enforce the
