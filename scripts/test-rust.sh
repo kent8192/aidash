@@ -9,6 +9,7 @@ export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 export AIDASH_COMMAND_CLEANUP_TEST_TOKEN=aidash-command-cleanup-fixture
 coverage=false
 archive_mode=
+clean_test_binaries=false
 partition=all
 shard=
 capability_test_root=
@@ -21,31 +22,39 @@ trap cleanup EXIT
 while (($#)); do
   case "$1" in
     --build-archive|--run-archive) archive_mode=${1#--}; shift ;;
+    --clean-test-binaries) clean_test_binaries=true; shift ;;
     --coverage) coverage=true; shift ;;
     --partition) partition="${2:?a partition name is required}"; shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
   esac
 done
 if [[ -n "$archive_mode" ]]; then
-  if ! "$coverage" || [[ "$partition" == all ]] ||
+  if [[ "$partition" == all ]] ||
      [[ "$archive_mode" == build-archive && -n "$shard" ]] ||
      [[ "$archive_mode" == run-archive && -z "$shard" ]]; then
-    echo "Archive builds require a coverage partition and only runs take a shard" >&2
+    echo "Archive builds require a named partition and only runs take a shard" >&2
     exit 2
   fi
   archive="$PWD/rust-tests-$partition.tar.gz"
-  # A failed-job rerun can outlive the successful producer's artifact.
-  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ${GITHUB_RUN_ATTEMPT:-1} -gt 1 ]]; then
+  # A queued job or failed-job rerun can outlive the producer's artifact.
+  # Only allow rebuild fallback when explicitly authorized by
+  # restore-rust-partition.sh (or a rerun attempt).
+  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ( ${GITHUB_RUN_ATTEMPT:-1} -gt 1 || ${AIDASH_ALLOW_ARCHIVE_REBUILD:-0} == 1 ) ]]; then
     echo "Archive expired. Rebuilding $partition for shard $shard with locked dependencies."
     archive_mode=
   fi
 fi
 if [[ -n "$archive_mode" ]]; then
-  export CARGO_TARGET_DIR="${AIDASH_COVERAGE_TARGET_DIR:-$PWD/target/llvm-cov}"
-  export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
-  coverage_env=$(cargo llvm-cov show-env --sh)
-  eval "$coverage_env"
+  if "$coverage"; then
+    export CARGO_TARGET_DIR="${AIDASH_COVERAGE_TARGET_DIR:-$PWD/target/llvm-cov}"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+    coverage_env=$(cargo llvm-cov show-env --sh)
+    eval "$coverage_env"
+  else
+    export CARGO_TARGET_DIR="${AIDASH_ARCHIVE_TARGET_DIR:-$PWD/target/ci-archive}"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+  fi
 fi
 # Instrumented semantic outage and queued Node handoff cases nest worker turns.
 if "$coverage" && [[ "$partition" == knowledge-marketplace || "$partition" == collaboration ]]; then
@@ -53,10 +62,10 @@ if "$coverage" && [[ "$partition" == knowledge-marketplace || "$partition" == co
 else
   export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 fi
-if [[ "$partition" == server-unit ]]; then
-  # Bound concurrent code generation for the large server libtest and binaries.
+if [[ "$partition" != foundation ]]; then
+  # Bound concurrent code generation for every aidash-server partition (ADR 0264, #1865).
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-  printf 'Server unit compiler jobs: %s\n' "$CARGO_BUILD_JOBS"
+  printf 'Server partition (%s) compiler jobs: %s\n' "$partition" "$CARGO_BUILD_JOBS"
 fi
 if [[ -n "$shard" ]]; then
   [[ "$shard" == 1 || "$shard" == 2 ]] || { echo 'Rust test shard must be 1 or 2' >&2; exit 2; }
@@ -88,7 +97,9 @@ if [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
   ((${#test_args[@]})) || exit 2
 fi
 if [[ "$archive_mode" == build-archive ]]; then
-  python3 scripts/rust-test-archive.py build "$archive" "${test_args[@]}"
+  build_flags=()
+  "$clean_test_binaries" && build_flags+=(--clean-test-binaries)
+  python3 scripts/rust-test-archive.py build "${build_flags[@]}" "$archive" -- "${test_args[@]}"
   exit 0
 fi
 if [[ "$partition" != foundation ]]; then
@@ -130,5 +141,9 @@ if "$coverage"; then
       --ignore-filename-regex '(/tests/|/migrations/|/([^/]*_)?tests\.rs$)' --output-path "$coverage_file"
     test -s "$coverage_file"
 else
-  cargo test --locked "${test_args[@]}"
+  if [[ "$archive_mode" == run-archive ]]; then
+    python3 scripts/rust-test-archive.py run "$archive"
+  else
+    cargo test --locked "${test_args[@]}"
+  fi
 fi

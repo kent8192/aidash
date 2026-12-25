@@ -2,6 +2,7 @@ name: Desktop
 on:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     paths:
       - "desktop/**"
       - "web/**"
@@ -13,19 +14,35 @@ on:
       - "scripts/generate-api.sh"
       - "scripts/install-browser.sh"
       - "scripts/install-ci-protoc.sh"
+      - "scripts/setup-ci-swap.sh"
       - "scripts/test-desktop-browser.sh"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  # Key PR runs by PR number (never github.ref). Metadata-only PR edits isolate
+  # into a no-op group and skip without cancelling active validation, while
+  # base-branch retargets enter desktop-pr-<n> to start replacement validation
+  # (ADR 0264).
+  group: >-
+    ${{
+      github.event_name == 'pull_request' &&
+      (
+        (github.event.action == 'edited' && github.event.changes.base == null) &&
+        format('desktop-pr-noop-{0}', github.run_id) ||
+        format('desktop-pr-{0}', github.event.pull_request.number)
+      ) ||
+      format('desktop-{0}', github.ref)
+    }}
   cancel-in-progress: true
 env:
   RUSTC_WRAPPER: ""
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # Serialize aidash_server builds on 16 GiB hosted runners (ADR 0264, #1865).
+  CARGO_BUILD_JOBS: "1"
   # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_MULTIPLEXING: "false"
@@ -35,17 +52,24 @@ jobs:
     # Standard hosted runners are free for public repositories. Do not silently
     # incur compute charges if this repository's visibility changes.
     # Release PRs reuse the tested source under the required CI verification and
-    # staging gates. Their complete diff from main must not repeat native builds.
+    # staging gates. Draft and stacked PRs skip here to avoid crowding the
+    # shared runner queue (ADR 0264).
     if: >-
       github.event.repository.private == false &&
-      !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-        startsWith(github.head_ref, 'release/'))
+      (github.event_name != 'pull_request' || (
+        !(github.event.action == 'edited' && github.event.changes.base == null) &&
+        github.event.pull_request.draft == false &&
+        (startsWith(github.base_ref, 'develop/') || github.base_ref == 'main') &&
+        !(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))
+      ))
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/setup-ci-swap.sh
       - name: Install the native gRPC build prerequisite
         run: scripts/install-ci-protoc.sh
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -56,6 +80,8 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: production-http
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - run: rustup show active-toolchain
       - run: npm ci --prefix web
       - run: npm run build --prefix web
@@ -66,7 +92,7 @@ jobs:
         with:
           name: desktop-web-assets
           path: web/dist/
-          retention-days: 1
+          retention-days: 5
           if-no-files-found: error
   native:
     name: Native desktop (${{ matrix.os }})
