@@ -493,7 +493,17 @@ async fn settle(
 		// or pending events fails, keep the script unsettled for the next pass.
 		Err(error) if script.role == Role::Watcher || error.is_transient_database() => Err(error),
 		// A Router decision that was refused is recorded on its event.
-		Err(error) => settle_failed(outside, f, script, &duty, now, &error.to_string()).await,
+		Err(error) => {
+			settle_failed(
+				outside,
+				f,
+				script,
+				&duty,
+				now,
+				&super::duties::recorded_reason(&error),
+			)
+			.await
+		}
 		settled => settled,
 	}
 }
