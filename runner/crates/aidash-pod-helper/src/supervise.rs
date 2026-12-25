@@ -27,6 +27,8 @@ struct Request<'a> {
 	limit: u64,
 	proof: Option<String>,
 	proxy: Option<String>,
+	/// The one folder of a command that sees and leaves no other files.
+	private_files: Option<&'a str>,
 }
 fn redirect() -> Result<()> {
 	let null = File::options().read(true).write(true).open("/dev/null")?;
@@ -198,9 +200,17 @@ impl Request<'_> {
 	}
 	fn command(&self) -> Result<Command> {
 		let mut cmd = Command::new(env::current_exe()?);
+		cmd.arg("guest-exec");
+		if let Some(stage) = self.private_files {
+			cmd.args(["--private-files", stage]);
+		}
 		cmd.args([
-			"guest-exec",
-			self.mode,
+			// The rights Docker needs would undo the private mounts.
+			if self.private_files.is_some() {
+				"normal"
+			} else {
+				self.mode
+			},
 			"/scratch-system/image-root/rootfs",
 			self.cwd,
 			"/bin/sh",
@@ -479,6 +489,10 @@ pub fn run(args: &[&str]) -> Result<()> {
 	else {
 		bail!("invalid supervisor arguments")
 	};
+	let (private_files, options) = match options {
+		[rest @ .., "private-files", stage] => (Some(*stage), rest),
+		_ => (None, options),
+	};
 	pod(uid)?;
 	operations::validate(id)?;
 	ensure!(
@@ -529,6 +543,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 		limit: cap.parse()?,
 		proof,
 		proxy,
+		private_files,
 	};
 	ensure!(
 		!req.background() || (timeout.is_none() && *mode != "docker") || req.proof.is_some(),

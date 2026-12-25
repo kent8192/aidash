@@ -1,4 +1,4 @@
-use super::{canonical::*, control::*, job::*, task::*, version::*, *};
+use super::{canonical::*, control::*, job::*, script::*, task::*, version::*, *};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -87,6 +87,9 @@ fn server_requests() {
 			"/v3/external-agent-jobs" => round_trip::<JobRequest>,
 			"/v2/journal-eval/sessions" => round_trip::<CreateJournalSession>,
 			path if path.ends_with("/query") => round_trip::<JournalQuery>,
+			"scripts/run" => round_trip::<TaskRequest<ScriptRun>>,
+			"scripts/stop" => round_trip::<TaskRequest<ScriptStop>>,
+			"/v2/script-tests" => round_trip::<ScriptTest>,
 			"/v2/document-jobs" => round_trip::<DocumentJob>,
 			path => panic!("unhandled request {path}"),
 		};
@@ -156,6 +159,7 @@ fn runner_responses() {
 			path if path.ends_with("/query") || path == "/v2/document-jobs" => {
 				round_trip::<IsolatedReceipt>
 			}
+			"scripts/run" | "scripts/stop" | "/v2/script-tests" => round_trip::<ScriptReceipt>,
 			path => panic!("unhandled response {path}"),
 		};
 		let mut encoded = encode(&body);

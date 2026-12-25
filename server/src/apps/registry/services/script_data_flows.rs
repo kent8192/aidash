@@ -261,12 +261,13 @@ pub(crate) async fn list(
 	})
 }
 
-/// Approves or withdraws one source for one destination of `tool`.
+/// Approves or withdraws one source for one destination of `tool`. It answers
+/// nothing about the tool: an administrator may withdraw what they cannot read.
 pub(crate) async fn decide(
 	access: &mut Access,
 	tool: EntityRef,
 	request: DecideDataFlowRequest,
-) -> Result<ScriptDataFlowsResponse> {
+) -> Result<()> {
 	require_tenant_admin(access).await?;
 	let node = NodeName::parse(&request.node)?;
 	let source = FlowSource::try_from(request.source)?;
@@ -331,5 +332,5 @@ pub(crate) async fn decide(
 		)
 		.await?;
 	}
-	list(access, tool, Some(&node)).await
+	Ok(())
 }

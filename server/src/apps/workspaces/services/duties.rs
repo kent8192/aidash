@@ -1608,6 +1608,12 @@ async fn settle(
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// The Duty ranks before its tick and its events (ADR 0256).
+			let duty = if ended.manual {
+				None
+			} else {
+				repository::load(tx, &ended.tenant, ended.duty, true).await?
+			};
 			if !repository::settle_tick(tx, &ended.tenant, ended.tick, ended.status, now).await? {
 				return Ok(false);
 			}
@@ -1615,11 +1621,7 @@ async fn settle(
 				super::duty_events::mark_task_failed(tx, &ended.tenant, ended.task).await?;
 			}
 			super::duty_events::enqueue_completion(tx, ended, now).await?;
-			if ended.manual {
-				return Ok(true);
-			}
-			let Some(mut duty) = repository::load(tx, &ended.tenant, ended.duty, true).await?
-			else {
+			let Some(mut duty) = duty else {
 				return Ok(true);
 			};
 			let (failures, pause) = duties::after_settled(

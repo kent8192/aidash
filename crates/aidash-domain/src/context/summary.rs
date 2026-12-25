@@ -457,8 +457,9 @@ impl SummaryContent {
 				));
 			};
 			let data = payload(result);
+			let written = data.to_string();
 			if failed_result(result)
-				|| (!holds(data, &verification.outcome) && data.to_string() != verification.outcome)
+				|| (!holds(data, &verification.outcome) && written != verification.outcome)
 			{
 				return Err(Rejection::UnprovenOutcome(verification.reference.clone()));
 			}

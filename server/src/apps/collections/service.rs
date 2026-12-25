@@ -339,9 +339,17 @@ impl NodeCollections {
 		tenant: &str,
 		node: &NodeName,
 	) -> crate::Result<Self> {
-		let found = repository::list_collections(tx, tenant, node.as_str(), false).await?;
+		let found = repository::list_collections(tx, tenant, node.as_str(), false)
+			.await
+			.map_err(|error| match error {
+				CollectionsError::Server(error) => error,
+				refused => crate::Error::Internal(refused.to_string()),
+			})?;
 		Ok(Self(
-			found.into_iter().map(|view| (view.name, view.id)).collect(),
+			found
+				.into_iter()
+				.map(|view| (view.name.as_str().to_owned(), view.id))
+				.collect(),
 		))
 	}
 

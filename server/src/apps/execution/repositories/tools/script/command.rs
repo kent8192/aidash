@@ -325,6 +325,8 @@ async fn dispatch(
 		program: program(&admitted.config, artifacts),
 		input: record.input.clone(),
 		proxy_credential: credential,
+		// A file it left behind would reach people no approval names.
+		private_files: !admitted.config.data_flows.is_empty(),
 		seconds: COMMAND_SECONDS,
 	};
 	let outcome = run_command(outside, &*admitted.pod.runtime, &command, repeated).await;

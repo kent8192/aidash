@@ -98,11 +98,11 @@ const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
 	),
 	(
 		"1.1.0",
-		"6d8d4b7539eb28f7894fa5f8ac19c517b746708775f21952536d3a365831c207",
+		"67bb1043687e2c4638ca95537e0cfe1d6ea3fbbb8dcada937ec2777276e86695",
 	),
 	(
 		"1.2.0",
-		"b7d50b1270e0551c1c9ed3b2d715a6463541507ba3aace706a2f6c8bdf5ae573",
+		"40b4514f2f367429f6be7dac18d1da90bc80e9f2599a6ac948074f501a23fdc8",
 	),
 ];
 

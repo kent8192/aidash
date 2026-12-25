@@ -45,14 +45,14 @@ impl<Events: Send> InstallationRead for NativeDefinitions<'_, Events> {
 		}
 		let doc: Option<Value> = {
 			let query_bind_1 = &id;
-			crate::database::lock_order::scalar_optional(
+			// A caller that read the Registry first may not wait here (ADR 0256).
+			crate::database::lock_order::late::scalar_optional(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::MarketplaceInstallations,
 				vec![crate::database::lock_order::LockKey::Text(
 					(*query_bind_1).to_owned(),
 				)],
 				crate::database::lock_order::LockMode::Share,
-				None,
 				Query::select()
 					.column(Alias::new("document"))
 					.from(Alias::new("marketplace_installations"))
@@ -547,14 +547,14 @@ pub(crate) async fn approved(
 		let query_bind_2 = &entry.id;
 		let query_bind_3 = &entry.version;
 		let query_bind_4 = node.as_str();
-		crate::database::lock_order::scalar_optional(
+		// An install and a review have read the Registry by now, so this can come late.
+		crate::database::lock_order::late::scalar_optional(
 			&mut **tx,
 			crate::database::lock_order::LockResource::AuthorizationCatalog,
 			vec![crate::database::lock_order::LockKey::Text(format!(
 				"{query_bind_4}:{query_bind_2}@{query_bind_3}"
 			))],
 			crate::database::lock_order::LockMode::Share,
-			None,
 			Query::select()
 				.column(Alias::new("enabled"))
 				.from(Alias::new("authorization_catalog"))

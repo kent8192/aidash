@@ -19,7 +19,7 @@ export function renderNewItemDrawer(collection: string): SafeHtml {
     html`<p class="app-muted">
         Saves a versioned record in collection <code>${collection}</code>.
       </p>
-      <div id="drawer-error" data-aidash-notice role="alert"></div>
+      <div id="drawer-error" data-aidash-notice></div>
       <form class="app-form" hx-post="/items" hx-target="#drawer-error">
         <label class="app-field">
           <span>Title</span>

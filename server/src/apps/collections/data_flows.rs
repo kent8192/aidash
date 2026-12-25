@@ -3,6 +3,7 @@
 //! `aidash_domain::app_api::flows`; this loads what they need in the transaction
 //! that writes the output.
 use super::aidash_audit::{AppSource, app_reads_visible};
+use super::aidash_models::AppRunReadRow;
 use super::service::open_app_access;
 use crate::apps::registry::repositories::{data_flows as approvals, script_tools};
 use crate::apps::registry::services::script_calls::script_config;
@@ -16,10 +17,7 @@ use aidash_domain::app_api::{AidashDataKind, AppCallerKind, AppCallerScope, Decl
 use aidash_domain::nodes::NodeName;
 use aidash_domain::registry::EntityRef;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::db::orm::Model as _;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -94,7 +92,7 @@ pub(crate) async fn require_output(
 	let tenant = access.identity.tenant.clone();
 	let seen = reads_of(&mut **access.tx, &tenant, own, run).await?;
 	let Some(to) = to else {
-		return flows::require_own_node(own, &seen.reads);
+		return Ok(flows::require_own_node(own, &seen.reads)?);
 	};
 	let approved = of_caller(access, scope).await?;
 	let crossed = flows::require_own_node(own, &seen.reads).is_err();
@@ -148,29 +146,18 @@ async fn reads_of(
 	own: &NodeName,
 	run: Uuid,
 ) -> Result<Seen> {
-	let (sql, values) = Query::select()
-		.columns(["node", "kind", "source"].map(Alias::new))
-		.from(Alias::new("app_run_reads"))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.build(PostgresQueryBuilder);
-	let mut rows = Vec::new();
-	for row in tx
-		.fetch_all(&sql, convert_values(values))
+	let rows = AppRunReadRow::objects()
+		.filter(AppRunReadRow::field_tenant().eq(tenant.to_owned()))
+		.filter(AppRunReadRow::field_run_id().eq(run))
+		.all_with_executor(tx)
 		.await
-		.map_err(|error| Error::from(reinhardt::core::exception::Error::from(error)))?
-	{
-		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-		let text = |name: &str| data.get(name).and_then(serde_json::Value::as_str);
-		let (Some(kind), Some(source)) = (text("kind"), text("source")) else {
-			return Err(Error::Internal("a recorded read names no source".into()));
-		};
-		rows.push((
-			text("node").map(NodeName::parse).transpose()?,
-			kind.to_owned(),
-			serde_json::from_str(source)?,
-		));
-	}
+		.map_err(reinhardt::core::exception::Error::from)?
+		.into_iter()
+		.map(|row| {
+			let node = row.node.as_deref().map(NodeName::parse).transpose()?;
+			Ok((node, row.kind, serde_json::from_str(&row.source)?))
+		})
+		.collect::<Result<Vec<_>>>()?;
 	collect(own, rows)
 }
 
