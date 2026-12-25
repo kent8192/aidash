@@ -1548,6 +1548,56 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "a measurement changed while a Report is read is a change",
+  async () => {
+    type Change = (api: FakeAppApi, id: string) => void;
+    /** Two Reports, with `change` once the second has read the Records but not
+     * yet the history of this one. */
+    const during = async (change: Change, before: Change = () => {}) => {
+      const api = createFakeTenant();
+      const kgi = addKgi(api, "eng");
+      const id = addMeasurement(api, "eng", kgi, 10, script("bob"));
+      addMeasurement(api, "eng", kgi, 3, script("bob"));
+      const open = async () =>
+        card((await visit(api, "dave").post("/open")).html, "kgi", kgi);
+      assertIncludes(await open(), "13 <small>tasks</small>");
+      api.now = new Date("2026-12-16T13:00:00Z");
+      before(api, id);
+      let changed = false;
+      api.beforeRequest = (name, variables) => {
+        if (
+          changed ||
+          name !== "Reports_recordVersions" ||
+          !Object.values(variables).includes(id)
+        ) {
+          return;
+        }
+        changed = true;
+        change(api, id);
+      };
+      const html = await open();
+      assert(changed);
+      return html;
+    };
+    const value =
+      (to: unknown): Change =>
+      (api, id) =>
+        api.update(id, { value: to }, viaReports("bob"));
+    const remove: Change = (api, id) => api.remove(id, viaReports("bob"));
+
+    assertIncludes(await during(value(4)), "-6 since the last Report");
+    assertIncludes(await during(value("invalid")), "-10 since the last Report");
+    const removed = await during(remove);
+    assertIncludes(removed, ">3 <small>tasks</small>");
+    assertIncludes(removed, "-10 since the last Report");
+    assertIncludes(
+      await during((api, id) => api.restore(id, viaReports("bob")), remove),
+      "no change since the last Report",
+    );
+  },
+);
+
 Deno.test("the app opens as a page that loads its Report", async () => {
   const { status, html } = await visit(createFakeTenant(), "bob").get("/");
   assertEquals(status, 200);

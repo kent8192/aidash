@@ -136,16 +136,15 @@ export function readRecords(
 
 /**
  * Joins Records with their histories. Data and writers both come from the
- * history's newest version: the Record itself may have been read one write
- * earlier. A Record whose newest version is missing or a deletion is dropped,
- * or with `deleted` one whose newest version is no deletion.
+ * history's newest version, which may be newer than the Record that was read:
+ * whether a Record is deleted now is what `isDeleted` says of the result. A
+ * Record whose newest version is missing is dropped.
  */
-export async function withHistories(
+export async function joinHistories(
   client: AppApi,
   node: string,
   collectionId: string,
   records: readonly RawRecord[],
-  deleted = false,
 ): Promise<RecordEntry<Record<string, unknown>>[]> {
   const histories = await readHistories(
     client,
@@ -154,13 +153,7 @@ export async function withHistories(
   return records.flatMap((record) => {
     const versions = histories.get(record.id) ?? [];
     const [latest] = versions;
-    if (
-      !latest ||
-      latest.version < record.version ||
-      (latest.changeKind === "deleted") !== deleted
-    ) {
-      return [];
-    }
+    if (!latest || latest.version < record.version) return [];
     return [
       {
         id: record.id,
@@ -173,6 +166,17 @@ export async function withHistories(
       },
     ];
   });
+}
+
+export function isDeleted(entry: RecordEntry<unknown>): boolean {
+  return entry.versions[0]?.changeKind === "deleted";
+}
+
+/** {@link joinHistories} for the Records that are not deleted. */
+export async function withHistories(
+  ...args: Parameters<typeof joinHistories>
+): Promise<RecordEntry<Record<string, unknown>>[]> {
+  return (await joinHistories(...args)).filter((entry) => !isDeleted(entry));
 }
 
 export function textEquals(

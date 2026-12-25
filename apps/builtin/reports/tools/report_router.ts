@@ -4719,16 +4719,15 @@ export function readRecords(
 
 /**
  * Joins Records with their histories. Data and writers both come from the
- * history's newest version: the Record itself may have been read one write
- * earlier. A Record whose newest version is missing or a deletion is dropped,
- * or with `deleted` one whose newest version is no deletion.
+ * history's newest version, which may be newer than the Record that was read:
+ * whether a Record is deleted now is what `isDeleted` says of the result. A
+ * Record whose newest version is missing is dropped.
  */
-export async function withHistories(
+export async function joinHistories(
   client: AppApi,
   node: string,
   collectionId: string,
   records: readonly RawRecord[],
-  deleted = false,
 ): Promise<RecordEntry<Record<string, unknown>>[]> {
   const histories = await readHistories(
     client,
@@ -4737,13 +4736,7 @@ export async function withHistories(
   return records.flatMap((record) => {
     const versions = histories.get(record.id) ?? [];
     const [latest] = versions;
-    if (
-      !latest ||
-      latest.version < record.version ||
-      (latest.changeKind === "deleted") !== deleted
-    ) {
-      return [];
-    }
+    if (!latest || latest.version < record.version) return [];
     return [
       {
         id: record.id,
@@ -4756,6 +4749,17 @@ export async function withHistories(
       },
     ];
   });
+}
+
+export function isDeleted(entry: RecordEntry<unknown>): boolean {
+  return entry.versions[0]?.changeKind === "deleted";
+}
+
+/** {@link joinHistories} for the Records that are not deleted. */
+export async function withHistories(
+  ...args: Parameters<typeof joinHistories>
+): Promise<RecordEntry<Record<string, unknown>>[]> {
+  return (await joinHistories(...args)).filter((entry) => !isDeleted(entry));
 }
 
 export function textEquals(
@@ -4986,6 +4990,14 @@ interface IndicatorRecords {
   ignoredRecords: IgnoredRecord[];
 }
 
+/** Whether a Record is one Reports keeps for itself in the Collection. */
+function isInternal(data: Record<string, unknown>): boolean {
+  return (
+    data.recordKind === MARKER_RECORD_KIND ||
+    data.recordKind === MEASURING_RECORD_KIND
+  );
+}
+
 export async function readIndicatorRecords(
   client: AppApi,
   collections: readonly CollectionStatus[],
@@ -5014,12 +5026,7 @@ export async function readIndicatorRecords(
     records: readonly T[],
   ): T[] {
     return records.filter((record) => {
-      if (
-        record.data.recordKind === MARKER_RECORD_KIND ||
-        record.data.recordKind === MEASURING_RECORD_KIND
-      ) {
-        return false;
-      }
+      if (isInternal(record.data)) return false;
       const reason = recordProblem(kind, record.data);
       if (reason) {
         result.ignoredRecords.push({ kind, id: record.id, node, reason });
@@ -5061,45 +5068,18 @@ export async function readIndicatorRecords(
         ...kgis.map((k) => finalKgi(k, scope.viewer.defaultNode, peopleById)),
         ...kpis,
       ];
-      result.measurements.push(
-        ...(await readMeasurements(
-          client,
-          node,
-          measured.id,
-          valid(
-            "measurement",
-            node,
-            rawMeasurements.filter((record) => record.deletedAt === null),
-          ),
-          indicators,
-          scope,
-          peopleById,
-        )),
+      const { usable, gone } = await readMeasurements(
+        client,
+        node,
+        measured.id,
+        rawMeasurements.filter(({ data }) => !isInternal(data)),
+        (records) => valid("measurement", node, records),
+        indicators,
+        scope,
+        peopleById,
       );
-      if (previous === null) return;
-      // Those deleted or made unusable since still counted in that Report.
-      const gone = rawMeasurements.filter(
-        (record) =>
-          changedSince(record, previous) &&
-          record.data.recordKind !== MARKER_RECORD_KIND &&
-          record.data.recordKind !== MEASURING_RECORD_KIND &&
-          (record.deletedAt !== null ||
-            recordProblem("measurement", record.data) !== null),
-      );
-      const histories = await Promise.all(
-        [true, false].map((deleted) =>
-          withHistories(
-            client,
-            node,
-            measured.id,
-            gone.filter((record) => (record.deletedAt !== null) === deleted),
-            deleted,
-          ),
-        ),
-      );
-      result.goneMeasurements.push(
-        ...(histories.flat() as unknown as RecordEntry<MeasurementData>[]),
-      );
+      result.measurements.push(...usable);
+      result.goneMeasurements.push(...gone);
     }),
   );
   return result;
@@ -5124,33 +5104,49 @@ async function readMeasurements(
   node: string,
   collectionId: string,
   records: readonly RawRecord[],
+  valid: <T extends { id: string; data: Record<string, unknown> }>(
+    records: readonly T[],
+  ) => T[],
   indicators: readonly (RecordEntry<KgiData> | RecordEntry<KpiData>)[],
   scope: { now: Date; previous: Date | null; viewer: ViewerContext },
   peopleById: ReadonlyMap<string, PersonInfo>,
-): Promise<RecordEntry<MeasurementData>[]> {
-  const loaded = new Map<string, RecordEntry<MeasurementData>>();
+): Promise<{
+  usable: RecordEntry<MeasurementData>[];
+  /** Deleted, or no usable measurements any more. */
+  gone: RecordEntry<MeasurementData>[];
+}> {
+  // A Record may change between the two reads. Its history alone then says
+  // whether it counts now, and what it was before.
+  const loaded = new Map<string, RecordEntry<Record<string, unknown>>>();
   const tried = new Set<string>();
   const load = async (ids: ReadonlySet<string>) => {
     const missing = records.filter((r) => ids.has(r.id) && !tried.has(r.id));
     for (const record of missing) tried.add(record.id);
-    for (const entry of await withHistories(
+    for (const entry of await joinHistories(
       client,
       node,
       collectionId,
       missing,
     )) {
-      if (recordProblem("measurement", entry.data)) continue;
-      loaded.set(entry.id, entry as unknown as RecordEntry<MeasurementData>);
+      loaded.set(entry.id, entry);
     }
   };
-  const unverified = records.map(
-    (record) =>
-      ({
-        ...record,
-        node,
-        versions: [],
-      }) as unknown as RecordEntry<MeasurementData>,
-  );
+  const isUsable = (entry: RecordEntry<Record<string, unknown>>) =>
+    !isDeleted(entry) && recordProblem("measurement", entry.data) === null;
+  const unverified = records
+    .filter(
+      (record) =>
+        record.deletedAt === null &&
+        recordProblem("measurement", record.data) === null,
+    )
+    .map(
+      (record) =>
+        ({
+          ...record,
+          node,
+          versions: [],
+        }) as unknown as RecordEntry<MeasurementData>,
+    );
   const moments = scope.previous ? [scope.now, scope.previous] : [scope.now];
   await load(
     new Set(
@@ -5183,8 +5179,10 @@ async function readMeasurements(
     );
     const kind = "scope" in indicator.data ? "kgi" : "kpi";
     const isGood = (id: string) => {
-      const entry = loaded.get(id);
-      if (!entry || entry.data.status === "failed") return false;
+      const found = loaded.get(id);
+      if (!found || !isUsable(found)) return false;
+      const entry = found as unknown as RecordEntry<MeasurementData>;
+      if (entry.data.status === "failed") return false;
       return kind === "kpi" || countsFor(indicator, kind, entry, peopleById);
     };
     for (let start = 0; start < newestFirst.length; start += BATCH_SIZE) {
@@ -5193,7 +5191,19 @@ async function readMeasurements(
       if (step.some((m) => isGood(m.id))) break;
     }
   }
-  return [...loaded.values()];
+  const entries = [...loaded.values()];
+  // What was read only once is reported as it was then.
+  const unread = records.filter(
+    (record) => record.deletedAt === null && !tried.has(record.id),
+  );
+  valid(unread);
+  const usable = valid(entries.filter((entry) => !isDeleted(entry)));
+  return {
+    usable: usable as unknown as RecordEntry<MeasurementData>[],
+    gone: entries.filter(
+      (entry) => !isUsable(entry),
+    ) as unknown as RecordEntry<MeasurementData>[],
+  };
 }
 
 // --- api/placement.ts ---

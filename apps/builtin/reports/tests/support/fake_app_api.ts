@@ -353,7 +353,9 @@ export class FakeAppApi {
   /** Every request's operation name and root fields, in order. */
   requests: Array<{ name: string; fields: string[] }> = [];
   /** Runs before each request, to change data in the middle of a read. */
-  beforeRequest: ((name: string) => void | Promise<void>) | null = null;
+  beforeRequest:
+    | ((name: string, variables: Obj) => void | Promise<void>)
+    | null = null;
   /** Runs once a request is carried out; an error here is a lost answer. */
   afterRequest: ((name: string) => void) | null = null;
   private ids = 0;
@@ -511,7 +513,7 @@ export class FakeAppApi {
     };
     const name = /^\s*(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? "";
     try {
-      await this.beforeRequest?.(name);
+      await this.beforeRequest?.(name, variables ?? {});
       const data = this.execute(name, query, variables ?? {}, caller);
       this.afterRequest?.(name);
       return Response.json({ data });
