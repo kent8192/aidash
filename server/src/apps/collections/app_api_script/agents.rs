@@ -1,6 +1,7 @@
 //! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
 //! of the caller's Task. It is no Participant of the Card.
-use super::{keyed_id, node_of, record_child_read, refuse_inline};
+use super::{node_of, record_child_read, refuse_inline, request_key};
+use crate::apps::collections::repository::request_keys;
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
 use crate::apps::execution::generation::models::GenerationRequest;
@@ -146,10 +147,10 @@ fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target
 	}
 }
 
-/// Names all that the caller asked for. The Agent is bound as the caller named
-/// it: a repeat gets the version that was the newest for the first request.
-fn request_digest(input: &ScriptAgentCallInput, event_key: Option<&str>) -> String {
-	digest(&json!({
+/// All that the caller asked for. The Agent is bound as the caller named it: a
+/// repeat gets the version that was the newest for the first request.
+fn request(input: &ScriptAgentCallInput, event_key: Option<&str>) -> Value {
+	json!({
 		"agent": input.agent,
 		"policy": input.policy_id,
 		"reason": input.reason,
@@ -159,7 +160,18 @@ fn request_digest(input: &ScriptAgentCallInput, event_key: Option<&str>) -> Stri
 		"output_schema": input.output_schema.as_ref().map(|Json(schema)| schema),
 		"thread": input.thread_id.as_ref().map(|id| id.as_str()),
 		"event_key": event_key,
-	}))
+	})
+}
+
+/// The Agent's Task. It shows the schema its answer is checked against, because
+/// the Agent reads nothing else about this call.
+fn description(prompt: &str, output_schema: Option<&Value>) -> String {
+	match output_schema {
+		Some(schema) => {
+			format!("{prompt}\n\nAnswer with JSON only. It must match this JSON Schema:\n{schema}")
+		}
+		None => prompt.to_owned(),
+	}
 }
 
 /// The Thread the Agent works in: the caller's own when it has a Run.
@@ -237,18 +249,27 @@ async fn create(
 	if let Some(invocation) = scope.invocation_id {
 		hold_running(&mut **access.tx, &tenant, invocation).await?;
 	}
-	let thread = thread_of(access, scope, input.thread_id.as_ref()).await?;
-	let key = input
+	let asked = request(input, event_key.as_deref());
+	let request_digest = digest(&asked);
+	let once = input
 		.idempotency_key
 		.as_deref()
-		.map(|key| keyed_id("agent", scope, &subject, &[node.as_str(), key]).to_string());
+		.map(|key| request_key("agent", scope, &subject, &[node.as_str()], key, &asked))
+		.transpose()?;
+	// The key is the caller's, whichever Thread it names, so it is taken before
+	// a Task is made in one. A repeat finds that Task and its call below.
+	if let Some(once) = &once {
+		request_keys::claim(&mut **access.tx, &tenant, node.as_str(), once).await?;
+	}
+	let key = once.map(|once| once.id.to_string());
+	let thread = thread_of(access, scope, input.thread_id.as_ref()).await?;
 	let task = mutations::create_task(
 		&mut crate::bootstrap::thread_mutations(access, &f.store),
 		thread,
 		&aidash_domain::NewTask {
 			task_model: None,
 			title: input.title.clone(),
-			description: input.prompt.clone(),
+			description: description(&input.prompt, output_schema.as_ref()),
 			goal: Some(input.prompt.clone()),
 			requirements: json!({}),
 			dependencies: vec![],
@@ -260,7 +281,6 @@ async fn create(
 	if access.thread_node(thread).await? != *node {
 		return Err(Error::Invalid("the Thread belongs to another Node".into()));
 	}
-	let request_digest = request_digest(input, event_key.as_deref());
 	let draft_digest = match &target {
 		Target::Generated { digest, .. } => digest.clone(),
 		Target::Registry(_) => None,
@@ -639,18 +659,27 @@ mod tests {
 
 	#[rstest]
 	fn a_key_names_one_agent_or_policy() {
-		let of = |agent, policy| request_digest(&input(agent, policy, None), Some("done"));
+		let of = |agent, policy| request(&input(agent, policy, None), Some("done"));
 		let first = of(Some("writer@1.0.0"), None);
 		assert_eq!(first, of(Some("writer@1.0.0"), None));
 		for other in [
 			of(Some("writer@1.1.0"), None),
 			of(Some("reviewer@1.0.0"), None),
 			of(None, Some("writer@1.0.0")),
-			request_digest(&input(Some("writer@1.0.0"), None, None), Some("later")),
+			request(&input(Some("writer@1.0.0"), None, None), Some("later")),
 		] {
 			assert_ne!(first, other);
 		}
 		assert_ne!(of(None, Some("drafts")), of(None, Some("reviews")));
+	}
+
+	#[rstest]
+	fn the_agent_reads_the_schema_its_answer_must_match() {
+		let schema = json!({"type": "object", "required": ["total"]});
+		let shown = description("Add them up.", Some(&schema));
+		assert!(shown.starts_with("Add them up.\n\n"), "{shown}");
+		assert!(shown.ends_with(&schema.to_string()), "{shown}");
+		assert_eq!(description("Add them up.", None), "Add them up.");
 	}
 
 	#[rstest]

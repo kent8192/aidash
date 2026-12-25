@@ -647,14 +647,24 @@ pub(crate) async fn bind_execution(
 	}
 }
 
-/// Records that the command goes to the Runner now. False when it went there
-/// before, so its outcome may already exist.
+/// Whether a command may go to the Runner.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Dispatch {
+	/// It goes there now, for the first time.
+	First,
+	/// It went there before, so its outcome may already exist.
+	Repeated,
+	/// The call ended meanwhile, so nothing may be sent.
+	Ended(Box<InvocationRecord>),
+}
+
+/// Records that the command goes to the Runner now, unless its call ended.
 pub(crate) async fn mark_dispatched(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 	at: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Dispatch> {
 	let marked = native::query(
 		&Query::update()
 			.table(Alias::new("script_tool_invocations"))
@@ -668,7 +678,17 @@ pub(crate) async fn mark_dispatched(
 	.execute(&mut *tx)
 	.await?
 	.rows_affected();
-	Ok(marked == 1)
+	if marked == 1 {
+		return Ok(Dispatch::First);
+	}
+	let record = get_invocation(tx, tenant, id)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("script tool invocation {id}")))?;
+	Ok(if record.status.is_terminal() {
+		Dispatch::Ended(Box::new(record))
+	} else {
+		Dispatch::Repeated
+	})
 }
 
 /// The invocation a script-runner Task was made for. A Tool call an Agent
@@ -1249,33 +1269,60 @@ pub(crate) async fn finish_invocation(
 	ending: Ending<'_>,
 	ended_at: DateTime<Utc>,
 ) -> Result<Option<InvocationRecord>> {
+	finish(tx, tenant, id, ending, ended_at, false).await
+}
+
+/// Ends a `running` invocation as refused if nobody has sent its command.
+/// `None` when it had ended, or when another worker sent it: only the Runner
+/// knows how that one ends.
+pub(crate) async fn refuse_unsent(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+	reason: &str,
+	ended_at: DateTime<Utc>,
+) -> Result<Option<InvocationRecord>> {
+	let refused = Ending::without_output(InvocationStatus::Refused, Some(reason));
+	finish(tx, tenant, id, refused, ended_at, true).await
+}
+
+async fn finish(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+	ending: Ending<'_>,
+	ended_at: DateTime<Utc>,
+	only_unsent: bool,
+) -> Result<Option<InvocationRecord>> {
 	if !ending.status.is_terminal() {
 		return Err(Error::Invalid(
 			"finish_invocation requires a terminal status".into(),
 		));
 	}
-	let affected = native::query(
-		&Query::update()
-			.table(Alias::new("script_tool_invocations"))
-			.value_expr(Alias::new("status"), Expr::value(ending.status.as_str()))
-			.value_expr(Alias::new("output"), Expr::value(ending.output.cloned()))
-			.value_expr(
-				Alias::new("error"),
-				Expr::value(ending.error.map(str::to_owned)),
-			)
-			.value_expr(
-				Alias::new("image_digest"),
-				Expr::value(ending.image_digest.map(str::to_owned)),
-			)
-			.value_expr(Alias::new("ended_at"), Expr::value(ended_at))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?
-	.rows_affected();
+	let mut update = Query::update();
+	update
+		.table(Alias::new("script_tool_invocations"))
+		.value_expr(Alias::new("status"), Expr::value(ending.status.as_str()))
+		.value_expr(Alias::new("output"), Expr::value(ending.output.cloned()))
+		.value_expr(
+			Alias::new("error"),
+			Expr::value(ending.error.map(str::to_owned)),
+		)
+		.value_expr(
+			Alias::new("image_digest"),
+			Expr::value(ending.image_digest.map(str::to_owned)),
+		)
+		.value_expr(Alias::new("ended_at"), Expr::value(ended_at))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())));
+	if only_unsent {
+		update.and_where(Expr::col("dispatched_at").is_null());
+	}
+	let affected = native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
 	if affected == 0 {
 		return Ok(None);
 	}

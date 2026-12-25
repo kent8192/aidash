@@ -103,9 +103,9 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
-/// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
-/// when a `retained_bytes` ceiling is configured, ensuring collection writes
-/// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
+/// Acquires the per-Tenant retained-bytes quota lock when a `retained_bytes`
+/// ceiling is configured. Every Duty the caller tells is locked before it
+/// (ADR 0256).
 pub(crate) async fn lock_retained_quota_if_capped(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1008,18 +1008,19 @@ pub(crate) async fn deliver_topic(
 	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let mut delivered = Delivered::default();
 	let subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
-	if !subscribers.is_empty() {
-		lock_retained_quota_if_capped(tx, tenant).await?;
-	}
+	// Lock receiving Duties in duty_id order so seq follows commit order per
+	// Duty and latest_per_key cannot race. All of them come before the first
+	// event, whose storage check locks the Tenant's quota.
+	let mut receiving = Vec::new();
 	for sub in subscribers {
 		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 			continue;
 		}
-		// Lock receiving Duties in duty_id order so seq follows commit order per
-		// Duty and latest_per_key cannot race.
-		let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? else {
-			continue;
-		};
+		if let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? {
+			receiving.push((sub.trigger_id, duty));
+		}
+	}
+	for (trigger_id, duty) in receiving {
 		delivered.receivers += 1;
 		if has_event_id(tx, tenant, duty.id, event.event_id).await? {
 			continue;
@@ -1027,7 +1028,7 @@ pub(crate) async fn deliver_topic(
 		let row = DutyEvent {
 			id: Uuid::now_v7(),
 			duty_id: duty.id,
-			trigger_id: sub.trigger_id,
+			trigger_id,
 			seq: 0,
 			source: event.source,
 			topic: Some(event.topic.to_owned()),

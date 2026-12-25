@@ -26,6 +26,10 @@ use uuid::Uuid;
 /// Query parameters for paginated Script tool invocation history.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct InvocationsQuery {
+	/// Only the invocation with this ID, however old it is. The list is empty
+	/// when the reader may not see it or it belongs to another version.
+	#[serde(default)]
+	pub invocation: Option<Uuid>,
 	pub limit: Option<u64>,
 	#[serde(default)]
 	pub offset: u64,
@@ -215,13 +219,21 @@ pub async fn invocations(
 					};
 					let entry = catalog::entry(access, &reference, "registry.read").await?;
 					script_config(&entry)?;
-					let records = script_calls::visible_invocations(
-						access,
-						&reference,
-						query.offset,
-						query.limit,
-					)
-					.await?;
+					let records = match query.invocation {
+						Some(id) => script_calls::visible_invocation(access, &reference, id)
+							.await?
+							.into_iter()
+							.collect(),
+						None => {
+							script_calls::visible_invocations(
+								access,
+								&reference,
+								query.offset,
+								query.limit,
+							)
+							.await?
+						}
+					};
 					Ok(ScriptInvocationsResponse {
 						id,
 						version,

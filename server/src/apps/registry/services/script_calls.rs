@@ -474,6 +474,22 @@ pub(crate) async fn visible(access: &mut Access, record: &InvocationRecord) -> R
 	}
 }
 
+/// The call `id` of a version, if the reader may see it now.
+pub(crate) async fn visible_invocation(
+	access: &mut Access,
+	tool: &EntityRef,
+	id: Uuid,
+) -> Result<Option<InvocationRecord>> {
+	let tenant = access.identity.tenant.clone();
+	let Some(record) = script_tools::get_invocation(&mut **access.tx, &tenant, id)
+		.await?
+		.filter(|record| record.tool_id == tool.id && record.tool_version == tool.version)
+	else {
+		return Ok(None);
+	};
+	Ok(visible(access, &record).await?.then_some(record))
+}
+
 /// The calls of a version the reader may see now, newest first. The page is cut
 /// after the check, so a hidden call neither shows nor leaves a gap.
 pub(crate) async fn visible_invocations(

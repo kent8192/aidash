@@ -1272,6 +1272,12 @@ class ScriptSdkTest(unittest.TestCase):
         # Schema edge cases: bool != int, enum strictness, $ref, uniqueItems, oneOf, additionalProperties
         with self.assertRaises(aidash.SchemaValidationError):
             validate_json_schema(True, {"type": "integer"})
+        # As on the server, a number without a fraction is an integer.
+        for whole in (1, 1.0, -2e3):
+            validate_json_schema(whole, {"type": "integer"})
+        for other in (1.5, float("inf"), float("nan"), "1"):
+            with self.assertRaises(aidash.SchemaValidationError):
+                validate_json_schema(other, {"type": "integer"})
         with self.assertRaises(aidash.SchemaValidationError):
             validate_json_schema(True, {"const": 1})
         with self.assertRaises(aidash.SchemaValidationError):

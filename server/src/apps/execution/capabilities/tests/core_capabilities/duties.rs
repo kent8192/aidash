@@ -2737,6 +2737,120 @@ async fn a_duty_runs_the_script_tool_it_names_as_its_router(
 	);
 	assert_eq!(input["event"]["check_run"]["conclusion"], "failure");
 	assert_eq!(input["trigger"]["kind"], "webhook");
+	// Whoever follows one call asks for it by its ID, and an unknown one or one
+	// of another tool is simply not there.
+	approved_script_tool(&c, "route-cd").await;
+	let call: Uuid =
+		sqlx::query_scalar("SELECT id FROM script_tool_invocations WHERE task_id = $1")
+			.bind(task)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	for (tool, asked, found) in [
+		("route-ci", call, vec![call]),
+		("route-ci", Uuid::new_v4(), vec![]),
+		("route-cd", call, vec![]),
+	] {
+		let path = format!("/api/registry/{tool}/1.0.0/script/invocations?invocation={asked}");
+		let (status, page) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		assert_eq!(status, 200, "{page}");
+		let ids: Vec<Uuid> = page["invocations"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|record| serde_json::from_value(record["id"].clone()).unwrap())
+			.collect();
+		assert_eq!(ids, found, "{tool} {page}");
+	}
+	c.close().await;
+}
+
+async fn app_api(c: &CoreFixture, query: &str, variables: Value) -> Value {
+	let body = json!({"query": query, "variables": variables});
+	let (status, answer) = request(&c.app, &c.token, "POST", "/api/app", body).await;
+	assert_eq!(status, 200, "{answer}");
+	answer
+}
+
+/// Every Duty an event reaches is locked before the Tenant's storage quota,
+/// also when the quota is limited and so has to be locked (ADR 0256).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_app_event_reaches_two_duties_of_a_tenant_with_a_storage_limit(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").into_string();
+	let thread = thread(&c).await;
+	let mut duties = vec![];
+	for title in ["Subscriber A", "Subscriber B"] {
+		let mut body = definition(title, 3600);
+		body.as_object_mut().unwrap().remove("trigger");
+		let duty = register(&c, thread, body).await;
+		let duty: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+		let on = json!({"kind": "topic", "node": node, "topic": "board.changed"});
+		add_trigger(&c, duty, on).await;
+		duties.push(duty);
+	}
+	intake_fixtures::set_retained_bytes_limit(&c, Some(1_000)).await;
+	let sent = app_api(
+		&c,
+		"mutation($n: String!) { emitEvent(node: $n, topic: \"board.changed\", payload: {ok: true}) { receivers } }",
+		json!({"n": node}),
+	)
+	.await;
+	assert_eq!(sent["data"]["emitEvent"]["receivers"], 2, "{sent}");
+	for duty in duties {
+		assert_eq!(events_of(&c, duty).await.len(), 1);
+	}
+	c.close().await;
+}
+
+/// A key names one Agent request of its caller, whichever Thread it is made in,
+/// and the Agent is told the schema its answer is checked against.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_agent_request_happens_once_under_its_key(#[future] capability_fixture: CoreFixture) {
+	let c = capability_fixture.await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").into_string();
+	let (first, second) = (
+		intake_fixtures::fresh_empty_thread(&c).await,
+		intake_fixtures::fresh_empty_thread(&c).await,
+	);
+	let start = async |thread: Uuid, schema: Value| {
+		app_api(
+			&c,
+			"mutation($i: ScriptAgentCallInput!) { startAgent(input: $i) { taskId status } }",
+			json!({"i": {
+				"node": node, "agent": "research@1.1.0", "title": "Add", "prompt": "Add them up.",
+				"outputSchema": schema, "eventKey": "sum", "threadId": thread, "idempotencyKey": "k",
+			}}),
+		)
+		.await
+	};
+	let schema = json!({"type": "object", "required": ["total"]});
+	let started = start(first, schema.clone()).await;
+	let task = started["data"]["startAgent"]["taskId"].clone();
+	assert!(task.is_string(), "{started}");
+	assert_eq!(start(first, schema.clone()).await, started);
+	for other in [
+		start(second, schema.clone()).await,
+		start(first, json!({"type": "array"})).await,
+	] {
+		assert_eq!(
+			other["errors"][0]["extensions"]["code"], "CONFLICT",
+			"{other}"
+		);
+	}
+	let made: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE thread_id = ANY($1)")
+		.bind([first, second])
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(made, 1);
+	let shown = intake_fixtures::task_description(&c, serde_json::from_value(task).unwrap()).await;
+	assert!(shown.starts_with("Add them up."), "{shown}");
+	assert!(shown.contains(&schema.to_string()), "{shown}");
 	c.close().await;
 }
 
