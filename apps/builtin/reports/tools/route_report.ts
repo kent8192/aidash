@@ -7,18 +7,15 @@
  * answer to the Duty is always `drop` or `act`.
  */
 
+import type { AppApi } from "../api/client.ts";
+import { managedCollection, readCollections } from "../api/collections.ts";
 import {
-  type AppApiClient,
-  AppApiError,
   CONTEXT_QUERY,
-  loadReport,
-  managedCollection,
   type RawContext,
   type RawDuty,
-  readCollections,
   readKind,
-  readOwnRecords,
-} from "./app_data.ts";
+} from "../api/kinds.ts";
+import { loadReport, readOwnRecords } from "../api/report.ts";
 import {
   compareItems,
   FOLLOW_TOPIC_PREFIX,
@@ -28,9 +25,10 @@ import {
   initialRouterState,
   ownFollow,
   type RouterState,
-} from "./follow.ts";
-import { type Messages, messages } from "./i18n.ts";
-import { accumulates, DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
+} from "../domain/follow.ts";
+import { AppApiError } from "../lib/app_api.ts";
+import { type Messages, messages } from "../domain/i18n.ts";
+import { accumulates, DEFAULT_PLACEMENT_SETTINGS } from "../domain/logic.ts";
 
 const MAX_LISTED_CHANGES = 6;
 const MAX_RACES = 5;
@@ -103,7 +101,7 @@ interface StoredFollow {
 }
 
 async function findFollow(
-  client: AppApiClient,
+  client: AppApi,
   trigger: RouterInput["trigger"],
 ): Promise<{ follow: StoredFollow | null; topicTriggerId: string }> {
   const [{ me }, { settings }, duties] = await Promise.all([
@@ -155,7 +153,7 @@ async function findFollow(
 
 /** Writes the Router's state; returns false when another firing was faster. */
 async function saveState(
-  client: AppApiClient,
+  client: AppApi,
   follow: StoredFollow,
   router: RouterState,
 ): Promise<boolean> {
@@ -186,7 +184,7 @@ async function saveState(
 }
 
 /** The Report as the follow's page shows it, pace threshold included. */
-function loadFollowed(client: AppApiClient, data: FollowData, now: Date) {
+function loadFollowed(client: AppApi, data: FollowData, now: Date) {
   return loadReport(client, {
     now,
     settings: {
@@ -201,7 +199,7 @@ function loadFollowed(client: AppApiClient, data: FollowData, now: Date) {
 
 /** Rings the follower's bell, once per `key` however often it is sent. */
 async function ring(
-  client: AppApiClient,
+  client: AppApi,
   { data }: StoredFollow,
   m: Messages,
   { count, key }: { count: number; key: string },
@@ -226,7 +224,7 @@ async function ring(
 
 export async function routeReport(
   input: RouterInput,
-  client: AppApiClient,
+  client: AppApi,
   now: Date,
 ): Promise<RouterAction> {
   for (let race = 0; race < MAX_RACES; race += 1) {
@@ -239,7 +237,7 @@ export async function routeReport(
 /** Null when the follow changed meanwhile: nothing is decided then. */
 async function routeOnce(
   input: RouterInput,
-  client: AppApiClient,
+  client: AppApi,
   now: Date,
 ): Promise<RouterAction | null> {
   const { follow, topicTriggerId } = await findFollow(client, input.trigger);
@@ -326,7 +324,7 @@ async function routeOnce(
  * of the interval, and those that follow wait for it without moving it.
  */
 async function openBatch(
-  client: AppApiClient,
+  client: AppApi,
   follow: StoredFollow,
   minutes: number,
   now: Date,

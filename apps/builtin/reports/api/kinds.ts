@@ -1,0 +1,218 @@
+/** Aidash's own data, by kind, and the people in view. */
+
+import type { PersonInfo } from "../domain/logic.ts";
+import {
+  type AppApi,
+  isPlainObject,
+  type Page,
+  PAGE_SIZE,
+  readAll,
+} from "./client.ts";
+
+const SORT_BY_ID = `[{ field: "id", valueType: TEXT, direction: ASC }]`;
+
+/** Query text and row fields of each Aidash data kind Reports reads. */
+const KIND_FIELDS = {
+  decisions:
+    "id kind node cardThreadId cardNumber waitingSince waitingSeconds link",
+  tasks:
+    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment",
+  duties:
+    "id node name enabled halt requester triggers { id kind topic everySeconds }",
+  runs: "id taskId endedAt costNanocredits unpricedCalls",
+  spend:
+    "id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits spentNanocredits standing",
+} as const;
+
+export function readKind<T extends { id: string }>(
+  client: AppApi,
+  kind: keyof typeof KIND_FIELDS,
+  filter: Record<string, unknown> | null = null,
+): Promise<T[]> {
+  const query = `query Reports_${kind}($limit: Int, $offset: Int, $filter: JSON) {
+    ${kind}(limit: $limit, offset: $offset, filter: $filter, sort: ${SORT_BY_ID}) {
+      items { ${KIND_FIELDS[kind]} }
+      total
+    }
+  }`;
+  return readAll<T>(
+    kind,
+    (item) => item.id,
+    async (limit, offset) =>
+      (
+        await client.graphql<Record<string, Page<T>>>(query, {
+          limit,
+          offset,
+          filter,
+        })
+      )[kind],
+  );
+}
+
+interface RawMember {
+  subject: string;
+  displayName: string | null;
+  nodeRoles: unknown;
+  isTenantAdministrator: boolean;
+}
+
+interface RawAgent {
+  node: string;
+  id: string;
+  version: string;
+  name: unknown;
+}
+
+const PEOPLE_QUERY = `query Reports_people($limit: Int, $offset: Int) {
+  people(limit: $limit, offset: $offset) {
+    members { subject displayName nodeRoles isTenantAdministrator }
+    agents { node id version name }
+  }
+}`;
+
+/** People come without a total, so a short page is the only end there is. */
+export async function readPeople(
+  client: AppApi,
+  locale: string,
+): Promise<PersonInfo[]> {
+  const people = new Map<string, PersonInfo>();
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const { people: page } = await client.graphql<{
+      people: { members: RawMember[]; agents: RawAgent[] };
+    }>(PEOPLE_QUERY, { limit: PAGE_SIZE, offset });
+    for (const agent of page.agents) {
+      if (people.has(agent.id)) continue;
+      people.set(agent.id, {
+        id: agent.id,
+        displayName: localizedText(agent.name, locale, agent.id),
+        kind: "agent",
+        isTenantAdmin: false,
+        nodeRoles: {},
+      });
+    }
+    for (const member of page.members) {
+      people.set(member.subject, {
+        id: member.subject,
+        displayName: member.displayName?.trim() || member.subject,
+        kind: "member",
+        isTenantAdmin: member.isTenantAdministrator === true,
+        nodeRoles: parseNodeRoles(member.nodeRoles),
+      });
+    }
+    if (page.members.length < PAGE_SIZE && page.agents.length < PAGE_SIZE) {
+      return [...people.values()];
+    }
+  }
+}
+
+function parseNodeRoles(raw: unknown): Record<string, string> {
+  if (!isPlainObject(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" && entry[1].trim() !== "",
+    ),
+  );
+}
+
+function localizedText(
+  value: unknown,
+  locale: string,
+  fallback: string,
+): string {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (isPlainObject(value)) {
+    for (const key of [locale, locale.split("-")[0], "en"]) {
+      const text = value[key];
+      if (typeof text === "string" && text.trim()) return text.trim();
+    }
+    const any = Object.values(value).find(
+      (text) => typeof text === "string" && text.trim(),
+    );
+    if (typeof any === "string") return any.trim();
+  }
+  return fallback;
+}
+
+export const CONTEXT_QUERY = `query Reports_context {
+  settings {
+    viewer { subject displayName timeZone locale }
+    tenant { name label defaultTimeZone }
+    nodes { name isDefault }
+  }
+}`;
+
+export interface RawContext {
+  settings: {
+    viewer: {
+      subject: string;
+      displayName: string | null;
+      timeZone: string | null;
+      locale: string | null;
+    };
+    tenant: {
+      name: string;
+      label: string | null;
+      defaultTimeZone: string | null;
+    };
+    nodes: Array<{ name: string; isDefault: boolean }>;
+  };
+}
+
+export interface RawDecision {
+  id: string;
+  kind: string;
+  node: string | null;
+  cardThreadId: string | null;
+  cardNumber: number | null;
+  waitingSeconds: number;
+  link: string | null;
+}
+
+export interface RawTask {
+  id: string;
+  threadId: string;
+  node: string;
+  threadTitle: string;
+  cardNumber: number | null;
+  parentId: string | null;
+  title: string;
+  status: string;
+  kanbanColumn: string | null;
+  startedByDuty: string | null;
+  goalJudgment: string | null;
+}
+
+export interface RawDuty {
+  id: string;
+  node: string;
+  name: string;
+  enabled: boolean;
+  halt: string | null;
+  requester: string;
+  triggers: Array<{
+    id: string | null;
+    kind: string;
+    topic: string | null;
+    everySeconds: number | null;
+  }>;
+}
+
+export interface RawRun {
+  id: string;
+  taskId: string;
+  endedAt: string | null;
+  costNanocredits: number;
+  unpricedCalls: number;
+}
+
+export interface RawBudget {
+  id: string;
+  scopeKind: string;
+  scopeRef: string;
+  period: string;
+  softLimitNanocredits: number | null;
+  hardLimitNanocredits: number | null;
+  spentNanocredits: number;
+  standing: string;
+}

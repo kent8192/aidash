@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type FrameLocator, type Page } from "@playwright/test";
-import { createAppApiClient } from "../../apps/builtin/reports/app_data.ts";
-import { REPORT_SECTION_ORDER } from "../../apps/builtin/reports/logic.ts";
-import { routeReport } from "../../apps/builtin/reports/router.ts";
+import { REPORT_SECTION_ORDER } from "../../apps/builtin/reports/domain/logic.ts";
+import { routeReport } from "../../apps/builtin/reports/tools/route_report.ts";
 import { createHandler } from "../../apps/builtin/reports/server.ts";
 import {
   createFakeTenant,
@@ -11,14 +10,15 @@ import {
   MEASURE_TOOL,
   PLACEMENT_ID,
   viaReports,
-} from "../../apps/builtin/reports/testing/fake_app_api.ts";
+} from "../../apps/builtin/reports/tests/support/fake_app_api.ts";
 import {
   addDuty,
   addKgi,
   addKpi,
   addMeasurement,
   addTask,
-} from "../../apps/builtin/reports/testing/harness.ts";
+  appApi,
+} from "../../apps/builtin/reports/tests/support/harness.ts";
 import { installBearerDashboard } from "./auth-fixture";
 import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
 
@@ -28,7 +28,7 @@ import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
  * The iframe runs what ships: the handler, the static files, the Report Router
  * and htmx from the CDN the page names. Only Aidash itself is replaced, by an
  * App API that keeps versioned Records and parses the app's real queries
- * (`apps/builtin/reports/testing/fake_app_api.ts`).
+ * (`apps/builtin/reports/tests/support/fake_app_api.ts`).
  */
 
 const REPORTS_ORIGIN = `https://${PLACEMENT_ID}.aidashusercontent.app`;
@@ -523,11 +523,7 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
         trigger: { id: "t-topic", kind: "topic" },
         open_tasks: [],
       },
-      createAppApiClient({
-        apiUrl: "http://api.test/",
-        token: "router-alice",
-        fetch: api.fetch,
-      }),
+      appApi(api, "router-alice"),
       new Date(api.now),
     );
   const bell = page.getByRole("button", { name: "Notifications", exact: true });

@@ -456,3 +456,9 @@ export async function initialRouterState(
     pending: null,
   };
 }
+
+/** One of the viewer's follows, with the Record it is stored in. */
+export interface OwnFollow {
+  record: RecordEntry<Record<string, unknown>>;
+  data: FollowData;
+}

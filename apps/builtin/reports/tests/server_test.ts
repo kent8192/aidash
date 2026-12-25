@@ -1,23 +1,28 @@
 /**
  * Drives the shipped Reports handler against an in-memory App API that parses
- * its real queries (`testing/fake_app_api.ts`).
+ * its real queries (`support/fake_app_api.ts`).
  */
 
-import { builtinVersionId } from "./testing/builtin_version.ts";
-import { REPORTS_APP_VERSION_IDS } from "./history.ts";
-import { buildReport, REPORT_SECTION_ORDER } from "./logic.ts";
+import { builtinVersionId } from "./support/builtin_version.ts";
+import { REPORTS_APP_VERSION_IDS } from "../domain/history.ts";
+import {
+  buildReport,
+  DEFAULT_PLACEMENT_SETTINGS,
+  REPORT_SECTION_ORDER,
+} from "../domain/logic.ts";
 import {
   createFakeTenant,
   type FakeCaller,
   MEASURE_TOOL,
   viaReports,
-} from "./testing/fake_app_api.ts";
+} from "./support/fake_app_api.ts";
 import {
   addDuty,
   addKgi,
   addKpi,
   addMeasurement,
   addTask,
+  appApi,
   assert,
   assertEquals,
   assertIncludes,
@@ -26,9 +31,8 @@ import {
   openRequests,
   section,
   visit,
-} from "./testing/harness.ts";
-import { createAppApiClient, loadReport } from "./app_data.ts";
-import { DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
+} from "./support/harness.ts";
+import { loadReport } from "../api/report.ts";
 
 const script = (subject: string): FakeCaller => ({
   subject,
@@ -81,7 +85,7 @@ Deno.test(
   "a request without a viewer token is refused, and no token leaks into an error",
   async () => {
     const api = createFakeTenant();
-    const { createHandler } = await import("./server.ts");
+    const { createHandler } = await import("../server.ts");
     const bare = await createHandler({ fetch: api.fetch })(
       new Request("https://reports.test/view"),
     );
@@ -105,7 +109,7 @@ Deno.test(
   "the app knows its own writes by the version id Aidash derives for it",
   async () => {
     const manifest = JSON.parse(
-      await Deno.readTextFile(new URL("app.json", import.meta.url)),
+      await Deno.readTextFile(new URL("../app.json", import.meta.url)),
     );
     const id = await builtinVersionId(manifest.id, manifest.version);
     assert(REPORTS_APP_VERSION_IDS.has(id), `add ${id} for this release`);
@@ -736,14 +740,10 @@ Deno.test("each Goal judgment is counted, and what is met folds", async () => {
       goalJudgment,
     });
   }
-  const report = await loadReport(
-    createAppApiClient({
-      apiUrl: "http://api.test/",
-      token: "viewer-dave",
-      fetch: api.fetch,
-    }),
-    { now: api.now, settings: DEFAULT_PLACEMENT_SETTINGS },
-  );
+  const report = await loadReport(appApi(api, "viewer-dave"), {
+    now: api.now,
+    settings: DEFAULT_PLACEMENT_SETTINGS,
+  });
   assertEquals(
     [...report.tasks]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -1298,14 +1298,10 @@ Deno.test("every kind is read past the first page", async () => {
     });
   }
   const last = addKgi(api, "eng", { ownerId: "p1000" });
-  const loaded = await loadReport(
-    createAppApiClient({
-      apiUrl: "http://api.test/",
-      token: "viewer-dave",
-      fetch: api.fetch,
-    }),
-    { now: api.now, settings: DEFAULT_PLACEMENT_SETTINGS },
-  );
+  const loaded = await loadReport(appApi(api, "viewer-dave"), {
+    now: api.now,
+    settings: DEFAULT_PLACEMENT_SETTINGS,
+  });
   const { report } = loaded;
   assertEquals(
     report.dutyFinishedTasks.find((d) => d.dutyId === "d1")?.finishedCount,

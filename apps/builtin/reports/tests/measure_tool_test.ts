@@ -9,7 +9,7 @@ import {
   type FakeCaller,
   MEASURE_TOOL,
   viaReports,
-} from "./testing/fake_app_api.ts";
+} from "./support/fake_app_api.ts";
 import {
   addDuty,
   addKgi,
@@ -21,10 +21,11 @@ import {
   assertIncludes,
   card,
   visit,
-} from "./testing/harness.ts";
+} from "./support/harness.ts";
 
-const TOOL = new URL("./tools/measure_throughput.py", import.meta.url).pathname;
-const SDK = new URL("../../../runner/sdk/python", import.meta.url).pathname;
+const TOOL = new URL("../tools/measure_throughput.py", import.meta.url)
+  .pathname;
+const SDK = new URL("../../../../runner/sdk/python", import.meta.url).pathname;
 const MINUTE = 60_000;
 /** The SDK's name for a batch of writes. */
 const BATCH = "BatchWriteRecords";
@@ -59,6 +60,11 @@ async function run(
   subject: string,
   input: { node: string; indicator_id: string; indicator_kind: "kgi" | "kpi" },
 ): Promise<{ code: number; result: Record<string, unknown> }> {
+  // The measurement Duty runs in the Node of its indicator.
+  api.callers.set(`measure-${subject}`, {
+    ...script(subject),
+    runNode: input.node,
+  });
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (request) => api.fetch(request),
@@ -129,6 +135,31 @@ Deno.test(
     // Again within 15 minutes: nothing is counted twice.
     assertEquals((await run(api, "bob", input)).result.status, "skipped");
     assertEquals(values(api).length, 1);
+  },
+);
+
+Deno.test(
+  "a Tenant KGI counts the Tasks of every Node its setter reads",
+  async () => {
+    const api = tenant();
+    const kgi = addKgi(
+      api,
+      "default",
+      { scope: "tenant", period: "cumulative" },
+      viaReports("alice"),
+      ago(api, 60 * 24 * 40),
+    );
+    addTask(api, "1", "default", { endedAt: ago(api, 60) });
+    addTask(api, "2", "eng", { endedAt: ago(api, 60) });
+    addTask(api, "3", "eng", { endedAt: ago(api, 90) });
+    const { result } = await run(api, "alice", {
+      node: "default",
+      indicator_id: kgi,
+      indicator_kind: "kgi",
+    });
+    assertEquals([result.status, result.value], ["ok", 3]);
+    // What it writes stays with the KGI.
+    assertEquals([values(api, "default").length, values(api).length], [1, 0]);
   },
 );
 

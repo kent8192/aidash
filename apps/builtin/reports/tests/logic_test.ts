@@ -1,5 +1,5 @@
-import { evaluatePace, resolvePeriodBounds } from "./logic.ts";
-import { assertEquals } from "./testing/harness.ts";
+import { evaluatePace, resolvePeriodBounds } from "../domain/logic.ts";
+import { assertEquals } from "./support/harness.ts";
 
 Deno.test(
   "pace evaluation handles normal, lower-is-better, cumulative no-deadline, and latest-value rules",

@@ -2,7 +2,7 @@
  * An in-memory App API for the tests of Reports.
  *
  * It parses the queries Reports really sends and answers with the server's
- * rules: views, roles, merge patches, versions, provenance, expected versions,
+ * rules: views, roles, the Node of a Run, merge patches, versions, provenance, expected versions,
  * atomic batches and pages. A field or argument the fixture does not know fails
  * the request, so a test cannot pass on a query Aidash would refuse.
  *
@@ -153,6 +153,11 @@ export interface FakeCaller {
   appVersionId?: string;
   scriptToolVersion?: string;
   runId?: string;
+  /**
+   * The Node of the Run a Script tool's token works in: it changes nothing
+   * elsewhere, and only a built-in app's tool reads elsewhere (ADR 0249).
+   */
+  runNode?: string;
   placement?: { placementId: string; node: string | null; settings: Obj };
 }
 
@@ -581,7 +586,17 @@ export class FakeAppApi {
     return this.members.find((m) => m.subject === subject);
   }
 
+  /** Whether the Run behind the token, if one is, reaches `node`. */
+  private runReaches(caller: FakeCaller, node: string, reads: boolean) {
+    return (
+      caller.runNode === undefined ||
+      caller.runNode === node ||
+      (reads && (caller.scriptToolVersion ?? "").startsWith("aidash."))
+    );
+  }
+
   private canRead(caller: FakeCaller, node: string): boolean {
+    if (!this.runReaches(caller, node, true)) return false;
     const member = this.member(caller.subject);
     return Boolean(member?.isTenantAdministrator || member?.nodeRoles[node]);
   }
@@ -591,6 +606,9 @@ export class FakeAppApi {
     node: string,
     need: "read" | "use" | "administer",
   ) {
+    if (!this.runReaches(caller, node, need === "read")) {
+      throw new Refusal("FORBIDDEN", `This Run does not ${need} ${node}.`);
+    }
     const member = this.member(caller.subject);
     const role = member?.isTenantAdministrator
       ? "admin"
@@ -1017,10 +1035,13 @@ export function createFakeTenant(
     api.callers.set(`measure-${subject}`, {
       subject,
       scriptToolVersion: MEASURE_TOOL,
+      runNode: "eng",
     });
     api.callers.set(`router-${subject}`, {
       subject,
       scriptToolVersion: "aidash.reports.report-router@1.0.0",
+      // Report Duties live in the Tenant's default Node (ADR 0251).
+      runNode: "default",
     });
   }
   api.scriptTools = [

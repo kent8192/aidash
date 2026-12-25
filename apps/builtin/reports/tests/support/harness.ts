@@ -1,6 +1,8 @@
 /** Drives the shipped handler against the in-memory App API. */
 
-import { createHandler } from "../server.ts";
+import { type AppApi, createAppApi } from "../../api/client.ts";
+import { AppApiClient } from "../../lib/app_api.ts";
+import { createHandler } from "../../server.ts";
 import {
   type FakeAppApi,
   type FakeCaller,
@@ -45,6 +47,31 @@ export interface Visitor {
   ): Promise<Reply>;
 }
 
+/**
+ * Markup without the line breaks and indentation the formatter gives the
+ * templates, so a test can name a tag or a text as one string.
+ */
+function compact(html: string): string {
+  return html
+    .replace(/<[a-z][^>]*>/g, (tag) =>
+      tag.replace(/\s+/g, " ").replace(/ >$/, ">"),
+    )
+    .replace(/([^>\s])\s*\n\s*(<(?:small|strong|span)\b)/g, "$1 $2")
+    .replace(/(<\/(?:small|strong|span)>)\s*\n\s*([^<\s])/g, "$1 $2")
+    .replace(/>\s*\n\s*/g, ">")
+    .replace(/\s*\n\s*</g, "<")
+    .replace(/\s*\n\s*/g, " ")
+    .replace(/(<\/[a-z0-9]+)\s+>/g, "$1>");
+}
+
+/** The App API as the holder of `token` sees it. */
+export function appApi(api: FakeAppApi, token: string): AppApi {
+  return createAppApi(
+    new AppApiClient({ apiUrl: "http://api.test/", fetch: api.fetch }),
+    token,
+  );
+}
+
 /** `subject` using Reports in a browser. */
 export function visit(api: FakeAppApi, subject: string): Visitor {
   const handler = createHandler({
@@ -58,7 +85,7 @@ export function visit(api: FakeAppApi, subject: string): Visitor {
     const response = await handler(
       new Request(`https://reports.test${path}`, { ...init, headers }),
     );
-    return { status: response.status, html: await response.text() };
+    return { status: response.status, html: compact(await response.text()) };
   };
   return {
     get: (path) => send(path, {}),

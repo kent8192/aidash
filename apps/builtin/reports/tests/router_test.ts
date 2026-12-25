@@ -3,32 +3,32 @@
  * the shipped page, a topic Trigger naming it, and the follower's own token.
  */
 
-import { createAppApiClient } from "./app_data.ts";
 import {
   parseRouterInput,
   type RouterAction,
   type RouterInput,
   routeReport,
-} from "./router.ts";
+} from "../tools/route_report.ts";
 import {
   createFakeTenant,
   type FakeAppApi,
   type FakeCaller,
   MEASURE_TOOL,
   viaReports,
-} from "./testing/fake_app_api.ts";
+} from "./support/fake_app_api.ts";
 import {
   addDuty,
   addKgi,
   addMeasurement,
   addTask,
+  appApi,
   assert,
   assertEquals,
   assertIncludes,
   visit,
-} from "./testing/harness.ts";
-import { buildReportRouter } from "./tools/build_report_router.ts";
-import { dueChecks } from "./tools/report_clock.ts";
+} from "./support/harness.ts";
+import { buildReportRouter } from "../tools/build_report_router.ts";
+import { dueChecks } from "../tools/report_clock.ts";
 
 const script = (subject: string): FakeCaller => ({
   subject,
@@ -82,11 +82,7 @@ function fire(
     parseRouterInput(
       JSON.stringify({ event: { task_id: "x" }, trigger, open_tasks: [] }),
     ),
-    createAppApiClient({
-      apiUrl: "http://api.test/",
-      token: `router-${subject}`,
-      fetch: api.fetch,
-    }),
+    appApi(api, `router-${subject}`),
     new Date(api.now),
   );
 }
@@ -489,6 +485,49 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "a Report Duty in the default Node hears of the Nodes its person reads, and no others",
+  async () => {
+    const { api, kgi } = await reportDuty();
+    const page = await visit(api, "carol").post("/follows", {
+      name: "Carol's",
+      mode: "all_followed",
+      every_time: "true",
+    });
+    assertEquals(page.status, 200);
+    const [follow] = api
+      .live("default", "follow")
+      .filter((r) => r.name === "Carol's");
+    addDuty(api, "d-carol", "default", "carol", {
+      triggers: [
+        {
+          id: "t-carol",
+          kind: "topic",
+          topic: `reports.follow.${follow.id}`,
+          everySeconds: null,
+        },
+      ],
+    });
+    const carol = () => fire(api, { id: "t-carol", kind: "topic" }, "carol");
+
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(await carol(), { action: "drop" });
+    assertEquals(
+      api.notices.map((n) => [n.subject, n.body]),
+      [["bob", "KGI Throughput: 65 tasks"]],
+    );
+
+    // Once bob may not read `eng`, what happens there is not told.
+    delete api.members.find((m) => m.subject === "bob")!.nodeRoles.eng;
+    addMeasurement(api, "eng", kgi, 7, script("dave"));
+    await fire(api);
+    assert(
+      !api.notices.slice(1).some((n) => /Throughput|72/.test(n.title + n.body)),
+    );
+  },
+);
+
 Deno.test("input without a trigger is refused", () => {
   for (const text of ["{}", "null", '{"trigger":{"id":1,"kind":"topic"}}']) {
     let message = "";
@@ -513,7 +552,7 @@ Deno.test(
   async () => {
     assertEquals(
       await Deno.readTextFile(
-        new URL("./tools/report_router.ts", import.meta.url),
+        new URL("../tools/report_router.ts", import.meta.url),
       ),
       await buildReportRouter(),
       "run `deno run --allow-read --allow-write tools/build_report_router.ts`",
@@ -539,7 +578,7 @@ Deno.test(
           "--no-config",
           "--allow-net=127.0.0.1",
           "--allow-env=AIDASH_API_URL,AIDASH_APP_TOKEN",
-          new URL("./tools/report_router.ts", import.meta.url).pathname,
+          new URL("../tools/report_router.ts", import.meta.url).pathname,
         ],
         env: {
           AIDASH_API_URL: `http://127.0.0.1:${server.addr.port}/`,

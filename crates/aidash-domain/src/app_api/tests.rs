@@ -305,7 +305,7 @@ fn the_shipped_apps_know_every_error_code() {
 		),
 		(
 			"reports",
-			include_str!("../../../../apps/builtin/reports/app_data.ts"),
+			include_str!("../../../../apps/builtin/reports/lib/app_api.ts"),
 		),
 	] {
 		let mapping = source
