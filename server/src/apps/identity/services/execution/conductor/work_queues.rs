@@ -1799,17 +1799,26 @@ async fn dispatch_queue_batch_at(
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
 	let mut proposed = queue_rt.runnable_snapshot();
-	let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
+	let admission = DispatchAdmission {
 		budget_refused: false,
 		capacity_waiting: queue_rt.capacity_waiting,
 		now,
-	}) else {
+	};
+	let readmit_id = proposed.next_readmittable_item(admission);
+	let dispatch_id = proposed.next_dispatch_item(admission);
+	let item_id = match (readmit_id, dispatch_id) {
+		(Some(r), Some(d)) => Some(if r < d { r } else { d }),
+		(Some(r), None) => Some(r),
+		(None, d) => d,
+	};
+	let Some(item_id) = item_id else {
 		return Ok(Vec::new());
 	};
 	// Reserve before creating Tasks or delivering to any recipient. All plan
 	// entries and queues, including a readmission, share this transaction.
 	admission::reserve_start(access).await?;
 	let rec = &proposed.items[&item_id];
+	let is_slot_parked = rec.slot_parked;
 	let entries = if rec.entries.is_empty() {
 		[rec.entry.clone()].into_iter().collect()
 	} else {
@@ -1944,6 +1953,10 @@ async fn dispatch_queue_batch_at(
 		}
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
 		existing_task
+	} else if is_slot_parked {
+		return Err(Error::Conflict(
+			"Parked item cannot spawn a new Task without Work Queue re-admission.".into(),
+		));
 	} else {
 		let primary_entry = entries.iter().next().cloned().unwrap_or_default();
 		let item_instruction = item_task_instruction(
@@ -5237,22 +5250,19 @@ async fn resolve_manifest_path(
 		.collect())
 }
 
-/// Machine tokens an External Agent Pod puts in its failure text. Free prose
-/// never classifies an item: only these exact tokens do (#1403 decision 15).
-const SIGN_IN_TOKEN: &str = "EXTERNAL_AGENT_SIGN_IN";
-const ALLOWANCE_TOKEN: &str = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";
-const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
-
 /// How a child Task ended, from what the completion recorded: the Goal judge's
-/// verdict, the Agent's declared outcome and the Harness failure, never the
-/// completion's prose.
+/// verdict, the Agent's declared outcome, and the Harness failure, never prose
+/// or string heuristics (ADR 0227 §6).
 ///
 /// - A completion that did not fail carries a terminal Goal verdict `met` (the
 ///   completion path refuses it otherwise): confirmed success.
 /// - A Goal verdict `impossible` or an Agent `could_not` is a logical failure.
 /// - A Task Aidash itself ended as failed (`harness_failure`) is an
-///   infrastructure failure: the item is retried, up to
-///   `MAX_ITEM_ATTEMPTS`.
+///   infrastructure failure: the item is retried, up to `MAX_ITEM_ATTEMPTS`.
+///
+/// ACP allowance outages are driven exclusively from typed
+/// [`aidash_domain::WaitingState::ExternalAgentAllowance`] transitions via
+/// [`allowance_outage_outcome`].
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	let text = completion.text.as_str();
 	if !completion.failed() {
@@ -5271,29 +5281,6 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 		.as_deref()
 		.filter(|reason| !reason.trim().is_empty())
 		.unwrap_or(text);
-	let carries = |token: &str| text.contains(token) || failure.contains(token);
-	let profile = || AcpProfileKey {
-		requester: "requester".into(),
-		harness: "external_agent".into(),
-	};
-	if carries(SIGN_IN_TOKEN) {
-		return ItemOutcome::AcpSignInRequired {
-			profile: profile(),
-			request_id: failure.to_owned(),
-		};
-	}
-	if carries(ALLOWANCE_TOKEN) {
-		return ItemOutcome::AcpAllowanceExhausted {
-			profile: profile(),
-			reset_at: None,
-			reason: failure.to_owned(),
-		};
-	}
-	if carries(DISCONNECT_TOKEN) {
-		return ItemOutcome::AcpUnknownDisconnect {
-			detail: failure.to_owned(),
-		};
-	}
 	if let Some(judgment) = completion
 		.verdict
 		.as_ref()
@@ -5314,6 +5301,206 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	ItemOutcome::TransientFailure {
 		error: failure.to_owned(),
 	}
+}
+
+/// Derives a typed ACP allowance outage outcome directly from canonical Run state
+/// rather than sniffing Completion prose or failure strings (ADR 0227 §6).
+pub(crate) fn allowance_outage_outcome(
+	profile: AcpProfileKey,
+	state: &aidash_domain::RunState,
+	reason: String,
+) -> Option<ItemOutcome> {
+	match state {
+		aidash_domain::RunState::Waiting(wait) => match wait.as_ref() {
+			aidash_domain::WaitingState::ExternalAgentAllowance { resets_at, .. } => {
+				Some(ItemOutcome::AcpAllowanceExhausted {
+					profile,
+					reset_at: resets_at.map(|at| at.to_rfc3339()),
+					reason,
+				})
+			}
+			_ => None,
+		},
+		_ => None,
+	}
+}
+
+/// True only when the item actively holds a Work Queue slot and is eligible for
+/// worker Activation (ADR 0226 §4 Prop 4, ADR 0227 §6).
+#[allow(dead_code)]
+pub(crate) fn item_eligible_for_activation(state: &Saved, queue: &str, item: &str) -> bool {
+	state
+		.state
+		.queues
+		.get(queue)
+		.is_some_and(|q| !q.state.is_ineligible_for_activation(item))
+}
+
+async fn has_pending_external_operation(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+) -> Result<bool> {
+	let found: Option<i32> = native::query_scalar(
+		&Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(found.is_some())
+}
+
+/// Records an Intervention on a running Work Queue item, returning its slot
+/// ONLY when all four ADR 0227 §6 safety invariants hold. Otherwise keeps the
+/// slot occupied while still surfacing the Intervention and feeding the
+/// separate system Intervention queue hold.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn park_paused_item_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	run: &Run,
+	intervention_id: Uuid,
+	generation: i64,
+	kind: aidash_domain::intervention::Kind,
+	reason: String,
+	side_effects_fenced: bool,
+) -> Result<bool> {
+	let item = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.ok_or(Error::NotFound("work queue item".into()))?
+		.clone();
+	let attempt_rec = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.attempts.get(item_id))
+		.and_then(|m| m.get(&item.attempts))
+		.cloned();
+	let external_op_pending = has_pending_external_operation(tx, run.id).await?;
+	let safety = aidash_domain::topology::journal::evaluate_slot_parking_safety(
+		run,
+		&item,
+		attempt_rec.as_ref(),
+		external_op_pending,
+		side_effects_fenced,
+	);
+	let task = item.child_task_id.ok_or(Error::Conflict(
+		"Work Queue item has no bound child Task.".into(),
+	))?;
+	let seq = state.state.sequence;
+	state
+		.change_in(
+			store,
+			tx,
+			JournalChange::InterventionParked {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				attempt: item.attempts,
+				task,
+				intervention_id,
+				generation,
+				kind,
+				reason,
+				safety,
+			},
+			format!("intervention-park:{queue_name}:{item_id}:g{generation}:{seq}"),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(q.state
+		.items
+		.get(item_id)
+		.is_some_and(|rec| rec.slot_parked))
+}
+
+/// Records human Resume authorization for a parked item without allocating a
+/// slot or activating the worker (ADR 0227 §6, ADR 0226 §4 Prop 4).
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn authorize_paused_item_resume_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	intervention_id: Uuid,
+	generation: i64,
+) -> Result<()> {
+	let item = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.state.items.get(item_id))
+		.ok_or(Error::NotFound("work queue item".into()))?
+		.clone();
+	let task = item.child_task_id.ok_or(Error::Conflict(
+		"Work Queue item has no bound child Task.".into(),
+	))?;
+	let seq = state.state.sequence;
+	state
+		.change_in(
+			store,
+			tx,
+			JournalChange::InterventionResumeAuthorized {
+				queue: queue_name.to_owned(),
+				item: item_id.to_owned(),
+				attempt: item.attempts,
+				task,
+				intervention_id,
+				generation,
+			},
+			format!("intervention-resume-auth:{queue_name}:{item_id}:g{generation}:{seq}"),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
+}
+
+/// Releases a single item from a scoped ACP `SharedOutageHold`, preserving
+/// ADR 0187 reset-vs-new-Task-input continuation semantics.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) async fn release_acp_outage_in_tx(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	item_id: &str,
+	attempt: u32,
+	dependency_scope: String,
+	generation: u64,
+	continuation: aidash_domain::topology::work_queue::OutageContinuation,
+) -> Result<()> {
+	let seq = state.state.sequence;
+	state
+		.change_in(
+			store,
+			tx,
+			JournalChange::HoldReleased {
+				queue: queue_name.to_owned(),
+				sign_in: false,
+				dependency_scope: Some(dependency_scope),
+				item: Some(item_id.to_owned()),
+				attempt: Some(attempt),
+				generation: Some(generation),
+				continuation: Some(continuation),
+			},
+			format!("hold-released:{queue_name}:{item_id}:a{attempt}:g{generation}:{seq}"),
+		)
+		.await?;
+	let q = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&q.state);
+	Ok(())
 }
 
 /// Before the worker fences its final answer, return an omitted loop decision
@@ -8338,12 +8525,24 @@ mod tests {
 			other => panic!("{other:?}"),
 		}
 
-		// Only the machine tokens reach the ACP outcomes.
+		// Completion prose and failure strings never trigger ACP outage/sign-in heuristics (ADR 0227 §6).
 		let mut sign_in = completion("");
 		sign_in.harness_failure = Some("EXTERNAL_AGENT_SIGN_IN: expired".into());
 		assert!(matches!(
 			classify_outcome(&sign_in),
-			ItemOutcome::AcpSignInRequired { .. }
+			ItemOutcome::TransientFailure { .. }
+		));
+		let mut allowance_str = completion("EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED");
+		allowance_str.harness_failure = Some("EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED".into());
+		assert!(matches!(
+			classify_outcome(&allowance_str),
+			ItemOutcome::TransientFailure { .. }
+		));
+		let mut disconnect_str = completion("EXTERNAL_AGENT_UNKNOWN_DISCONNECT");
+		disconnect_str.harness_failure = Some("EXTERNAL_AGENT_UNKNOWN_DISCONNECT".into());
+		assert!(matches!(
+			classify_outcome(&disconnect_str),
+			ItemOutcome::TransientFailure { .. }
 		));
 		let mut prose = completion("The subscription allowance is exhausted, shared outage");
 		prose.harness_failure = Some("subscription allowance exhausted".into());
@@ -8351,6 +8550,41 @@ mod tests {
 			classify_outcome(&prose),
 			ItemOutcome::TransientFailure { .. }
 		));
+		// Only typed WaitingState::ExternalAgentAllowance drives SharedOutageHold.
+		let profile = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		let reset = chrono::Utc::now();
+		let typed = allowance_outage_outcome(
+			profile.clone(),
+			&aidash_domain::RunState::Waiting(Box::new(
+				aidash_domain::WaitingState::ExternalAgentAllowance {
+					resets_at: Some(reset),
+					resume: Default::default(),
+				},
+			)),
+			"subscription window exhausted".into(),
+		);
+		assert!(matches!(
+			typed,
+			Some(ItemOutcome::AcpAllowanceExhausted {
+				profile: p,
+				reset_at: Some(_),
+				..
+			}) if p == profile
+		));
+		assert!(
+			allowance_outage_outcome(
+				profile,
+				&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Timer {
+					wake_at: reset,
+					resume: Default::default(),
+				})),
+				"not allowance".into(),
+			)
+			.is_none()
+		);
 	}
 
 	#[test]

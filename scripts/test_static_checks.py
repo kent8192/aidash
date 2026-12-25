@@ -1500,6 +1500,70 @@ class RunFsmGuardTests(unittest.TestCase):
                 errors = static_checks.check_run_fsm_guards(bad_tree.root)
                 self.assertTrue(any(expected in err for err in errors), errors)
 
+    def test_journal_outer_edges_guards(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/work_queues.rs",
+            "fn classify_outcome() {}\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs",
+            "pub(crate) fn seat_lifecycle_ended() -> bool { false }\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs",
+            "fn classify_recipient_admission() {}\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/execution/conductor/migration.rs",
+            "fn check_local_handoff_readiness() {}\n",
+        )
+        tree.write(
+            "crates/aidash-domain/src/topology/work_queue.rs",
+            "pub fn park_for_intervention(&mut self) { self.intervention_hold.on_intervention(); }\n",
+        )
+        self.assertEqual(static_checks.check_journal_outer_edges(tree.root), [])
+
+        for path, bad, expected in [
+            (
+                "server/src/apps/identity/services/execution/conductor/work_queues.rs",
+                'const ALLOWANCE_TOKEN: &str = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";\n',
+                "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED",
+            ),
+            (
+                "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs",
+                "pub(crate) fn run_is_terminal(phase: &str, control: &str) -> bool { false }\n",
+                "run_is_terminal",
+            ),
+            (
+                "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs",
+                "fn f(run: &Run) { if run.phase().is_terminal() {} }\n",
+                "input_admission",
+            ),
+            (
+                "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs",
+                "fn f(c: RunControl) { if c == RunControl::Paused { return BLOCKER_ENDED; } }\n",
+                "PAUSED as BLOCKER_ENDED",
+            ),
+            (
+                "server/src/apps/identity/services/execution/conductor/migration.rs",
+                "fn f(source: &Run) { if source.control != RunControl::Active {} }\n",
+                "derive_handoff_readiness",
+            ),
+            (
+                "crates/aidash-domain/src/topology/work_queue.rs",
+                "pub fn park_for_intervention(&mut self) { self.circuit_breaker.on_logical_failure(); }\n",
+                "circuit_breaker",
+            ),
+        ]:
+            with self.subTest(path=path, expected=expected):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                errors = static_checks.check_journal_outer_edges(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
+
 
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):

@@ -339,6 +339,45 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+		/// Scoped outage release fields (ADR 0187, ADR 0227 §6).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		dependency_scope: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		generation: Option<u64>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		continuation: Option<OutageContinuation>,
+	},
+	/// Record an Intervention on a running item, returning its slot only when
+	/// all four `SlotParkingSafety` invariants hold (ADR 0227 §6).
+	InterventionParked {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+		kind: crate::intervention::Kind,
+		reason: String,
+		safety: SlotParkingSafety,
+	},
+	/// Human Resume authorization for a parked item, separated from `Readmitted`
+	/// slot allocation and worker Activation (ADR 0227 §6, ADR 0226 §4 Prop 4).
+	InterventionResumeAuthorized {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+	},
+	/// Lift the separate Intervention queue hold without cancelling pending items.
+	InterventionHoldCleared {
+		queue: String,
+		reason: String,
 	},
 	/// A stop with the current decision for each protected or unavailable
 	/// Run. Replay uses these facts, never a later view of Run control.
@@ -853,6 +892,7 @@ mod queues;
 mod routing;
 mod send_hold;
 pub use effects::Effect;
+pub use queues::evaluate_slot_parking_safety;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
 

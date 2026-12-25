@@ -52,11 +52,13 @@ pub(super) async fn can_start(
 	creator: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	if !queue.state.can_start(super::DispatchAdmission {
-		budget_refused: false,
-		capacity_waiting: queue.capacity_waiting,
-		now,
-	}) || super::work_queue_signals::capacity_waiting(
+	if !queue
+		.state
+		.can_start_with_readmission(super::DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: queue.capacity_waiting,
+			now,
+		}) || super::work_queue_signals::capacity_waiting(
 		access.tx.native_mut(),
 		&access.identity.tenant,
 		&super::active_trees(queue),
@@ -74,11 +76,16 @@ pub(super) async fn can_start(
 }
 
 fn runnable(queue: &WorkQueueRuntime) -> usize {
-	queue.state.runnable_count_with_corrections(|id| {
+	let base = queue.state.runnable_count_with_corrections(|id| {
 		queue.executions.get(id).is_some_and(|exec| {
 			exec.phase == super::ItemPhase::WaitingForCorrection && !exec.pending_notices.is_empty()
 		})
-	})
+	});
+	if base == 0 && queue.state.has_new_task_input_readmission() {
+		1
+	} else {
+		base
+	}
 }
 
 pub(super) fn has_work(queue: &WorkQueueRuntime) -> bool {

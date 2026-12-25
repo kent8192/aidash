@@ -296,6 +296,8 @@ struct QueueDelta {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	circuit_broken: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	intervention_hold: Option<FieldChange<aidash_domain::topology::work_queue::InterventionHold>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	sign_in_hold: Option<FieldChange<SignInHold>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	outage_hold: Option<FieldChange<SharedOutageHold>>,
@@ -314,6 +316,7 @@ impl QueueDelta {
 			&& self.max_concurrency.is_none()
 			&& self.capacity_waiting.is_none()
 			&& self.circuit_broken.is_none()
+			&& self.intervention_hold.is_none()
 			&& self.sign_in_hold.is_none()
 			&& self.outage_hold.is_none()
 			&& self.counts_override.is_none()
@@ -445,6 +448,8 @@ struct RecordedQueue {
 	max_concurrency: Option<u32>,
 	capacity_waiting: bool,
 	circuit_broken: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	intervention_hold: Option<aidash_domain::topology::work_queue::InterventionHold>,
 	sign_in_hold: Option<SignInHold>,
 	outage_hold: Option<SharedOutageHold>,
 	counts_override: Option<QueueCounts>,
@@ -470,6 +475,9 @@ impl RecordedQueue {
 		}
 		if let Some(circuit_broken) = delta.circuit_broken {
 			self.circuit_broken = circuit_broken;
+		}
+		if let Some(change) = &delta.intervention_hold {
+			change.apply(&mut self.intervention_hold);
 		}
 		if let Some(change) = &delta.sign_in_hold {
 			change.apply(&mut self.sign_in_hold);
@@ -884,6 +892,18 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 				details.push("Pod capacity available".to_owned());
 			}
 		}
+		if let Some(FieldChange::Set(hold)) = &q.intervention_hold {
+			if hold.held {
+				details.push("intervention hold".to_owned());
+				if let Some(reason) = &hold.reason
+					&& !reason.trim().is_empty()
+				{
+					reasons.insert(truncate_chars(reason, 200));
+				}
+			}
+		} else if matches!(q.intervention_hold, Some(FieldChange::Clear)) {
+			details.push("intervention hold cleared".to_owned());
+		}
 		if let Some(FieldChange::Set(hold)) = &q.outage_hold {
 			details.push(format!("outage hold ({})", hold.dependency_scope));
 			if !hold.reason.trim().is_empty() {
@@ -1125,6 +1145,7 @@ pub(crate) async fn record_queues(
 				max_concurrency: FieldChange::diff(None, next_q.max_concurrency.as_ref()),
 				capacity_waiting: next_q.capacity_waiting.then_some(true),
 				circuit_broken: next_q.circuit_broken.then_some(true),
+				intervention_hold: FieldChange::diff(None, next_q.intervention_hold.as_ref()),
 				sign_in_hold: FieldChange::diff(None, next_q.sign_in_hold.as_ref()),
 				outage_hold: FieldChange::diff(None, next_q.outage_hold.as_ref()),
 				counts_override: FieldChange::diff(None, next_override.as_ref()),
@@ -1147,6 +1168,10 @@ pub(crate) async fn record_queues(
 					.then_some(next_q.capacity_waiting),
 				circuit_broken: (prev.circuit_broken != next_q.circuit_broken)
 					.then_some(next_q.circuit_broken),
+				intervention_hold: FieldChange::diff(
+					prev.intervention_hold.as_ref(),
+					next_q.intervention_hold.as_ref(),
+				),
 				sign_in_hold: FieldChange::diff(
 					prev.sign_in_hold.as_ref(),
 					next_q.sign_in_hold.as_ref(),
@@ -2420,6 +2445,7 @@ pub(super) async fn reconstruct_at(
 			current_concurrency: recorded_q.current_concurrency,
 			max_concurrency: recorded_q.max_concurrency,
 			circuit_broken: recorded_q.circuit_broken,
+			intervention_hold: recorded_q.intervention_hold,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
 			items,
