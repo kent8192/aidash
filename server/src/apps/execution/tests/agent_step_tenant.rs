@@ -200,6 +200,7 @@ async fn a_steps_scope_controls_access_to_its_persisted_provider_credential_pin(
 	let access = AdmittedAccess { store };
 	let context = Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant: step_tenant(scope.as_ref()),
 		run: Some(run),
 		observation: None,
