@@ -45,3 +45,10 @@ pub async fn book(store: &Store, run: &Run, trigger: Uuid) -> Result<Value> {
 	}))
 	.await
 }
+
+pub async fn notify(f: &Federation, run: &Run, input: Value) -> Result<Value> {
+	run_owner(run_root(async |outside| {
+		duty_events::notify(outside, f, run, input).await
+	}))
+	.await
+}

@@ -250,6 +250,56 @@ pub(crate) async fn access_for_run(
 	access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await
 }
 
+/// Refuse unless `run` may still call its tool `operation`, in the transaction
+/// `owner` holds for the person the Run acts for. A tool that works in a
+/// transaction of its own gave up the step's lease, and the person's authority
+/// alone would let an effect through after the Run's was withdrawn (#2269). What
+/// this reads stays locked until `owner` commits.
+pub(crate) fn recheck_run_tool<'a>(
+	owner: &'a mut Access,
+	store: &'a Store,
+	run: &'a Run,
+	operation: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		let mut retire = std::collections::BTreeSet::new();
+		let mut reader = conductor::work_queues::borrow_run(owner, &mut retire, store, run)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
+		// A Run is offered its pinned Bindings and the coordination tools built into
+		// a Subnode. The latter have no Registry entry to ask.
+		let mut pinned = Vec::new();
+		if let Some(snapshot) = &run.context.binding_snapshot {
+			for binding in &snapshot.bindings {
+				if binding.excluded_reason.is_none()
+					&& binding.definition.config["operation"] == operation
+				{
+					pinned.push(binding);
+				}
+			}
+		}
+		let mut checked = Ok(());
+		for binding in pinned {
+			let reference = binding.identity.local();
+			checked = catalog::tool_entry(
+				&mut reader,
+				&reference,
+				"tool.invoke",
+				binding.alias.as_deref().unwrap_or(&reference.id),
+			)
+			.await
+			.map(|_| ());
+			if checked.is_err() {
+				break;
+			}
+		}
+		reader.finish_borrow().await?;
+		checked
+	})
+}
+
 /// [`access_for_run`] for a caller that has nothing to do without the authority.
 pub(crate) async fn required_access_for_run(
 	store: &Store,

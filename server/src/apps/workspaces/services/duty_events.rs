@@ -844,7 +844,12 @@ pub(crate) async fn receive_from_node(
 /// itself, which that Tenant registered. A Run that arrived through
 /// Federation, or whose chain starts at no person, sends none. Its approval
 /// was already decided by that person's Approval Mode and Approval Rules.
-pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> Result<Value> {
+pub async fn notify(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &aidash_domain::Run,
+	input: Value,
+) -> Result<Value> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let input: aidash_application::duties::tool::Notify =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
@@ -900,6 +905,15 @@ pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 			Err(error) => return Err(error),
 		}
 	}
+	// The last look at the Run's authority before the event leaves this Node.
+	with_caller_access(
+		outside,
+		&f.store,
+		run,
+		("send", "duty_notify"),
+		async |_| Ok(()),
+	)
+	.await?;
 	let sender = aidash_domain::federation::route::Sender {
 		tenant,
 		node: Some(run.node.clone()),
@@ -957,37 +971,40 @@ fn deterministic_event_id(run_id: Uuid, key: &str) -> Uuid {
 
 async fn with_caller_access<T>(
 	outside: &mut aidash_application::OutsideTx,
-	f: &Federation,
+	store: &crate::store::Store,
 	run: &aidash_domain::Run,
-	verb: &str,
+	(verb, operation): (&str, &str),
 	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 ) -> Result<T> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
-	if !run.is_local(f.config.deployment.as_str()) {
+	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Invalid(format!(
 			"a Run that arrived through Federation cannot {verb} Duty events"
 		)));
 	}
-	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
+	let grant = crate::apps::identity::repositories::execution::Grants { store }
 		.grant(run.id)
 		.await?
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
-			.await?
-			.map(|owner| owner.subject)
-			.ok_or_else(|| {
-				Error::Invalid("this Run's delegation chain does not start at a person".into())
-			})?;
+	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
+		.await?
+		.map(|owner| owner.subject)
+		.ok_or_else(|| {
+			Error::Invalid("this Run's delegation chain does not start at a person".into())
+		})?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: grant.credential_id,
 		tenant: grant.tenant,
 		subject: person,
 	};
-	Access::scoped(outside, &f.store, &identity, work).await
+	Access::scoped(outside, store, &identity, async |access| {
+		crate::authorization::execution::recheck_run_tool(access, store, run, operation).await?;
+		work(access).await
+	})
+	.await
 }
 
 /// `event_emit`: emits an event onto a topic of a Node in the caller's Tenant
@@ -1024,25 +1041,32 @@ pub async fn emit(
 		let key =
 			key.ok_or_else(|| Error::Invalid("delayed events require a non-empty key".into()))?;
 		let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
-		with_caller_access(outside, f, run, "emit", async |access| {
-			let tenant = access.identity.tenant.clone();
-			let node = check_node_permission(access, requested_node, "node.use").await?;
-			let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
-			repository::upsert_delayed_event(
-				&mut **access.tx,
-				&tenant,
-				&node,
-				topic,
-				&key,
-				event_id,
-				input.payload.clone(),
-				deliver_at,
-				&cause,
-				now,
-			)
-			.await?;
-			Ok(())
-		})
+		with_caller_access(
+			outside,
+			&f.store,
+			run,
+			("emit", "event_emit"),
+			async |access| {
+				let tenant = access.identity.tenant.clone();
+				let node = check_node_permission(access, requested_node, "node.use").await?;
+				let cause =
+					repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
+				repository::upsert_delayed_event(
+					&mut **access.tx,
+					&tenant,
+					&node,
+					topic,
+					&key,
+					event_id,
+					input.payload.clone(),
+					deliver_at,
+					&cause,
+					now,
+				)
+				.await?;
+				Ok(())
+			},
+		)
 		.await?;
 		return Ok(json!({
 			"event_id": event_id,
@@ -1052,8 +1076,12 @@ pub async fn emit(
 	}
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
 	let mut wake_duties = Vec::new();
-	let (tenant, receivers, unreceived) =
-		with_caller_access(outside, f, run, "emit", async |access| {
+	let (tenant, receivers, unreceived) = with_caller_access(
+		outside,
+		&f.store,
+		run,
+		("emit", "event_emit"),
+		async |access| {
 			let tenant = access.identity.tenant.clone();
 			let node = check_node_permission(access, requested_node, "node.use").await?;
 			let existing =
@@ -1062,23 +1090,17 @@ pub async fn emit(
 				return Ok((tenant, existing, false));
 			}
 			let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
-			let subscribers =
+			let mut subscribers =
 				repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
-			if !subscribers.is_empty() {
+			subscribers
+				.retain(|sub| cause.cause_duty_id != Some(sub.duty_id) || sub.allow_own_events);
+			let receivers = lock_receivers(&mut **access.tx, &tenant, subscribers).await?;
+			if !receivers.is_empty() {
 				repository::lock_retained_quota_if_capped(&mut **access.tx, &tenant).await?;
 			}
 			let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
 			let mut delivered_count = 0_usize;
-			for sub in subscribers {
-				if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
-					continue;
-				}
-				// Lock receiving Duties in duty_id order so seq follows commit order per Duty and latest_per_key cannot race.
-				let Some(duty) =
-					duty_repository::load(&mut **access.tx, &tenant, sub.duty_id, true).await?
-				else {
-					continue;
-				};
+			for (sub, duty) in receivers {
 				if repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await? {
 					delivered_count += 1;
 					continue;
@@ -1126,8 +1148,9 @@ pub async fn emit(
 				}
 			}
 			Ok((tenant, delivered_count, delivered_count == 0))
-		})
-		.await?;
+		},
+	)
+	.await?;
 	if unreceived {
 		metrics::counter!("aidash_duty_unreceived_events_total", "source" => "topic").increment(1);
 	} else {
@@ -1169,11 +1192,17 @@ pub async fn cancel(
 	let key = events::normalize_event_key(Some(&input.key))?
 		.ok_or_else(|| Error::Invalid("event_cancel requires non-empty topic and key".into()))?;
 	let requested_node = input.node.as_deref().unwrap_or(run.node.as_str());
-	let cancelled = with_caller_access(outside, f, run, "cancel", async |access| {
-		let tenant = access.identity.tenant.clone();
-		let node = check_node_permission(access, requested_node, "node.use").await?;
-		repository::cancel_delayed_event(&mut **access.tx, &tenant, &node, topic, &key).await
-	})
+	let cancelled = with_caller_access(
+		outside,
+		&f.store,
+		run,
+		("cancel", "event_cancel"),
+		async |access| {
+			let tenant = access.identity.tenant.clone();
+			let node = check_node_permission(access, requested_node, "node.use").await?;
+			repository::cancel_delayed_event(&mut **access.tx, &tenant, &node, topic, &key).await
+		},
+	)
 	.await?;
 	Ok(json!({"cancelled": cancelled}))
 }
@@ -1209,6 +1238,23 @@ pub(super) async fn deliver_due_delayed(
 	Ok(fired)
 }
 
+/// Locks the live Duties that receive a topic event, in `duty_id` order, so that
+/// `seq` follows the commit order per Duty and `latest_per_key` cannot race. The
+/// Tenant's quota and the events themselves come after (ADR 0256).
+async fn lock_receivers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	subscribers: Vec<repository::TopicSubscriber>,
+) -> Result<Vec<(repository::TopicSubscriber, aidash_domain::duties::Duty)>> {
+	let mut receivers = Vec::with_capacity(subscribers.len());
+	for sub in subscribers {
+		if let Some(duty) = duty_repository::load(&mut *tx, tenant, sub.duty_id, true).await? {
+			receivers.push((sub, duty));
+		}
+	}
+	Ok(receivers)
+}
+
 async fn fire_delayed_event(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -1221,29 +1267,30 @@ async fn fire_delayed_event(
 		.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			// Read first: the receiving Duties rank before the event (ADR 0256).
+			// Its Node and topic never change.
+			let Some((node, topic)) =
+				repository::delayed_event_topic(&mut **tx, tenant, delayed_id).await?
+			else {
+				return Ok((false, false));
+			};
+			let subscribers =
+				repository::topic_subscribers(&mut **tx, tenant, &node, &topic).await?;
+			let receivers = lock_receivers(&mut **tx, tenant, subscribers).await?;
 			let Some(delayed) =
 				repository::take_delayed_event(&mut **tx, tenant, delayed_id, now).await?
 			else {
 				return Ok((false, false));
 			};
-			let subscribers =
-				repository::topic_subscribers(&mut **tx, tenant, &delayed.node, &delayed.topic)
-					.await?;
-			if !subscribers.is_empty() {
+			if !receivers.is_empty() {
 				repository::lock_retained_quota_if_capped(&mut **tx, tenant).await?;
 			}
 			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
 			let mut delivered_count = 0_usize;
-			for sub in subscribers {
+			for (sub, duty) in receivers {
 				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 					continue;
 				}
-				// Lock receiving Duties in duty_id order so seq follows commit order per Duty and latest_per_key cannot race.
-				let Some(duty) =
-					duty_repository::load(&mut **tx, tenant, sub.duty_id, true).await?
-				else {
-					continue;
-				};
 				if repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await? {
 					delivered_count += 1;
 					continue;
@@ -2251,53 +2298,39 @@ pub async fn book(
 	run: &aidash_domain::Run,
 	trigger: Uuid,
 ) -> Result<Value> {
-	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Invalid(
 			"a Run that arrived through Federation cannot book Duty events".into(),
 		));
 	}
-	let grant = crate::apps::identity::repositories::execution::Grants { store }
-		.grant(run.id)
-		.await?
-		.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		))?;
-	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
-		.await?
-		.map(|owner| owner.subject)
-		.ok_or_else(|| {
-			Error::Invalid("this Run's delegation chain does not start at a person".into())
-		})?;
 	let Some((tenant, found, _)) = repository::locate(outside, &store.pool, trigger).await? else {
 		return Err(Error::NotFound("trigger not found".into()));
 	};
-	if tenant != grant.tenant {
-		return Err(Error::NotFound("trigger not found".into()));
-	}
-	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
-	store
-		.pool
-		.scoped(&scope, async |tx| {
-			// Takeover locks the Duty before it clears the old Requester's bookings.
-			let duty = duty_repository::load(&mut **tx, &tenant, found.duty_id, true)
-				.await?
-				.filter(|duty| duty.requester == person)
-				.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
-			let (task, wake) =
-				repository::waking_run(&mut **tx, run.thread_id, run.task_id, run.id).await?;
-			repository::book(
-				&mut **tx,
-				&tenant,
-				duty.thread_id,
-				trigger,
-				task,
-				wake,
-				Utc::now(),
-			)
-			.await
-		})
-		.await?;
+	with_caller_access(outside, store, run, ("book", "task_wait"), async |access| {
+		if tenant != access.identity.tenant {
+			return Err(Error::NotFound("trigger not found".into()));
+		}
+		let person = access.identity.subject.clone();
+		let tx = &mut **access.tx;
+		// Takeover locks the Duty before it clears the old Requester's bookings.
+		let duty = duty_repository::load(&mut *tx, &tenant, found.duty_id, true)
+			.await?
+			.filter(|duty| duty.requester == person)
+			.ok_or_else(|| Error::NotFound("trigger not found".into()))?;
+		let (task, wake) =
+			repository::waking_run(&mut *tx, run.thread_id, run.task_id, run.id).await?;
+		repository::book(
+			&mut *tx,
+			&tenant,
+			duty.thread_id,
+			trigger,
+			task,
+			wake,
+			Utc::now(),
+		)
+		.await
+	})
+	.await?;
 	Ok(json!({"booked": trigger}))
 }
 

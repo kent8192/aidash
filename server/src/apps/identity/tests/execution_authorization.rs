@@ -11450,6 +11450,106 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 	cleanup(f, &url, &schema).await;
 }
 
+/// A Duty tool that gave the step's lease up asks for the Run's own authority
+/// again in the transaction it writes in (#2269): the policy that withdraws the
+/// Agent's tools in between stops the effect, though the person at the root of
+/// the Run may still do it. The calls go straight to the tools, as a step that
+/// passed its own check before the withdrawal does.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
+	#[future(awt)] tool_call_approvals: ToolCallApprovals,
+) {
+	// Arrange: a Run whose tools still work, with a Duty that hears a topic.
+	let t = tool_call_approvals;
+	let app = &t.application.application;
+	let (f, url, schema) = t.application.runtime.parts();
+	let mut policy = Value::Null;
+	let (token, run) = claimed_run(&t, &f, |bundle| policy = bundle.clone()).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let schedule = |title: &str| {
+		json!({
+			"title":title,"mission":"Summarize the week.",
+			"trigger":{"kind":"cron","expression":"0 9 * * 1","time_zone":"UTC"}
+		})
+	};
+	common::duty_tools::agent_tool(&f, &run, "before", "duty_create", schedule("Before"))
+		.await
+		.unwrap();
+	let duty: Uuid = sqlx::query_scalar("SELECT id FROM duties")
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, trigger) = request(
+		app,
+		&token,
+		"POST",
+		&format!("/api/duties/{duty}/triggers"),
+		json!({"kind":"topic","node":node,"topic":"builds"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let sent = common::duty_tools::emit(&f, &run, "before", json!({"topic":"builds","payload":{}}))
+		.await
+		.unwrap();
+	assert_eq!(sent["receivers"], 1, "{sent}");
+	let written = || async {
+		sqlx::query_as::<_, (i64, i64, i64)>(
+			"SELECT (SELECT count(*) FROM duties), (SELECT count(*) FROM duty_events), (SELECT count(*) FROM duty_bookings)",
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let before = written().await;
+	assert_eq!(before, (1, 1, 0));
+	let agent = qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research",
+		"1.0.0",
+	);
+	let trigger: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
+	let administrator = common::administrator_token(&f.store.pool).await;
+	let publish = async |revision: i64, bundle: &Value| {
+		let (status, body) = request(
+			app,
+			&administrator,
+			"POST",
+			"/api/authorization/acme",
+			json!({"expected_revision":revision,"bundle":bundle}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	};
+	// Act: the policy takes the Agent's tools away, and the calls go on.
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"agent-tool-deny","effect":"deny","subjects":{"ids":[agent]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]}}));
+	publish(1, &policy).await;
+	for result in [
+		common::duty_tools::agent_tool(&f, &run, "after", "duty_create", schedule("After")).await,
+		common::duty_tools::book(&f.store, &run, trigger).await,
+	] {
+		// Assert: each is refused by the check of its own tool.
+		let error = result.expect_err("the Run may no longer call its tools");
+		assert!(
+			matches!(&error, aidash_server::Error::AuthorityRefused(refusal)
+				if refusal.action.as_deref() == Some("tool.invoke")),
+			"{error:?}"
+		);
+	}
+	assert_eq!(written().await, before);
+	// Act: the Agent itself is switched off, which no tool's Binding decides.
+	policy["policies"].as_array_mut().unwrap().pop();
+	policy["subjects"][&agent]["enabled"] = json!(false);
+	publish(2, &policy).await;
+	let emitted =
+		common::duty_tools::emit(&f, &run, "after", json!({"topic":"builds","payload":{}})).await;
+	// Assert
+	assert!(emitted.is_err(), "{emitted:?}");
+	assert_eq!(written().await, before);
+	drop(t.server);
+	cleanup(f, &url, &schema).await;
+}
+
 /// A denied Schedule tool call registers nothing; the Run goes on.
 #[rstest::rstest]
 #[tokio::test]

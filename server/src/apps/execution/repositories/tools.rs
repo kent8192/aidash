@@ -231,7 +231,7 @@ impl ToolOperations for Operations {
 		self.without_lease(match operation {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
-			"duty_notify" => Box::pin(duty_events::notify(f, run, input)),
+			"duty_notify" => Box::pin(duty_events::notify(outside, f, run, input)),
 			"event_emit" => Box::pin(duty_events::emit(outside, f, run, key, input)),
 			"event_cancel" => Box::pin(duty_events::cancel(outside, f, run, input)),
 			_ => Box::pin(duties::agent_tool(outside, f, run, key, operation, input)),
