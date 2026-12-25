@@ -204,7 +204,7 @@ impl NodeRegistrations {
 					.atomic(&administrator.scope()?, async |tx| {
 						let audit = hold_and_decide(
 							tx,
-							&administrator,
+							administrator,
 							rules::NODE_REGISTRATION_UPDATE,
 							&node,
 							&input.source_node,
@@ -268,7 +268,7 @@ impl NodeRegistrations {
 					.atomic(&administrator.scope()?, async |tx| {
 						let audit = hold_and_decide(
 							tx,
-							&administrator,
+							administrator,
 							rules::NODE_FEDERATION_TOOLS_MANAGE,
 							&node,
 							&source_node,

@@ -350,7 +350,7 @@ async fn hold_rows(
 	let keys: Vec<_> = ids.iter().copied().map(LockKey::Uuid).collect();
 	let node = match resource {
 		LockResource::Tasks => Expr::cust("NULL::TEXT"),
-		_ => Expr::col(Alias::new("node")).into(),
+		_ => Expr::col(Alias::new("node")),
 	};
 	// orm-query-exception: `lock_order` adds the row lock to this query
 	let query = Query::select()
