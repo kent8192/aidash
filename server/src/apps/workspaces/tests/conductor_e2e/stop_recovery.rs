@@ -353,7 +353,15 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, _child) = handed_over(&fixture, vec![]).await;
+	// The stop wakes the Conductor, which has nothing to do but ask.
+	let (scenario, child) = handed_over(
+		&fixture,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Shall I plan this as Tasks?"}),
+		)],
+	)
+	.await;
 	let root = conductor(&scenario).await;
 	let authority = StepAuthority::begin(&scenario.runtime, &root)
 		.await
@@ -384,6 +392,12 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.unwrap();
 	assert_eq!(stopped["stopped"], true, "{stopped}");
 	assert_eq!(stopped["discarded"]["running_members"], 1, "{stopped}");
+	// A team still counts as running until its members' Runs have ended.
+	let probe = &scenario;
+	ticks_until(probe, "the member's Run ends", move || async move {
+		run_of(probe, child).await.phase() == RunPhase::Cancelled
+	})
+	.await;
 	let applied = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -735,7 +749,7 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_watched));
 	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
 	assert_eq!(wake["reason"], "thread_event");
-	assert_eq!(wake["dropped_changes"], 0);
+	assert_eq!(wake["has_more"], false);
 	let changes = wake["changes"].as_array().unwrap();
 	assert_eq!(changes.len(), watched.len(), "{wake}");
 	for (change, (task, status)) in changes.iter().zip(watched) {
@@ -847,7 +861,7 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_handoff));
 	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
 	assert_eq!(wake["reason"], "thread_event");
-	assert_eq!(wake["dropped_changes"], 0);
+	assert_eq!(wake["has_more"], false);
 	let changes = wake["changes"].as_array().unwrap();
 	assert_eq!(changes.len(), 2, "{wake}");
 	assert_eq!(changes[0]["task_id"], json!(member));
