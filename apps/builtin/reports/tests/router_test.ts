@@ -150,6 +150,12 @@ Deno.test(
       startedByDuty: "d-other",
       endedAt: "2026-12-16T11:00:00Z",
     });
+    // Its Router ran and started nothing.
+    addTask(api, "router", "eng", {
+      startedByDuty: "d-work",
+      runsScript: true,
+      endedAt: "2026-12-16T11:00:00Z",
+    });
     assertEquals(await fire(api), { action: "drop" });
     addTask(api, "2", "eng", {
       startedByDuty: "d-work",

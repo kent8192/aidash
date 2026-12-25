@@ -369,6 +369,12 @@ Deno.test(
     );
     addTask(api, "1", "eng", { startedByDuty: "d-eng", endedAt: ago(api, 60) });
     addTask(api, "2", "eng", { endedAt: ago(api, 60) });
+    // The Duty's own Router and this measurement run as Tasks, too.
+    addTask(api, "3", "eng", {
+      startedByDuty: "d-eng",
+      runsScript: true,
+      endedAt: ago(api, 60),
+    });
     const input = {
       node: "eng",
       indicator_id: kpi,

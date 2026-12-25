@@ -303,6 +303,7 @@ export function addTask(
     status: endedAt ? "COMPLETED" : "RUNNING",
     kanbanColumn: endedAt ? "ended" : "doing",
     startedByDuty: null,
+    runsScript: false,
     goalJudgment: null,
     completedAt: endedAt ?? null,
     ...task,

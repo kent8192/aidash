@@ -261,23 +261,25 @@ export async function loadReport(
   ]);
 
   const rawTasks = new Map(tasks.map((t) => [t.id, t]));
-  const taskItems = tasks.map(
-    (t): TaskItem => ({
-      id: t.id,
-      title: t.title,
-      node: t.node,
-      cardId: t.threadId,
-      cardTitle:
-        t.cardNumber === null
-          ? t.threadTitle
-          : `#${t.cardNumber} ${t.threadTitle}`,
-      dutyId: t.startedByDuty,
-      status: t.status,
-      column: t.kanbanColumn ?? "",
-      completedAt: t.completedAt,
-      goalJudgment: GOAL_JUDGMENTS[t.goalJudgment ?? ""] ?? null,
-    }),
-  );
+  const taskItems = tasks
+    .filter((t) => !t.runsScript)
+    .map(
+      (t): TaskItem => ({
+        id: t.id,
+        title: t.title,
+        node: t.node,
+        cardId: t.threadId,
+        cardTitle:
+          t.cardNumber === null
+            ? t.threadTitle
+            : `#${t.cardNumber} ${t.threadTitle}`,
+        dutyId: t.startedByDuty,
+        status: t.status,
+        column: t.kanbanColumn ?? "",
+        completedAt: t.completedAt,
+        goalJudgment: GOAL_JUDGMENTS[t.goalJudgment ?? ""] ?? null,
+      }),
+    );
   const dutyItems = duties.map(
     (d): DutyItem => ({
       id: d.id,

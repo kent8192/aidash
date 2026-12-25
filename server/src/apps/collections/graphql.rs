@@ -240,6 +240,9 @@ pub struct AidashTaskObject {
 	pub assigned_agent: Option<String>,
 	pub created_by: String,
 	pub started_by_duty: Option<ID>,
+	/// Only a script ran here: a Duty's Router or Watcher, or a called Script
+	/// tool. Leave these out when you count finished work.
+	pub runs_script: bool,
 	/// `met`, `not_yet` or `impossible`; null while nothing judged its Goal.
 	pub goal_judgment: Option<String>,
 	/// When it was completed; null while it is not.
@@ -264,6 +267,7 @@ impl From<AidashTaskItem> for AidashTaskObject {
 			assigned_agent: item.assigned_agent,
 			created_by: item.created_by,
 			started_by_duty: item.started_by_duty.map(|id| ID(id.to_string())),
+			runs_script: item.runs_script,
 			goal_judgment: item
 				.goal_judgment
 				.map(|verdict| verdict.as_str().to_owned()),

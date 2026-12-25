@@ -6,7 +6,7 @@ Decided on 2026-12-16 and revised on 2026-12-19 in the grilling on systems a Ten
 
 - **Aidash data is read-only in the App API.** Changes go through operations that already carry approvals and audit records—asking an Agent, sending an event, or opening an Aidash screen (#1658). No App API mutation modifies Aidash data.
 - **Eight read-only kinds define the surface.**
-  - `tasks`: Tasks and Cards with status, assigned Agent, deadline, Kanban column computed identically to the Kanban (`CardState::column`), and `completedAt`, the time its settlement recorded, whoever may see the Run that ended it.
+  - `tasks`: Tasks and Cards with status, assigned Agent, deadline, Kanban column computed identically to the Kanban (`CardState::column`), and `completedAt`, the time its settlement recorded, whoever may see the Run that ended it. `runsScript` tells the Tasks in which only a script ran: a Duty's Router or Watcher with the root Task that waits for it, and a called Script tool. Whoever counts finished work leaves them out.
   - `runs`: status, start and end, cost, and output references gated by current Read dependency visibility.
   - `drive`: files, Drive Versions, and metadata; file bytes stream through a separate endpoint.
   - `people`: for members, display name, avatar, Node role, and whether they are a Tenant Administrator; for approved Agents, name, version, and description. Never email addresses or External Identities.

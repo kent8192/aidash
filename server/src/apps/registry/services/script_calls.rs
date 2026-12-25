@@ -64,7 +64,7 @@ pub(crate) fn script_config(entry: &crate::registry::Entry) -> Result<ScriptTool
 
 /// `caller_kind` of a call a Duty makes because it names the tool as its Router
 /// or Watcher.
-const DUTY_CALLER: &str = "duty";
+pub(crate) const DUTY_CALLER: &str = "duty";
 
 /// The Script tool `reference` names, if the person may call it on the access's
 /// Node and it can run.

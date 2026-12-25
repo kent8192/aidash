@@ -17,7 +17,7 @@ const KIND_FIELDS = {
   decisions:
     "id kind node cardThreadId cardNumber waitingSince waitingSeconds link",
   tasks:
-    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty goalJudgment completedAt",
+    "id threadId node threadTitle cardNumber parentId title status kanbanColumn startedByDuty runsScript goalJudgment completedAt",
   duties:
     "id node name enabled halt requester triggers { id kind topic everySeconds }",
   runs: "id taskId endedAt costNanocredits unpricedCalls",
@@ -184,6 +184,8 @@ export interface RawTask {
   status: string;
   kanbanColumn: string | null;
   startedByDuty: string | null;
+  /** Only a script ran, such as this app's own measurement: no finished work. */
+  runsScript: boolean;
   goalJudgment: string | null;
   completedAt: string | null;
 }

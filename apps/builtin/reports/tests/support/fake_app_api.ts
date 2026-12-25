@@ -196,6 +196,7 @@ export interface FakeTask {
   status: string;
   kanbanColumn: string | null;
   startedByDuty: string | null;
+  runsScript: boolean;
   goalJudgment: string | null;
   completedAt: string | null;
 }

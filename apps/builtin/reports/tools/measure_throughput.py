@@ -330,7 +330,7 @@ def windows(indicator: dict[str, Any], last_good: datetime | None, now: datetime
     return result
 
 
-TASK_FIELDS = "id node status startedByDuty completedAt"
+TASK_FIELDS = "id node status startedByDuty runsScript completedAt"
 
 
 def every_task(client: AppClient) -> list[dict[str, Any]]:
@@ -361,7 +361,8 @@ def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, no
     """When each Task that counts was completed.
 
     A Task without a time could belong to any period. Counting without it would
-    store a number that is too low and never look at that Task again.
+    store a number that is too low and never look at that Task again. A Task that
+    only runs a script is no work: this measurement alone would raise the KGI daily.
     """
     data = indicator["data"]
     if kind == "kgi" and data["scope"] == "tenant":
@@ -370,7 +371,7 @@ def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, no
         tasks = read_kind(client, "tasks", TASK_FIELDS, node=node)
 
     def counts(task: dict[str, Any]) -> bool:
-        if task["status"].lower() != "completed":
+        if task["runsScript"] or task["status"].lower() != "completed":
             return False
         return kind == "kgi" or task["startedByDuty"] == data["dutyId"]
 
