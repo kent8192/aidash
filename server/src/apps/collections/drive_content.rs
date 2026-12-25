@@ -81,7 +81,7 @@ pub async fn drive_content(
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		if scope.require_node(&node_name).is_err() {
+		if scope.require_node_read(&node_name).is_err() {
 			let _ = access
 				.finish::<()>(Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotGranted,

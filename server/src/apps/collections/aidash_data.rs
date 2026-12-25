@@ -663,7 +663,7 @@ where
 		));
 	}
 	if let Some(ref node) = requested_parsed
-		&& scope.require_node(node).is_err()
+		&& scope.require_node_read(node).is_err()
 	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
@@ -692,7 +692,7 @@ where
 	let mut readable = Vec::new();
 	let mut denied_requested = false;
 	for node in local_nodes {
-		if !scope.allows_node(&node.name) {
+		if !scope.reads_node(&node.name) {
 			continue;
 		}
 		if let Some(ref req) = requested_parsed
@@ -2720,7 +2720,7 @@ async fn record_budget_reads(
 }
 
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || scope.only_node().is_some()
+	requested_node.is_some() || scope.only_node_read().is_some()
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -3293,7 +3293,7 @@ pub async fn load_run_for_version(
 		else {
 			return Ok(None);
 		};
-		if scope.require_node(&run.node).is_err() {
+		if scope.require_node_read(&run.node).is_err() {
 			return Ok(None);
 		}
 		let node_res = match access.node_resource(&run.node).await {
@@ -3415,7 +3415,7 @@ pub async fn load_evidence_drive_versions(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	if scope.require_node(&node_name).is_err() {
+	if scope.require_node_read(&node_name).is_err() {
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
@@ -3483,7 +3483,7 @@ pub async fn load_evidence_drive_versions(
 			let Some(ids) = by_node.remove(source.as_str()) else {
 				continue;
 			};
-			if !scope.allows_node(&source) {
+			if !scope.reads_node(&source) {
 				continue;
 			}
 			let resource = match access.node_resource(&source).await {

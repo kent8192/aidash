@@ -83,7 +83,7 @@ async fn enforce_records_read<'a>(
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
-	if gql.scope.require_node(&node_name).is_err() {
+	if gql.scope.require_node_read(&node_name).is_err() {
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
 		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,

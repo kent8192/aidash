@@ -24,7 +24,8 @@ export interface HtmxResponseOptions {
 
 const DEFAULT_HTML_HEADERS: Record<string, string> = {
   "content-type": "text/html; charset=utf-8",
-  "cache-control": "no-store",
+  "cache-control": "private, no-store",
+  "x-content-type-options": "nosniff",
 };
 
 function encodeTrigger(payload: HtmxTriggerPayload): string {
@@ -34,12 +35,23 @@ function encodeTrigger(payload: HtmxTriggerPayload): string {
 /**
  * Serve `static/index.html`, the document that loads the scripts and then asks
  * for `/view`. `/` must answer with it: the gateway serves only files by name.
+ * `edit` changes the document first, for example to start on a later page.
  */
-export async function documentResponse(): Promise<Response> {
+export async function documentResponse(
+  edit: (shell: string) => string = (shell) => shell,
+): Promise<Response> {
   const shell = await Deno.readTextFile(
     new URL("../static/index.html", import.meta.url),
   );
-  return new Response(shell, { headers: { ...DEFAULT_HTML_HEADERS } });
+  return new Response(edit(shell), { headers: { ...DEFAULT_HTML_HEADERS } });
+}
+
+/** Whether the browser itself opens this URL as a page, rather than htmx. */
+export function opensPage(request: Request): boolean {
+  return (
+    request.headers.get("hx-request") === null &&
+    (request.headers.get("accept") ?? "").includes("text/html")
+  );
 }
 
 /**

@@ -30,11 +30,19 @@ interface RegisteredRoute<TDeps> {
   handler: RouteHandler<TDeps>;
 }
 
+/** Renders a refusal. `details` is what the App API added to it. */
+export type ErrorRenderer = (
+  message: string,
+  status: number,
+  code: string,
+  details?: unknown,
+) => SafeHtml;
+
 export interface RouterOptions {
   /** Whether routes require `x-aidash-viewer-token` (default: `true`). */
   requireViewerToken?: boolean;
   /** Custom error renderer returning an HTML fragment for the error status. */
-  renderError?: (message: string, status: number, code: string) => SafeHtml;
+  renderError?: ErrorRenderer;
 }
 
 function defaultErrorFragment(message: string): SafeHtml {
@@ -46,11 +54,7 @@ function defaultErrorFragment(message: string): SafeHtml {
 export class Router<TDeps = unknown> {
   readonly #routes: RegisteredRoute<TDeps>[] = [];
   readonly #requireViewerToken: boolean;
-  readonly #renderError: (
-    message: string,
-    status: number,
-    code: string,
-  ) => SafeHtml;
+  readonly #renderError: ErrorRenderer;
 
   constructor(options: RouterOptions = {}) {
     this.#requireViewerToken = options.requireViewerToken ?? true;
@@ -166,7 +170,7 @@ export class Router<TDeps = unknown> {
     if (err instanceof AppApiError) {
       const safeMsg = sanitizeMessage(err.message, viewerToken);
       return htmlResponse(
-        this.#renderError(safeMsg, err.status, err.code),
+        this.#renderError(safeMsg, err.status, err.code, err.details),
         err.status,
       );
     }
