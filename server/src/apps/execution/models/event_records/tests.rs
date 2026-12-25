@@ -767,16 +767,19 @@ async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cur
 		.unwrap_err();
 		assert!(refused.has_database_code("55P03"), "{refused:?}");
 		claim.rollback().await.unwrap();
+		// This task holds two transactions, so the emit has a task of its own.
+		let (emitter, tenant) = (store.clone(), scope.clone());
 		let busy = timeout(
 			Duration::from_secs(2),
-			test_root(async |outside| {
-				store
-					.emit(outside, &scope, None, "test.next", json!({"key":"next"}))
+			tokio::spawn(test_root(async move |outside| {
+				emitter
+					.emit(outside, &tenant, None, "test.next", json!({"key":"next"}))
 					.await
-			}),
+			})),
 		)
 		.await
 		.expect("standalone retry budget must be finite")
+		.unwrap()
 		.unwrap_err();
 		assert!(super::yielded(&busy), "{busy:?}");
 		assert!(page(&store.pool, &scope, 0).await.is_empty());
