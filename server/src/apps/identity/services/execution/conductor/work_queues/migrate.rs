@@ -217,14 +217,9 @@ pub(crate) async fn migrate_item(
 	// Asks and its deliveries stay as they are.
 	let revision = state.revision;
 	// The Journal refuses to pin evidence the item cannot give.
-	balancing.effective_evidence(&row.spec).map_err(|words| {
-		Error::ToolRefused(
-			QueueRefusal::NotAccepted {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	balancing
+		.effective_evidence(&row.spec)
+		.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 	let notices: Vec<PendingItemNotice> = seats
 		.iter()
 		.map(|(seat, carried)| PendingItemNotice {

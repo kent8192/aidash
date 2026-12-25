@@ -2153,14 +2153,9 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
-			Error::ToolRefused(
-				QueueRefusal::NotAccepted {
-					words: words.into(),
-				}
-				.refused(),
-			)
-		})?;
+		let evidence_requirements = balancing
+			.effective_evidence(spec)
+			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
