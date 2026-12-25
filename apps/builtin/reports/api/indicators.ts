@@ -5,22 +5,20 @@ import {
   countsFor,
   finalKgi,
   type IgnoredRecord,
+  isInternal,
+  isMeasurement,
   type KgiData,
   type KpiData,
   type MeasurementData,
   measurementsInPeriods,
+  neverMeasured,
   type PersonInfo,
   type RecordEntry,
   recordProblem,
   type ViewerContext,
 } from "../domain/logic.ts";
 import { type AppApi, BATCH_SIZE } from "./client.ts";
-import {
-  type CollectionStatus,
-  managedCollection,
-  MARKER_RECORD_KIND,
-  MEASURING_RECORD_KIND,
-} from "./collections.ts";
+import { type CollectionStatus, managedCollection } from "./collections.ts";
 import {
   isDeleted,
   joinHistories,
@@ -36,14 +34,6 @@ interface IndicatorRecords {
   goneMeasurements: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords: IgnoredRecord[];
-}
-
-/** Whether a Record is one Reports keeps for itself in the Collection. */
-function isInternal(data: Record<string, unknown>): boolean {
-  return (
-    data.recordKind === MARKER_RECORD_KIND ||
-    data.recordKind === MEASURING_RECORD_KIND
-  );
 }
 
 export async function readIndicatorRecords(
@@ -120,7 +110,7 @@ export async function readIndicatorRecords(
         client,
         node,
         measured.id,
-        rawMeasurements.filter(({ data }) => !isInternal(data)),
+        rawMeasurements.filter(({ data }) => !neverMeasured(data)),
         (records) => valid("measurement", node, records),
         indicators,
         scope,
@@ -180,13 +170,9 @@ async function readMeasurements(
     }
   };
   const isUsable = (entry: RecordEntry<Record<string, unknown>>) =>
-    !isDeleted(entry) && recordProblem("measurement", entry.data) === null;
+    !isDeleted(entry) && isMeasurement(entry.data);
   const unverified = records
-    .filter(
-      (record) =>
-        record.deletedAt === null &&
-        recordProblem("measurement", record.data) === null,
-    )
+    .filter((record) => record.deletedAt === null && isMeasurement(record.data))
     .map(
       (record) =>
         ({

@@ -983,6 +983,42 @@ function indicatorProblem(data: Record<string, unknown>): RecordProblem | null {
   return null;
 }
 
+/** Marks the Collections Reports may read and write. */
+export const MARKER_RECORD_KIND = "aidash.reports.collection";
+
+/**
+ * Guards one indicator's measurements: each measurement changes it at the
+ * version read before counting, so of two at once only one is written.
+ */
+export const MEASURING_RECORD_KIND = "aidash.reports.measuring";
+
+/** Whether a Record, as it stood with `data`, is one Reports keeps for itself. */
+export function isInternal(data: Record<string, unknown>): boolean {
+  return (
+    data.recordKind === MARKER_RECORD_KIND ||
+    data.recordKind === MEASURING_RECORD_KIND
+  );
+}
+
+/** Whether `data`, of now or of an earlier version, is a measurement to count. */
+export function isMeasurement(data: Record<string, unknown>): boolean {
+  return !isInternal(data) && recordProblem("measurement", data) === null;
+}
+
+/**
+ * Whether a Record is plainly no former measurement: it holds what Reports
+ * itself writes and nothing of a measurement. Its long history stays unread.
+ */
+export function neverMeasured(data: Record<string, unknown>): boolean {
+  return (
+    isInternal(data) &&
+    (isText(data.measures) || isText(data.collectionId)) &&
+    ["indicatorId", "measuredAt", "value", "status"].every(
+      (field) => data[field] === undefined,
+    )
+  );
+}
+
 /** What keeps `data` from being a Record of `kind`, or null when it is one. */
 export function recordProblem(
   kind: "kgi" | "kpi" | "measurement" | "certification",
@@ -2157,7 +2193,7 @@ function previousValueOf(
     const at = asOf(measurement, previousAt);
     if (at === null) continue;
     if (at === "unknown") return null;
-    if (recordProblem("measurement", { ...at.data })) continue;
+    if (!isMeasurement({ ...at.data })) continue;
     // Its first versions are gone, and with them who wrote the number.
     const oldest = at.versions[at.versions.length - 1];
     if (
@@ -4822,15 +4858,6 @@ export async function batchWrite(
 
 // --- api/collections.ts ---
 
-/** Marks the Collections Reports may read and write. */
-export const MARKER_RECORD_KIND = "aidash.reports.collection";
-
-/**
- * Guards one indicator's measurements: each measurement changes it at the
- * version read before counting, so of two at once only one is written.
- */
-export const MEASURING_RECORD_KIND = "aidash.reports.measuring";
-
 export interface CollectionStatus {
   node: string;
   kind: CollectionKind;
@@ -4990,14 +5017,6 @@ interface IndicatorRecords {
   ignoredRecords: IgnoredRecord[];
 }
 
-/** Whether a Record is one Reports keeps for itself in the Collection. */
-function isInternal(data: Record<string, unknown>): boolean {
-  return (
-    data.recordKind === MARKER_RECORD_KIND ||
-    data.recordKind === MEASURING_RECORD_KIND
-  );
-}
-
 export async function readIndicatorRecords(
   client: AppApi,
   collections: readonly CollectionStatus[],
@@ -5072,7 +5091,7 @@ export async function readIndicatorRecords(
         client,
         node,
         measured.id,
-        rawMeasurements.filter(({ data }) => !isInternal(data)),
+        rawMeasurements.filter(({ data }) => !neverMeasured(data)),
         (records) => valid("measurement", node, records),
         indicators,
         scope,
@@ -5132,13 +5151,9 @@ async function readMeasurements(
     }
   };
   const isUsable = (entry: RecordEntry<Record<string, unknown>>) =>
-    !isDeleted(entry) && recordProblem("measurement", entry.data) === null;
+    !isDeleted(entry) && isMeasurement(entry.data);
   const unverified = records
-    .filter(
-      (record) =>
-        record.deletedAt === null &&
-        recordProblem("measurement", record.data) === null,
-    )
+    .filter((record) => record.deletedAt === null && isMeasurement(record.data))
     .map(
       (record) =>
         ({

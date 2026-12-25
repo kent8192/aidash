@@ -1585,6 +1585,27 @@ Deno.test(
       (api, id) =>
         api.update(id, { value: to }, viaReports("bob"));
     const remove: Change = (api, id) => api.remove(id, viaReports("bob"));
+    // Any Record may be given the kind that Reports keeps for itself.
+    const reserve: Change = (api, id) =>
+      api.update(
+        id,
+        { recordKind: "aidash.reports.measuring" },
+        viaReports("bob"),
+      );
+    for (const html of [
+      await during(reserve),
+      await during(() => {}, reserve),
+      await during(() => {}, value("invalid")),
+      await during(remove, value("invalid")),
+      await during(
+        () => {},
+        (api, id) =>
+          api.update(id, { indicatorId: "another" }, viaReports("bob")),
+      ),
+    ]) {
+      assertIncludes(html, ">3 <small>tasks</small>");
+      assertIncludes(html, "-10 since the last Report");
+    }
 
     assertIncludes(await during(value(4)), "-6 since the last Report");
     assertIncludes(await during(value("invalid")), "-10 since the last Report");
@@ -1597,6 +1618,24 @@ Deno.test(
     );
   },
 );
+
+Deno.test("a Record counts only while it is a measurement", async () => {
+  const api = createFakeTenant();
+  const kgi = addKgi(api, "eng");
+  const id = addMeasurement(api, "eng", kgi, 10, script("bob"));
+  addMeasurement(api, "eng", kgi, 3, script("bob"));
+  const kind = (recordKind: string | null) =>
+    api.update(id, { recordKind }, viaReports("bob"));
+  const open = async () =>
+    card((await visit(api, "dave").post("/open")).html, "kgi", kgi);
+  kind("aidash.reports.measuring");
+  assertIncludes(await open(), ">3 <small>tasks</small>");
+  api.now = new Date("2026-12-16T13:00:00Z");
+  kind(null);
+  const after = await open();
+  assertIncludes(after, "13 <small>tasks</small>");
+  assertIncludes(after, "+10 since the last Report");
+});
 
 Deno.test("the app opens as a page that loads its Report", async () => {
   const { status, html } = await visit(createFakeTenant(), "bob").get("/");

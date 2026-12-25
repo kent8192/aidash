@@ -4,11 +4,10 @@ import {
   claimCollection,
   createCollection,
   managedCollection,
-  MARKER_RECORD_KIND,
 } from "../api/collections.ts";
 import { batchWrite, readRecords } from "../api/records.ts";
 import { choice, requiredText } from "../domain/forms.ts";
-import { COLLECTION_KINDS, recordProblem } from "../domain/logic.ts";
+import { COLLECTION_KINDS, isMeasurement } from "../domain/logic.ts";
 import { conflict, forbidden } from "../domain/refusals.ts";
 import { administers, neededCollections } from "../domain/viewer.ts";
 import type { Router } from "../lib/router.ts";
@@ -86,8 +85,7 @@ async function expireMeasurements(
   const cutoff = page.now.getTime() - page.retentionDays * 86_400_000;
   const old = (await readRecords(page.client, node, collection.id)).filter(
     (r) =>
-      r.data.recordKind !== MARKER_RECORD_KIND &&
-      recordProblem("measurement", r.data) === null &&
+      isMeasurement(r.data) &&
       Date.parse(String(r.data.measuredAt)) < cutoff &&
       Date.parse(r.createdAt) < cutoff,
   );
