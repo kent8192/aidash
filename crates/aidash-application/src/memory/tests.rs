@@ -1,5 +1,4 @@
 use super::*;
-use aidash_domain::ForbiddenReason;
 use aidash_domain::registry::bindings::memory_defaults;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
