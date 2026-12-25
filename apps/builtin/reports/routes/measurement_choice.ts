@@ -2,6 +2,7 @@
 
 import type { AppApi } from "../api/client.ts";
 import { findScriptTool } from "../api/placement.ts";
+import { readsEveryTask } from "../api/kinds.ts";
 import { choice, text } from "../domain/forms.ts";
 import {
   MEASUREMENT_METHODS,
@@ -43,6 +44,7 @@ export async function measurementChoice(
   kind: "kgi" | "kpi",
   node: string,
   current: Partial<MeasurementChoice> | null,
+  scope: "node" | "tenant" = "node",
 ): Promise<MeasurementChoice> {
   const measurementMethod = choice(
     form,
@@ -75,6 +77,14 @@ export async function measurementChoice(
     scriptToolVersion !== (current?.scriptToolVersion ?? null)
   ) {
     await requireScriptTool(client, node, scriptToolVersion);
+    // The tool counts with this person's rights, so it would fail every day.
+    if (
+      scope === "tenant" &&
+      scriptToolVersion === BUNDLED_MEASUREMENT_TOOL &&
+      !(await readsEveryTask(client))
+    ) {
+      throw invalid((m) => m.throughputNeedsAll);
+    }
   }
   if (
     marketplaceVersion &&

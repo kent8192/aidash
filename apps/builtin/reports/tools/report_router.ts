@@ -3016,7 +3016,7 @@ const en = {
   manualHint:
     "Your name is recorded with the value. A value a person enters counts for a KGI.",
   followHint: (node: string) =>
-    `A follow is kept in the Tenant's default Node (${node}). Its Report Duty rings only your bell, and uses no model.`,
+    `A follow is kept in the Tenant's default Node (${node}). Its Report Duty rings only your bell, and uses no model. It tells of another Node once a Tenant Administrator approves that Node for Reports under Settings > Apps.`,
   followYours: "Your notifications",
   followNew: "Add a notification",
   followScopeAll: "everything followed",
@@ -3137,6 +3137,10 @@ const en = {
   scriptNotFound: (pin: string, node: string) =>
     `Script tool "${pin}" was not found in ${node}.`,
   modelNeverKgi: "A number a model wrote never counts for a KGI.",
+  fScopeHint:
+    "The Task count of the whole Tenant also needs a Tenant Administrator's approval of every Node under Settings > Apps.",
+  throughputNeedsAll:
+    "Only someone who can read every Thread in every Node can set the throughput of the whole Tenant. Choose another measurement, or ask such a person.",
   marketplacePin: "Name the Marketplace measurement as id@version.",
   notMarketplace: (pin: string) =>
     `"${pin}" comes with an app; it is not a Marketplace measurement.`,
@@ -3225,8 +3229,9 @@ const en = {
   // The bell
   noticeTitle: (name: string, total: number) =>
     `${name}: ${total} ${total === 1 ? "change" : "changes"}`,
-  noticeGone: (n: number) => `${n} no longer in your Report`,
-  noticeUntold: (n: number) => `${n} from an earlier check`,
+  noticeUntoldTitle: (name: string) => `${name}: changed`,
+  noticeUntold:
+    "Something changed at an earlier check. Open the Report to see it.",
   noticeMore: (n: number) => `and ${n} more`,
   noticePace: (name: string, pct: number, over: boolean, target: boolean) =>
     target
@@ -3546,7 +3551,7 @@ const ja: Messages = {
   manualHint:
     "値にはあなたの名前が記録されます。人が入力した値は KGI に反映されます。",
   followHint: (node) =>
-    `通知の設定は Tenant の default Node（${node}）に保存されます。Report Duty はあなたのベルだけを鳴らし、モデルを使いません。`,
+    `通知の設定は Tenant の default Node（${node}）に保存されます。Report Duty はあなたのベルだけを鳴らし、モデルを使いません。ほかの Node の変化は、テナント管理者が「設定 > アプリ」でその Node を承認すると届きます。`,
   followYours: "設定済みの通知",
   followNew: "通知を追加",
   followScopeAll: "フォロー中のすべて",
@@ -3667,6 +3672,10 @@ const ja: Messages = {
   scriptNotFound: (pin, node) =>
     `Script tool「${pin}」は ${node} にありません。`,
   modelNeverKgi: "モデルが書いた数値は KGI に使えません。",
+  fScopeHint:
+    "Tenant 全体の Task 数を測るには、テナント管理者が「設定 > アプリ」ですべての Node を承認する必要があります。",
+  throughputNeedsAll:
+    "テナント全体のスループットを KGI にできるのは、すべての Node のすべての Thread を読める人だけです。別の測定方法を選ぶか、読める人に頼んでください。",
   marketplacePin: "Marketplace の測定を id@version の形で指定してください。",
   notMarketplace: (pin) =>
     `「${pin}」はアプリに付属するもので、Marketplace の測定ではありません。`,
@@ -3765,8 +3774,9 @@ const ja: Messages = {
   didEndFollow: (name) =>
     `通知「${name}」を終了しました。Report Duty からの通知は届かなくなります。`,
   noticeTitle: (name, total) => `${name}: 変化 ${total} 件`,
-  noticeGone: (n) => `レポートから外れたもの ${n} 件`,
-  noticeUntold: (n) => `前回の確認分 ${n} 件`,
+  noticeUntoldTitle: (name) => `${name}: 変化がありました`,
+  noticeUntold:
+    "前回の確認で変化がありました。レポートを開いて確認してください。",
   noticeMore: (n) => `ほか ${n} 件`,
   noticePace: (name, pct, over, target) =>
     target
@@ -3899,10 +3909,11 @@ export interface RouterState {
   batch: { deliverAt: string; asked: boolean } | null;
   lastPaceOn: string | null;
   /**
-   * Changes compared but perhaps not told yet. A firing that finds them sends
-   * their notice again under the same key, and Aidash rings once per key.
+   * The key of a notice that perhaps rang nowhere yet. A firing that finds it
+   * sends the notice again under this key, and Aidash rings once per key. Not
+   * even a count is kept: the follower may have lost what it was about.
    */
-  pending: { count: number; key: string } | null;
+  pending: string | null;
 }
 
 const FOLLOW_FIELDS = [
@@ -3925,12 +3936,6 @@ function isTextList(value: unknown): value is string[] {
   );
 }
 
-function isPending(value: unknown): value is RouterState["pending"] {
-  if (value === null) return true;
-  const { count, key } = value as Record<string, unknown>;
-  return Number.isInteger(count) && typeof key === "string";
-}
-
 function isBatch(value: unknown): value is RouterState["batch"] {
   if (value === null) return true;
   const { deliverAt, asked } = value as Record<string, unknown>;
@@ -3946,7 +3951,7 @@ function parseRouterState(value: unknown): RouterState | null {
     typeof state.comparedAt !== "string" ||
     !isBatch(batch) ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
-    !isPending(pending)
+    !(pending === null || typeof pending === "string")
   ) {
     return null;
   }
@@ -4266,11 +4271,12 @@ export interface Comparison {
   seen: string[];
   /** Labels of items that are new or whose state changed. */
   changed: string[];
-  /** How many items the previous firing saw and this one does not. */
-  gone: number;
 }
 
-/** Compares `items` with what the previous firing saw. */
+/**
+ * Compares `items` with what the previous firing saw. What is missing now is
+ * never told, not even as a number: the follower may have lost the right to it.
+ */
 export async function compareItems(
   previous: readonly string[] | null,
   items: readonly FollowedItem[],
@@ -4288,9 +4294,8 @@ export async function compareItems(
     const state = await shortHash(`${item.key}\n${item.state}`);
     seen.push(`${key}:${state}`);
     if (previous && before.get(key) !== state) changed.push(item.label);
-    before.delete(key);
   }
-  return { seen: seen.sort(), changed, gone: previous ? before.size : 0 };
+  return { seen: seen.sort(), changed };
 }
 
 export async function initialRouterState(
@@ -4622,6 +4627,23 @@ export interface RawBudget {
   hardLimitNanocredits: number | null;
   spentNanocredits: number;
   standing: string;
+}
+
+/**
+ * Whether the person reads every Task of the Tenant. Aidash answers a read of
+ * all of them completely or not at all, and does not say what is hidden.
+ */
+export async function readsEveryTask(client: AppApi): Promise<boolean> {
+  try {
+    await client.graphql(
+      "query Reports_reads_every_task { tasks(coverage: COMPLETE, limit: 1) { total } }",
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof AppApiError && err.code === "UNPROCESSABLE")
+      return false;
+    throw err;
+  }
 }
 
 // --- api/records.ts ---
@@ -5823,25 +5845,40 @@ async function loadFollowed(client: AppApi, data: FollowData, now: Date) {
 async function ring(
   client: AppApi,
   { data }: StoredFollow,
-  m: Messages,
-  { count, key }: { count: number; key: string },
-  lines: readonly string[],
+  key: string,
+  { title, body }: { title: string; body: string },
 ): Promise<void> {
-  const shown = lines.slice(0, MAX_LISTED_CHANGES);
-  if (lines.length > shown.length) {
-    shown.push(m.noticeMore(lines.length - shown.length));
-  }
   await client.graphql(
     `mutation Reports_notify($title: String!, $body: String!, $link: String, $key: String) {
       notify(title: $title, body: $body, link: $link, idempotencyKey: $key) { id }
     }`,
     {
-      title: clip(m.noticeTitle(data.name, count), MAX_TITLE_CHARS),
-      body: clip(shown.join("; "), MAX_BODY_CHARS),
+      title: clip(title, MAX_TITLE_CHARS),
+      body: clip(body, MAX_BODY_CHARS),
       link: data.link,
       key,
     },
   );
+}
+
+/**
+ * What changed, as this firing read it with the follower's rights of now. The
+ * number is that of the changes named here.
+ */
+function news(name: string, lines: readonly string[], m: Messages) {
+  const shown = lines.slice(0, MAX_LISTED_CHANGES);
+  if (lines.length > shown.length) {
+    shown.push(m.noticeMore(lines.length - shown.length));
+  }
+  return { title: m.noticeTitle(name, lines.length), body: shown.join("; ") };
+}
+
+/**
+ * A notice an earlier firing could not send. The follower's rights may have
+ * changed since, so it tells no more than that there was one.
+ */
+function untold(name: string, m: Messages) {
+  return { title: m.noticeUntoldTitle(name), body: m.noticeUntold };
 }
 
 export async function routeReport(
@@ -5898,7 +5935,7 @@ async function routeOnce(
   const m = messages(loaded.viewer.locale);
   const pending = before?.pending ?? null;
   if (pending) {
-    await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+    await ring(client, follow, pending, untold(data.name, m));
   }
   const compared = await compareItems(
     before?.seen ?? null,
@@ -5909,14 +5946,26 @@ async function routeOnce(
   const behind =
     daily && before?.lastPaceOn !== today
       ? followedKgis(data, loaded).filter(
+          // A value that could not be brought up to date says nothing of today.
           (k) =>
-            k.pace.status === "behind_pace" || k.pace.status === "over_pace",
+            k.latestFailedAt === null &&
+            (k.pace.status === "behind_pace" || k.pace.status === "over_pace"),
         )
       : [];
 
-  const fresh = compared.changed.length + compared.gone + behind.length;
+  const lines = [
+    ...behind.map((k) =>
+      m.noticePace(
+        k.name,
+        Math.round((k.pace.deltaRatio ?? 0) * 100),
+        k.pace.status === "over_pace",
+        !accumulates(k.aggregation),
+      ),
+    ),
+    ...compared.changed,
+  ];
   const nextBatch = delivery ? null : batch;
-  const quiet = fresh === 0;
+  const quiet = lines.length === 0;
   if (quiet && before && !pending && nextBatch === batch) {
     return DROP;
   }
@@ -5924,7 +5973,7 @@ async function routeOnce(
   // The new comparison is saved before the bell rings: two firings at once
   // tell a change once, and a failed notice stays pending for the next one.
   // The version this save makes is made only once, so it can name the notice.
-  const notice = { count: fresh, key: `${follow.id}:${follow.version + 1}` };
+  const notice = `${follow.id}:${follow.version + 1}`;
   const saved = await saveState(client, follow, {
     seen: compared.seen,
     comparedAt: now.toISOString(),
@@ -5935,18 +5984,7 @@ async function routeOnce(
   if (!saved) return null;
   if (quiet) return pending ? ACT : DROP;
 
-  await ring(client, follow, m, notice, [
-    ...behind.map((k) =>
-      m.noticePace(
-        k.name,
-        Math.round((k.pace.deltaRatio ?? 0) * 100),
-        k.pace.status === "over_pace",
-        !accumulates(k.aggregation),
-      ),
-    ),
-    ...compared.changed,
-    ...(compared.gone > 0 ? [m.noticeGone(compared.gone)] : []),
-  ]);
+  await ring(client, follow, notice, news(data.name, lines, m));
   // Should this fail, the next firing repeats the notice under its key.
   await saveState(client, follow, {
     ...(data.router as RouterState),
@@ -5963,8 +6001,7 @@ async function retryNotice(
 ): Promise<RouterAction | null> {
   const state = follow.data.router;
   if (!state?.pending) return DROP;
-  const { pending } = state;
-  await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+  await ring(client, follow, state.pending, untold(follow.data.name, m));
   const saved = await saveState(client, follow, { ...state, pending: null });
   return saved ? ACT : null;
 }

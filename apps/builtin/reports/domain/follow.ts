@@ -64,10 +64,11 @@ export interface RouterState {
   batch: { deliverAt: string; asked: boolean } | null;
   lastPaceOn: string | null;
   /**
-   * Changes compared but perhaps not told yet. A firing that finds them sends
-   * their notice again under the same key, and Aidash rings once per key.
+   * The key of a notice that perhaps rang nowhere yet. A firing that finds it
+   * sends the notice again under this key, and Aidash rings once per key. Not
+   * even a count is kept: the follower may have lost what it was about.
    */
-  pending: { count: number; key: string } | null;
+  pending: string | null;
 }
 
 const FOLLOW_FIELDS = [
@@ -90,12 +91,6 @@ function isTextList(value: unknown): value is string[] {
   );
 }
 
-function isPending(value: unknown): value is RouterState["pending"] {
-  if (value === null) return true;
-  const { count, key } = value as Record<string, unknown>;
-  return Number.isInteger(count) && typeof key === "string";
-}
-
 function isBatch(value: unknown): value is RouterState["batch"] {
   if (value === null) return true;
   const { deliverAt, asked } = value as Record<string, unknown>;
@@ -111,7 +106,7 @@ function parseRouterState(value: unknown): RouterState | null {
     typeof state.comparedAt !== "string" ||
     !isBatch(batch) ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
-    !isPending(pending)
+    !(pending === null || typeof pending === "string")
   ) {
     return null;
   }
@@ -431,11 +426,12 @@ export interface Comparison {
   seen: string[];
   /** Labels of items that are new or whose state changed. */
   changed: string[];
-  /** How many items the previous firing saw and this one does not. */
-  gone: number;
 }
 
-/** Compares `items` with what the previous firing saw. */
+/**
+ * Compares `items` with what the previous firing saw. What is missing now is
+ * never told, not even as a number: the follower may have lost the right to it.
+ */
 export async function compareItems(
   previous: readonly string[] | null,
   items: readonly FollowedItem[],
@@ -453,9 +449,8 @@ export async function compareItems(
     const state = await shortHash(`${item.key}\n${item.state}`);
     seen.push(`${key}:${state}`);
     if (previous && before.get(key) !== state) changed.push(item.label);
-    before.delete(key);
   }
-  return { seen: seen.sort(), changed, gone: previous ? before.size : 0 };
+  return { seen: seen.sort(), changed };
 }
 
 export async function initialRouterState(

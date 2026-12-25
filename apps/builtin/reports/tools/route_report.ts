@@ -207,25 +207,40 @@ async function loadFollowed(client: AppApi, data: FollowData, now: Date) {
 async function ring(
   client: AppApi,
   { data }: StoredFollow,
-  m: Messages,
-  { count, key }: { count: number; key: string },
-  lines: readonly string[],
+  key: string,
+  { title, body }: { title: string; body: string },
 ): Promise<void> {
-  const shown = lines.slice(0, MAX_LISTED_CHANGES);
-  if (lines.length > shown.length) {
-    shown.push(m.noticeMore(lines.length - shown.length));
-  }
   await client.graphql(
     `mutation Reports_notify($title: String!, $body: String!, $link: String, $key: String) {
       notify(title: $title, body: $body, link: $link, idempotencyKey: $key) { id }
     }`,
     {
-      title: clip(m.noticeTitle(data.name, count), MAX_TITLE_CHARS),
-      body: clip(shown.join("; "), MAX_BODY_CHARS),
+      title: clip(title, MAX_TITLE_CHARS),
+      body: clip(body, MAX_BODY_CHARS),
       link: data.link,
       key,
     },
   );
+}
+
+/**
+ * What changed, as this firing read it with the follower's rights of now. The
+ * number is that of the changes named here.
+ */
+function news(name: string, lines: readonly string[], m: Messages) {
+  const shown = lines.slice(0, MAX_LISTED_CHANGES);
+  if (lines.length > shown.length) {
+    shown.push(m.noticeMore(lines.length - shown.length));
+  }
+  return { title: m.noticeTitle(name, lines.length), body: shown.join("; ") };
+}
+
+/**
+ * A notice an earlier firing could not send. The follower's rights may have
+ * changed since, so it tells no more than that there was one.
+ */
+function untold(name: string, m: Messages) {
+  return { title: m.noticeUntoldTitle(name), body: m.noticeUntold };
 }
 
 export async function routeReport(
@@ -282,7 +297,7 @@ async function routeOnce(
   const m = messages(loaded.viewer.locale);
   const pending = before?.pending ?? null;
   if (pending) {
-    await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+    await ring(client, follow, pending, untold(data.name, m));
   }
   const compared = await compareItems(
     before?.seen ?? null,
@@ -293,14 +308,26 @@ async function routeOnce(
   const behind =
     daily && before?.lastPaceOn !== today
       ? followedKgis(data, loaded).filter(
+          // A value that could not be brought up to date says nothing of today.
           (k) =>
-            k.pace.status === "behind_pace" || k.pace.status === "over_pace",
+            k.latestFailedAt === null &&
+            (k.pace.status === "behind_pace" || k.pace.status === "over_pace"),
         )
       : [];
 
-  const fresh = compared.changed.length + compared.gone + behind.length;
+  const lines = [
+    ...behind.map((k) =>
+      m.noticePace(
+        k.name,
+        Math.round((k.pace.deltaRatio ?? 0) * 100),
+        k.pace.status === "over_pace",
+        !accumulates(k.aggregation),
+      ),
+    ),
+    ...compared.changed,
+  ];
   const nextBatch = delivery ? null : batch;
-  const quiet = fresh === 0;
+  const quiet = lines.length === 0;
   if (quiet && before && !pending && nextBatch === batch) {
     return DROP;
   }
@@ -308,7 +335,7 @@ async function routeOnce(
   // The new comparison is saved before the bell rings: two firings at once
   // tell a change once, and a failed notice stays pending for the next one.
   // The version this save makes is made only once, so it can name the notice.
-  const notice = { count: fresh, key: `${follow.id}:${follow.version + 1}` };
+  const notice = `${follow.id}:${follow.version + 1}`;
   const saved = await saveState(client, follow, {
     seen: compared.seen,
     comparedAt: now.toISOString(),
@@ -319,18 +346,7 @@ async function routeOnce(
   if (!saved) return null;
   if (quiet) return pending ? ACT : DROP;
 
-  await ring(client, follow, m, notice, [
-    ...behind.map((k) =>
-      m.noticePace(
-        k.name,
-        Math.round((k.pace.deltaRatio ?? 0) * 100),
-        k.pace.status === "over_pace",
-        !accumulates(k.aggregation),
-      ),
-    ),
-    ...compared.changed,
-    ...(compared.gone > 0 ? [m.noticeGone(compared.gone)] : []),
-  ]);
+  await ring(client, follow, notice, news(data.name, lines, m));
   // Should this fail, the next firing repeats the notice under its key.
   await saveState(client, follow, {
     ...(data.router as RouterState),
@@ -347,8 +363,7 @@ async function retryNotice(
 ): Promise<RouterAction | null> {
   const state = follow.data.router;
   if (!state?.pending) return DROP;
-  const { pending } = state;
-  await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+  await ring(client, follow, state.pending, untold(follow.data.name, m));
   const saved = await saveState(client, follow, { ...state, pending: null });
   return saved ? ACT : null;
 }

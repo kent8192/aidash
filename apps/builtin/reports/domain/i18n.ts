@@ -366,7 +366,7 @@ const en = {
   manualHint:
     "Your name is recorded with the value. A value a person enters counts for a KGI.",
   followHint: (node: string) =>
-    `A follow is kept in the Tenant's default Node (${node}). Its Report Duty rings only your bell, and uses no model.`,
+    `A follow is kept in the Tenant's default Node (${node}). Its Report Duty rings only your bell, and uses no model. It tells of another Node once a Tenant Administrator approves that Node for Reports under Settings > Apps.`,
   followYours: "Your notifications",
   followNew: "Add a notification",
   followScopeAll: "everything followed",
@@ -487,6 +487,10 @@ const en = {
   scriptNotFound: (pin: string, node: string) =>
     `Script tool "${pin}" was not found in ${node}.`,
   modelNeverKgi: "A number a model wrote never counts for a KGI.",
+  fScopeHint:
+    "The Task count of the whole Tenant also needs a Tenant Administrator's approval of every Node under Settings > Apps.",
+  throughputNeedsAll:
+    "Only someone who can read every Thread in every Node can set the throughput of the whole Tenant. Choose another measurement, or ask such a person.",
   marketplacePin: "Name the Marketplace measurement as id@version.",
   notMarketplace: (pin: string) =>
     `"${pin}" comes with an app; it is not a Marketplace measurement.`,
@@ -575,8 +579,9 @@ const en = {
   // The bell
   noticeTitle: (name: string, total: number) =>
     `${name}: ${total} ${total === 1 ? "change" : "changes"}`,
-  noticeGone: (n: number) => `${n} no longer in your Report`,
-  noticeUntold: (n: number) => `${n} from an earlier check`,
+  noticeUntoldTitle: (name: string) => `${name}: changed`,
+  noticeUntold:
+    "Something changed at an earlier check. Open the Report to see it.",
   noticeMore: (n: number) => `and ${n} more`,
   noticePace: (name: string, pct: number, over: boolean, target: boolean) =>
     target
@@ -896,7 +901,7 @@ const ja: Messages = {
   manualHint:
     "値にはあなたの名前が記録されます。人が入力した値は KGI に反映されます。",
   followHint: (node) =>
-    `通知の設定は Tenant の default Node（${node}）に保存されます。Report Duty はあなたのベルだけを鳴らし、モデルを使いません。`,
+    `通知の設定は Tenant の default Node（${node}）に保存されます。Report Duty はあなたのベルだけを鳴らし、モデルを使いません。ほかの Node の変化は、テナント管理者が「設定 > アプリ」でその Node を承認すると届きます。`,
   followYours: "設定済みの通知",
   followNew: "通知を追加",
   followScopeAll: "フォロー中のすべて",
@@ -1017,6 +1022,10 @@ const ja: Messages = {
   scriptNotFound: (pin, node) =>
     `Script tool「${pin}」は ${node} にありません。`,
   modelNeverKgi: "モデルが書いた数値は KGI に使えません。",
+  fScopeHint:
+    "Tenant 全体の Task 数を測るには、テナント管理者が「設定 > アプリ」ですべての Node を承認する必要があります。",
+  throughputNeedsAll:
+    "テナント全体のスループットを KGI にできるのは、すべての Node のすべての Thread を読める人だけです。別の測定方法を選ぶか、読める人に頼んでください。",
   marketplacePin: "Marketplace の測定を id@version の形で指定してください。",
   notMarketplace: (pin) =>
     `「${pin}」はアプリに付属するもので、Marketplace の測定ではありません。`,
@@ -1115,8 +1124,9 @@ const ja: Messages = {
   didEndFollow: (name) =>
     `通知「${name}」を終了しました。Report Duty からの通知は届かなくなります。`,
   noticeTitle: (name, total) => `${name}: 変化 ${total} 件`,
-  noticeGone: (n) => `レポートから外れたもの ${n} 件`,
-  noticeUntold: (n) => `前回の確認分 ${n} 件`,
+  noticeUntoldTitle: (name) => `${name}: 変化がありました`,
+  noticeUntold:
+    "前回の確認で変化がありました。レポートを開いて確認してください。",
   noticeMore: (n) => `ほか ${n} 件`,
   noticePace: (name, pct, over, target) =>
     target

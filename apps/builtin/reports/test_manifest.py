@@ -51,6 +51,7 @@ BUNDLED_TOOL_FIELDS = frozenset(
         "runtime",
         "entry",
         "declared_effects",
+        "data_flows",
         "input_schema",
         "output_schema",
         "examples",
@@ -408,10 +409,30 @@ class ReportsManifestTest(unittest.TestCase):
 
         for name, tool in tools.items():
             with self.subTest(tool=name):
-                self.assertEqual(set(tool.keys()), BUNDLED_TOOL_FIELDS)
+                self.assertEqual(set(tool.keys()) | {"data_flows"}, BUNDLED_TOOL_FIELDS)
                 self.assertTrue((APP_DIR / tool["entry"]).is_file())
                 for eff in tool["declared_effects"]:
                     self.assertTrue(is_valid_declared_effect(eff), eff)
+
+    def test_data_leaves_a_node_only_for_what_reports_writes(self) -> None:
+        flows = {t["name"]: t.get("data_flows", []) for t in self.manifest["bundled_tools"]}
+        self.assertEqual(
+            {name: [(f["to"], f.get("coverage", "visible")) for f in found] for name, found in flows.items()},
+            {
+                "report-router": [
+                    ("bell", "visible"),
+                    ("collection:follow", "visible"),
+                    ("topic:reports.follow.*", "visible"),
+                ],
+                "report-clock": [],
+                "measure-throughput": [("collection:measurement", "complete")],
+            },
+        )
+        # The Router reads one Report for all three, so each names all of it.
+        router = [set(f["read"]) for f in flows["report-router"]]
+        tool = next(t for t in self.manifest["bundled_tools"] if t["name"] == "report-router")
+        reads = {e for e in tool["declared_effects"] if e.startswith("aidash:") or e == "records:read"}
+        self.assertEqual(router, [reads] * 3)
 
     def test_duty_templates_refs_and_files(self) -> None:
         refs = {t["id"]: t for t in self.manifest["duty_templates"]}

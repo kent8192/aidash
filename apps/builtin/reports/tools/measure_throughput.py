@@ -7,7 +7,8 @@ Aidash records this tool's version on the write; that, and never a field of the
 Record, is what lets a value count for a KGI.
 
 Input (stdin):  {"node", "indicator_id", "indicator_kind": "kgi" | "kpi"}
-Output (stdout): {"status": "ok" | "failed" | "skipped", ...}
+Output (stdout): []. The Record is the only place its outcome goes: a Data Flow
+is approved for that Collection, not for the script or person that called.
 
 Standard library and the Aidash SDK only; no model, no shell.
 """
@@ -203,17 +204,17 @@ def own_collection(client: AppClient, node: str, kind: str) -> Collection:
     raise Refused(f"Reports is not set up in {node}: it has no {kind} Collection.")
 
 
-def read_kind(client: AppClient, kind: str, selection: str, filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Every item of an Aidash data kind in the caller's view, on any Node."""
+def read_kind(client: AppClient, kind: str, selection: str, *, node: str) -> list[dict[str, Any]]:
+    """Every item of an Aidash data kind of `node` in the caller's view."""
     query = (
-        f"query Reports_{kind}($limit: Int, $offset: Int, $filter: JSON) {{ "
-        f"{kind}(limit: $limit, offset: $offset, filter: $filter, "
+        f"query Reports_{kind}($node: String!, $limit: Int, $offset: Int) {{ "
+        f"{kind}(node: $node, limit: $limit, offset: $offset, "
         'sort: [{ field: "id", valueType: TEXT, direction: ASC }]) '
         f"{{ items {{ {selection} }} total }} }}"
     )
 
     def fetch(offset: int) -> tuple[list[dict[str, Any]], int]:
-        page = client.graphql(query, {"limit": PAGE, "offset": offset, "filter": filter})[kind]
+        page = client.graphql(query, {"node": node, "limit": PAGE, "offset": offset})[kind]
         return page["items"], page["total"]
 
     return read_all(fetch)
@@ -242,9 +243,9 @@ def require_requester(client: AppClient, indicator: dict[str, Any], kind: str, c
     if kind == "kpi":
         if data.get("status") == "ended":
             raise Refused("The KPI has ended.")
-        duties = read_kind(client, "duties", "id node requester")
+        duties = read_kind(client, "duties", "id requester", node=collection.node)
         duty = next((d for d in duties if d["id"] == data.get("dutyId")), None)
-        if duty is None or duty["node"] != collection.node:
+        if duty is None:
             raise Refused("The KPI's Duty is not in this Node, or not in view.")
         if duty["requester"] != subject:
             raise Refused("Only the requester of the KPI's Duty may measure it.")
@@ -329,26 +330,53 @@ def windows(indicator: dict[str, Any], last_good: datetime | None, now: datetime
     return result
 
 
+TASK_FIELDS = "id node status startedByDuty completedAt"
+
+
+def every_task(client: AppClient) -> list[dict[str, Any]]:
+    """Every Task of the Tenant. Aidash refuses when one of them stays hidden,
+    and does not say which: a smaller number would pass for the whole one."""
+    query = (
+        "query Reports_every_task($limit: Int, $offset: Int) { "
+        "tasks(limit: $limit, offset: $offset, coverage: COMPLETE) "
+        f"{{ items {{ {TASK_FIELDS} }} total }} }}"
+    )
+
+    def fetch(offset: int) -> tuple[list[dict[str, Any]], int]:
+        page = client.graphql(query, {"limit": PAGE, "offset": offset})["tasks"]
+        return page["items"], page["total"]
+
+    try:
+        return read_all(fetch)
+    except AidashError as err:
+        if err.code != "UNPROCESSABLE":
+            raise
+        raise Unmeasurable(
+            "the whole Tenant could not be read: whoever set this KGI must be able to read every "
+            "Thread, and a Tenant Administrator must have approved this tool for every Node"
+        ) from err
+
+
 def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, node: str) -> list[datetime]:
     """When each Task that counts was completed.
 
     A Task without a time could belong to any period. Counting without it would
     store a number that is too low and never look at that Task again.
     """
-    tasks = read_kind(client, "tasks", "id node status startedByDuty completedAt")
     data = indicator["data"]
+    if kind == "kgi" and data["scope"] == "tenant":
+        tasks = every_task(client)
+    else:
+        tasks = read_kind(client, "tasks", TASK_FIELDS, node=node)
 
     def counts(task: dict[str, Any]) -> bool:
         if task["status"].lower() != "completed":
             return False
-        if kind == "kpi":
-            return task["startedByDuty"] == data["dutyId"]
-        return data["scope"] == "tenant" or task["node"] == node
+        return kind == "kgi" or task["startedByDuty"] == data["dutyId"]
 
     counted = [task["completedAt"] for task in tasks if counts(task)]
-    undated = sum(at is None for at in counted)
-    if undated:
-        raise Unmeasurable(f"{undated} completed Tasks have no completion time yet")
+    if None in counted:
+        raise Unmeasurable("some completed Tasks have no completion time yet")
     return [parse_time(at) for at in counted]
 
 
@@ -409,10 +437,10 @@ def scripted(
             yield record
 
 
-def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime) -> int:
+def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime) -> None:
     """Soft-deletes measurements past the Collection's own retention period."""
     if not collection.retention_days:
-        return 0
+        return
     cutoff = now - timedelta(days=collection.retention_days)
     old = [
         record
@@ -426,10 +454,9 @@ def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime
                 for record in old[at : at + DELETE_BATCH]
             ]
         )
-    return len(old)
 
 
-def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]:
+def measure(payload: Any, *, client: AppClient, now: datetime) -> None:
     if not isinstance(payload, dict):
         raise Refused("The input must be a JSON object.")
     # Records keep milliseconds; counting finer would count a Task twice.
@@ -452,7 +479,8 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
     for _ in range(WRITE_ATTEMPTS):
         turn = turn_of(measurements, indicator_id)
         try:
-            return measure_once(client, kind, indicator, indicators, measurements, turn, now)
+            measure_once(client, kind, indicator, indicators, measurements, turn, now)
+            return
         except AidashError as err:
             if err.code not in COLLISIONS:
                 raise
@@ -491,7 +519,7 @@ def measure_once(
     measurements: Collection,
     turn: dict[str, Any],
     now: datetime,
-) -> dict[str, Any]:
+) -> None:
     indicator_id, node = indicator["id"], indicators.node
     everything = [record for record in measurements.query() if is_measurement(record)]
     history = [r for r in everything if r["data"]["indicatorId"] == indicator_id]
@@ -502,7 +530,7 @@ def measure_once(
 
     last = next(scripted(measurements, history, named), None)
     if last and now - parse_time(last["createdAt"]) < MIN_INTERVAL:
-        return {"status": "skipped", "reason": "measured within the last 15 minutes"}
+        return
     good = [r for r in history if r["data"].get("status", "ok") == "ok"]
     last_good_record = next(scripted(measurements, good, named), None)
     last_good = parse_time(last_good_record["data"]["measuredAt"]) if last_good_record else None
@@ -521,7 +549,7 @@ def measure_once(
             )
         spans = windows(indicator, last_good, now)
         if not spans:
-            return {"status": "skipped", "reason": "measured up to its deadline"}
+            return  # Measured up to its deadline already.
         completed = completion_times(client, indicator, kind, node)
         written = []
         for window in spans:
@@ -547,31 +575,19 @@ def measure_once(
             *({"op": "insert", "data": entry} for entry in written),
         ]
     )
-
-    result = {
-        "status": written[-1]["status"],
-        "indicator_id": indicator_id,
-        "node": node,
-        "value": written[-1]["value"],
-        "error": written[-1]["error"],
-        "measured_at": written[-1]["measuredAt"],
-        "written": len(written),
-    }
     try:
-        result["expired"] = expire(measurements, everything, now)
-    except AidashError as err:
-        # The value is stored already; the next run tries the old ones again.
-        result["expiry_error"] = str(err)
-    return result
+        expire(measurements, everything, now)
+    except AidashError:
+        pass  # The value is stored already; the next run tries the old ones again.
 
 
 def main() -> int:
     try:
-        result = measure(json.load(sys.stdin), client=get_client(), now=datetime.now(timezone.utc))
+        measure(json.load(sys.stdin), client=get_client(), now=datetime.now(timezone.utc))
     except (Refused, Unmeasurable, AidashError, ValueError) as err:
         print(json.dumps({"status": "refused", "error": str(err)}), file=sys.stderr)
         return 1
-    print(json.dumps(result))
+    print("[]")
     return 0
 
 

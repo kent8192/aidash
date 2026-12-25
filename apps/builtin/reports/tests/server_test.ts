@@ -1804,6 +1804,37 @@ Deno.test(
 );
 
 Deno.test(
+  "only who reads every Thread sets the throughput of the whole Tenant",
+  async () => {
+    const api = createFakeTenant();
+    addTask(api, "1", "eng", { hiddenFrom: ["alice"] });
+    const alice = visit(api, "alice");
+    const fields = { ...NEW_KGI, scope: "tenant" };
+    const kgis = () =>
+      api.live("default", "kgi").filter((r) => r.name === "Shipped");
+    const refused = await alice.post("/kgis", fields);
+    assertEquals(refused.status, 422);
+    assertIncludes(refused.html, "read every Thread in every Node");
+    assert(!refused.html.includes("Card 1"));
+    assertEquals(kgis(), []);
+
+    // Another way to measure does not need every Task.
+    const manual = { ...fields, measurement_method: "manual_entry" };
+    assertEquals((await alice.post("/kgis", manual)).status, 200);
+    const [{ id }] = kgis();
+    const changed = await alice.post(`/kgis/${id}/edit`, {
+      expected_version: 1,
+      measurement_method: "aidash_records",
+    });
+    assertEquals(changed.status, 422);
+
+    delete api.tasks[0].hiddenFrom;
+    assertEquals((await alice.post("/kgis", fields)).status, 200);
+    assertEquals(kgis().length, 2);
+  },
+);
+
+Deno.test(
   "a Japanese viewer reads refusals and reasons in Japanese",
   async () => {
     const api = createFakeTenant();

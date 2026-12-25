@@ -2,8 +2,8 @@
  * An in-memory App API for the tests of Reports.
  *
  * It parses the queries Reports really sends and answers with the server's
- * rules: views, roles, the Node of a Run, merge patches, versions, provenance, expected versions,
- * atomic batches and pages. A field or argument the fixture does not know fails
+ * rules: views, roles, the Node of a Run and its approved data flows, merge
+ * patches, versions, provenance, expected versions, atomic batches and pages. A field or argument the fixture does not know fails
  * the request, so a test cannot pass on a query Aidash would refuse.
  *
  * Uses web standards only: the Deno tests and Playwright (Node.js) share it.
@@ -155,13 +155,37 @@ export interface FakeCaller {
   runId?: string;
   /**
    * The Node of the Run a Script tool's token works in: it changes nothing
-   * elsewhere, and only a built-in app's tool reads elsewhere (ADR 0249).
+   * elsewhere, and reads elsewhere only what an approved flow names (ADR 0249).
    */
   runNode?: string;
+  /** What the server recorded of this Run's reads. */
+  seen?: RunReads;
   placement?: { placementId: string; node: string | null; settings: Obj };
 }
 
+/** One approved source of one data flow of a Script tool version. */
+export interface FakeFlow {
+  tool: string;
+  /** The Node the tool runs in. */
+  node: string;
+  /** A Node, or `tenant` for data of no Node. */
+  source: string;
+  /** `bell`, `collection:<name>`, `topic:<topic>` or `topic:<prefix>.*`. */
+  to: string;
+  read: string[];
+  coverage?: string;
+}
+
+interface RunReads {
+  /** `<source> <effect>` of each read, own Node included. */
+  sources: Set<string>;
+  /** By list of all Tasks: how long it is, and the ranges that were read. */
+  pages: Map<string, { total: number; ranges: Array<[number, number]> }>;
+}
+
 export interface FakeTask {
+  /** Whose Thread it is when others may not read it. */
+  hiddenFrom?: string[];
   id: string;
   threadId: string;
   node: string;
@@ -263,6 +287,8 @@ class Refusal extends Error {
 }
 
 const MAX_PAGE = 1000;
+const NOT_EVERYTHING =
+  "not every Task of the Tenant can be read here, so nothing about all of them is given";
 
 function mergePatch(target: Json, patch: Json): Json {
   if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
@@ -325,6 +351,7 @@ export class FakeAppApi {
   members: FakeMember[] = [];
   agents: Array<{ node: string; id: string; version: string; name: Json }> = [];
   callers = new Map<string, FakeCaller>();
+  flows: FakeFlow[] = [];
   collections: FakeCollection[] = [];
   records: StoredRecord[] = [];
   tasks: FakeTask[] = [];
@@ -596,27 +623,135 @@ export class FakeAppApi {
     return this.members.find((m) => m.subject === subject);
   }
 
-  /** Whether the Run behind the token, if one is, reaches `node`. */
-  private runReaches(caller: FakeCaller, node: string, reads: boolean) {
-    return (
-      caller.runNode === undefined ||
-      caller.runNode === node ||
-      (reads && (caller.scriptToolVersion ?? "").startsWith("aidash."))
+  private approved(caller: FakeCaller): FakeFlow[] {
+    return this.flows.filter(
+      (f) => f.tool === caller.scriptToolVersion && f.node === caller.runNode,
     );
   }
 
-  private canRead(caller: FakeCaller, node: string): boolean {
-    if (!this.runReaches(caller, node, true)) return false;
-    const member = this.member(caller.subject);
+  /** Whether the Run behind the token, if one is, may read `effect` there. */
+  private runReads(caller: FakeCaller, source: string, effect: string) {
+    return (
+      caller.runNode === undefined ||
+      caller.runNode === source ||
+      this.approved(caller).some(
+        (f) => f.source === source && f.read.includes(effect),
+      )
+    );
+  }
+
+  private memberReads(subject: string, node: string): boolean {
+    const member = this.member(subject);
     return Boolean(member?.isTenantAdministrator || member?.nodeRoles[node]);
+  }
+
+  private canRead(caller: FakeCaller, node: string, effect: string): boolean {
+    return (
+      this.runReads(caller, node, effect) &&
+      this.memberReads(caller.subject, node)
+    );
+  }
+
+  /** Records a read of every Node of `effect` the caller reaches. */
+  private readNodes(caller: FakeCaller, effect: string, only?: Json): string[] {
+    const nodes = this.nodes
+      .map((n) => n.name)
+      .filter((n) => (!only || n === only) && this.canRead(caller, n, effect));
+    for (const node of nodes) this.saw(caller, node, effect);
+    return nodes;
+  }
+
+  private saw(caller: FakeCaller, source: string, effect: string) {
+    if (caller.runNode === undefined) return;
+    caller.seen ??= { sources: new Set(), pages: new Map() };
+    caller.seen.sources.add(`${source} ${effect}`);
+  }
+
+  private canSee(caller: FakeCaller, task: FakeTask): boolean {
+    return !task.hiddenFrom?.includes(caller.subject);
+  }
+
+  /** Whether the person reads every Task of the Tenant, as things are now. */
+  private seesEverything(caller: FakeCaller): boolean {
+    return (
+      this.nodes.every((n) => this.canRead(caller, n.name, "aidash:tasks")) &&
+      this.tasks.every((t) => this.canSee(caller, t))
+    );
+  }
+
+  /** Refuses what a Run writes with data no approved flow lets go to `to`. */
+  private requireOutput(caller: FakeCaller, to: string) {
+    const { runNode: own, seen } = caller;
+    if (own === undefined || !seen) return;
+    const flows = this.approved(caller).filter(
+      (f) =>
+        f.to === to ||
+        (f.to.endsWith(".*") && to.startsWith(f.to.slice(0, -1))),
+    );
+    const refuse = (why: string) => {
+      throw new Refusal("INVALID", why);
+    };
+    let crossed = false;
+    for (const read of seen.sources) {
+      const [source, effect] = read.split(" ");
+      if (source === own) continue;
+      crossed = true;
+      if (!flows.some((f) => f.source === source && f.read.includes(effect))) {
+        refuse(`no approved data flow lets ${read} go to ${to}`);
+      }
+      if (source !== "tenant" && !this.memberReads(caller.subject, source)) {
+        throw new Refusal("FORBIDDEN", "What was read is no longer in view.");
+      }
+    }
+    const whole = seen.pages.size > 0;
+    if (!whole && !(crossed && flows.some((f) => f.coverage === "complete"))) {
+      return;
+    }
+    const readAll = [...seen.pages.values()].some(({ total, ranges }) => {
+      let end = 0;
+      for (const [from, till] of ranges.sort((a, b) => a[0] - b[0])) {
+        if (from <= end) end = Math.max(end, till);
+      }
+      return end >= total;
+    });
+    if (!readAll) refuse("this output needs all of the data it is about");
+    if (!this.seesEverything(caller)) {
+      throw new Refusal("UNPROCESSABLE", NOT_EVERYTHING);
+    }
+  }
+
+  /** `tasks(coverage: COMPLETE)`: every Task of the Tenant, or a refusal. */
+  private everyTask(caller: FakeCaller, args: Obj) {
+    if (args.node || args.filter || args.sort) {
+      throw new Refusal("INVALID", "COMPLETE takes no node, filter or sort.");
+    }
+    if (!this.seesEverything(caller)) {
+      throw new Refusal("UNPROCESSABLE", NOT_EVERYTHING);
+    }
+    const page = this.page(this.tasks, args);
+    if (caller.runNode !== undefined) {
+      this.readNodes(caller, "aidash:tasks");
+      const list = JSON.stringify(this.tasks.map((t) => t.id));
+      const pages = caller.seen!.pages;
+      const read = pages.get(list) ?? { total: page.total, ranges: [] };
+      const from = (args.offset as number) ?? 0;
+      read.ranges.push([from, from + page.items.length]);
+      pages.set(list, read);
+    }
+    return page;
   }
 
   private require(
     caller: FakeCaller,
     node: string,
     need: "read" | "use" | "administer",
+    effect = "records:read",
   ) {
-    if (!this.runReaches(caller, node, need === "read")) {
+    if (
+      need === "read"
+        ? !this.runReads(caller, node, effect)
+        : caller.runNode !== undefined && caller.runNode !== node
+    ) {
       throw new Refusal("FORBIDDEN", `This Run does not ${need} ${node}.`);
     }
     const member = this.member(caller.subject);
@@ -630,6 +765,7 @@ export class FakeAppApi {
           ? role === "admin" || role === "member"
           : role === "admin";
     if (!allowed) throw new Refusal("FORBIDDEN", `No ${need} on ${node}.`);
+    if (need === "read") this.saw(caller, node, effect);
   }
 
   private find(args: Obj): FakeCollection {
@@ -702,11 +838,19 @@ export class FakeAppApi {
   private visible<T extends { node: string }>(
     items: T[],
     caller: FakeCaller,
+    effect: string,
     node: Json,
   ): T[] {
-    return items.filter(
-      (i) => this.canRead(caller, i.node) && (!node || i.node === node),
-    );
+    const nodes = this.readNodes(caller, effect, node);
+    return items.filter((i) => nodes.includes(i.node));
+  }
+
+  /** The Nodes whose items a read of all Nodes gives, and `tenant` with them. */
+  private sources(caller: FakeCaller, effect: string): string[] {
+    const nodes = this.readNodes(caller, effect);
+    if (!this.runReads(caller, "tenant", effect)) return nodes;
+    this.saw(caller, "tenant", effect);
+    return [...nodes, "tenant"];
   }
 
   private root(
@@ -740,13 +884,16 @@ export class FakeAppApi {
             label: "Acme",
             defaultTimeZone: this.tenantTimeZone,
           },
-          nodes: this.nodes.filter((n) => this.canRead(caller, n.name)),
+          nodes: this.visible(
+            this.nodes.map((n) => ({ ...n, node: n.name })),
+            caller,
+            "aidash:settings",
+            null,
+          ),
         };
       }
       case "people": {
-        const readable = this.nodes
-          .map((n) => n.name)
-          .filter((n) => this.canRead(caller, n));
+        const readable = this.readNodes(caller, "aidash:people");
         const members = this.members.flatMap((m) => {
           const nodeRoles = Object.fromEntries(
             Object.entries(m.nodeRoles).filter(([n]) => readable.includes(n)),
@@ -771,29 +918,45 @@ export class FakeAppApi {
         };
       }
       case "tasks":
-        return this.page(this.visible(this.tasks, caller, node), args);
+        if (args.coverage === "COMPLETE") return this.everyTask(caller, args);
+        return this.page(
+          this.visible(this.tasks, caller, "aidash:tasks", node).filter((t) =>
+            this.canSee(caller, t),
+          ),
+          args,
+        );
       case "runs":
-        return this.page(this.visible(this.runs, caller, node), args);
+        return this.page(
+          this.visible(this.runs, caller, "aidash:runs", node),
+          args,
+        );
       case "duties":
-        return this.page(this.visible(this.duties, caller, node), args);
-      case "decisions":
+        return this.page(
+          this.visible(this.duties, caller, "aidash:duties", node),
+          args,
+        );
+      case "decisions": {
+        const nodes = this.readNodes(caller, "aidash:decisions");
         return this.page(
           this.decisions.filter(
             (d) =>
-              (d.node === null || this.canRead(caller, d.node)) &&
+              (d.node === null || nodes.includes(d.node)) &&
               (d.subject === undefined || d.subject === caller.subject),
           ),
           args,
         );
-      case "spend":
+      }
+      case "spend": {
+        const sources = this.sources(caller, "aidash:spend");
         return this.page(
-          this.budgets.filter(
-            (b) => b.scopeKind !== "node" || this.canRead(caller, b.scopeRef),
+          this.budgets.filter((b) =>
+            sources.includes(b.scopeKind === "node" ? b.scopeRef : "tenant"),
           ),
           args,
         );
+      }
       case "scriptTool": {
-        this.require(caller, node, "read");
+        this.require(caller, node, "read", "aidash:settings");
         const found = this.scriptTools.find(
           (t) => t.pin === `${args.id}@${args.version}`,
         );
@@ -907,6 +1070,11 @@ export class FakeAppApi {
     return { changeKind: "DELETED", record };
   }
 
+  private requireWrite(caller: FakeCaller, node: string, args: Obj) {
+    this.require(caller, node, "use");
+    this.requireOutput(caller, `collection:${this.find(args).name}`);
+  }
+
   private mutate(name: string, args: Obj, caller: FakeCaller): Json {
     const node = args.node as string;
     const outcome = ({ record }: { record: StoredRecord }) => ({
@@ -917,6 +1085,7 @@ export class FakeAppApi {
     switch (name) {
       case "notify": {
         const key = args.idempotencyKey as string | null | undefined;
+        this.requireOutput(caller, "bell");
         const kept = key ? `${caller.subject}\n${key}` : null;
         const first = kept && this.keyedNotices.get(kept);
         if (first) return { id: first };
@@ -932,6 +1101,7 @@ export class FakeAppApi {
       }
       case "emitEvent": {
         this.require(caller, node, "use");
+        this.requireOutput(caller, `topic:${args.topic}`);
         const event = {
           node,
           topic: args.topic as string,
@@ -980,7 +1150,7 @@ export class FakeAppApi {
         return found;
       }
       case "insertRecord":
-        this.require(caller, node, "use");
+        this.requireWrite(caller, node, args);
         return outcome(
           this.change(
             this.find(args),
@@ -989,7 +1159,7 @@ export class FakeAppApi {
           ),
         );
       case "updateRecord":
-        this.require(caller, node, "use");
+        this.requireWrite(caller, node, { ...args, id: undefined });
         return outcome(
           this.change(
             this.find({ ...args, id: undefined }),
@@ -1003,7 +1173,7 @@ export class FakeAppApi {
           ),
         );
       case "batchWriteRecords": {
-        this.require(caller, node, "use");
+        this.requireWrite(caller, node, args);
         const collection = this.find(args);
         const saved = structuredClone(this.records);
         try {
@@ -1085,11 +1255,6 @@ export function createFakeTenant(
         node: null,
         settings: options.settings ?? {},
       },
-    });
-    api.callers.set(`measure-${subject}`, {
-      subject,
-      scriptToolVersion: MEASURE_TOOL,
-      runNode: "eng",
     });
     api.callers.set(`router-${subject}`, {
       subject,

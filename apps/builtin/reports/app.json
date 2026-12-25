@@ -39,6 +39,47 @@
         "notify",
         "events:emit"
       ],
+      "data_flows": [
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "bell"
+        },
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "collection:follow"
+        },
+        {
+          "read": [
+            "records:read",
+            "aidash:tasks",
+            "aidash:runs",
+            "aidash:people",
+            "aidash:duties",
+            "aidash:decisions",
+            "aidash:spend",
+            "aidash:settings"
+          ],
+          "to": "topic:reports.follow.*"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
@@ -131,9 +172,15 @@
         "records:read",
         "records:write",
         "aidash:tasks",
-        "aidash:runs",
         "aidash:people",
         "aidash:duties"
+      ],
+      "data_flows": [
+        {
+          "read": ["aidash:tasks"],
+          "to": "collection:measurement",
+          "coverage": "complete"
+        }
       ],
       "input_schema": {
         "type": "object",
@@ -155,14 +202,8 @@
         }
       },
       "output_schema": {
-        "type": "object",
-        "required": ["status"],
-        "properties": {
-          "status": {
-            "type": "string",
-            "enum": ["ok", "failed", "skipped"]
-          }
-        }
+        "type": "array",
+        "maxItems": 0
       },
       "examples": [
         {

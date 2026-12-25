@@ -1,6 +1,7 @@
 /** Aidash's own data, by kind, and the people in view. */
 
 import type { PersonInfo } from "../domain/logic.ts";
+import { AppApiError } from "../lib/app_api.ts";
 import {
   type AppApi,
   isPlainObject,
@@ -219,4 +220,21 @@ export interface RawBudget {
   hardLimitNanocredits: number | null;
   spentNanocredits: number;
   standing: string;
+}
+
+/**
+ * Whether the person reads every Task of the Tenant. Aidash answers a read of
+ * all of them completely or not at all, and does not say what is hidden.
+ */
+export async function readsEveryTask(client: AppApi): Promise<boolean> {
+  try {
+    await client.graphql(
+      "query Reports_reads_every_task { tasks(coverage: COMPLETE, limit: 1) { total } }",
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof AppApiError && err.code === "UNPROCESSABLE")
+      return false;
+    throw err;
+  }
 }

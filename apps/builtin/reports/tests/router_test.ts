@@ -22,9 +22,12 @@ import {
   addMeasurement,
   addTask,
   appApi,
+  approve,
+  approveAll,
   assert,
   assertEquals,
   assertIncludes,
+  startRun,
   visit,
 } from "./support/harness.ts";
 import { sealOf } from "../domain/seal.ts";
@@ -42,6 +45,7 @@ async function reportDuty(
   seed: (api: FakeAppApi) => void = () => {},
 ) {
   const api = createFakeTenant();
+  approveAll(api);
   const kgi = addKgi(api, "eng");
   addMeasurement(api, "eng", kgi, 60, script("bob"));
   addDuty(api, "d-work", "eng", "bob");
@@ -69,6 +73,8 @@ async function reportDuty(
   return { api, kgi, follow };
 }
 
+const UNTOLD =
+  "Something changed at an earlier check. Open the Report to see it.";
 const COMPLETED = { id: "t-done", kind: "duty_completed" };
 const DELIVERED = { id: "t-topic", kind: "topic" };
 // A Watcher has no Trigger of its own, so its events carry the Duty's id.
@@ -82,7 +88,7 @@ function fire(
 ): Promise<RouterAction> {
   return routeReport(
     parseRouterInput(JSON.stringify({ event, trigger, open_tasks: [] })),
-    appApi(api, `router-${subject}`),
+    appApi(api, startRun(api, api.callers.get(`router-${subject}`)!)),
     new Date(api.now),
   );
 }
@@ -368,7 +374,7 @@ Deno.test("a firing that lost a race looks again", async () => {
   );
 });
 
-Deno.test("a notice that failed is counted in the next one", async () => {
+Deno.test("a notice that failed is told by the next firing", async () => {
   const { api, kgi } = await reportDuty();
   addMeasurement(api, "eng", kgi, 5, script("bob"));
   api.beforeRequest = (name) => {
@@ -377,8 +383,8 @@ Deno.test("a notice that failed is counted in the next one", async () => {
   await refusal(fire(api));
   api.beforeRequest = null;
   assertEquals(await fire(api), { action: "act" });
-  assertEquals(api.notices[0].title, "My Report: 1 change");
-  assertEquals(api.notices[0].body, "1 from an earlier check");
+  assertEquals(api.notices[0].title, "My Report: changed");
+  assertEquals(api.notices[0].body, UNTOLD);
   assertEquals(await fire(api), { action: "drop" });
 });
 
@@ -449,7 +455,7 @@ Deno.test(
     assertEquals(await deliver(api, opened), { action: "act" });
     assertEquals(
       api.notices.map((n) => n.body),
-      ["1 from an earlier check"],
+      [UNTOLD],
     );
     assertEquals(await deliver(api, opened), { action: "drop" });
     assertEquals(api.notices.length, 1);
@@ -485,6 +491,7 @@ Deno.test(
         default_follow_rules: { default_pace_threshold_ratio: 0.05 },
       },
     });
+    approveAll(api);
     const kgi = addKgi(api, "eng", {
       aggregation: "latest",
       paceThreshold: undefined,
@@ -544,6 +551,23 @@ Deno.test(
     assertEquals(await fire(api, DAILY), { action: "act" });
     assertEquals(api.notices.length, 2);
     assertEquals(api.events, []);
+
+    // A failed measurement leaves an old value, which says nothing of today.
+    api.now = new Date("2026-12-18T12:00:00Z");
+    const [late] = api.live("eng", "kgi").filter((r) => r.name === "Late");
+    const failed = { status: "failed", error: "down" };
+    addMeasurement(
+      api,
+      "eng",
+      late.id,
+      null,
+      script("bob"),
+      api.now.toISOString(),
+      failed,
+    );
+    assertEquals(await fire(api, DAILY), { action: "act" });
+    assertEquals(api.notices.length, 3);
+    assert(!api.notices[2].body.includes("pace"), api.notices[2].body);
   },
 );
 
@@ -595,8 +619,115 @@ Deno.test(
   },
 );
 
+/** bob's Report has a KGI of `default` and one of `eng`. */
+async function twoNodes(fields?: Record<string, string | number>) {
+  let shared = "";
+  const duty = await reportDuty(fields, (api) => {
+    shared = addKgi(
+      api,
+      "default",
+      { scope: "tenant", name: "Shared" },
+      viaReports("alice"),
+    );
+    // `secret` is a Node bob never read.
+    api.nodes.push({ name: "secret", isDefault: false });
+    api.members[0].nodeRoles.secret = "admin";
+    approve(api, "report-router", "default", ["secret"]);
+  });
+  for (const kind of ["kgi", "measurement"]) {
+    duty.api.addCollection("secret", kind);
+  }
+  return { ...duty, shared };
+}
+
+const told = (api: FakeAppApi) =>
+  JSON.stringify(api.notices.map((n) => [n.title, n.body]));
+
 Deno.test(
-  "what a follower may no longer read is not named in a notice",
+  "a notice tells each Node whose flow to the bell is approved",
+  async () => {
+    const { api, kgi, shared } = await twoNodes();
+    const secret = addKgi(api, "secret", { name: "Secret" });
+    addMeasurement(api, "secret", secret, 9, script("alice"));
+    addMeasurement(api, "default", shared, 3, script("alice"));
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices.length, 1);
+    assertEquals(api.notices[0].title, "My Report: 2 changes");
+    for (const part of ["KGI Shared: 3 tasks", "KGI Throughput: 65 tasks"]) {
+      assertIncludes(api.notices[0].body, part);
+    }
+    assert(!told(api).includes("Secret"));
+    assertEquals(await fire(api), { action: "drop" });
+  },
+);
+
+Deno.test("each destination needs an approval of its own", async () => {
+  const cases: Array<[string, Record<string, number | string>]> = [
+    ["bell", { every_time: "true" }],
+    ["collection:follow", { every_time: "true" }],
+    ["topic:reports.follow.*", { batch_minutes: 30 }],
+  ];
+  for (const [missing, fields] of cases) {
+    const { api, kgi } = await reportDuty(fields);
+    api.flows = [];
+    approve(
+      api,
+      "report-router",
+      "default",
+      ["default", "eng", "tenant"],
+      (to) => to !== missing,
+    );
+    if (missing.startsWith("topic")) {
+      // Only a first interval without a baseline reads the Report.
+      const [follow] = api.live("default", "follow").filter((r) => r.name);
+      api.update(follow.id, { router: null }, viaReports("bob"));
+    }
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertIncludes(await refusal(fire(api)), `go to ${missing.slice(0, 14)}`);
+    assertEquals([api.notices, api.events], [[], []], missing);
+  }
+});
+
+Deno.test("a source nobody approved for this version is not read", async () => {
+  const { api, kgi, shared } = await twoNodes();
+  for (const flow of api.flows) {
+    if (flow.source === "eng") {
+      flow.tool = "aidash.reports.report-router@0.9.0";
+    }
+  }
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  assertEquals(await fire(api), { action: "drop" });
+  addMeasurement(api, "default", shared, 3, script("alice"));
+  assertEquals(await fire(api), { action: "act" });
+  assertEquals(api.notices[0].title, "My Report: 1 change");
+  assert(!told(api).includes("Throughput"));
+});
+
+Deno.test("what is lost before the notice is sent is not in it", async () => {
+  const { api, kgi, shared } = await twoNodes();
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  addMeasurement(api, "default", shared, 3, script("alice"));
+  const bob = api.members.find((m) => m.subject === "bob");
+  assert(bob);
+  api.beforeRequest = (name) => {
+    if (name === "Reports_notify") bob.nodeRoles = { default: "member" };
+  };
+  assertIncludes(await refusal(fire(api)), "no longer in view");
+  api.beforeRequest = null;
+  assertEquals(api.notices, []);
+
+  // The next firing says that something changed, and neither what nor how much.
+  assertEquals(await fire(api), { action: "act" });
+  assertEquals(
+    api.notices.map((n) => [n.title, n.body]),
+    [["My Report: changed", UNTOLD]],
+  );
+  assertEquals(await fire(api), { action: "drop" });
+});
+
+Deno.test(
+  "what a follower may no longer read is not told, not even as a number",
   async () => {
     const { api, kgi } = await reportDuty({ every_time: "true" }, (api) => {
       addKgi(
@@ -610,8 +741,8 @@ Deno.test(
     const bob = api.members.find((m) => m.subject === "bob");
     assert(bob);
     bob.nodeRoles = { default: "member" };
-    assertEquals(await fire(api), { action: "act" });
-    assertEquals(api.notices[0].body, "2 no longer in your Report");
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(api.notices, []);
   },
 );
 

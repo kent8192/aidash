@@ -16,10 +16,13 @@ import {
   addKpi,
   addMeasurement,
   addTask,
+  approve,
+  approveAll,
   assert,
   assertEquals,
   assertIncludes,
   card,
+  startRun,
   visit,
 } from "./support/harness.ts";
 
@@ -38,6 +41,7 @@ const script = (subject: string): FakeCaller => ({
 function tenant(): FakeAppApi {
   const api = createFakeTenant();
   api.now = new Date();
+  approveAll(api);
   return api;
 }
 
@@ -55,16 +59,18 @@ function kgiOf(api: FakeAppApi, subject: string, data: object = {}): string {
   );
 }
 
+/** Runs the tool. Its outcome is the last Record it wrote, or that it wrote none. */
 async function run(
   api: FakeAppApi,
   subject: string,
   input: { node: string; indicator_id: string; indicator_kind: "kgi" | "kpi" },
 ): Promise<{ code: number; result: Record<string, unknown> }> {
   // The measurement Duty runs in the Node of its indicator.
-  api.callers.set(`measure-${subject}`, {
+  const token = startRun(api, {
     ...script(subject),
     runNode: input.node,
   });
+  const before = new Set(values(api, input.node).map((r) => r.id));
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (request) => api.fetch(request),
@@ -75,7 +81,7 @@ async function run(
       env: {
         PYTHONPATH: SDK,
         AIDASH_API_URL: `http://127.0.0.1:${server.addr.port}/`,
-        AIDASH_APP_TOKEN: `measure-${subject}`,
+        AIDASH_APP_TOKEN: token,
         no_proxy: "127.0.0.1",
       },
       stdin: "piped",
@@ -86,12 +92,12 @@ async function run(
     await writer.write(new TextEncoder().encode(JSON.stringify(input)));
     await writer.close();
     const { code, stdout, stderr } = await child.output();
-    const text = new TextDecoder().decode(code === 0 ? stdout : stderr);
-    try {
-      return { code, result: JSON.parse(text) };
-    } catch {
-      throw new Error(`the tool printed:\n${text}`);
-    }
+    const read = new TextDecoder();
+    if (code !== 0) return { code, result: JSON.parse(read.decode(stderr)) };
+    // Nobody approved its caller as a destination.
+    assertEquals(read.decode(stdout), "[]\n");
+    const written = values(api, input.node).filter((r) => !before.has(r.id));
+    return { code, result: written.at(-1) ?? { status: "skipped" } };
   } finally {
     await server.shutdown();
   }
@@ -136,30 +142,140 @@ Deno.test(
   },
 );
 
+/** alice's KGI over the Tasks of the whole Tenant: 10, 20 and 30 of them. */
+function tenantKgi(sizes: readonly number[] = [10, 20, 30]) {
+  const api = tenant();
+  api.nodes.push({ name: "ops", isDefault: false });
+  api.members[0].nodeRoles.ops = "admin";
+  api.flows = [];
+  approveAll(api);
+  const kgi = addKgi(
+    api,
+    "default",
+    { scope: "tenant", period: "cumulative" },
+    viaReports("alice"),
+    ago(api, 60 * 24 * 40),
+  );
+  sizes.forEach((size, at) => {
+    const node = api.nodes[at].name;
+    for (let n = 0; n < size; n += 1) {
+      addTask(api, `${node}-${n}`, node, { endedAt: ago(api, 60 + n) });
+    }
+  });
+  const input = {
+    node: "default",
+    indicator_id: kgi,
+    indicator_kind: "kgi",
+  } as const;
+  return { api, kgi, measure: () => run(api, "alice", input) };
+}
+
+const REMEDY = "the whole Tenant could not be read";
+
+Deno.test("a Tenant KGI counts every Task of the Tenant once", async () => {
+  const { api, measure } = tenantKgi();
+  assertEquals((await measure()).result.value, 60);
+  assertEquals((await measure()).result.status, "skipped");
+  assertEquals(
+    values(api, "default").map((r) => r.value),
+    [60],
+  );
+});
+
+Deno.test("a Tenant without a finished Task is measured as zero", async () => {
+  const { result } = await tenantKgi([]).measure();
+  assertEquals([result.status, result.value], ["ok", 0]);
+});
+
 Deno.test(
-  "a Tenant KGI counts the Tasks of every Node its setter reads",
+  "a Tenant KGI has no value while a part of the Tenant is out of reach",
   async () => {
-    const api = tenant();
-    const kgi = addKgi(
-      api,
-      "default",
-      { scope: "tenant", period: "cumulative" },
-      viaReports("alice"),
-      ago(api, 60 * 24 * 40),
-    );
-    addTask(api, "1", "default", { endedAt: ago(api, 60) });
-    addTask(api, "2", "eng", { endedAt: ago(api, 60) });
-    addTask(api, "3", "eng", { endedAt: ago(api, 90) });
-    const { result } = await run(api, "alice", {
-      node: "default",
-      indicator_id: kgi,
-      indicator_kind: "kgi",
-    });
-    assertEquals([result.status, result.value], ["ok", 3]);
-    // What it writes stays with the KGI.
-    assertEquals([values(api, "default").length, values(api).length], [1, 0]);
+    const cases: Array<
+      [string, (api: FakeAppApi) => void, (api: FakeAppApi) => void]
+    > = [
+      [
+        "a Thread is hidden",
+        (api) => (api.tasks[7].hiddenFrom = ["alice"]),
+        (api) => delete api.tasks[7].hiddenFrom,
+      ],
+      [
+        "a Node is not approved",
+        (api) => (api.flows = api.flows.filter((f) => f.source !== "ops")),
+        (api) => approveAll(api),
+      ],
+      [
+        "a Node is not readable",
+        (api) => {
+          api.members[0].isTenantAdministrator = false;
+          delete api.members[0].nodeRoles.ops;
+        },
+        (api) => {
+          api.members[0].isTenantAdministrator = true;
+        },
+      ],
+      [
+        "a Task has no completion time",
+        (api) => (api.tasks[59].completedAt = null),
+        (api) => (api.tasks[59].completedAt = ago(api, 45)),
+      ],
+    ];
+    for (const [name, hide, show] of cases) {
+      const { api, kgi, measure } = tenantKgi();
+      addMeasurement(api, "default", kgi, 100, script("alice"), ago(api, 50), {
+        sourceKind: "script_tool",
+      });
+      addTask(api, "new", "eng", { endedAt: ago(api, 45) });
+      hide(api);
+      const { result } = await measure();
+      assertEquals([result.status, result.value ?? null], ["failed", null]);
+      if (!name.includes("time")) {
+        assertIncludes(String(result.error), REMEDY);
+      }
+      assert(!/\d/.test(String(result.error)), `${name}: ${result.error}`);
+      api.now = new Date();
+      const page = await visit(api, "alice").get("/view");
+      assertIncludes(card(page.html, "kgi", kgi), "100 <small>tasks</small>");
+
+      // The next run counts what finished since the last good value, once.
+      show(api);
+      for (const record of api.records) {
+        if (record.id === result.id) record.createdAt = ago(api, 20);
+      }
+      const expected = name.includes("time") ? 2 : 1;
+      assertEquals((await measure()).result.value, expected, name);
+    }
   },
 );
+
+Deno.test("nothing is published that may not be", async () => {
+  const cases: Array<[string, (api: FakeAppApi) => void]> = [
+    [
+      "a right was lost while the Tasks were read",
+      (api) => (api.tasks[7].hiddenFrom = ["alice"]),
+    ],
+    [
+      "the approval was withdrawn",
+      (api) => (api.flows = api.flows.filter((f) => f.source !== "ops")),
+    ],
+  ];
+  for (const [name, change] of cases) {
+    const { api, measure } = tenantKgi();
+    api.afterRequest = (request) => {
+      if (request === "Reports_every_task") change(api);
+    };
+    assertEquals((await measure()).code, 1, name);
+    assertEquals(values(api, "default"), [], name);
+  }
+});
+
+Deno.test("a Node's KGI needs no approval and reads its own Node", async () => {
+  const api = tenant();
+  api.flows = [];
+  const kgi = kgiOf(api, "alice");
+  addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+  addTask(api, "2", "default", { endedAt: ago(api, 60) });
+  assertEquals((await run(api, "alice", measured(kgi))).result.value, 1);
+});
 
 Deno.test(
   "each run counts only what finished since the last good one",
@@ -350,8 +466,8 @@ Deno.test(
     for (let time = 0; time < 5; time += 1) {
       const runs = await atOnce(api, kgi);
       assertEquals(
-        runs.map(({ result }) => result.status).sort(),
-        ["ok", "skipped"],
+        runs.map(({ code }) => code),
+        [0, 0],
         `time ${time}`,
       );
       assertEquals(
@@ -384,8 +500,8 @@ Deno.test(
     addTask(api, "2", "eng", { status: "COMPLETED" });
     const input = measured(kgi);
     const { result } = await run(api, "bob", input);
-    assertEquals([result.status, result.value], ["failed", null]);
-    assertIncludes(String(result.error), "1 completed Tasks");
+    assertEquals([result.status, result.value ?? null], ["failed", null]);
+    assertIncludes(String(result.error), "some completed Tasks have no");
     api.now = new Date();
     const { html } = await visit(api, "bob").get("/view");
     assertIncludes(card(html, "kgi", kgi), "4 <small>tasks</small>");
@@ -460,7 +576,10 @@ Deno.test(
       indicator_id: kgi,
       indicator_kind: "kgi",
     });
-    assertEquals([code, result.status, result.value], [0, "failed", null]);
+    assertEquals(
+      [code, result.status, result.value ?? null],
+      [0, "failed", null],
+    );
     assertEquals(
       values(api).map((r) => r.status),
       ["failed"],
@@ -488,8 +607,7 @@ Deno.test("only Reports' own Collection is written or expired", async () => {
     indicator_id: kgi,
     indicator_kind: "kgi",
   } as const;
-  const { result } = await run(api, "bob", input);
-  assertEquals(result.expired, 1);
+  assertEquals((await run(api, "bob", input)).code, 0);
   assertEquals(api.latest(api.record(old)).changeKind, "DELETED");
 
   // The same name without the marker is somebody else's Collection.

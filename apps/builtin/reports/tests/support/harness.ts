@@ -64,6 +64,58 @@ function compact(html: string): string {
     .replace(/(<\/[a-z0-9]+)\s+>/g, "$1>");
 }
 
+const manifest = JSON.parse(
+  Deno.readTextFileSync(new URL("../../app.json", import.meta.url)),
+) as {
+  version: string;
+  bundled_tools: Array<{
+    name: string;
+    data_flows?: Array<{ read: string[]; to: string; coverage?: string }>;
+  }>;
+};
+
+/**
+ * What a Tenant Administrator approves for a bundled tool that runs in `node`:
+ * its declared flows from `sources` to the destinations `to` names, or to all.
+ */
+export function approve(
+  api: FakeAppApi,
+  tool: "report-router" | "measure-throughput",
+  node: string,
+  sources: readonly string[],
+  to: (destination: string) => boolean = () => true,
+): void {
+  const declared = manifest.bundled_tools.find((t) => t.name === tool);
+  for (const flow of declared?.data_flows ?? []) {
+    if (!to(flow.to)) continue;
+    for (const source of sources) {
+      api.flows.push({
+        ...flow,
+        tool: `aidash.reports.${tool}@${manifest.version}`,
+        node,
+        source,
+      });
+    }
+  }
+}
+
+/** Every Node and the Tenant's own data, for either tool. */
+export function approveAll(api: FakeAppApi): void {
+  const sources = api.nodes.map((n) => n.name);
+  approve(api, "report-router", "default", [...sources, "tenant"]);
+  for (const node of sources) approve(api, "measure-throughput", node, sources);
+}
+
+let runs = 0;
+
+/** The token of a new Run of `caller`'s Script tool: it has read nothing yet. */
+export function startRun(api: FakeAppApi, caller: FakeCaller): string {
+  runs += 1;
+  const token = `run-${runs}`;
+  api.callers.set(token, { ...caller, seen: undefined });
+  return token;
+}
+
 /** The App API as the holder of `token` sees it. */
 export function appApi(api: FakeAppApi, token: string): AppApi {
   return createAppApi(

@@ -98,6 +98,7 @@ export function renderKgiCreateDrawer(
                     : []),
                 ])}
               </select>`,
+              tenantAllowed ? m.fScopeHint : "",
             )}${field(
               m.fNode,
               html`<select class="rp-select" name="node">

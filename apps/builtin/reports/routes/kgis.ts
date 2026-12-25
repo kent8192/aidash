@@ -74,7 +74,7 @@ async function createKgi(
     target: requiredNumber(form, "target", (m) => m.fTarget),
     deadline: deadline(form),
     timeZone: timeZone(form, effectiveTimeZone(viewer)),
-    ...(await measurementChoice(page.client, form, "kgi", node, null)),
+    ...(await measurementChoice(page.client, form, "kgi", node, null, scope)),
     successorId: successor(form, page.state.people),
     ownerId: viewer.subject,
     paceThreshold: paceThreshold(
@@ -138,6 +138,7 @@ async function editKgi(
     "kgi",
     record.node,
     record.data,
+    record.data.scope,
   );
   const patch = changedOnly(
     {
