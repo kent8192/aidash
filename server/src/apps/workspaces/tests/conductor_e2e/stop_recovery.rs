@@ -1303,48 +1303,62 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+/// The reply to a turn that only catches up on Run messages. A return and the
+/// user's restart message can cross a page boundary; that turn has its own reads
+/// and summary and must not consume the next handoff or the Goal verdict.
+fn catch_up_reply(read: &mut std::collections::BTreeSet<String>, body: &Value) -> Option<Value> {
+	let context = common::captured_context(body);
+	let snapshot = &context["snapshot"];
+	if !snapshot["turn_instructions"]
+		.to_string()
+		.contains("Run-message catch-up")
+	{
+		return None;
+	}
+	let page = snapshot["run_messages"].as_array().into_iter().flatten();
+	let references = page
+		.filter(|m| m["requires_thread_read"] == true)
+		.map(|m| &m["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	for id in references {
+		if read.insert(id.as_str().expect("message id").to_owned()) {
+			return Some(call("thread_read", json!({"kind":"message","id":id})));
+		}
+	}
+	Some(say(
+		"Check the report again after restarting the stopped worker.",
+	))
+}
+
+/// Whether a member of the team, not its Conductor, asks for this reply.
+fn from_member(body: &Value) -> bool {
+	body["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "work_return")
+	})
+}
+
 pub(super) fn script_restarting_worker(s: &Scenario) {
 	let mut read = std::collections::BTreeSet::new();
 	let mut returned = false;
 	s.respond_with(move |body| {
-		// A return and the user's restart message can cross a page
-		// boundary. The catch-up turn has its own reads and summary and
-		// must not consume the next handoff or the Goal verdict.
-		let context = common::captured_context(body);
-		let snapshot = &context["snapshot"];
-		if snapshot["turn_instructions"]
-			.to_string()
-			.contains("Run-message catch-up")
-		{
-			let page = snapshot["run_messages"].as_array().into_iter().flatten();
-			let references = page
-				.filter(|m| m["requires_thread_read"] == true)
-				.map(|m| &m["record"]["id"])
-				.chain(
-					snapshot["deferred_run_message_reads"]
-						.as_array()
-						.into_iter()
-						.flatten(),
-				);
-			for id in references {
-				if read.insert(id.as_str().expect("message id").to_owned()) {
-					return Some(call("thread_read", json!({"kind":"message","id":id})));
-				}
-			}
-			return Some(say(
-				"Check the report again after restarting the stopped worker.",
-			));
+		if let Some(reply) = catch_up_reply(&mut read, body) {
+			return Some(reply);
 		}
-		let tools = body["tools"].as_array()?;
-		if tools.iter().any(|t| t["function"]["name"] == "work_return") {
+		from_member(body).then(|| {
 			let content = if std::mem::replace(&mut returned, true) {
 				"Report checked."
 			} else {
 				"First pass complete."
 			};
-			return Some(call("work_return", json!({"content":content})));
-		}
-		None
+			call("work_return", json!({"content":content}))
+		})
 	});
 }
 
@@ -1424,17 +1438,24 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 				"work_handoff",
 				json!({"instruction":"Check the report again."}),
 			),
-			ask(first_question),
-			call("work_return", json!({"content":"Subtotal checked."})),
-			ask(second_question),
-			call("work_return", json!({"content":"Grand total checked."})),
-			call("work_return", json!({"content":"Report checked."})),
 			say("The worker checked the report."),
 			say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 		],
 		Start::Playbook(book, true),
 	)
 	.await;
+	let mut read = std::collections::BTreeSet::new();
+	let mut members = VecDeque::from([
+		ask(first_question),
+		call("work_return", json!({"content":"Subtotal checked."})),
+		ask(second_question),
+		call("work_return", json!({"content":"Grand total checked."})),
+		call("work_return", json!({"content":"Report checked."})),
+	]);
+	scenario.respond_with(move |body| {
+		catch_up_reply(&mut read, body)
+			.or_else(|| from_member(body).then(|| members.pop_front()).flatten())
+	});
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	let worker = card["participants"]
