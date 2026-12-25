@@ -88,6 +88,29 @@ impl Rig {
 		}
 		panic!("the script did not end")
 	}
+	/// A lost example may still be retiring when the Runner's answer hold ends.
+	async fn example_unavailable(&self, body: &Value) {
+		let operation = body["operation_id"].as_str().unwrap().parse().unwrap();
+		timeout(Duration::from_secs(20), async {
+			loop {
+				let (status, answer) = self.server.exchange(TESTS, Some(body)).await;
+				if status == 200 {
+					let receipt: ScriptReceipt = serde_json::from_value(answer).unwrap();
+					assert_eq!(receipt.check(operation), Ok(()), "{receipt:?}");
+					assert_pending_example(&receipt);
+				} else {
+					assert_eq!(
+						(status, answer["code"].as_str()),
+						(503, Some("pod_unavailable")),
+						"{answer}"
+					);
+					return;
+				}
+			}
+		})
+		.await
+		.expect("the lost example never reported its refusal");
+	}
 	async fn refused(&self, path: &str, body: &Value, status: u16, code: &str) {
 		let (seen, refusal) = self.server.exchange(path, Some(body)).await;
 		assert_eq!(
@@ -96,6 +119,13 @@ impl Rig {
 			"{refusal}"
 		);
 	}
+}
+
+fn assert_pending_example(receipt: &ScriptReceipt) {
+	assert_eq!(receipt.status, ScriptStatus::Running);
+	assert!(!receipt.termination_confirmed);
+	assert!(receipt.error.is_none());
+	assert!(receipt.image_digest.is_none());
 }
 
 #[tokio::test]
@@ -365,11 +395,26 @@ async fn an_example_test_runs_once_in_an_isolated_pod() {
 	assert_eq!(pod["metadata"]["labels"]["aidash-isolated"], "true");
 	assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
 	assert!(!pod.to_string().contains("PROXY"));
-	let ended = rig.cluster.guard_requests.lock().unwrap();
-	assert!(
-		ended
-			.iter()
-			.any(|r| r["action"] == "terminate" && r["area_id"] == json!(operation))
+	{
+		let ended = rig.cluster.guard_requests.lock().unwrap();
+		assert!(
+			ended
+				.iter()
+				.any(|r| r["action"] == "terminate" && r["area_id"] == json!(operation))
+		);
+	}
+
+	// Terminal execution and a complete allocation receipt retire the Pod.
+	assert!(rig.cluster.pod(&format!("operation-{operation}")).is_none());
+	let page = rig.server.call("/v1/allocations/receipts", None).await;
+	assert_eq!(page["pending_evidence"], 0, "{page}");
+	let receipts = page["receipts"].as_array().unwrap();
+	assert_eq!(receipts.len(), 1, "{page}");
+	assert_eq!(receipts[0]["operation_id"], operation);
+	assert_eq!(receipts[0]["tenant"], body["usage_tenant"]);
+	assert_eq!(
+		receipts[0]["evidence"]["containers"],
+		json!([{"name":"execution","finished_at":"2026-12-01T00:00:07Z"}])
 	);
 }
 
@@ -395,7 +440,14 @@ async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	let (_, digest) = image.split_once('@').unwrap();
 	body["program"]["image"] = json!(format!("registry.example/base@{digest}"));
 	*rig.cluster.example.lock().unwrap() = Example::Lost;
-	rig.refused(TESTS, &body, 503, "pod_unavailable").await;
+	let hold = Cluster::arm(&rig.cluster.example_launch);
+	let ((), receipt) = tokio::join!(hold.entered(), rig.receipt(TESTS, &body));
+	assert_pending_example(&receipt);
+	assert_pending_example(&rig.receipt(TESTS, &body).await);
+	assert_eq!(rig.cluster.examples.lock().unwrap().len(), 1);
+	hold.release();
+	rig.example_unavailable(&body).await;
+	assert_eq!(rig.cluster.examples.lock().unwrap().len(), 1);
 	let record = rig
 		.root
 		.path()
@@ -406,7 +458,8 @@ async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	rig.cluster
 		.fail_isolated_retire
 		.store(true, Ordering::SeqCst);
-	rig.refused(TESTS, &body, 503, "pod_unavailable").await;
+	rig.example_unavailable(&body).await;
+	assert_eq!(rig.cluster.examples.lock().unwrap().len(), 2);
 	assert!(record.exists());
 	assert_eq!(rig.server.call("/v1/activity", None).await["busy"], true);
 	rig.cluster
@@ -417,6 +470,7 @@ async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	let receipt = rig.ended(TESTS, &body).await;
 	assert_eq!(receipt.status, ScriptStatus::Failed);
 	let launched = rig.cluster.examples.lock().unwrap();
+	assert_eq!(launched.len(), 3);
 	assert!(
 		launched
 			.iter()
