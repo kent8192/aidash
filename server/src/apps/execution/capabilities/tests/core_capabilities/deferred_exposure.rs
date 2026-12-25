@@ -425,7 +425,7 @@ fn discover(context: &Value) -> Option<Reply> {
 		.filter(|(call, _)| {
 			call["name"] == "capability_search" && call["arguments"].get("query").is_none()
 		})
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
 	match pages.last() {
 		None => return Some(Reply::Call("capability_search", json!({}))),
@@ -440,7 +440,7 @@ fn discover(context: &Value) -> Option<Reply> {
 	let described = events
 		.iter()
 		.filter(|(call, _)| call["name"] == "capability_describe")
-		.map(|(_, result)| *result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect::<Vec<_>>();
 	let full = |kind: &str, budget: usize| {
 		described
