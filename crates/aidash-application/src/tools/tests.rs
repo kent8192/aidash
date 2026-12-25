@@ -3242,6 +3242,19 @@ fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
 	);
 }
 
+#[test]
+fn an_unanswered_delegation_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered { task }.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+}
+
 #[rstest]
 fn a_refused_delegation_after_task_create_says_the_task_exists() {
 	use aidash_domain::coordination;

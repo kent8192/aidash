@@ -284,3 +284,60 @@ fn a_replayed_receipt_gives_the_same_answer() {
 	assert_eq!(unapplied("topology_apply", violating()), first);
 	assert_eq!(unapplied("topology_apply", first.clone()), first);
 }
+
+#[rstest]
+#[case::catalog(
+	crate::federation::execution::Refusal::CatalogApproval,
+	"target_catalog_approval",
+	SameCall::FailsAgain
+)]
+#[case::policy(
+	crate::federation::execution::Refusal::Policy,
+	"target_policy_denied",
+	SameCall::FailsAgain
+)]
+#[case::node_use(
+	crate::federation::execution::Refusal::NodeUseDenied,
+	"target_node_use_denied",
+	SameCall::FailsAgain
+)]
+#[case::unreachable(
+	crate::federation::execution::Refusal::NodeUnreachable,
+	"target_node_unreachable",
+	SameCall::Unknown
+)]
+#[case::changed(
+	crate::federation::execution::Refusal::DefinitionChanged,
+	"target_definition_changed",
+	SameCall::MaySucceed
+)]
+#[case::unclassified(
+	crate::federation::execution::Refusal::ReceiverRefused(
+		crate::federation::execution::ReceiverRefusal::Unclassified
+	),
+	"target_refused",
+	SameCall::Unknown
+)]
+fn a_target_refusal_has_its_own_code(
+	#[case] reason: crate::federation::execution::Refusal,
+	#[case] code: &str,
+	#[case] same_call: SameCall,
+) {
+	let explanation = Refusal::Task(task::TaskRefusal::TargetRefused(reason)).explain();
+
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.same_call(), same_call);
+}
+
+#[rstest]
+fn an_unanswered_admission_names_the_task_and_claims_no_outcome() {
+	let explanation = Refusal::Task(task::TaskRefusal::AdmissionUnanswered { task: ID }).explain();
+
+	assert_eq!(explanation.same_call(), SameCall::Unknown);
+	assert!(
+		explanation
+			.message()
+			.to_string()
+			.contains(&format!("Task {ID} may or may not be admitted"))
+	);
+}

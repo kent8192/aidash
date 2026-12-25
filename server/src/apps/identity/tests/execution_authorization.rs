@@ -142,6 +142,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 	.await;
 	assert_eq!(status, 200, "{child}");
 	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	common::deliver_task(&f, run.id, run.thread_id, child_id).await;
 	let destination = if mode == "unreachable" {
 		aidash_domain::nodes::NodeAddress::derived("aidash://unreachable", "other").to_string()
 	} else {
@@ -197,14 +198,25 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		}
 		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
 		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
-		let expected = match mode {
-			"policy" | "ancestor_policy" => "federation.execute",
-			// An absent and a hidden target read alike (ADR 0258); the decision
-			// below still records why the unreachable one was refused.
-			"catalog" | "unreachable" => r#""code":"not_found""#,
+		let expected: &[&str] = match mode {
+			"policy" | "ancestor_policy" => &["federation.execute"],
+			"catalog" => &[
+				"Catalog Approval",
+				r#""code":"target_catalog_approval""#,
+				r#""same_call":"fails_again""#,
+			],
+			// The destination has no route. A Node that does not answer is the
+			// same refusal, so it claims no more than this.
+			"unreachable" => &[
+				"unreachable",
+				r#""code":"target_node_unreachable""#,
+				r#""same_call":"unknown""#,
+			],
 			_ => unreachable!(),
 		};
-		assert!(error.contains(expected), "{error}");
+		for part in expected {
+			assert!(error.contains(part), "{error}");
+		}
 		assert!(!error.contains("agent_discover returned"), "{error}");
 		assert!(!error.contains(&run.home_node), "{error}");
 		if mode == "unreachable" {

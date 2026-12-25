@@ -1939,12 +1939,23 @@ impl Home {
 						subject: None,
 						call: None,
 					})),
-					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
+					// A refusal comes before the target Node admits anything; one after that
+					// arrives already typed.
+					Error::RemoteExecutionRefused(reason) => Error::ToolRefused(
+						aidash_domain::coordination::task::TaskRefusal::TargetRefused(reason)
+							.refused(),
+					),
+					// This can be a lost admission reply, so it claims no outcome.
 					error
 						if error.flattened_text().as_deref()
 							== Some("remote execution authority unavailable") =>
 					{
-						Error::Invalid("the target Node is unreachable".into())
+						Error::ToolRefused(
+							aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered {
+								task: task_id,
+							}
+							.refused(),
+						)
 					}
 					other => other,
 				});
