@@ -523,7 +523,7 @@ impl Controller {
 		// The size `manifest` gave `/work`: the guard wants exactly that capacity.
 		let working = match &profile {
 			Profile::Document { disk_bytes, .. } => *disk_bytes,
-			Profile::Admission | Profile::Query { .. } => {
+			Profile::Admission | Profile::Query { .. } | Profile::Script { .. } => {
 				cfg["working_bytes"].as_u64().context("work limit")?
 			}
 		};

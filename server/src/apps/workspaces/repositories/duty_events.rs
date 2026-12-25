@@ -104,8 +104,8 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 }
 
 /// Acquires the per-Tenant retained-bytes quota lock when a `retained_bytes`
-/// ceiling is configured. Every Duty the caller tells is locked before it
-/// (ADR 0256).
+/// ceiling is configured. The caller holds every receiving Duty already, since
+/// Duties rank before the quota (ADR 0256).
 pub(crate) async fn lock_retained_quota_if_capped(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1193,23 +1193,17 @@ pub(crate) struct Delivered {
 	pub wake: Vec<Uuid>,
 }
 
-/// The live Duties that receive a topic event, each with the trigger that takes it.
-pub(crate) type TopicReceivers = Vec<(TopicSubscriber, aidash_domain::duties::Duty)>;
-
-/// Locks the live Duties that listen to a topic, in `duty_id` order, so that
-/// `seq` follows the commit order per Duty and `latest_per_key` cannot race.
-/// Every other row a delivery locks comes after them (ADR 0256): a Delayed
-/// Event, the events themselves and the Tenant's quota.
+/// Locks the live Duties among `subscribers`, in their `duty_id` order, so that
+/// `seq` follows the commit order per Duty and `latest_per_key` cannot race. The
+/// Tenant's quota and the events themselves come after (ADR 0256).
 pub(crate) async fn lock_receivers(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	node: &str,
-	topic: &str,
-) -> Result<TopicReceivers> {
-	let subscribers = topic_subscribers(tx, tenant, node, topic).await?;
+	subscribers: Vec<TopicSubscriber>,
+) -> Result<Vec<(TopicSubscriber, aidash_domain::duties::Duty)>> {
 	let mut receivers = Vec::with_capacity(subscribers.len());
 	for sub in subscribers {
-		if let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? {
+		if let Some(duty) = super::duties::load(&mut *tx, tenant, sub.duty_id, true).await? {
 			receivers.push((sub, duty));
 		}
 	}
@@ -1224,17 +1218,19 @@ pub(crate) async fn deliver_topic(
 	event: &TopicEvent<'_>,
 	cause: &EventCause,
 ) -> Result<Delivered> {
-	let receivers = lock_receivers(tx, tenant, event.node, event.topic).await?;
+	let mut subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
+	subscribers.retain(|sub| cause.cause_duty_id != Some(sub.duty_id) || sub.allow_own_events);
+	let receivers = lock_receivers(tx, tenant, subscribers).await?;
 	deliver_to(tx, tenant, receivers, event, cause).await
 }
 
-/// Records `event` for Duties the caller locked with [`lock_receivers`]. A Duty
-/// gets no event it caused itself unless its trigger allows that, and a chain
-/// that grew too long is recorded as skipped.
+/// Records `event` for Duties that are locked already. A Duty gets no event it
+/// caused itself unless its trigger allows that, and a chain that grew too long
+/// is recorded as skipped.
 pub(crate) async fn deliver_to(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	receivers: TopicReceivers,
+	receivers: Vec<(TopicSubscriber, aidash_domain::duties::Duty)>,
 	event: &TopicEvent<'_>,
 	cause: &EventCause,
 ) -> Result<Delivered> {

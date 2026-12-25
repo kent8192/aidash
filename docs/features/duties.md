@@ -303,6 +303,10 @@ and what the Router made of it, is shown only to someone who may read the Thread
 the Conductor worked in. The Router gets it only while the Duty's Requester may
 read that Thread; otherwise the event is recorded as `failed`.
 
+A Run that such an event wakes reads it at its next wait. If the Requester lost
+the Thread by then, the Run learns only that a result came: without what it says
+and without what the Router made of it. The event ends as `failed`.
+
 A result says how the work ended, not whether a condition holds. The built-in
 Skill `aidash.configuring-apps-and-scripts`, chapter `keeping-a-condition-true.md`,
 shows how to compose a check, the correction and a stop after three tries.

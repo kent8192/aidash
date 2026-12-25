@@ -10,6 +10,7 @@ use super::{
 use crate::{
 	Controller, Reply,
 	admission::Profile,
+	allocation::Origin,
 	bad,
 	journal::{read, save},
 	refusal::unwritten,
@@ -63,7 +64,7 @@ impl Controller {
 
 	pub(crate) async fn example_test(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
 		let until = hold(&self.config);
-		if test.seconds.get() > super::MAX_SECONDS {
+		if test.seconds.get() > super::MAX_SECONDS || test.usage_tenant.is_empty() {
 			return Err(bad());
 		}
 		let (test, digest) = blocking(move || {
@@ -107,6 +108,10 @@ impl Controller {
 				Some(image.to_owned())
 			}
 		};
+		let origin = Origin {
+			tenant: test.usage_tenant.clone(),
+			digest: digest.to_owned(),
+		};
 		let (payload, seconds) = blocking(move || {
 			verify(&test.program)?;
 			let seconds = test.seconds.get();
@@ -143,7 +148,8 @@ impl Controller {
 		};
 		// `ephemeral` answers only after the Node guard confirmed that the
 		// container's processes are gone and the Pod is deleted.
-		let outcome = self.ephemeral(operation, profile).await.and_then(|seen| {
+		let ran = self.ephemeral(operation, profile, Some(origin)).await;
+		let outcome = ran.and_then(|seen| {
 			let mut receipt: ScriptReceipt = serde_json::from_value(seen)?;
 			receipt.termination_confirmed = true;
 			receipt.check(operation).map_err(anyhow::Error::msg)?;

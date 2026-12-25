@@ -239,6 +239,62 @@ RUNNER_SHARED_DEPENDENCIES = {
 }
 
 
+def _manifest_dependencies(data):
+    """The names a manifest needs in every build. Optional and dev ones may be left out of another workspace's lock."""
+    tables = [data.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    for target in data.get("target", {}).values():
+        tables += [target.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    return {
+        (key, isinstance(spec, dict) and bool(spec.get("workspace")), spec.get("package") if isinstance(spec, dict) else None)
+        for table in tables
+        for key, spec in table.items()
+        if not (isinstance(spec, dict) and spec.get("optional"))
+    }
+
+
+def check_cargo_locks(root):
+    """A crate that several workspaces build by path needs its dependencies in the lock file of each one."""
+    manifests = {}
+    for name in tracked(root, "*Cargo.toml"):
+        data = tomllib.loads((root / name).read_text())
+        if package := data.get("package", {}).get("name"):
+            manifests.setdefault(package, []).append((name, data))
+    errors = []
+    for lock in tracked(root, "*Cargo.lock"):
+        for package in tomllib.loads((root / lock).read_text()).get("package", []):
+            found = manifests.get(package["name"], [])
+            if "source" in package or len(found) != 1:
+                continue
+            [(name, data)] = found
+            locked = {entry.split()[0] for entry in package.get("dependencies", [])}
+            aliases = {}
+            directory = (root / name).parent
+            workspace = data["package"].get("workspace")
+            # Cargo uses an explicit package.workspace before walking up from
+            # the manifest's own directory (which may itself be a workspace).
+            if workspace is not None:
+                candidates = ((directory / workspace).resolve(),)
+            else:
+                candidates = (directory, *directory.parents)
+            for parent in candidates:
+                # Resolve both sides: the root may itself be reached through a symlink.
+                if not parent.resolve().is_relative_to(root.resolve()):
+                    break
+                shared = parent / "Cargo.toml"
+                if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
+                    aliases = table["workspace"].get("dependencies", {})
+                    break
+            for key, inherited, real in sorted(_manifest_dependencies(data), key=lambda entry: entry[0]):
+                if inherited and isinstance(aliases.get(key), dict):
+                    real = aliases[key].get("package")
+                if (real or key) not in locked:
+                    errors.append(
+                        f"{lock}: {package['name']} needs {real or key} ({name}); run `cargo metadata` in "
+                        f"{pathlib.PurePath(lock).parent} and commit the lock file"
+                    )
+    return errors
+
+
 def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
@@ -5304,16 +5360,24 @@ def check_lock_order(root, allowlist=None):
 
 def tables_without_lock_resource(root):
     """The purges delete by table name through LockResource, so a table it misses stops every purge."""
-    classification = root / "server/src/database/classification.rs"
     resources = root / "server/src/database/lock_order/resources.rs"
-    if not classification.exists() or not resources.exists():
+    if not resources.exists():
         return []
     ranked = set(re.findall(r'=> "([^"@]+)"', resources.read_text()))
-    tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', strip_rust_comments(classification.read_text()))
+    required = []
+    for name in ("server/src/database/classification.rs", "enterprise/server/src/classification.rs"):
+        classification = root / name
+        if not classification.exists():
+            continue
+        source = strip_rust_comments(classification.read_text())
+        tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', source)
+        required.extend(table for table, owner in tables if owner != "DeploymentWide")
+        # Table::purged also includes Deployment-wide tables with names_tenant.
+        required.extend(re.findall(r'\bnamed\(\s*"\w+",\s*"(\w+)"', source))
     return [
         f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
-        for table, owner in tables
-        if owner != "DeploymentWide" and table not in ranked
+        for table in required
+        if table not in ranked
     ]
 
 
@@ -6717,6 +6781,7 @@ CHECKS = {
     "runner-identity": check_runner_identity,
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,
+    "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
     "runner-python-imports": check_runner_python_imports,

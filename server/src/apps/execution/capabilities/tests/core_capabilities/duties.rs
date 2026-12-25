@@ -2286,21 +2286,44 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	finish_script(&c, router, &decision.to_string()).await;
 	pass(&c.f, Utc::now()).await.unwrap();
 	let run = run_of(&c, third).await;
-	let woken = aidash_application::ports::execution::ExecutionStore::wait_events(
-		&c.f.store.for_run(TEST_FIXTURE),
-		&run,
-		0,
-		&aidash_domain::WaitFilter::from_recovery(&run.recovery),
-	)
-	.await
-	.unwrap();
-	let kinds: Vec<&Value> = woken
-		.events
-		.iter()
-		.filter_map(|event| event.duty_event.as_ref())
-		.map(|event| &event["trigger"])
-		.collect();
-	assert_eq!(kinds, [&json!("conductor_result")], "{:?}", woken.events);
+	let store = c.f.store.for_run(TEST_FIXTURE);
+	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery);
+	let woken = async || -> Vec<Value> {
+		aidash_application::ports::execution::ExecutionStore::wait_events(&store, &run, 0, &filter)
+			.await
+			.unwrap()
+			.events
+			.into_iter()
+			.filter_map(|event| event.duty_event)
+			.collect()
+	};
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert_eq!(read[0]["trigger"], "conductor_result");
+	assert_eq!(read[0]["payload"]["task_id"], json!(task));
+	assert_eq!(read[0]["router"]["title"], "Restock");
+
+	// A Requester who lost the Thread of that result in between gets neither the
+	// result nor what the Router made of it.
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-first-work", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [root.thread_id]}
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert!(read[0]["payload"].is_null(), "{read:?}");
+	assert!(read[0]["router"].is_null(), "{read:?}");
+	let unreadable = aidash_domain::duties::skip::RESULT_UNREADABLE;
+	assert_eq!(read[0]["unreadable"], unreadable);
+	let recorded = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["redelivered_from"] == result["id"])
+		.unwrap();
+	assert_eq!(recorded["outcome"], "failed", "{recorded}");
+	assert_eq!(recorded["reason"], unreadable, "{recorded}");
 	c.close().await;
 }
 
@@ -2935,9 +2958,25 @@ async fn an_event_from_another_node_of_the_tenant_wakes_a_duty(
 	// `duty_notify` sends the same way from a Run of the sibling Node, as the
 	// person at the root of the Run's chain.
 	let mut run = admit(&c).await;
+	let agent = |home: &str| aidash_domain::agent_subject(home, &run.agent_id, &run.agent_version);
+	let (here, there) = (agent(&run.home_node), agent(&sending));
+	let mut policy = c.policy.clone();
+	policy["subjects"][&there] = policy["subjects"][&here].clone();
+	policy["subjects"][&there]["node"] = json!(sibling);
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	// The grant names the Agent of the Node the Run is on.
+	sqlx::query(
+		"UPDATE authorization_execution SET subject_chain = array_replace(subject_chain, $2, $3) WHERE run_id = $1",
+	)
+	.bind(run.id)
+	.bind(&here)
+	.bind(&there)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	run.node = sibling.clone();
 	run.home_node = sending.clone();
-	let sent = aidash_server::apps::workspaces::services::duty_events::notify(
+	let sent = common::duty_tools::notify(
 		&c.f,
 		&run,
 		json!({"node_id": duty_node, "trigger_id": trigger, "payload": {"from": "an agent"}}),
@@ -7177,6 +7216,8 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 
+	// With a storage limit set, every receiving Duty is locked before the quota (#2269).
+	intake_fixtures::set_retained_bytes_limit(&c, Some(1 << 40)).await;
 	// Emit twice with the same (run.id, call_key) -> shared event_id, exactly 1 row per subscriber.
 	let first = common::duty_tools::emit(
 		&c.f,
@@ -7262,6 +7303,22 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	.await
 	.unwrap();
 	assert_eq!(unreceived["receivers"], 0);
+
+	// Room for one subscriber's copy but not for both: neither receives it.
+	let payload = json!({"note": "x".repeat(400)});
+	let (used, reserved) = intake_fixtures::quota_usage(&c).await.unwrap_or((0, 0));
+	let kept = used + reserved + intake_fixtures::total_retained_bytes(&c).await;
+	intake_fixtures::set_retained_bytes_limit(&c, Some(kept + 600)).await;
+	let over = common::duty_tools::emit(
+		&c.f,
+		&run,
+		"call-over-limit",
+		json!({"topic": "builds", "payload": payload}),
+	)
+	.await;
+	assert!(over.is_err(), "{over:?}");
+	assert_eq!(events_of(&c, duty_a).await.len(), 1);
+	assert_eq!(events_of(&c, duty_b).await.len(), 2);
 	c.close().await;
 }
 
