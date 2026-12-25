@@ -1817,18 +1817,30 @@ class SkillRouterTests(unittest.TestCase):
     def test_another_expected_value_starts_with_three_tries_and_a_new_notice(self) -> None:
         # The item never became fine: the check only counted the episode up.
         started = 0
+        earlier_goal: str | None = None
         for episode in (1, 2):
             self.record["data"]["episode"] = episode
+            if earlier_goal is not None:
+                for stale in range(2):
+                    self.decide(
+                        {"key": "INV-42", "task_id": f"stale-{stale}", "goal": earlier_goal},
+                        "conductor_result",
+                    )
+                self.assertEqual(
+                    self.record["data"]["tried"],
+                    {"episode": 1, "tasks": ["t1", "t2", "t3"]},
+                )
             mismatch = {"item": "INV-42", "episode": episode, "expected": 100 * episode}
             for _ in range(3):
                 action = self.decide(mismatch)
                 self.assertEqual(action["action"], "task")
                 started += 1
+                earlier_goal = action["conductor"]["goal"]
                 self.decide(
                     {
                         "key": "INV-42",
                         "task_id": f"t{started}",
-                        "goal": action["conductor"]["goal"],
+                        "goal": earlier_goal,
                     },
                     "conductor_result",
                 )
