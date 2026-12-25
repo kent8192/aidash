@@ -156,12 +156,13 @@ async fn drain_timeout_aborts_uncooperative_workers() {
 
 // Startup passes service futures through the supervisor on the caller's stack.
 // A normal small async block won't exercise the large inline handoff (#1665).
+// The payload is just under the size that no longer compiles.
 #[rstest::rstest]
 #[case::service(true)]
 #[case::worker(false)]
 fn large_future_starts_on_a_bounded_stack(#[case] service: bool) {
 	std::thread::Builder::new()
-		.stack_size(2 * 1024 * 1024)
+		.stack_size(1600 * 1024)
 		.spawn(move || {
 			let runtime = tokio::runtime::Builder::new_current_thread()
 				.enable_time()
@@ -169,7 +170,7 @@ fn large_future_starts_on_a_bounded_stack(#[case] service: bool) {
 				.unwrap();
 			let _entered = runtime.enter();
 			let mut supervisor = Supervisor::new(Duration::from_secs(2));
-			let payload = std::hint::black_box([7_u8; 304 * 1024]);
+			let payload = std::hint::black_box([7_u8; 240 * 1024]);
 			let task = async move {
 				tokio::task::yield_now().await;
 				let last = std::hint::black_box(payload.last()).unwrap();

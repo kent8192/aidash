@@ -185,6 +185,10 @@ impl MutationScope for Scope {
 		assert_eq!(id, self.run.id);
 		Ok((self.run.clone(), self.leased))
 	}
+	async fn hold_targets(&mut self, _: &aidash_domain::transactions::share::Share) -> Result<()> {
+		assert!(self.end_locks.is_empty() && self.events.is_empty());
+		Ok(())
+	}
 	async fn lock_subnode_end(&mut self, run: Uuid) -> Result<()> {
 		self.end_locks.push((run, self.events.len()));
 		Ok(())

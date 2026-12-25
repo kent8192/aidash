@@ -303,7 +303,7 @@ impl Executor<'_> {
 				run,
 				guard,
 				&tools,
-				invocation.language,
+				(&call, &contract, invocation.language),
 				(header, page),
 			)
 			.await?;
@@ -408,7 +408,11 @@ impl Executor<'_> {
 		run: &Run,
 		guard: Option<&dyn ExecutionAuthority>,
 		tools: &Tools,
-		language: Language,
+		(call, contract, language): (
+			&aidash_domain::provider::ToolCall,
+			&aidash_domain::tool::ToolContract,
+			Language,
+		),
 		(header, page): (OperationHeader, CommandPage),
 	) -> Result<String> {
 		let mut text = page.output;
@@ -437,6 +441,11 @@ impl Executor<'_> {
 					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
 				None => {
+					// The Agent holds no tool for this look, so the call that started
+					// the command answers for it.
+					if let Some(guard) = guard {
+						guard.tool(call, contract).await?;
+					}
 					self.environment
 						.poll_operation(outside, run, language.poll_operation(), arguments)
 						.await?

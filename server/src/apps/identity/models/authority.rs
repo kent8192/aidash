@@ -178,14 +178,21 @@ impl AuthorizationBundle {
 			let (sql, values) = query.build(PostgresQueryBuilder);
 			tx.fetch_optional(&sql, convert_values(values)).await?
 		} else {
+			use crate::database::lock_order::{LockKey, LockResource, late_in};
+			let keys = vec![LockKey::Text(tenant.to_owned())];
+			// A reader may come late, as through the gateway above: a participant
+			// holds the visibility gate already. A change never does.
+			let behavior = if matches!(lock, LockMode::Share) {
+				late_in(&mut *tx, LockResource::AuthorizationBundles, &keys).await?
+			} else {
+				None
+			};
 			crate::database::lock_order::query_optional(
 				tx,
-				crate::database::lock_order::LockResource::AuthorizationBundles,
-				vec![crate::database::lock_order::LockKey::Text(
-					tenant.to_owned(),
-				)],
+				LockResource::AuthorizationBundles,
+				keys,
 				lock,
-				None,
+				behavior,
 				query,
 				None,
 			)

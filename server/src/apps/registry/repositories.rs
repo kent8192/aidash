@@ -254,6 +254,29 @@ impl Registry {
 			})
 			.await
 	}
+	/// The definition an External Agent seat's Run pins, in the Tenant of that Run.
+	pub(crate) async fn seat_definition(
+		&self,
+		run: Uuid,
+		seat: &aidash_domain::registry::EntityRef,
+	) -> Result<Entry> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		let tenant: Option<String> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(self.pool.in_scope(&lookup))
+		.await?;
+		let tenant = tenant.ok_or_else(|| crate::Error::NotFound("run".into()))?;
+		self.get(&TenantName::new(tenant)?, &seat.id, &seat.version)
+			.await
+	}
 	pub(crate) async fn get_for_run(
 		&self,
 		tenant: &TenantName,
