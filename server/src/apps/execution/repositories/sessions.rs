@@ -433,7 +433,7 @@ impl SessionScope for Scope<'_> {
 		let result: NativeResult<_> = async {
 			let access = &mut *self.access;
 			// Thread deletion takes this row lock before writing its tombstone.
-			crate::apps::workspaces::models::Thread::lock_existing(&mut *access.tx, thread).await?;
+			crate::apps::workspaces::models::Thread::hold_existing(&mut access.tx, thread).await?;
 			thread_lifecycle::visible(&mut access.tx, thread).await?;
 			Ok(())
 		}
@@ -656,7 +656,8 @@ impl SessionScope for Scope<'_> {
 				"core:{}:{}:{key}",
 				access.identity.tenant, access.identity.subject
 			);
-			lock_order::advisory_xact(
+			// An approval decision locks its record first (ADR 0256).
+			lock_order::queries::advisory_xact_late(
 				&mut **access.tx,
 				LockResource::AdvisorySession,
 				LockKey::Text(lock.clone()),

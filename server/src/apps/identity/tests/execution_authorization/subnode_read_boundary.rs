@@ -118,7 +118,7 @@ impl SubnodeRig {
 
 	/// Create a Subnode led by `subnode-leader` and give it a Task. Returns its
 	/// id, its Thread, the Task and the leader's Run.
-	async fn subnode_with_task(&self) -> (Value, Uuid, Uuid, Uuid) {
+	pub(super) async fn subnode_with_task(&self) -> (Value, Uuid, Uuid, Uuid) {
 		self.subnode_with_tools(&SUBNODE_TOOLS).await
 	}
 
