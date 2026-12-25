@@ -1393,6 +1393,10 @@ _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It reads the working transcript and Aidash's observed records, including changed Task Layer paths, for an ordinary Task, or the combined result and Item Evidence for an Item Task.
 _Avoid_: Approval Judge, Completion Gate
 
+**Model Family**:
+The vendor or model lineage shared by models that inherit the same training blind spots, derived from a catalog identifier or declared on a Keyless endpoint definition. Goal judgment treats variants within one family as non-independent and treats a Keyless endpoint with no declared family as unverified.
+_Avoid_: model tier, provider route
+
 **Goal Scope** (ADR 0238):
 The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
 _Avoid_: bare Goal string, Audience, queue-wide criteria
@@ -1781,3 +1785,7 @@ _Avoid_: commit, sync, merge (one step of a Fold), publish (that is the Drive)
 **Fold Scope** (#1448):
 The places a Fold carries: the Task's Thread or Duty folder, the Shared Directory and Agent Plugin data, minus regenerable trees such as installed dependencies and build output and paths the Thread folder's `.gitignore` excludes. Anything a Task writes elsewhere in the Scratch Space stays in its Task Layer and is not Folded.
 _Avoid_: fold paths, publish scope
+
+**Fold Verification**:
+An optional serial check on the candidate result of a Fold into a parent Task Layer or a Named Scratch Space Base, using a command, integration criteria judged across combined deliverables, or both. When a check fails, the target layer stays unchanged, the Task Layer keeps all of its produced files, and the Task receives up to two reconciliation Stints before escalating to the Conductor or a person.
+_Avoid_: merge train, post-fold wipe, Completion Gate
