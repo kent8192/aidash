@@ -29,6 +29,7 @@ impl CoreToolCatalog for Contracts {
 }
 struct Scope {
 	trace: Mutex<Vec<String>>,
+	seat: bool,
 	skills: bool,
 	knowledge: bool,
 	private_sources: usize,
@@ -41,6 +42,7 @@ struct Scope {
 fn scope() -> Scope {
 	Scope {
 		trace: Mutex::new(vec![]),
+		seat: false,
 		skills: true,
 		knowledge: true,
 		private_sources: 1,
@@ -84,6 +86,9 @@ impl Definitions for Scope {
 }
 #[async_trait]
 impl PromptSources for Scope {
+	async fn external_agent_seat(&self, _: &RunMetadata) -> Result<bool> {
+		Ok(self.seat)
+	}
 	async fn standing_instructions(
 		&self,
 		_run: &RunMetadata,
@@ -212,6 +217,22 @@ async fn failed_private_read_precedes_capability_profile_resolution(
 #[tokio::test]
 async fn remote_media_routes_do_not_read_local_definitions(scope: Scope, mut run: RunMetadata) {
 	run.home_node = "remote".into();
+	assert_eq!(
+		media_routes(&scope, &run).await.unwrap(),
+		Vec::<Vec<String>>::new()
+	);
+	assert_eq!(*scope.trace.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A seat has no Binding snapshot (ADR 0252), so nothing may ask for one.
+#[rstest]
+#[tokio::test]
+async fn an_external_agent_seat_is_sized_without_a_binding_snapshot(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	scope.seat = true;
+	assert_eq!(message_limit(&scope, &run).await.unwrap(), 16_384);
 	assert_eq!(
 		media_routes(&scope, &run).await.unwrap(),
 		Vec::<Vec<String>>::new()
