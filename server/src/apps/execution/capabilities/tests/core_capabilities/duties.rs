@@ -2565,7 +2565,7 @@ async fn run_now(c: &CoreFixture, duty: Uuid) -> (u16, Value) {
 }
 
 /// What a team reached waits for a paused Duty in order, though it names the Duty
-/// as its trigger like a Watcher's event, and its Router reads it only while the
+/// as its trigger like a Watcher's event, and starts its work only while the
 /// Requester may read the team's Thread (#1659).
 #[rstest::rstest]
 #[tokio::test]
@@ -2575,7 +2575,9 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	// Arrange: three teams end while the Duty their documents name is paused.
 	let mut c = capability_fixture.await;
 	let home = thread(&c).await;
-	let duty = register(&c, home, router_duty("Release notes")).await;
+	let mut body = definition("Release notes", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, home, body).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let (status, paused) = request(
 		&c.app,
@@ -2623,7 +2625,7 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
 	assert_eq!(of(&events, 2)["outcome"], "skipped", "{events:?}");
 
-	// Act: the Duty goes on, and its Router reads the first result.
+	// Act: the Duty goes on, and the first result starts its work.
 	let (status, resumed) = request(
 		&c.app,
 		&c.token,
@@ -2634,10 +2636,13 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	.await;
 	assert_eq!(status, 200, "{resumed}");
 	pass(&c.f, Utc::now()).await.unwrap();
-	let (router, stdin) = script_task(&c, id, "router").await;
-	let stdin: Value = serde_json::from_str(&stdin).unwrap();
-	assert_eq!(stdin["trigger"]["kind"], "thread_result", "{stdin}");
-	assert_eq!(stdin["event"]["task_id"], json!(teams[0]), "{stdin}");
+	let events = events_of(&c, id).await;
+	let first = of(&events, 0);
+	assert_eq!(first["outcome"], "started", "{first}");
+	let work: Uuid = serde_json::from_value(first["task_id"].clone()).unwrap();
+	let told = intake_fixtures::task_description(&c, work).await;
+	assert!(told.contains(&teams[0].to_string()), "{told}");
+	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
 	let second = of(&events, 1)["id"].clone();
 
 	// Act: the Requester loses the second team's Thread before its result's turn.
@@ -2652,12 +2657,12 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	finish_script(&c, router, r#"{"action":"act"}"#).await;
+	finish_task(&c, work).await;
 	pass(&c.f, Utc::now()).await.unwrap();
 
-	// Assert: the first was delivered once, the second reached no script.
+	// Assert: the first was delivered once, the second started nothing.
 	let events = events_of(&c, id).await;
-	assert_eq!(of(&events, 0)["outcome"], "acted", "{events:?}");
+	assert_eq!(of(&events, 0)["outcome"], "started", "{events:?}");
 	let refused = events.iter().find(|event| event["id"] == second).unwrap();
 	assert_eq!(refused["outcome"], "failed", "{refused}");
 	assert_eq!(
@@ -2665,14 +2670,7 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 		aidash_domain::duties::skip::RESULT_UNREADABLE
 	);
 	assert!(refused["payload"].is_null(), "{refused}");
-	let routed: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
-	)
-	.bind(id)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(routed, 1, "only the first result was routed");
+	assert_eq!(ticks(&c, id).await.len(), 1, "only the first started work");
 	c.close().await;
 }
 

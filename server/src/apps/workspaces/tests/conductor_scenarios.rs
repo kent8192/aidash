@@ -4508,9 +4508,10 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	let client = scenario.app.client();
 	let hook = format!("/hooks/duties/{}", trigger["id"].as_str().unwrap());
 	let secret = trigger["secret"].as_str().unwrap();
-	let send = async |state: &str| {
+	let send = async |edition: u8, state: &str| {
 		use hmac::{Hmac, Mac};
-		let payload = json!({"state":state});
+		// The same body again would count as a repeated delivery.
+		let payload = json!({"state":state,"edition":edition});
 		let body = serde_json::to_vec(&payload).unwrap();
 		let mut signer = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
 		signer.update(&body);
@@ -4526,7 +4527,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		serde_json::from_slice::<Value>(response.body()).unwrap()
 	};
 	for (state, matches) in [("queued", false), ("published", true)] {
-		let receipt = send(state).await;
+		let receipt = send(1, state).await;
 		let updated = scenario.card().await;
 		assert_eq!(
 			updated["task_plan"]["observations"][0]["event_id"].is_null(),
@@ -4581,7 +4582,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			"{card}"
 		);
 	}
-	let receipt = send("published").await;
+	let receipt = send(2, "published").await;
 	let card = scenario.card().await;
 	let answers: Vec<&Value> = card["task_plan"]["observations"]
 		.as_array()
@@ -4730,8 +4731,8 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 	)
 	.await;
 	assert_eq!(status, 200, "{ended}");
-	assert_eq!(ended["status"], "ended", "{ended}");
-	assert_eq!(ended["halt"], "thread_ended", "{ended}");
+	assert_eq!(ended["duty"]["status"], "ended", "{ended}");
+	assert_eq!(ended["duty"]["halt"], "thread_ended", "{ended}");
 	let (status, resumed) = common::post(
 		&scenario.app,
 		&scenario.token,
