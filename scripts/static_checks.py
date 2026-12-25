@@ -239,6 +239,53 @@ RUNNER_SHARED_DEPENDENCIES = {
 }
 
 
+def _manifest_dependencies(data):
+    """The names a manifest needs in every build. Optional and dev ones may be left out of another workspace's lock."""
+    tables = [data.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    for target in data.get("target", {}).values():
+        tables += [target.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    return {
+        (key, isinstance(spec, dict) and bool(spec.get("workspace")), spec.get("package") if isinstance(spec, dict) else None)
+        for table in tables
+        for key, spec in table.items()
+        if not (isinstance(spec, dict) and spec.get("optional"))
+    }
+
+
+def check_cargo_locks(root):
+    """A crate that several workspaces build by path needs its dependencies in the lock file of each one."""
+    manifests = {}
+    for name in tracked(root, "*Cargo.toml"):
+        data = tomllib.loads((root / name).read_text())
+        if package := data.get("package", {}).get("name"):
+            manifests.setdefault(package, []).append((name, data))
+    errors = []
+    for lock in tracked(root, "*Cargo.lock"):
+        for package in tomllib.loads((root / lock).read_text()).get("package", []):
+            found = manifests.get(package["name"], [])
+            if "source" in package or len(found) != 1:
+                continue
+            [(name, data)] = found
+            locked = {entry.split()[0] for entry in package.get("dependencies", [])}
+            aliases = {}
+            for parent in (root / name).parent.parents:
+                shared = parent / "Cargo.toml"
+                if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
+                    aliases = table["workspace"].get("dependencies", {})
+                    break
+                if parent == root:
+                    break
+            for key, inherited, real in sorted(_manifest_dependencies(data), key=lambda entry: entry[0]):
+                if inherited and isinstance(aliases.get(key), dict):
+                    real = aliases[key].get("package")
+                if (real or key) not in locked:
+                    errors.append(
+                        f"{lock}: {package['name']} needs {real or key} ({name}); run `cargo metadata` in "
+                        f"{pathlib.PurePath(lock).parent} and commit the lock file"
+                    )
+    return errors
+
+
 def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
@@ -6717,6 +6764,7 @@ CHECKS = {
     "runner-identity": check_runner_identity,
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,
+    "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
     "runner-python-imports": check_runner_python_imports,

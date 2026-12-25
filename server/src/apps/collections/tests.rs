@@ -2426,6 +2426,7 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 					cause_event_id: None,
 				},
 				evidence: Vec::new(),
+				keyed: None,
 			};
 			let outcome = super::repository::insert_record(
 				&mut **access.tx,
