@@ -1243,6 +1243,7 @@ pub async fn emit(
 		if existing > 0 {
 			let known = repository::Delivered {
 				receivers: existing,
+				recorded: 0,
 				wake: Vec::new(),
 			};
 			return Ok((tenant, known));
