@@ -17,6 +17,9 @@ pub struct Context {
 	pub observation: Option<Uuid>,
 	/// Local maintenance authority when no Run exists; used by #137's Token Subject.
 	pub maintenance: Option<MaintenancePurpose>,
+	/// The Run a maintenance call was made from. It lends no authority: its
+	/// delegation chain only adds the Data Protection of every Tenant above it.
+	pub asked_by: Option<Uuid>,
 	/// Admission pins an ID, not a Secret Manager version or a mutable binding.
 	pub provider_credential_id: Option<Uuid>,
 	/// Approved per-invocation model and bounds; populated by the inference adapter.
@@ -33,6 +36,7 @@ impl Default for Context {
 			run: None,
 			observation: None,
 			maintenance: None,
+			asked_by: None,
 			provider_credential_id: None,
 			inference: None,
 		}
@@ -83,6 +87,8 @@ pub enum MaintenancePurpose {
 	MemoryRetention,
 	MemoryReflection,
 	MemoryRetrieval,
+	/// A single question of a Script tool or an app (#1657 d17).
+	ScriptTool,
 }
 /// Where a model-provider call gets its bearer. There is no environment source:
 /// model-provider keys come only from Tenant Provider Credentials (ADR 0006),

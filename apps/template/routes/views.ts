@@ -1,11 +1,11 @@
 /**
- * Read-only HTMX view and drawer form routes.
+ * The page itself, and its read-only HTMX view and drawer form routes.
  *
  * Notice that `/forms/item` loads only `placementSettings` rather than
  * reloading every collection record needed by `/view`.
  */
 
-import { htmlResponse } from "../lib/htmx.ts";
+import { documentResponse, htmlResponse } from "../lib/htmx.ts";
 import type { Router } from "../lib/router.ts";
 import { renderNewItemDrawer } from "../views/drawers.ts";
 import { renderMainView } from "../views/main.ts";
@@ -43,7 +43,7 @@ export function registerViewRoutes(router: Router<AppDeps>): void {
     );
   };
 
-  router.get("/", handleView);
+  router.get("/", () => documentResponse());
   router.get("/view", handleView);
 
   router.get("/forms/item", async ({ viewerToken, deps }) => {

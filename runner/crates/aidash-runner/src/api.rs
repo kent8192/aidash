@@ -929,6 +929,12 @@ async fn receive_app_package(
 	p.receive_app_package(&pod, body).await.map(Json)
 }
 
+/// Like [`run_script`]: the tool's dependency files make the body large.
+async fn call_app_tool(State(p): State<AppPods>, body: Bytes) -> Reply<Json<AppToolReply>> {
+	let call = script::blocking(move || parse(&body)).await?;
+	p.call_app_tool(call).await.map(Json)
+}
+
 pub(crate) fn app_pods(plane: AppPods) -> Router<Plane> {
 	Router::new()
 		.route(
@@ -957,9 +963,7 @@ pub(crate) fn app_pods(plane: AppPods) -> Router<Plane> {
 		)
 		.route(
 			"/v3/app-pods/tools/call",
-			post(|State(p): State<AppPods>, body: Bytes| async move {
-				p.call_app_tool(parse(&body)?).await.map(Json)
-			}),
+			post(call_app_tool).layer(DefaultBodyLimit::max(script::BODY_BYTES)),
 		)
 		.with_state(plane)
 }

@@ -634,7 +634,7 @@ class _MockAppApiServer:
             return {"me": {"tenant": "acme", "subject": "alice"}}
         if "mutation Notify" in query:
             self.seen_operations.append("notify")
-            return {"notify": {"id": "n-1", "createdAt": "2026-12-19T00:00:00Z"}}
+            return {"notify": {"id": "n-1", "createdAt": "2026-12-19T00:00:00Z", "deduplicated": False}}
         if "query Records(" in query:
             return {"records": {"records": [rec], "total": 1, "limit": 50, "offset": 0, "references": {}}}
         if "query Record(" in query:
@@ -1050,7 +1050,7 @@ class ScriptSdkTest(unittest.TestCase):
             self.assertEqual(aidash.me(), {"tenant": "acme", "subject": "alice"})
             self.assertEqual(
                 aidash.notify("Ready", "Report complete", link="/apps/reports"),
-                {"id": "n-1", "createdAt": "2026-12-19T00:00:00Z"},
+                {"id": "n-1", "createdAt": "2026-12-19T00:00:00Z", "deduplicated": False},
             )
             self.assertNotIn("recipient", self.api.requests[-1]["body"]["variables"])
 
@@ -1168,6 +1168,7 @@ class ScriptSdkTest(unittest.TestCase):
             self.assertIsNone(aidash.tools.call("normalize-invoice@1.2.0", {"raw": "null"}))
             # A call that did not succeed is an error, never a value the script goes on with.
             for status, reason in (
+                ("refused", "the input does not match the tool's input schema"),
                 ("failed", "exit status 1"),
                 ("cancelled", None),
                 ("uncertain", None),
@@ -1272,6 +1273,12 @@ class ScriptSdkTest(unittest.TestCase):
         # Schema edge cases: bool != int, enum strictness, $ref, uniqueItems, oneOf, additionalProperties
         with self.assertRaises(aidash.SchemaValidationError):
             validate_json_schema(True, {"type": "integer"})
+        # As on the server, a number without a fraction is an integer.
+        for whole in (1, 1.0, -2e3):
+            validate_json_schema(whole, {"type": "integer"})
+        for other in (1.5, float("inf"), float("nan"), "1"):
+            with self.assertRaises(aidash.SchemaValidationError):
+                validate_json_schema(other, {"type": "integer"})
         with self.assertRaises(aidash.SchemaValidationError):
             validate_json_schema(True, {"const": 1})
         with self.assertRaises(aidash.SchemaValidationError):

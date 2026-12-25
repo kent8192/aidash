@@ -28,7 +28,7 @@ await notify(
 - `me(): Promise<MeInfo>` — Returns `{ tenant, subject }`.
 - `log.{debug,info,warn,error}(message: string, fields?: Record<string, unknown>): void` — Writes structured JSON lines to **stderr** so stdout stays pure JSON.
 - `log.write(level: LogLevel, message: string, { fields? }?): Promise<WriteLogResult>` — Records a line in the log of the running Script tool call via GraphQL `writeLog(input: WriteLogInput!)` returning `{ recorded, timestamp }`. `fields` is at most 8 KiB of JSON. One call keeps 1,000 lines or 1 MiB; after that `recorded` is `false`.
-- `notify(title: string, body: string, link?: string): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists.
+- `notify(title: string, body: string, link?: string, options?: { idempotencyKey?: string }): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists. A repeat with the same key sends nothing; the key belongs to the person and the Duty.
 
 ## `data`
 

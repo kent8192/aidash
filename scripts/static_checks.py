@@ -6115,6 +6115,7 @@ TENANT_APP_TEMPLATE_REQUIRED_FILES = (
     "server.ts",
     "lib/html.ts",
     "lib/htmx.ts",
+    "lib/page.ts",
     "lib/router.ts",
     "lib/app_api.ts",
     "lib/forms.ts",
@@ -6135,9 +6136,11 @@ TENANT_APP_TEMPLATE_REQUIRED_FILES = (
     "tests/server_test.ts",
 )
 
-# Pre-template first-wave built-in apps that still use a single-file server.ts.
-# Do not add new apps here; scaffold every new app from apps/template/ via scripts/new-app.sh.
-LEGACY_MONOLITH_TENANT_APPS = frozenset({"collection-view", "reports"})
+# The helpers a built-in app copies from the template. They are the same bytes in
+# every app, so that a fix to one of them reaches all. An app's own helpers live beside.
+SHARED_TENANT_APP_LIBS = (
+    "html.ts", "htmx.ts", "page.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
+)
 MAX_TENANT_APP_SERVER_LINES = 400
 
 
@@ -6160,15 +6163,13 @@ def check_tenant_apps(root):
             if entry.is_dir() and (entry / "app.json").is_file():
                 app_dirs.append((entry.name, entry))
 
-    for slug, app_dir in app_dirs:
+    for _, app_dir in app_dirs:
         rel_dir = app_dir.relative_to(root).as_posix()
         for path in sorted(app_dir.rglob("*")):
             if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
                 errors.append(
                     f"{path.relative_to(root).as_posix()}: GraphQL files are forbidden in Tenant App packages"
                 )
-        if slug in LEGACY_MONOLITH_TENANT_APPS:
-            continue
         server_path = app_dir / "server.ts"
         if not server_path.is_file():
             errors.append(f"{rel_dir}/server.ts: missing entrypoint")
@@ -6187,6 +6188,16 @@ def check_tenant_apps(root):
             if not (app_dir / required_util).is_file():
                 errors.append(
                     f"{rel_dir}/{required_util}: missing required template utility (use auto-escaping html and URLPattern Router)"
+                )
+        for shared in SHARED_TENANT_APP_LIBS:
+            copy, original = app_dir / "lib" / shared, template_dir / "lib" / shared
+            if (
+                copy.is_file()
+                and original.is_file()
+                and copy.read_bytes() != original.read_bytes()
+            ):
+                errors.append(
+                    f"{rel_dir}/lib/{shared}: differs from apps/template/lib/{shared}; change the template and copy it"
                 )
     return errors
 

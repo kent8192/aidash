@@ -333,6 +333,15 @@ async fn a_bundled_tool_runs_in_the_ready_pod_as_the_viewer() {
 		input: json!({"node": "calm-river-abcd1234"}),
 		token: aidash_runner_protocol::EgressCredential("viewer".into()),
 		node: Some("calm-river-abcd1234".into()),
+		dependencies: vec![aidash_runner_protocol::script::ScriptArtifact {
+			ecosystem: "pypi".into(),
+			name: "tiny".into(),
+			version: "1.0.0".into(),
+			filename: "tiny-1.0.0-py3-none-any.whl".into(),
+			size: 4,
+			digest: "0".repeat(64),
+			data: "d2hs".into(),
+		}],
 		seconds: 30,
 	};
 	runner.ensure_app_pod(wanted(&key)).await.unwrap();
@@ -348,6 +357,7 @@ async fn a_bundled_tool_runs_in_the_ready_pod_as_the_viewer() {
 		assert!(!execs[0].0.iter().any(|part| part.contains("viewer")));
 		let sent: V = serde_json::from_slice(&execs[0].1).unwrap();
 		assert_eq!(sent["token"], "viewer");
+		assert_eq!(sent["dependencies"][0]["name"], "tiny");
 	}
 	let mut long = call;
 	long.seconds = TOOL_SECONDS + 1;

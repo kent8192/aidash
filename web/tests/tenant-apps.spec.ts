@@ -271,7 +271,7 @@ async function mockTenantAppsDashboard(
       }
       return route.fulfill({
         json: {
-          url: `${APP_ORIGIN}/_aidash/ticket?t=one-time`,
+          url: `${APP_ORIGIN}/_aidash/ticket?t=one-time&to=${encodeURIComponent(body?.path ?? "/")}`,
           origin: APP_ORIGIN,
           expires_at: "2026-12-19T09:00:00Z",
           pod_status: "running",
@@ -458,6 +458,27 @@ test("embedded Tenant App enforces iframe sandbox and syncs theme and locale wit
   });
   expect("settings" in latest).toBe(false);
 
+  // A page the frame loads later, such as the app after its waiting page, gets
+  // the context too.
+  await frame.locator("body").evaluate(() => {
+    document.title = "first";
+    window.location.reload();
+  });
+  await expect
+    .poll(async () =>
+      frame
+        .locator("body")
+        .evaluate(
+          () =>
+            document.title !== "first" &&
+            (
+              (window as unknown as { __receivedContext?: unknown[] })
+                .__receivedContext ?? []
+            ).length > 0,
+        ),
+    )
+    .toBe(true);
+
   // Toggle dashboard theme and verify bridge re-syncs without settings.
   await page
     .getByRole("button", { name: /Switch to (light|dark) theme/ })
@@ -518,6 +539,40 @@ test("an in-app navigation keeps its query in the dashboard address", async ({
   expect(ticketRequests[0]).toEqual({
     path: "/board/q4?tenant=open&offset=50",
   });
+});
+
+test("Back and Forward show the app at the path in the dashboard address", async ({
+  page,
+}) => {
+  const { ticketRequests } = await mockTenantAppsDashboard(page);
+  const base = `/nodes/${defaultNode.name}/apps/plc-invoice`;
+  await page.goto(`${base}/a`);
+  const frame = page.frameLocator('iframe[title="Invoices Queue"]');
+  /** Where the app is: it moves in its own page, or a ticket opened it there. */
+  const shown = () =>
+    frame
+      .locator("body")
+      .evaluate(() => new URLSearchParams(location.search).get("to"));
+  await expect.poll(shown).toBe("/a");
+
+  const step = "/b?tenant=open";
+  await frame.locator("body").evaluate((_body, to) => {
+    history.replaceState(null, "", `?to=${encodeURIComponent(to)}`);
+    // An app that tells the same step twice makes one step.
+    for (let time = 0; time < 2; time += 1)
+      window.parent.postMessage({ type: "aidash:navigate", path: to }, "*");
+  }, step);
+  await expect(page).toHaveURL(/\/apps\/plc-invoice\/b\?/);
+  // The app is there already, so nothing opens it again.
+  expect(ticketRequests).toEqual([{ path: "/a" }]);
+
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`${base}/a$`));
+  await expect.poll(shown).toBe("/a");
+  await page.goForward();
+  await expect(page).toHaveURL(/\/apps\/plc-invoice\/b\?/);
+  await expect.poll(shown).toBe(step);
+  expect(ticketRequests).toEqual(["/a", "/a", step].map((path) => ({ path })));
 });
 
 test("cookie-drop fallback displays warning and offers Open in new tab", async ({

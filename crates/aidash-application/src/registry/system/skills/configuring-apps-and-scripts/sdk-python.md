@@ -29,7 +29,7 @@ aidash.notify("Run finished", "Summary is ready.", link="/nodes/main/apps/report
 - `aidash.me(*, client=None)` — Returns the acting Tenant and subject.
 - `aidash.log.{debug,info,warn,error}(message, **fields)` — Emits structured JSON to **stderr** so stdout stays pure JSON.
 - `aidash.log.write(level, message, *, fields=None, client=None)` — Records a line in the log of the running Script tool call via GraphQL `writeLog(input: WriteLogInput!)` returning `{recorded, timestamp}`. `level` is `debug`, `info`, `warn`, or `error`; `message` is 1..=8192 UTF-8 bytes without NUL, and `fields` at most 8 KiB of JSON. One call keeps 1,000 lines or 1 MiB; after that `recorded` is `false`.
-- `aidash.notify(title, body, link=None, *, client=None)` — Sends a notice to the acting person's bell. There is no recipient parameter. Requires Declared Effect `notify`.
+- `aidash.notify(title, body, link=None, *, idempotency_key=None, client=None)` — Sends a notice to the acting person's bell. There is no recipient parameter. A repeat with the same key sends nothing; the key belongs to the person and the Duty. Requires Declared Effect `notify`.
 
 ## `aidash.data`
 

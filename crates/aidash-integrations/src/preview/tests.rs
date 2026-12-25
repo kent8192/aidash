@@ -1047,11 +1047,18 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 	assert!(text.contains("\"last_event_id\":\"evt-42\""), "{text}");
 	assert!(!text.contains("alice"), "{text}");
 	assert!(!text.contains("acme"), "{text}");
+	// The page refetches once the stream knows where the data stands, so what
+	// changed while it was disconnected appears.
+	assert_eq!(
+		String::from_utf8(next_data_frame(&mut response_body).await).unwrap(),
+		"event: data_change\ndata: {\"catch_up\":true}\n\n\
+		 event: tasks\ndata: {\"catch_up\":true}\n\n"
+	);
 	assert!(
 		tokio::time::timeout(Duration::from_millis(25), response_body.frame())
 			.await
 			.is_err(),
-		"SSE stream must stay open after emitting ready frame"
+		"SSE stream must stay open after its first frames"
 	);
 	drop(response_body);
 	assert_eq!(authority.live_calls.load(Ordering::Relaxed), 0);
@@ -1111,6 +1118,7 @@ async fn an_app_event_stream_tells_changes_until_the_viewer_may_no_longer_look()
 	let changes = Changes(
 		[
 			Some(Vec::new()),
+			Some(Vec::new()),
 			Some(vec![
 				AppNotice {
 					kind: Some(aidash_domain::app_api::AidashDataKind::Tasks),
@@ -1126,11 +1134,15 @@ async fn an_app_event_stream_tells_changes_until_the_viewer_may_no_longer_look()
 		.into(),
 	);
 	let mut body = app::app_events_stream(
-		Bytes::from_static(b"event: ready\n\n"),
+		(
+			Bytes::from_static(b"event: ready\n\n"),
+			Bytes::from_static(b"event: data_change\n\n"),
+		),
 		(Duration::from_millis(5), Duration::ZERO),
 		Box::new(changes),
 	);
 	assert_eq!(next_data_frame(&mut body).await, b"event: ready\n\n");
+	assert_eq!(next_data_frame(&mut body).await, b"event: data_change\n\n");
 	assert_eq!(next_data_frame(&mut body).await, b": keepalive\n\n");
 	let told = String::from_utf8(next_data_frame(&mut body).await).unwrap();
 	assert_eq!(
@@ -1519,4 +1531,36 @@ async fn app_proxy_injects_viewer_token_forwards_htmx_and_strips_token_from_resp
 		"{head}"
 	);
 	assert_eq!(decode_http_body(&head_lower, raw_body), "<div>saved</div>");
+}
+
+/// An endless upload is refused at the limit, not after it was read (#1658).
+#[rstest::rstest]
+#[case::fits(Some(2), Ok(8))]
+#[case::endless(None, Err(hyper::http::StatusCode::PAYLOAD_TOO_LARGE))]
+#[tokio::test]
+async fn a_forwarded_body_is_read_only_up_to_its_limit(
+	#[case] frames: Option<usize>,
+	#[case] expected: Result<usize, hyper::http::StatusCode>,
+) {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	let read = AtomicUsize::new(0);
+	let body = StreamBody::new(Box::pin(futures_util::stream::unfold((), |()| {
+		let next = read.fetch_add(1, Ordering::SeqCst);
+		async move {
+			frames.is_none_or(|frames| next < frames).then(|| {
+				(
+					Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"1234"))),
+					(),
+				)
+			})
+		}
+	})));
+	let collected = bounded(body, 8).await;
+	assert_eq!(
+		collected
+			.map(|bytes| bytes.len())
+			.map_err(|(status, _)| status),
+		expected
+	);
+	assert_eq!(read.load(Ordering::SeqCst), 3);
 }

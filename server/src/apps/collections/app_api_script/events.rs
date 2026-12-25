@@ -1,5 +1,6 @@
 //! `emitEvent` and `cancelEvent` (#1656, #1657 d12).
-use super::{UNDECLARED, audited, keyed_id, node_of, refuse_inline};
+use super::{UNDECLARED, audited, node_of, refuse_inline, request_key};
+use crate::apps::collections::repository::request_keys::{self, Claim};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::registry::repositories::script_tools::hold_running;
 use crate::apps::workspaces::repositories::duty_events::{
@@ -17,7 +18,7 @@ use aidash_domain::identity::tenant_administration::NODE_USE;
 use aidash_domain::nodes::NodeName;
 use async_graphql::{ID, SimpleObject};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// GraphQL projection for `emitEvent`.
@@ -103,20 +104,48 @@ pub async fn emit_event(
 		}
 	};
 	let node = node_of(scope, node)?;
-	let event_id = match event.idempotency_key.as_deref() {
-		Some(once) => keyed_id(
-			"event",
-			scope,
-			&identity.subject,
-			&[node.as_str(), topic, once],
-		),
-		None => Uuid::now_v7(),
-	};
+	// The delivery time is not part of it: a repeat of "in ten minutes" names a
+	// later one.
+	let once = event
+		.idempotency_key
+		.as_deref()
+		.map(|once| {
+			request_key(
+				"event",
+				scope,
+				identity,
+				&[node.as_str(), topic],
+				once,
+				&json!({ "payload": event.payload, "key": key, "delayed": delay.is_some() }),
+			)
+		})
+		.transpose()?;
+	let event_id = once.as_ref().map_or_else(Uuid::now_v7, |once| once.id);
 	let tenant = &identity.tenant;
 	let now = Utc::now();
 	let mut access = open_app_access(&f.store, identity, scope).await?;
-	let result: Result<Option<Delivered>> = async {
+	let result: Result<(Option<DateTime<Utc>>, Option<Delivered>)> = async {
 		admit(&mut access, scope, &node).await?;
+		if let Some(once) = &once
+			&& let Claim::Repeated(first) =
+				request_keys::claim(&mut **access.tx, tenant, node.as_str(), once).await?
+		{
+			// Whatever became of the first event stands: a newer one may wait
+			// under its key, or somebody cancelled it.
+			if delay.is_some() {
+				let at = first.map(serde_json::from_value).transpose()?;
+				return Ok((at, None));
+			}
+			let receivers =
+				repository::count_by_event_id(&mut **access.tx, tenant, event_id).await?;
+			return Ok((
+				None,
+				Some(Delivered {
+					receivers,
+					wake: vec![],
+				}),
+			));
+		}
 		let cause = match scope.run_task_id {
 			Some(task) => repository::resolve_cause(&mut **access.tx, tenant, task).await?,
 			None => EventCause {
@@ -139,14 +168,10 @@ pub async fn emit_event(
 				now,
 			)
 			.await?;
-			return Ok(None);
-		}
-		let known = repository::count_by_event_id(&mut **access.tx, tenant, event_id).await?;
-		if known > 0 {
-			return Ok(Some(Delivered {
-				receivers: known,
-				wake: vec![],
-			}));
+			if once.is_some() {
+				request_keys::keep(&mut **access.tx, tenant, event_id, json!(at)).await?;
+			}
+			return Ok((Some(at), None));
 		}
 		repository::deliver_topic(
 			&mut **access.tx,
@@ -164,10 +189,10 @@ pub async fn emit_event(
 			&cause,
 		)
 		.await
-		.map(Some)
+		.map(|delivered| (None, Some(delivered)))
 	}
 	.await;
-	let delivered = access.finish(result).await?;
+	let (deliver_at, delivered) = access.finish(result).await?;
 	let receivers = delivered
 		.as_ref()
 		.map_or(0, |delivered| delivered.receivers);
@@ -185,7 +210,7 @@ pub async fn emit_event(
 	Ok(EmitEventResultObject {
 		event_id: event_id.into(),
 		delayed: delay.is_some(),
-		deliver_at: delay.map(|(at, _)| at.to_rfc3339()),
+		deliver_at: deliver_at.map(|at| at.to_rfc3339()),
 		receivers: i64::try_from(receivers).unwrap_or(i64::MAX),
 	})
 }

@@ -55,7 +55,7 @@ use aidash_domain::{
 	settlement::{ForbiddenReason, ReportSnapshot},
 	threads::kanban::Column,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
@@ -657,7 +657,7 @@ where
 		));
 	}
 	if let Some(ref node) = requested_parsed
-		&& scope.require_node(node).is_err()
+		&& scope.require_node_read(node).is_err()
 	{
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
@@ -686,7 +686,7 @@ where
 	let mut readable = Vec::new();
 	let mut denied_requested = false;
 	for node in local_nodes {
-		if !scope.allows_node(&node.name) {
+		if !scope.reads_node(&node.name) {
 			continue;
 		}
 		if let Some(ref req) = requested_parsed
@@ -2703,7 +2703,7 @@ async fn record_budget_reads(
 }
 
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
-	requested_node.is_some() || scope.only_node().is_some()
+	requested_node.is_some() || scope.only_node_read().is_some()
 }
 
 /// Lists spend and Budget standing within the viewer's view (`aidash:spend`).
@@ -2917,7 +2917,94 @@ pub(crate) async fn insert_notification(
 	Ok(())
 }
 
+/// Which notice is in the bell. It does not repeat what the notice says: when
+/// the key was used before, another Run may have written that one from data this
+/// caller has no record of reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeReceipt {
+	pub id: Uuid,
+	pub created_at: DateTime<Utc>,
+	/// The key had sent this notice before, so nothing was sent now.
+	pub deduplicated: bool,
+}
+
+/// Puts `row` in its recipient's bell unless its key did so before. Of two at
+/// once the second waits for the first.
+async fn insert_notification_once(
+	tx: &mut dyn TransactionExecutor,
+	row: AppNotificationRow,
+) -> Result<NoticeReceipt> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("app_notifications"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"recipient",
+				"node",
+				"title",
+				"body",
+				"link",
+				"source_kind",
+				"app_version_id",
+				"placement_id",
+				"run_id",
+				"duty_id",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			IntoValue::into_value(row.id),
+			IntoValue::into_value(row.tenant.clone()),
+			IntoValue::into_value(row.recipient.clone()),
+			IntoValue::into_value(row.node.clone()),
+			IntoValue::into_value(row.title.clone()),
+			IntoValue::into_value(row.body.clone()),
+			IntoValue::into_value(row.link.clone()),
+			IntoValue::into_value(row.source_kind.clone()),
+			IntoValue::into_value(row.app_version_id),
+			IntoValue::into_value(row.placement_id),
+			IntoValue::into_value(row.run_id),
+			IntoValue::into_value(row.duty_id),
+			IntoValue::into_value(row.created_at),
+		])
+		.on_conflict(
+			OnConflict::columns([Alias::new("id")])
+				.do_nothing()
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	let sent = tx
+		.execute(&sql, convert_values(values))
+		.await
+		.map_err(framework)?
+		.rows_affected;
+	if sent == 1 {
+		return Ok(NoticeReceipt {
+			id: row.id,
+			created_at: row.created_at,
+			deduplicated: false,
+		});
+	}
+	let first = AppNotificationRow::objects()
+		.filter(AppNotificationRow::field_tenant().eq(row.tenant.clone()))
+		.filter(AppNotificationRow::field_recipient().eq(row.recipient.clone()))
+		.filter(AppNotificationRow::field_id().eq(row.id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("this idempotency key names another notice".into()))?;
+	Ok(NoticeReceipt {
+		id: first.id,
+		created_at: first.created_at,
+		deduplicated: true,
+	})
+}
+
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
+/// A repeat with the same key sends nothing, whatever it says now.
 pub async fn send_notification(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -2925,13 +3012,19 @@ pub async fn send_notification(
 	title: &str,
 	body: &str,
 	link: Option<&str>,
-) -> Result<AppNotificationView> {
+	idempotency_key: Option<&str>,
+) -> Result<NoticeReceipt> {
 	let trimmed_title = title.trim();
 	validate_notification_text(trimmed_title, body)?;
 	let validated_link = match link {
 		Some(raw) => Some(validate_notification_link(raw)?),
 		None => None,
 	};
+	let keyed = idempotency_key
+		.map(|key| {
+			super::app_api_script::notice_id(scope, &identity.tenant, &identity.subject, key)
+		})
+		.transpose()?;
 	let mut access = open_app_access(&f.store, identity, scope).await?;
 	let tenant = access.identity.tenant.clone();
 	let recipient = access.identity.subject.clone();
@@ -2957,8 +3050,9 @@ pub async fn send_notification(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	let id = Uuid::now_v7();
-	let now = Utc::now();
+	let id = keyed.unwrap_or_else(Uuid::now_v7);
+	// As PostgreSQL keeps it, so that a repeat names the same time.
+	let now = Utc::now().trunc_subsecs(6);
 	let node = scope.only_node().map(|node| node.as_str().to_owned());
 	let source_kind = match scope.caller_kind {
 		AppCallerKind::BrowserSession => "browser_session",
@@ -2982,18 +3076,16 @@ pub async fn send_notification(
 		created_at: now,
 		read_at: None,
 	};
-	let result = insert_notification(&mut **access.tx, &row)
-		.await
-		.map(|()| AppNotificationView {
-			id: row.id,
-			node: row.node,
-			title: row.title,
-			body: row.body,
-			link: row.link,
-			source_kind: row.source_kind,
-			created_at: row.created_at,
-			read_at: row.read_at,
-		});
+	let result = match keyed {
+		Some(_) => insert_notification_once(&mut **access.tx, row).await,
+		None => insert_notification(&mut **access.tx, &row)
+			.await
+			.map(|()| NoticeReceipt {
+				id,
+				created_at: now,
+				deduplicated: false,
+			}),
+	};
 	access.finish(result).await
 }
 
@@ -3167,7 +3259,7 @@ pub async fn load_run_for_version(
 		else {
 			return Ok(None);
 		};
-		if scope.require_node(&run.node).is_err() {
+		if scope.require_node_read(&run.node).is_err() {
 			return Ok(None);
 		}
 		let node_res = match access.node_resource(&run.node).await {
@@ -3289,7 +3381,7 @@ pub async fn load_evidence_drive_versions(
 			aidash_domain::ForbiddenReason::NotGranted,
 		));
 	}
-	if scope.require_node(&node_name).is_err() {
+	if scope.require_node_read(&node_name).is_err() {
 		let _ = access
 			.finish::<()>(Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
@@ -3357,7 +3449,7 @@ pub async fn load_evidence_drive_versions(
 			let Some(ids) = by_node.remove(source.as_str()) else {
 				continue;
 			};
-			if !scope.allows_node(&source) {
+			if !scope.reads_node(&source) {
 				continue;
 			}
 			let resource = match access.node_resource(&source).await {

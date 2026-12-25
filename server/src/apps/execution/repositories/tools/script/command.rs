@@ -1,11 +1,14 @@
 //! One Script tool command in its Run's Task Pod (#1657 d7, d9). The command
 //! gets its own credential, which goes when the command ends, however it ends.
-use super::{CommandCredential, completion::matches_schema, issue_command_credential, settlement};
+use super::{
+	CommandCredential, completion::matches_schema, issue_command_credential,
+	revoke_invocation_credentials_in, settlement,
+};
 use crate::apps::execution::repositories::stored_files::StoredBlob;
 use crate::apps::registry::repositories::script_tools::{
-	self, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
+	self, Dispatch, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
 };
-use crate::apps::registry::services::script_deps::open_bundle;
+use crate::apps::registry::services::script_deps::{ValidatedDependencyLock, open_bundle};
 use crate::apps::registry::services::script_tests::COMMAND_SECONDS;
 use crate::authorization::execution::{
 	WorkerAuthority,
@@ -21,6 +24,7 @@ use aidash_application::script_tools::protocol::{
 use aidash_application::script_tools::{ScriptOutcome, program, ready, run_command};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::tool::script::ScriptReplay;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -41,9 +45,14 @@ const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ScriptEnd {
 	Succeeded(Value),
+	/// It never started, so nothing ran.
+	Refused(String),
 	Failed(String),
-	/// An `unsafe` script may have changed something, so nobody may repeat it.
-	Uncertain(String),
+	/// It was sent, and nobody knows how it ended.
+	Uncertain {
+		reason: String,
+		replay: ScriptReplay,
+	},
 }
 
 impl ScriptEnd {
@@ -60,8 +69,12 @@ impl ScriptEnd {
 			InvocationStatus::Succeeded => Some(Self::Succeeded(
 				record.output.clone().unwrap_or(Value::Null),
 			)),
+			InvocationStatus::Refused => Some(Self::Refused(reason())),
 			InvocationStatus::Failed | InvocationStatus::Cancelled => Some(Self::Failed(reason())),
-			InvocationStatus::Uncertain => Some(Self::Uncertain(reason())),
+			InvocationStatus::Uncertain => Some(Self::Uncertain {
+				reason: reason(),
+				replay: record.replay,
+			}),
 		}
 	}
 }
@@ -81,9 +94,12 @@ pub(crate) async fn execute(
 			record
 		}
 		StartInvocationOutcome::UncertainConflict(record) => {
-			return Ok(ScriptEnd::Uncertain(record.error.unwrap_or_else(|| {
-				"an earlier call may have changed something".into()
-			})));
+			return Ok(ScriptEnd::Uncertain {
+				replay: record.replay,
+				reason: record
+					.error
+					.unwrap_or_else(|| "an earlier call may have changed something".into()),
+			});
 		}
 	};
 	if let Some(end) = ScriptEnd::of(&record) {
@@ -97,15 +113,20 @@ pub(crate) async fn execute(
 		let reason = format!("the input does not match the tool's input schema: {reason}");
 		return refuse(outside, store, &record, Error::Invalid(reason)).await;
 	}
-	let artifacts = match bundles(outside, store, &record.tenant, &admitted).await {
+	let artifacts = match dependency_files(outside, store, &record.tenant, &admitted.bundles).await
+	{
 		Ok(artifacts) => artifacts,
 		Err(error) => return refuse(outside, store, &record, error).await,
 	};
 	ready(outside, &admitted.pod).await?;
 	// From here the command may exist, so every way out ends in a settlement.
-	let outcome = dispatch(outside, store, run, &record, &admitted, artifacts).await?;
-	let end = decide(&admitted.config.output_schema, record.replay, &outcome);
-	settle(outside, store, &record, end).await
+	match dispatch(outside, store, run, &record, &admitted, artifacts).await? {
+		Sent::Outcome(outcome) => {
+			let end = decide(&admitted.config.output_schema, &outcome);
+			settle(outside, store, &record, end).await
+		}
+		Sent::Nothing(end) => Ok(end),
+	}
 }
 
 /// Ends a call that can never start. Another failure is left for a retry.
@@ -119,36 +140,65 @@ async fn refuse(
 	if record.dispatched_at.is_some() {
 		return Err(error);
 	}
-	let reason = match error {
-		Error::Invalid(reason)
-		| Error::Unprocessable(reason)
-		| Error::NotFound(reason)
-		| Error::Refused(reason) => reason,
-		error => return Err(error),
+	let (Error::Invalid(reason)
+	| Error::Unprocessable(reason)
+	| Error::NotFound(reason)
+	| Error::Refused(reason)) = &error
+	else {
+		return Err(error);
+	};
+	let scope = TenancyScope::tenant(&record.tenant)?;
+	let mut attempt = 0;
+	let now = loop {
+		let refused = store
+			.pool
+			.scoped_with(outside, &scope, async |tx| match settlement::refuse_unsent(
+				&mut **tx,
+				&record.tenant,
+				record.id,
+				reason,
+			)
+			.await?
+			{
+				Some(refused) => Ok(refused),
+				None => current(&mut **tx, record).await,
+			})
+			.await;
+		match refused {
+			Err(busy) if busy.has_database_code("55P03") && attempt < SETTLE_ATTEMPTS => {
+				attempt += 1;
+				tokio::time::sleep(SETTLE_PAUSE).await;
+			}
+			other => break other?,
+		}
+	};
+	// Still open: another worker sent the command since this one read the call.
+	let Some(end) = ScriptEnd::of(&now) else {
+		return Err(error);
 	};
 	tracing::info!(invocation = %record.id, %reason, "a Script tool call was refused");
-	settle(
-		outside,
-		store,
-		record,
-		Decided {
-			status: InvocationStatus::Failed,
-			output: None,
-			error: Some(reason),
-			image_digest: None,
-		},
-	)
-	.await
+	Ok(end)
 }
 
-async fn bundles(
+/// The invocation as it is stored now.
+async fn current(
+	tx: &mut dyn TransactionExecutor,
+	record: &InvocationRecord,
+) -> Result<InvocationRecord> {
+	script_tools::get_invocation(tx, &record.tenant, record.id)
+		.await?
+		.ok_or_else(|| Error::NotFound("Script tool invocation".into()))
+}
+
+/// The files of the stored `bundles` that `runnable` found for a tool.
+pub(crate) async fn dependency_files(
 	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
-	admitted: &Admitted,
+	bundles: &[(ValidatedDependencyLock, String)],
 ) -> Result<Vec<ScriptArtifact>> {
 	let mut artifacts = Vec::new();
-	for (lock, digest) in &admitted.bundles {
+	for (lock, digest) in bundles {
 		let gone = || {
 			Error::Invalid(format!(
 				"the stored {} dependencies are gone",
@@ -197,6 +247,13 @@ async fn bundle_size(
 	.transpose()
 }
 
+/// What became of a command that was ready to go.
+enum Sent {
+	Outcome(ScriptOutcome),
+	/// The call had ended, so the Runner never got it from here.
+	Nothing(ScriptEnd),
+}
+
 /// Sends the command and waits for its end. `Err` only before it was sent.
 async fn dispatch(
 	outside: &mut OutsideTx,
@@ -205,7 +262,7 @@ async fn dispatch(
 	record: &InvocationRecord,
 	admitted: &Admitted,
 	artifacts: Vec<ScriptArtifact>,
-) -> Result<ScriptOutcome> {
+) -> Result<Sent> {
 	let space = admitted
 		.pod
 		.scratch_space_id()
@@ -232,13 +289,32 @@ async fn dispatch(
 		Some(EgressCredential(token))
 	};
 	let scope = TenancyScope::tenant(&record.tenant)?;
-	let first = store
+	let dispatch = store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			script_tools::mark_dispatched(&mut **tx, &record.tenant, record.id, chrono::Utc::now())
-				.await
+			let dispatch = script_tools::mark_dispatched(
+				&mut **tx,
+				&record.tenant,
+				record.id,
+				chrono::Utc::now(),
+			)
+			.await?;
+			// Its ending could not revoke a credential issued after it.
+			if matches!(dispatch, Dispatch::Ended(_)) {
+				revoke_invocation_credentials_in(&mut **tx, &record.tenant, record.id).await?;
+			}
+			Ok(dispatch)
 		})
 		.await?;
+	let repeated = match dispatch {
+		Dispatch::First => false,
+		Dispatch::Repeated => true,
+		Dispatch::Ended(ended) => {
+			return ScriptEnd::of(&ended)
+				.map(Sent::Nothing)
+				.ok_or_else(|| Error::Internal("an ended Script tool call still runs".into()));
+		}
+	};
 	let command = ScriptRun {
 		profile: ScriptRunProfile::ScriptTool,
 		operation_id: record.id,
@@ -250,7 +326,8 @@ async fn dispatch(
 		proxy_credential: credential,
 		seconds: COMMAND_SECONDS,
 	};
-	Ok(run_command(outside, &*admitted.pod.runtime, &command, !first).await)
+	let outcome = run_command(outside, &*admitted.pod.runtime, &command, repeated).await;
+	Ok(Sent::Outcome(outcome))
 }
 
 /// What an outcome means for the invocation.
@@ -262,7 +339,7 @@ struct Decided {
 	image_digest: Option<String>,
 }
 
-fn decide(output_schema: &Value, replay: ScriptReplay, outcome: &ScriptOutcome) -> Decided {
+fn decide(output_schema: &Value, outcome: &ScriptOutcome) -> Decided {
 	let failed = |status, error: String, image_digest: Option<String>| Decided {
 		status,
 		output: None,
@@ -300,17 +377,13 @@ fn decide(output_schema: &Value, replay: ScriptReplay, outcome: &ScriptOutcome) 
 			receipt.image_digest.clone(),
 		),
 		ScriptOutcome::Refused(reason) => failed(
-			InvocationStatus::Failed,
+			InvocationStatus::Refused,
 			format!("the script did not start: {reason}"),
 			None,
 		),
-		// Only an unsafe script leaves something nobody may repeat.
+		// Whether it may be repeated is the replay class's to say, not the status's.
 		ScriptOutcome::Unknown(reason) => failed(
-			if replay == ScriptReplay::Unsafe {
-				InvocationStatus::Uncertain
-			} else {
-				InvocationStatus::Failed
-			},
+			InvocationStatus::Uncertain,
 			format!("how the script ended is not known: {reason}"),
 			None,
 		),
@@ -380,9 +453,7 @@ async fn record_end(
 			.await?;
 			match ended {
 				Some(ended) => Ok(ended),
-				None => script_tools::get_invocation(&mut **tx, &record.tenant, record.id)
-					.await?
-					.ok_or_else(|| Error::NotFound("Script tool invocation".into())),
+				None => current(&mut **tx, record).await,
 			}
 		})
 		.await
@@ -431,29 +502,18 @@ mod tests {
 		receipt(ScriptStatus::Cancelled, None, Some("stopped")),
 		InvocationStatus::Cancelled
 	)]
-	#[case::never_started(ScriptOutcome::Refused("full".into()), InvocationStatus::Failed)]
+	#[case::never_started(ScriptOutcome::Refused("full".into()), InvocationStatus::Refused)]
 	#[case::unknown(ScriptOutcome::Unknown("lost".into()), InvocationStatus::Uncertain)]
-	fn an_unsafe_call_succeeds_only_with_a_checked_output(
+	fn a_call_succeeds_only_with_a_checked_output(
 		#[case] outcome: ScriptOutcome,
 		#[case] expected: InvocationStatus,
 	) {
-		let decided = decide(&schema(), ScriptReplay::Unsafe, &outcome);
+		let decided = decide(&schema(), &outcome);
 		assert_eq!(decided.status, expected);
 		assert_eq!(
 			decided.output.is_some(),
 			expected == InvocationStatus::Succeeded
 		);
 		assert_eq!(decided.error.is_none(), decided.output.is_some());
-	}
-
-	#[rstest]
-	#[case(ScriptReplay::ReadOnly)]
-	#[case(ScriptReplay::Idempotent)]
-	fn a_lost_answer_of_a_repeatable_script_is_a_failure(#[case] replay: ScriptReplay) {
-		let outcome = ScriptOutcome::Unknown("lost".into());
-		assert_eq!(
-			decide(&schema(), replay, &outcome).status,
-			InvocationStatus::Failed
-		);
 	}
 }

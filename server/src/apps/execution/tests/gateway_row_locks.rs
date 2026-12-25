@@ -216,6 +216,15 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	for (statement, granted) in [
 		("SELECT * FROM app_placements WHERE false", true),
 		("SELECT * FROM app_serving_versions WHERE false", true),
+		// It lets a new version answer once its Pod runs, and chooses none.
+		(
+			"UPDATE app_serving_versions SET pod_status = 'running' WHERE false",
+			true,
+		),
+		(
+			"UPDATE app_serving_versions SET version = '2.0.0' WHERE false",
+			false,
+		),
 		(
 			"SELECT tenant, node, sequence, created_at FROM events WHERE false",
 			true,

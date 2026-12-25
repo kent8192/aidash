@@ -83,7 +83,7 @@ async fn enforce_records_read<'a>(
 	}
 	let node_name = aidash_domain::nodes::NodeName::parse(node)
 		.map_err(|err| invalid_error(err.to_string()))?;
-	if gql.scope.require_node(&node_name).is_err() {
+	if gql.scope.require_node_read(&node_name).is_err() {
 		audit_records_denial(gql, "records:read", node, "placement_scope").await;
 		return Err(app_api_script::gql_error(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
@@ -154,7 +154,7 @@ fn write_context(
 		.map(|key| {
 			app_api_script::record_write_key(
 				&gql.scope,
-				&gql.identity.subject,
+				&gql.identity,
 				operation,
 				node,
 				collection_id,
@@ -794,6 +794,15 @@ pub struct AppNotificationObject {
 	pub source_kind: String,
 	pub created_at: String,
 	pub read_at: Option<String>,
+}
+
+/// Which notice `notify` left in the bell. `deduplicated` when its key had sent
+/// that one before; what it says is not told again.
+#[derive(Debug, Clone, SimpleObject)]
+pub struct NoticeReceiptObject {
+	pub id: ID,
+	pub created_at: String,
+	pub deduplicated: bool,
 }
 
 impl From<AppNotificationView> for AppNotificationObject {
@@ -1935,25 +1944,33 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
 	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
+	/// A repeat with the same `idempotencyKey` sends nothing and returns the ID and time of the
+	/// first notice. The key belongs to the person and to the Duty or app that sends.
 	async fn notify(
 		&self,
 		ctx: &Context<'_>,
 		title: String,
 		body: String,
 		link: Option<String>,
-	) -> async_graphql::Result<AppNotificationObject> {
+		idempotency_key: Option<String>,
+	) -> async_graphql::Result<NoticeReceiptObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let notice = aidash_data::send_notification(
+		let receipt = aidash_data::send_notification(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
 			&title,
 			&body,
 			link.as_deref(),
+			idempotency_key.as_deref(),
 		)
 		.await
 		.map_err(app_api_script::gql_error)?;
-		Ok(AppNotificationObject::from(notice))
+		Ok(NoticeReceiptObject {
+			id: ID(receipt.id.to_string()),
+			created_at: receipt.created_at.to_rfc3339(),
+			deduplicated: receipt.deduplicated,
+		})
 	}
 
 	/// Marks one of the acting person's notifications as read.

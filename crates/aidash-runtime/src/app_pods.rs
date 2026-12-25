@@ -271,7 +271,7 @@ impl AppPods for LocalAppPods {
 		run.env("AIDASH_APP_PKG_DIR", package);
 		let request = serde_json::to_vec(&serde_json::json!({
 			"tool": call.tool, "input": call.input, "token": call.token,
-			"node": call.node, "seconds": call.seconds,
+			"node": call.node, "seconds": call.seconds, "dependencies": call.dependencies,
 		}))?;
 		let limit = Duration::from_secs(u64::from(call.seconds) + 10);
 		let printed = tokio::time::timeout(limit, output(run, &request))

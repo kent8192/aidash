@@ -1157,6 +1157,15 @@ async fn reverse_task_executions(
 	));
 	renamed.push(migration_in(&history, "identity", "0182_run_inputs"));
 	renamed.push(migration_in(&history, "identity", "0183_run_inputs_keys"));
+	// The rollback runs from the end of this list. The retirement of the legacy
+	// memory engine follows the whole execution chain and dropped row lock
+	// functions that execution/0285 drops again, so it reverses first.
+	for name in [
+		"0088_retire_legacy_hindsight",
+		"0089_retire_legacy_hindsight_state",
+	] {
+		renamed.push(migration_in(&history, "knowledge", name));
+	}
 	let mut executor =
 		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
@@ -1866,7 +1875,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 						.expr(Expr::value("topic"))
 						.expr(Expr::value("cellverification"))
 						.expr(Expr::value("cellverification"))
-						.expr(Expr::value("established"))
+						.expr(Expr::value("convention"))
 						.expr(Expr::value("recorded"))
 						.expr(Expr::value(1_i64))
 						.expr(Expr::value(false))
@@ -4250,7 +4259,10 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
 	let mut executor =
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
+	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0089_retire_legacy_hindsight_state",
+		"0088_retire_legacy_hindsight",
 		"0057_journal_proofs_without_research_state",
 		"0056_journal_proofs_without_research",
 	] {
@@ -6059,12 +6071,19 @@ async fn agent_default_removals_agree_with_rust(#[future] fresh_database: Migrat
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	for (removals, expected) in [
-		(json!(["connection_request"]), true),
-		(json!(["connection_request", "memory_recall"]), true),
-		(json!(["connection_request", "connection_request"]), false),
-		(json!(["compaction"]), false),
-		(json!(["unknown"]), false),
+	// registry/0136 rewrote every stored removal of a retired memory tool. Rust
+	// refuses a new one; the database alone still admits the old name (#1981).
+	for (removals, expected, stored) in [
+		(json!(["connection_request"]), true, true),
+		(json!(["connection_request", "memory_lookup"]), true, true),
+		(json!(["connection_request", "memory_recall"]), false, true),
+		(
+			json!(["connection_request", "connection_request"]),
+			false,
+			false,
+		),
+		(json!(["compaction"]), false, false),
+		(json!(["unknown"]), false, false),
 	] {
 		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","remove_default":removals});
 		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
@@ -6081,7 +6100,7 @@ async fn agent_default_removals_agree_with_rust(#[future] fresh_database: Migrat
 				vec![config.clone()]
 			)
 			.await,
-			expected,
+			stored,
 			"SQL: {config}"
 		);
 	}
@@ -8920,18 +8939,17 @@ async fn node_administration_audit_preserves_permanent_tenant_ownership(
 struct SourceLifetimeMigration {
 	app: &'static str,
 	physical: &'static str,
-	state: Option<&'static str>,
+	state: &'static str,
 }
 
 /// Provenance/session bindings retain their actual owner while a used source
 /// can expire. Rollback restores only the named former source-lifetime FK.
 #[rstest]
-#[case::memory(SourceLifetimeMigration { app: "knowledge", physical: "0049_remote_read_source_lifetime", state: None }, "memory_remote_reads", "memory_remote_read_unit", "memory_remote_reads_atomic", &["memory_remote_read_grant", "memory_remote_read_revision", "memory_remote_reads_pkey", "memory_remote_reads_tenant_root_fkey"])]
-#[case::origin(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: Some("0063_task_origin_source_lifetime_state") }, "authorization_task_origins", "authorization_task_origins_source_run_id_fkey", "atomic_write_guard", &["authorization_task_origins_task_id_fkey", "authorization_task_origins_tenant_fkey", "authorization_task_origins_pkey"])]
-#[case::execution_task(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: Some("0063_task_origin_source_lifetime_state") }, "authorization_execution", "authorization_execution_task_id_fkey", "atomic_write_guard", &["authorization_execution_run_id_fkey", "authorization_execution_credential_id_fkey", "authorization_execution_tenant_fkey", "authorization_execution_pkey", "authorization_execution_subject_chain_check"])]
-#[case::execution_workspace(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: Some("0063_task_origin_source_lifetime_state") }, "authorization_execution", "authorization_execution_workspace_id_fkey", "atomic_write_guard", &["authorization_execution_run_id_fkey", "authorization_execution_credential_id_fkey", "authorization_execution_tenant_fkey", "authorization_execution_pkey", "authorization_execution_subject_chain_check"])]
-#[case::read_workspace(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: Some("0063_task_origin_source_lifetime_state") }, "authorization_run_reads", "authorization_run_reads_workspace_id_fkey", "atomic_write_guard", &["authorization_run_reads_run_id_fkey", "authorization_run_reads_tenant_root_fkey", "authorization_run_reads_pkey"])]
-#[case::session(SourceLifetimeMigration { app: "execution", physical: "0103_session_area_lifetime", state: Some("0104_session_area_lifetime_state") }, "core_runs", "core_runs_area_id_fkey", "atomic_write_guard", &["core_runs_run_id_fkey", "core_runs_pkey", "core_runs_tenant_root_fkey"])]
+#[case::origin(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: "0063_task_origin_source_lifetime_state" }, "authorization_task_origins", "authorization_task_origins_source_run_id_fkey", "atomic_write_guard", &["authorization_task_origins_task_id_fkey", "authorization_task_origins_tenant_fkey", "authorization_task_origins_pkey"])]
+#[case::execution_task(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: "0063_task_origin_source_lifetime_state" }, "authorization_execution", "authorization_execution_task_id_fkey", "atomic_write_guard", &["authorization_execution_run_id_fkey", "authorization_execution_credential_id_fkey", "authorization_execution_tenant_fkey", "authorization_execution_pkey", "authorization_execution_subject_chain_check"])]
+#[case::execution_workspace(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: "0063_task_origin_source_lifetime_state" }, "authorization_execution", "authorization_execution_workspace_id_fkey", "atomic_write_guard", &["authorization_execution_run_id_fkey", "authorization_execution_credential_id_fkey", "authorization_execution_tenant_fkey", "authorization_execution_pkey", "authorization_execution_subject_chain_check"])]
+#[case::read_workspace(SourceLifetimeMigration { app: "identity", physical: "0062_task_origin_source_lifetime", state: "0063_task_origin_source_lifetime_state" }, "authorization_run_reads", "authorization_run_reads_workspace_id_fkey", "atomic_write_guard", &["authorization_run_reads_run_id_fkey", "authorization_run_reads_tenant_root_fkey", "authorization_run_reads_pkey"])]
+#[case::session(SourceLifetimeMigration { app: "execution", physical: "0103_session_area_lifetime", state: "0104_session_area_lifetime_state" }, "core_runs", "core_runs_area_id_fkey", "atomic_write_guard", &["core_runs_run_id_fkey", "core_runs_pkey", "core_runs_tenant_root_fkey"])]
 #[tokio::test]
 async fn node_purge_source_lifetime_migrations_round_trip_without_weakening_provenance_owners(
 	#[future] fresh_database: MigrationFixture,
@@ -8953,11 +8971,11 @@ async fn node_purge_source_lifetime_migrations_round_trip_without_weakening_prov
 	let migrations = source.all_migrations().await.unwrap();
 	let mut group = migrations
 		.iter()
-		.filter(|m| m.app_label == app && (m.name == physical || state == Some(m.name.as_str())))
+		.filter(|m| m.app_label == app && (m.name == physical || m.name == state))
 		.cloned()
 		.collect::<Vec<_>>();
 	group.sort_by(|a, b| a.name.cmp(&b.name));
-	assert_eq!(group.len(), 1 + usize::from(state.is_some()));
+	assert_eq!(group.len(), 2);
 	assert!(
 		group
 			.iter()

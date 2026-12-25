@@ -539,18 +539,8 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 
 	// Node Placement Viewer Token reaches ONLY `alpha`, backed by a real
 	// `app_placements` row so live `placementSettings` lookup matches `valid_caller`.
-	let alpha_placement_id = Uuid::now_v7();
-	sqlx::query(
-		"INSERT INTO app_placements (id, tenant, app_id, source, scope, node, allowed_nodes, name, settings, viewer_restriction, revision, created_by, created_at, updated_by, updated_at) \
-		 VALUES ($1, $2, 'collection-view', 'builtin', 'node', $3, NULL, 'Alpha View', $4, NULL, 1, 'alice', now(), 'alice', now())",
-	)
-	.bind(alpha_placement_id)
-	.bind(tenant)
-	.bind(&alpha)
-	.bind(json!({ "theme": "compact" }))
-	.execute(env.driver())
-	.await
-	.unwrap();
+	let alpha_placement_id =
+		board_placement(&env, tenant, Some(&alpha), json!({ "theme": "compact" })).await;
 	let viewer_claims = AppTokenClaims {
 		tenant: tenant.into(),
 		subject: "alice".into(),
@@ -695,6 +685,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert!(bell_mark_denied["errors"].is_array(), "{bell_mark_denied}");
 
 	// Undeclared kind is refused, and every denial inserts an audit row (never coalesced).
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let tasks_only_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -704,7 +695,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: Some(BTreeSet::from([NodeName::parse(&alpha).unwrap()])),
 			}),
 			placement_settings: json!({}),
@@ -796,27 +787,20 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	.await
 	.unwrap();
 
-	let run_token = scope_token::mint(
-		&env.federation,
-		&AppTokenClaims {
-			tenant: tenant.into(),
-			subject: "bob".into(),
-			caller_kind: AppCallerKind::ScriptRun,
-			app_version_id: None,
-			app: None,
-			placement: None,
-			placement_settings: json!({}),
-			node: Some(NodeName::parse(&alpha).unwrap()),
-			declared_effects: all_aidash_effects(),
-			run_id: Some(run_beta.id),
-			run_task_id: Some(run_beta.task_id),
-			duty_id: None,
-			script_tool_version: Some("tool@1".into()),
-			invocation_id: Some(Uuid::now_v7()),
-			exp: future_exp(),
-		},
-	)
-	.unwrap();
+	// A tool of the Tenant's own reaches its Run's Node and no other.
+	let walled = script_token(&env, &bob, &run_beta, &alpha, None);
+	let read_beta = "query($n: String!) { drive(node: $n) { total } }";
+	let (_, refused) = graphql_token(&env, &walled, read_beta, json!({"n": beta})).await;
+	assert!(refused["errors"].is_array(), "{refused}");
+	assert_eq!(
+		env.count(&format!(
+			"SELECT count(*) FROM app_run_reads WHERE run_id='{}'",
+			run_beta.id
+		))
+		.await,
+		0
+	);
+	let run_token = script_token(&env, &bob, &run_beta, &alpha, Some(reports_app()));
 	let (_st, read_res) = graphql_token(
 		&env,
 		&run_token,
@@ -1034,6 +1018,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(denied.status().as_u16(), 403);
 
 	// Viewer Token reads record NO Run reads.
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let viewer_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1043,7 +1028,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
@@ -1103,6 +1088,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	}
 	seed_drive_file(&env, tenant, &alpha, "large.bin", &payload, &alice).await;
 
+	let in_alpha = board_placement(&env, tenant, Some(&alpha), json!({})).await;
 	let drive_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1112,7 +1098,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Node {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(in_alpha),
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({}),
@@ -1181,6 +1167,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 
 	// V5: `notify` reaches ONLY the acting person's bell (`myNotifications`) under BOTH
 	// ViewerToken and ScriptRun (Run/Duty) contexts.
+	let everywhere = board_placement(&env, tenant, None, json!({})).await;
 	let notify_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1190,7 +1177,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			app_version_id: Some(Uuid::now_v7()),
 			app: Some(board_app()),
 			placement: Some(PlacementScope::Tenant {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: Some(everywhere),
 				allowed_nodes: None,
 			}),
 			placement_settings: json!({}),
@@ -1208,12 +1195,12 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	let (_st, sent) = graphql_token(
 		&env,
 		&notify_token,
-		r#"mutation { notify(title: "Report ready", body: "KPI updated.", link: "/collaboration?channel=abc") { id title body link sourceKind } }"#,
+		r#"mutation { notify(title: "Report ready", body: "KPI updated.", link: "/collaboration?channel=abc") { id createdAt deduplicated } }"#,
 		json!({}),
 	)
 	.await;
 	assert!(sent["errors"].is_null(), "{sent}");
-	assert_eq!(sent["data"]["notify"]["sourceKind"], "viewer_token");
+	assert_eq!(sent["data"]["notify"]["deduplicated"], false, "{sent}");
 
 	// #1658 d45: an app sends events only when its version declares `events:emit`,
 	// and nothing that starts work passes a token that was narrowed to reads.
@@ -1227,7 +1214,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 				app_version_id: Some(Uuid::now_v7()),
 				app: Some(board_app()),
 				placement: Some(PlacementScope::Tenant {
-					placement_id: Some(Uuid::now_v7()),
+					placement_id: Some(everywhere),
 					allowed_nodes: None,
 				}),
 				placement_settings: json!({}),
@@ -1301,12 +1288,41 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	let (_st, script_sent) = graphql_token(
 		&env,
 		&script_notify_token,
-		r#"mutation { notify(title: "Duty digest", body: "Threshold crossed.", link: "/settings?view=schedules") { id sourceKind } }"#,
+		r#"mutation { notify(title: "Duty digest", body: "Threshold crossed.", link: "/settings?view=schedules") { id } }"#,
 		json!({}),
 	)
 	.await;
 	assert!(script_sent["errors"].is_null(), "{script_sent}");
-	assert_eq!(script_sent["data"]["notify"]["sourceKind"], "script_run");
+	// Two at once under one key, and a later one that says something else, ring once.
+	let keyed = |title: &str| {
+		format!(
+			r#"mutation {{ notify(title: "{title}", body: "b", idempotencyKey: "once") {{ id createdAt deduplicated }} }}"#
+		)
+	};
+	let first = keyed("First");
+	let ((_, one), (_, two)) = tokio::join!(
+		graphql_token(&env, &script_notify_token, &first, json!({})),
+		graphql_token(&env, &script_notify_token, &first, json!({}))
+	);
+	let notice = one["data"]["notify"]["id"].clone();
+	let read = env
+		.graphql(
+			&alice,
+			"mutation($id: ID!) { markNotificationRead(id: $id) }",
+			json!({ "id": notice }),
+		)
+		.await;
+	assert_eq!(read["data"]["markNotificationRead"], true, "{read}");
+	let (_, late) = graphql_token(&env, &script_notify_token, &keyed("Second"), json!({})).await;
+	// Every answer names the one notice in the bell, and only one sent it.
+	let receipts = [&one, &two, &late].map(|answer| &answer["data"]["notify"]);
+	for receipt in receipts {
+		assert_eq!(receipt["id"], notice, "{receipt}");
+		assert_eq!(receipt["createdAt"], receipts[0]["createdAt"], "{receipt}");
+	}
+	let sent = |receipt: &Value| receipt["deduplicated"] == false;
+	assert_eq!(receipts.iter().filter(|receipt| sent(receipt)).count(), 1);
+	assert!(!sent(receipts[2]), "{late}");
 
 	let alice_notes = env
 		.graphql(
@@ -1315,6 +1331,21 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			json!({}),
 		)
 		.await;
+	let kept = alice_notes["data"]["myNotifications"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|kept| kept["id"] == notice)
+		.unwrap();
+	assert_eq!(kept["title"], "First");
+	assert!(kept["readAt"].is_string(), "{kept}");
+	let kinds: BTreeSet<_> = alice_notes["data"]["myNotifications"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|kept| kept["sourceKind"].as_str().unwrap())
+		.collect();
+	assert_eq!(kinds, BTreeSet::from(["script_run", "viewer_token"]));
 	let bob_notes = env
 		.graphql(&bob, r#"query { myNotifications { id title } }"#, json!({}))
 		.await;
@@ -1323,7 +1354,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			.as_array()
 			.unwrap()
 			.len(),
-		2
+		3
 	);
 	assert_eq!(
 		bob_notes["data"]["myNotifications"]
@@ -1451,7 +1482,52 @@ fn board_app() -> aidash_domain::registry::EntityRef {
 	}
 }
 
+/// Places `board_app` in one Node or in the whole Tenant. A Viewer Token works
+/// only while the Placement it names is there.
+async fn board_placement(
+	env: &TestEnv,
+	tenant: &str,
+	node: Option<&str>,
+	settings: serde_json::Value,
+) -> Uuid {
+	let id = Uuid::now_v7();
+	sqlx::query(
+		"INSERT INTO app_placements (id, tenant, app_id, source, scope, node, name, settings, \
+		 revision, created_by, created_at, updated_by, updated_at) \
+		 VALUES ($1, $2, $3, 'builtin', $4, $5, 'Board', $6, 1, 'alice', now(), 'alice', now())",
+	)
+	.bind(id)
+	.bind(tenant)
+	.bind(board_app().id)
+	.bind(if node.is_some() { "node" } else { "tenant" })
+	.bind(node)
+	.bind(settings)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	id
+}
+
 fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
+	script_token(env, owner, run, run.node.as_str(), None)
+}
+
+fn reports_app() -> aidash_domain::registry::EntityRef {
+	aidash_domain::registry::EntityRef {
+		id: "aidash.reports".into(),
+		version: "1.0.0".into(),
+	}
+}
+
+/// The token of a Script tool's command in `node`. `app` is the built-in app
+/// that brought the tool.
+fn script_token(
+	env: &TestEnv,
+	owner: &BrowserPerson,
+	run: &aidash_domain::Run,
+	node: &str,
+	app: Option<aidash_domain::registry::EntityRef>,
+) -> String {
 	scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {
@@ -1459,10 +1535,10 @@ fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::R
 			subject: owner.identity.subject.clone(),
 			caller_kind: AppCallerKind::ScriptRun,
 			app_version_id: None,
-			app: None,
+			app,
 			placement: None,
 			placement_settings: json!({}),
-			node: Some(run.node.clone()),
+			node: Some(NodeName::parse(node).unwrap()),
 			declared_effects: all_aidash_effects(),
 			run_id: Some(run.id),
 			run_task_id: Some(run.task_id),
@@ -1592,7 +1668,13 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 		("decisions", "query { decisions { items { id } } }"),
 	] {
 		let (_, run) = env.seed_run(tenant, &node, &alice).await;
-		let token = script_run_token(&env, &alice, &run);
+		if kind == "spend" {
+			// The Tenant's own Budget is none of one Node's business.
+			let walled = script_run_token(&env, &alice, &run);
+			let (_, result) = graphql_token(&env, &walled, query, json!({})).await;
+			assert_eq!(result["data"][kind]["items"], json!([]), "{result}");
+		}
+		let token = script_token(&env, &alice, &run, node.as_str(), Some(reports_app()));
 		let (_, result) = graphql_token(&env, &token, query, json!({})).await;
 		let field = if kind == "settings" {
 			"budgets"
@@ -1775,6 +1857,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let (_, consumer) = env.seed_run(tenant, &beta, &alice).await;
 
 	let query = "query($node: String!) { workReport(node: $node) }";
+	let in_alpha = board_placement(&env, tenant, Some(&alpha), json!({})).await;
 	let token = |effects: DeclaredEffects| {
 		scope_token::mint(
 			&env.federation,
@@ -1784,7 +1867,7 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				caller_kind: AppCallerKind::ViewerToken,
 				app_version_id: Some(Uuid::now_v7()),
 				placement: Some(PlacementScope::Node {
-					placement_id: Some(Uuid::now_v7()),
+					placement_id: Some(in_alpha),
 					node: NodeName::parse(&alpha).unwrap(),
 				}),
 				placement_settings: json!({}),
@@ -1871,7 +1954,10 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let script = script_run_token(&env, &alice, &consumer);
+	let walled = script_run_token(&env, &alice, &consumer);
+	let (_, refused) = graphql_token(&env, &walled, query, json!({"node":alpha})).await;
+	assert!(refused["errors"].is_array(), "{refused}");
+	let script = script_token(&env, &alice, &consumer, &beta, Some(reports_app()));
 	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
 	assert!(report["errors"].is_null(), "{report}");
 	assert_eq!(

@@ -1,10 +1,12 @@
 //! Record writes under an idempotency key (#1657, ADR 0106).
 //!
-//! The IDs of the Record and of its versions follow from the key, so the
-//! version history itself remembers the write and no second store is needed.
+//! `app_request_keys` remembers the request, however long ago it was. The IDs of
+//! the Record and of its versions follow from the key, so the version history
+//! gives a repeat the first answer for as long as retention keeps it.
 use super::{
 	BatchOpOutcome, CollectionsError, CollectionsResult, RecordView, WriteMeta, framework,
 	get_collection_by_id,
+	request_keys::{self, Claim, RequestKey},
 };
 use crate::Error;
 use crate::apps::collections::models::{RecordRow, RecordVersionRow};
@@ -53,7 +55,7 @@ impl KeyedOperation {
 	}
 
 	/// Without an ID of the caller's own, a repeated insert names the same
-	/// Record. It is refused as a duplicate even after its version was pruned.
+	/// Record.
 	pub(super) fn record_id(&self) -> Uuid {
 		self.derive("record")
 	}
@@ -63,27 +65,23 @@ impl KeyedOperation {
 		self.key.operation(index)
 	}
 
-	/// Kept with the version, so that a repeat is known by the request alone.
-	pub(super) fn digest(&self) -> &str {
-		&self.key.request
-	}
-
 	fn derive(&self, part: &str) -> Uuid {
 		Uuid::new_v5(&self.key.id, format!("{part}:{}", self.index).as_bytes())
 	}
 }
 
-fn reused() -> CollectionsError {
+fn pruned() -> CollectionsError {
 	Error::Conflict(
-		"this idempotency_key was used for another write, or the result of that write is no longer kept"
-			.into(),
+		"this idempotency_key was used before, and what that write did is no longer kept".into(),
 	)
 	.into()
 }
 
 /// What the write under the key of `meta` did before, or `None` if it has not
-/// happened. Holds the key until the transaction ends, so of two equal requests
-/// at once the second one sees the result of the first.
+/// happened. The key is used up with the write, so a repeat is refused once
+/// retention has pruned what the first request wrote. Holds the key until the
+/// transaction ends, so of two equal requests at once the second one sees the
+/// result of the first.
 ///
 /// The answer shows each Record as that write left it. Another request under the
 /// same key is refused by its digest alone: a comparison with stored data would
@@ -112,6 +110,13 @@ pub(super) async fn earlier(
 	)
 	.await?;
 
+	let request = RequestKey {
+		id: key.id,
+		digest: key.request.clone(),
+	};
+	if request_keys::claim(&mut *tx, tenant, node, &request).await? == Claim::New {
+		return Ok(None);
+	}
 	let ids: Vec<Uuid> = (0..operations)
 		.map(|index| key.operation(index).version_id())
 		.collect();
@@ -126,16 +131,9 @@ pub(super) async fn earlier(
 		.into_iter()
 		.map(|row| (row.id, row))
 		.collect();
-	if versions.is_empty() {
-		return Ok(None);
-	}
 	get_collection_by_id(&mut *tx, tenant, node, collection_id, false).await?;
-	if versions.len() != operations
-		|| versions
-			.values()
-			.any(|row| row.write_digest.as_ref() != Some(&key.request))
-	{
-		return Err(reused());
+	if versions.len() != operations {
+		return Err(pruned());
 	}
 	let record_ids: BTreeSet<Uuid> = versions.values().map(|row| row.record_id).collect();
 	let records: BTreeMap<Uuid, RecordRow> = RecordRow::objects()
@@ -152,8 +150,8 @@ pub(super) async fn earlier(
 
 	let mut outcomes = Vec::with_capacity(operations);
 	for id in ids {
-		let version = versions.remove(&id).ok_or_else(reused)?;
-		let record = records.get(&version.record_id).ok_or_else(reused)?;
+		let version = versions.remove(&id).ok_or_else(pruned)?;
+		let record = records.get(&version.record_id).ok_or_else(pruned)?;
 		outcomes.push(as_written(record, version)?);
 	}
 	Ok(Some(outcomes))

@@ -1097,24 +1097,30 @@ export const agent = {
   },
 };
 
-/** Send a notice to the acting person's bell (`notify` Declared Effect). */
+/**
+ * Send a notice to the acting person's bell (`notify` Declared Effect). A repeat
+ * with the same `idempotencyKey` sends nothing and returns the first notice's ID. The
+ * key belongs to the person and the Duty, so another firing may repeat it.
+ */
 export async function notify(
   title: string,
   body: string,
   link?: string,
+  options: { idempotencyKey?: string } = {},
 ): Promise<NotifyResult> {
   if (!title) {
     throw new AidashError("title is required", { code: "INVALID" });
   }
   const client = getClient();
   const res = await client.graphql<{ notify: NotifyResult }>(
-    `mutation Notify($title: String!, $body: String!, $link: String) {
-      notify(title: $title, body: $body, link: $link) {
+    `mutation Notify($title: String!, $body: String!, $link: String, $idempotencyKey: String) {
+      notify(title: $title, body: $body, link: $link, idempotencyKey: $idempotencyKey) {
         id
         createdAt
+        deduplicated
       }
     }`,
-    { title, body, link },
+    { title, body, link, idempotencyKey: options.idempotencyKey },
   );
   return res.notify;
 }
