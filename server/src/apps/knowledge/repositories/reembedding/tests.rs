@@ -770,14 +770,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 		f.assert_pending().await;
 		f.provider.release.notify_one();
 	};
+	let sweep_task = tokio::spawn({
+		let store = f.store.clone();
+		async move { crate::database::test_root(async |outside| sweep(outside, &store).await).await }
+	});
 	let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-		tokio::join!(
-			Box::pin(crate::database::test_root(async |outside| sweep(
-				outside, &f.store
-			)
-			.await)),
-			observe
-		)
+		let (joined, ()) = tokio::join!(sweep_task, observe);
+		(joined.unwrap(), ())
 	})
 	.await
 	.expect("a second ready Tenant must activate before the first reply");
@@ -1052,19 +1051,28 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 		let holder = gate_pid_rx.await.unwrap();
 		let mut spec = f.original.configuration().unwrap();
 		spec.auto_context = !spec.auto_context;
-		let configure = crate::database::run_owner(crate::database::run_root(async |outside| {
-			service::configure(
-				outside,
-				&f.store,
-				&f.actor,
-				f.thread,
-				semantic::ConfigureIndex {
-					expected_revision: f.original.revision,
-					spec,
-				},
-			)
-			.await
-		}));
+		let configure = tokio::spawn({
+			let store = f.store.clone();
+			let actor = f.actor.clone();
+			let thread = f.thread;
+			let expected_revision = f.original.revision;
+			async move {
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					service::configure(
+						outside,
+						&store,
+						&actor,
+						thread,
+						semantic::ConfigureIndex {
+							expected_revision,
+							spec,
+						},
+					)
+					.await
+				}))
+				.await
+			}
+		});
 		let release = async {
 			let config_pid = contention::waiter(&f.store, holder).await;
 			f.provider.release.notify_one();
@@ -1073,7 +1081,7 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 			gate_task.await.unwrap();
 		};
 		let (changed, ()) = tokio::join!(configure, release);
-		assert_eq!(changed.unwrap().revision, f.original.revision + 1);
+		assert_eq!(changed.unwrap().unwrap().revision, f.original.revision + 1);
 	};
 	let (processed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
 		tokio::join!(worker, writer)

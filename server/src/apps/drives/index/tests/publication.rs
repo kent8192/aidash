@@ -192,11 +192,13 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 		assert!(f.records("drive_passages").await.is_empty());
 		pause.resume.notify_one();
 	};
+	let worker_task = tokio::spawn({
+		let store = f.store.clone();
+		async move { crate::database::test_root(async |outside| tick(outside, &store).await).await }
+	});
 	let (worker, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		tokio::join!(
-			crate::database::test_root(async |outside| tick(outside, &f.store).await),
-			observe
-		)
+		let (joined, ()) = tokio::join!(worker_task, observe);
+		(joined.unwrap(), ())
 	})
 	.await
 	.expect("the slow provider blocked the neighboring Tenant");

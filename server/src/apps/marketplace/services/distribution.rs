@@ -471,15 +471,15 @@ mod tests {
 				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
 		};
+		let resume_task = tokio::spawn(async move {
+			crate::database::test_root(async |outside| {
+				resume_deliveries(outside, fresh, stopping).await
+			})
+			.await
+		});
 		tokio::time::timeout(Duration::from_secs(5), async {
-			let (result, ()) = tokio::join!(
-				crate::database::test_root(async |outside| resume_deliveries(
-					outside, fresh, stopping
-				)
-				.await),
-				wait
-			);
-			result.unwrap();
+			let (result, ()) = tokio::join!(resume_task, wait);
+			result.unwrap().unwrap();
 		})
 		.await
 		.expect("recovery made no progress");
