@@ -97,6 +97,7 @@ export interface RawRecord {
   data: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  deletedAt: string | null;
 }
 
 export function readRecords(
@@ -104,6 +105,7 @@ export function readRecords(
   node: string,
   collectionId: string,
   filter: Record<string, unknown> | null = null,
+  includeDeleted = false,
 ): Promise<RawRecord[]> {
   return readAll<RawRecord>(
     "Records",
@@ -112,13 +114,20 @@ export function readRecords(
       const { records } = await client.graphql<{
         records: { records: RawRecord[]; total: number };
       }>(
-        `query Reports_records($node: String!, $collection: ID, $filter: JSON, $limit: Int, $offset: Int) {
-          records(node: $node, collectionId: $collection, filter: $filter, limit: $limit, offset: $offset) {
-            records { id version data createdAt updatedAt }
+        `query Reports_records($node: String!, $collection: ID, $filter: JSON, $deleted: Boolean!, $limit: Int, $offset: Int) {
+          records(node: $node, collectionId: $collection, filter: $filter, includeDeleted: $deleted, limit: $limit, offset: $offset) {
+            records { id version data createdAt updatedAt deletedAt }
             total
           }
         }`,
-        { node, collection: collectionId, filter, limit, offset },
+        {
+          node,
+          collection: collectionId,
+          filter,
+          deleted: includeDeleted,
+          limit,
+          offset,
+        },
       );
       return { items: records.records, total: records.total };
     },
@@ -128,13 +137,15 @@ export function readRecords(
 /**
  * Joins Records with their histories. Data and writers both come from the
  * history's newest version: the Record itself may have been read one write
- * earlier. A Record whose newest version is missing or a deletion is dropped.
+ * earlier. A Record whose newest version is missing or a deletion is dropped,
+ * or with `deleted` one whose newest version is no deletion.
  */
 export async function withHistories(
   client: AppApi,
   node: string,
   collectionId: string,
   records: readonly RawRecord[],
+  deleted = false,
 ): Promise<RecordEntry<Record<string, unknown>>[]> {
   const histories = await readHistories(
     client,
@@ -146,7 +157,7 @@ export async function withHistories(
     if (
       !latest ||
       latest.version < record.version ||
-      latest.changeKind === "deleted"
+      (latest.changeKind === "deleted") !== deleted
     ) {
       return [];
     }

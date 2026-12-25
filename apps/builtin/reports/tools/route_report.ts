@@ -107,7 +107,11 @@ interface StoredFollow {
 async function findFollow(
   client: AppApi,
   trigger: RouterInput["trigger"],
-): Promise<{ follow: StoredFollow | null; topicTriggerId: string }> {
+): Promise<{
+  follow: StoredFollow | null;
+  topicTriggerId: string;
+  locale: string;
+}> {
   const [{ me, settings }, duties] = await Promise.all([
     client.graphql<RawContext>(CONTEXT_QUERY),
     readKind<RawDuty>(client, "duties"),
@@ -143,6 +147,7 @@ async function findFollow(
   const data = record ? await openFollow(record, subject, seal) : null;
   return {
     topicTriggerId: topics[0].id,
+    locale: settings.viewer.locale || "en",
     follow:
       record && data && collection
         ? {
@@ -241,7 +246,10 @@ async function routeOnce(
   client: AppApi,
   now: Date,
 ): Promise<RouterAction | null> {
-  const { follow, topicTriggerId } = await findFollow(client, input.trigger);
+  const { follow, topicTriggerId, locale } = await findFollow(
+    client,
+    input.trigger,
+  );
   // An ended follow, or one its owner did not write, tells nobody anything.
   if (!follow || follow.data.status === "ended") return DROP;
 
@@ -258,9 +266,10 @@ async function routeOnce(
   const overdue =
     batch !== null && Date.parse(batch.deliverAt) <= now.getTime();
   const delayed = input.trigger.id === topicTriggerId;
-  // An event of an interval already told says nothing about the one now open.
-  if (delayed && batch && !overdue && endOf(input.event) !== batch.deliverAt) {
-    return DROP;
+  // An event speaks for its own interval only. Once that was told, a repeat has
+  // nothing to do but ring for a notice that failed.
+  if (delayed && (!batch || endOf(input.event) !== batch.deliverAt)) {
+    return await retryNotice(client, follow, messages(locale));
   }
   const delivery = delayed || overdue;
   const daily = input.trigger.kind === "watcher";
@@ -328,6 +337,20 @@ async function routeOnce(
     pending: null,
   });
   return ACT;
+}
+
+/** Rings for the notice an earlier firing could not send, if there is one. */
+async function retryNotice(
+  client: AppApi,
+  follow: StoredFollow,
+  m: Messages,
+): Promise<RouterAction | null> {
+  const state = follow.data.router;
+  if (!state?.pending) return DROP;
+  const { pending } = state;
+  await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+  const saved = await saveState(client, follow, { ...state, pending: null });
+  return saved ? ACT : null;
 }
 
 /** The end of the interval a Delayed Event was asked for. */

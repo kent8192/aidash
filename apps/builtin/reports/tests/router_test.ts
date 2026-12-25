@@ -409,8 +409,12 @@ Deno.test(
       api.notices.map((n) => n.body),
       ["KGI Throughput: 70 tasks"],
     );
-    // The same delivery again has nothing left to tell.
+    // The same delivery again has nothing left to tell, also when something
+    // changed since: that belongs to the next interval.
     assertEquals(await deliver(api, opened), { action: "drop" });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await deliver(api, opened), { action: "drop" });
+    assertEquals(api.notices.length, 1);
 
     // The next completion opens the next interval.
     api.now = new Date("2026-12-16T12:31:00Z");
@@ -420,9 +424,35 @@ Deno.test(
     addMeasurement(api, "eng", kgi, 5, script("bob"));
     assertEquals(await deliver(api, opened), { action: "drop" });
     assertEquals(api.notices.length, 1);
+    // Not even once this one is due: its own event tells it.
     api.now = new Date("2026-12-16T13:01:00Z");
+    assertEquals(await deliver(api, opened), { action: "drop" });
+    assertEquals(api.notices.length, 1);
     assertEquals(await deliver(api, api.events[1]), { action: "act" });
     assertEquals(api.notices.length, 2);
+  },
+);
+
+Deno.test(
+  "an interval's event rings again when its notice failed",
+  async () => {
+    const { api, kgi } = await reportDuty({ batch_minutes: 30 });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    await fire(api);
+    const [opened] = api.events;
+    api.now = new Date("2026-12-16T12:30:00Z");
+    api.beforeRequest = (name) => {
+      if (name === "Reports_notify") throw new Error("the bell is down");
+    };
+    await refusal(deliver(api, opened));
+    api.beforeRequest = null;
+    assertEquals(await deliver(api, opened), { action: "act" });
+    assertEquals(
+      api.notices.map((n) => n.body),
+      ["1 from an earlier check"],
+    );
+    assertEquals(await deliver(api, opened), { action: "drop" });
+    assertEquals(api.notices.length, 1);
   },
 );
 

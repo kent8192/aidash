@@ -1462,6 +1462,59 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "a measurement deleted since the last Report is a change",
+  async () => {
+    const open = async (api: FakeAppApi, kgi: string) =>
+      card((await visit(api, "dave").post("/open")).html, "kgi", kgi);
+    const tenant = async () => {
+      const api = createFakeTenant();
+      const kgi = addKgi(api, "eng", { period: "cumulative", deadline: null });
+      const gone = addMeasurement(api, "eng", kgi, 10, script("bob"));
+      addMeasurement(api, "eng", kgi, 3, script("bob"));
+      await open(api, kgi);
+      api.now = new Date("2026-12-16T13:00:00Z");
+      return { api, kgi, gone };
+    };
+
+    const deleted = await tenant();
+    deleted.api.remove(deleted.gone, viaReports("bob"));
+    assertIncludes(
+      await open(deleted.api, deleted.kgi),
+      "-10 since the last Report",
+    );
+    // It was gone already when this Report was shown.
+    deleted.api.now = new Date("2026-12-16T14:00:00Z");
+    assertIncludes(
+      await open(deleted.api, deleted.kgi),
+      "no change since the last Report",
+    );
+    // Restored, it counts again; it did not in the Report before.
+    deleted.api.now = new Date("2026-12-16T15:00:00Z");
+    deleted.api.restore(deleted.gone, viaReports("bob"));
+    assertIncludes(
+      await open(deleted.api, deleted.kgi),
+      "+10 since the last Report",
+    );
+
+    // Its versions of then are pruned: the value of then is unknown.
+    const pruned = await tenant();
+    pruned.api.remove(pruned.gone, viaReports("bob"));
+    pruned.api.records.find((r) => r.id === pruned.gone)?.versions.shift();
+    assert(
+      !(await open(pruned.api, pruned.kgi)).includes("since the last Report"),
+    );
+
+    // Purged after 30 days, it leaves nothing that tells it was there.
+    const purged = await tenant();
+    purged.api.records = purged.api.records.filter((r) => r.id !== purged.gone);
+    purged.api.now = new Date("2027-01-16T13:00:00Z");
+    assert(
+      !(await open(purged.api, purged.kgi)).includes("since the last Report"),
+    );
+  },
+);
+
 Deno.test("the app opens as a page that loads its Report", async () => {
   const { status, html } = await visit(createFakeTenant(), "bob").get("/");
   assertEquals(status, 200);

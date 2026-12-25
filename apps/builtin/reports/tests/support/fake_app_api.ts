@@ -407,6 +407,11 @@ export class FakeAppApi {
     this.push(record, "DELETED", this.latest(record).data, [], caller);
   }
 
+  restore(id: string, caller: FakeCaller): void {
+    const record = this.record(id);
+    this.push(record, "RESTORED", this.latest(record).data, [], caller);
+  }
+
   record(id: string): StoredRecord {
     const found = this.records.find((r) => r.id === id);
     if (!found) throw new Error(`No Record ${id}.`);
@@ -804,7 +809,11 @@ export class FakeAppApi {
         this.require(caller, node, "read");
         const collection = this.find(args);
         const live = this.records
-          .filter((r) => r.collectionId === collection.id && !this.isDeleted(r))
+          .filter(
+            (r) =>
+              r.collectionId === collection.id &&
+              (args.includeDeleted === true || !this.isDeleted(r)),
+          )
           .sort(
             (a, b) =>
               a.createdAt.localeCompare(b.createdAt) ||

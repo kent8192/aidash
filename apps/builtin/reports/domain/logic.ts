@@ -490,6 +490,8 @@ export interface ReportInputs {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
+  /** Those deleted since the previous Report, which still counted in it. */
+  deletedMeasurements?: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords?: IgnoredRecord[];
   decisions: DecisionItem[];
@@ -1763,9 +1765,12 @@ function pendingCards(
   );
 }
 
+/** Aidash keeps a deleted Record this long, then nothing tells that it was. */
+const DELETED_RECORD_DAYS = 30;
+
 /**
- * `record` as it stood at `moment`: null when it was not written yet, and
- * "unknown" when Aidash no longer keeps its version of then.
+ * `record` as it stood at `moment`: null when it was not written yet or was
+ * deleted, and "unknown" when Aidash no longer keeps its version of then.
  */
 function asOf<T>(
   record: RecordEntry<T>,
@@ -1776,6 +1781,7 @@ function asOf<T>(
   const versions = record.versions.filter((v) => by(v.changedAt));
   if (versions.length === 0) return "unknown";
   const [latest] = versions;
+  if (latest.changeKind === "deleted") return null;
   return {
     ...record,
     version: latest.version,
@@ -1859,6 +1865,16 @@ export function buildReport(input: ReportInputs): FullReport {
 
   const ignoredRecords = [...(input.ignoredRecords ?? [])];
   const measurements = input.measurements.filter(inView);
+  const measuredThen = [
+    ...measurements,
+    ...(input.deletedMeasurements ?? []).filter(inView),
+  ];
+  // What was deleted since an older Report may be gone without a trace.
+  const comparedAt =
+    previousAt &&
+    now.getTime() - previousAt.getTime() < DELETED_RECORD_DAYS * 86_400_000
+      ? previousAt
+      : null;
   const certifications = input.certifications.filter(inView);
   const duties = input.duties.filter(inView);
   const tasks = input.tasks.filter(inView);
@@ -1889,12 +1905,12 @@ export function buildReport(input: ReportInputs): FullReport {
       });
     const current = at(now, record, measurements);
     const previousValue =
-      previousAt &&
+      comparedAt &&
       previousValueOf(
         record,
-        previousAt,
-        measurements,
-        (then, known) => at(previousAt, then, known).currentValue,
+        comparedAt,
+        measuredThen,
+        (then, known) => at(comparedAt, then, known).currentValue,
       );
     return {
       timeZone,

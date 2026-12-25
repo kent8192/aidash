@@ -811,6 +811,8 @@ export interface ReportInputs {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
+  /** Those deleted since the previous Report, which still counted in it. */
+  deletedMeasurements?: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords?: IgnoredRecord[];
   decisions: DecisionItem[];
@@ -2084,9 +2086,12 @@ function pendingCards(
   );
 }
 
+/** Aidash keeps a deleted Record this long, then nothing tells that it was. */
+const DELETED_RECORD_DAYS = 30;
+
 /**
- * `record` as it stood at `moment`: null when it was not written yet, and
- * "unknown" when Aidash no longer keeps its version of then.
+ * `record` as it stood at `moment`: null when it was not written yet or was
+ * deleted, and "unknown" when Aidash no longer keeps its version of then.
  */
 function asOf<T>(
   record: RecordEntry<T>,
@@ -2097,6 +2102,7 @@ function asOf<T>(
   const versions = record.versions.filter((v) => by(v.changedAt));
   if (versions.length === 0) return "unknown";
   const [latest] = versions;
+  if (latest.changeKind === "deleted") return null;
   return {
     ...record,
     version: latest.version,
@@ -2180,6 +2186,16 @@ export function buildReport(input: ReportInputs): FullReport {
 
   const ignoredRecords = [...(input.ignoredRecords ?? [])];
   const measurements = input.measurements.filter(inView);
+  const measuredThen = [
+    ...measurements,
+    ...(input.deletedMeasurements ?? []).filter(inView),
+  ];
+  // What was deleted since an older Report may be gone without a trace.
+  const comparedAt =
+    previousAt &&
+    now.getTime() - previousAt.getTime() < DELETED_RECORD_DAYS * 86_400_000
+      ? previousAt
+      : null;
   const certifications = input.certifications.filter(inView);
   const duties = input.duties.filter(inView);
   const tasks = input.tasks.filter(inView);
@@ -2210,12 +2226,12 @@ export function buildReport(input: ReportInputs): FullReport {
       });
     const current = at(now, record, measurements);
     const previousValue =
-      previousAt &&
+      comparedAt &&
       previousValueOf(
         record,
-        previousAt,
-        measurements,
-        (then, known) => at(previousAt, then, known).currentValue,
+        comparedAt,
+        measuredThen,
+        (then, known) => at(comparedAt, then, known).currentValue,
       );
     return {
       timeZone,
@@ -4662,6 +4678,7 @@ export interface RawRecord {
   data: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+  deletedAt: string | null;
 }
 
 export function readRecords(
@@ -4669,6 +4686,7 @@ export function readRecords(
   node: string,
   collectionId: string,
   filter: Record<string, unknown> | null = null,
+  includeDeleted = false,
 ): Promise<RawRecord[]> {
   return readAll<RawRecord>(
     "Records",
@@ -4677,13 +4695,20 @@ export function readRecords(
       const { records } = await client.graphql<{
         records: { records: RawRecord[]; total: number };
       }>(
-        `query Reports_records($node: String!, $collection: ID, $filter: JSON, $limit: Int, $offset: Int) {
-          records(node: $node, collectionId: $collection, filter: $filter, limit: $limit, offset: $offset) {
-            records { id version data createdAt updatedAt }
+        `query Reports_records($node: String!, $collection: ID, $filter: JSON, $deleted: Boolean!, $limit: Int, $offset: Int) {
+          records(node: $node, collectionId: $collection, filter: $filter, includeDeleted: $deleted, limit: $limit, offset: $offset) {
+            records { id version data createdAt updatedAt deletedAt }
             total
           }
         }`,
-        { node, collection: collectionId, filter, limit, offset },
+        {
+          node,
+          collection: collectionId,
+          filter,
+          deleted: includeDeleted,
+          limit,
+          offset,
+        },
       );
       return { items: records.records, total: records.total };
     },
@@ -4693,13 +4718,15 @@ export function readRecords(
 /**
  * Joins Records with their histories. Data and writers both come from the
  * history's newest version: the Record itself may have been read one write
- * earlier. A Record whose newest version is missing or a deletion is dropped.
+ * earlier. A Record whose newest version is missing or a deletion is dropped,
+ * or with `deleted` one whose newest version is no deletion.
  */
 export async function withHistories(
   client: AppApi,
   node: string,
   collectionId: string,
   records: readonly RawRecord[],
+  deleted = false,
 ): Promise<RecordEntry<Record<string, unknown>>[]> {
   const histories = await readHistories(
     client,
@@ -4711,7 +4738,7 @@ export async function withHistories(
     if (
       !latest ||
       latest.version < record.version ||
-      latest.changeKind === "deleted"
+      (latest.changeKind === "deleted") !== deleted
     ) {
       return [];
     }
@@ -4952,6 +4979,7 @@ interface IndicatorRecords {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
+  deletedMeasurements: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords: IgnoredRecord[];
 }
@@ -4970,10 +4998,12 @@ export async function readIndicatorRecords(
     kgis: [],
     kpis: [],
     measurements: [],
+    deletedMeasurements: [],
     certifications: [],
     ignoredRecords: [],
   };
   const peopleById = new Map(scope.people.map((p) => [p.id, p]));
+  const { previous } = scope;
 
   /** Keeps what is a Record of `kind`, and says what was left out. */
   function valid<T extends { id: string; data: Record<string, unknown> }>(
@@ -5016,7 +5046,9 @@ export async function readIndicatorRecords(
         load<KgiData>("kgi"),
         load<KpiData>("kpi"),
         load<CertificationData>("certification"),
-        measured ? readRecords(client, node, measured.id) : [],
+        measured
+          ? readRecords(client, node, measured.id, null, previous !== null)
+          : [],
       ]);
       result.kgis.push(...kgis);
       result.kpis.push(...kpis);
@@ -5032,11 +5064,34 @@ export async function readIndicatorRecords(
           client,
           node,
           measured.id,
-          valid("measurement", node, rawMeasurements),
+          valid(
+            "measurement",
+            node,
+            rawMeasurements.filter((record) => record.deletedAt === null),
+          ),
           indicators,
           scope,
           peopleById,
         )),
+      );
+      if (previous === null) return;
+      const countedThen = rawMeasurements.filter(
+        ({ data, createdAt, deletedAt }) =>
+          deletedAt !== null &&
+          Date.parse(deletedAt) > previous.getTime() &&
+          Date.parse(createdAt) <= previous.getTime() &&
+          data.recordKind !== MARKER_RECORD_KIND &&
+          data.recordKind !== MEASURING_RECORD_KIND &&
+          recordProblem("measurement", data) === null,
+      );
+      result.deletedMeasurements.push(
+        ...((await withHistories(
+          client,
+          node,
+          measured.id,
+          countedThen,
+          true,
+        )) as unknown as RecordEntry<MeasurementData>[]),
       );
     }),
   );
@@ -5621,7 +5676,11 @@ interface StoredFollow {
 async function findFollow(
   client: AppApi,
   trigger: RouterInput["trigger"],
-): Promise<{ follow: StoredFollow | null; topicTriggerId: string }> {
+): Promise<{
+  follow: StoredFollow | null;
+  topicTriggerId: string;
+  locale: string;
+}> {
   const [{ me, settings }, duties] = await Promise.all([
     client.graphql<RawContext>(CONTEXT_QUERY),
     readKind<RawDuty>(client, "duties"),
@@ -5657,6 +5716,7 @@ async function findFollow(
   const data = record ? await openFollow(record, subject, seal) : null;
   return {
     topicTriggerId: topics[0].id,
+    locale: settings.viewer.locale || "en",
     follow:
       record && data && collection
         ? {
@@ -5755,7 +5815,10 @@ async function routeOnce(
   client: AppApi,
   now: Date,
 ): Promise<RouterAction | null> {
-  const { follow, topicTriggerId } = await findFollow(client, input.trigger);
+  const { follow, topicTriggerId, locale } = await findFollow(
+    client,
+    input.trigger,
+  );
   // An ended follow, or one its owner did not write, tells nobody anything.
   if (!follow || follow.data.status === "ended") return DROP;
 
@@ -5772,9 +5835,10 @@ async function routeOnce(
   const overdue =
     batch !== null && Date.parse(batch.deliverAt) <= now.getTime();
   const delayed = input.trigger.id === topicTriggerId;
-  // An event of an interval already told says nothing about the one now open.
-  if (delayed && batch && !overdue && endOf(input.event) !== batch.deliverAt) {
-    return DROP;
+  // An event speaks for its own interval only. Once that was told, a repeat has
+  // nothing to do but ring for a notice that failed.
+  if (delayed && (!batch || endOf(input.event) !== batch.deliverAt)) {
+    return await retryNotice(client, follow, messages(locale));
   }
   const delivery = delayed || overdue;
   const daily = input.trigger.kind === "watcher";
@@ -5842,6 +5906,20 @@ async function routeOnce(
     pending: null,
   });
   return ACT;
+}
+
+/** Rings for the notice an earlier firing could not send, if there is one. */
+async function retryNotice(
+  client: AppApi,
+  follow: StoredFollow,
+  m: Messages,
+): Promise<RouterAction | null> {
+  const state = follow.data.router;
+  if (!state?.pending) return DROP;
+  const { pending } = state;
+  await ring(client, follow, m, pending, [m.noticeUntold(pending.count)]);
+  const saved = await saveState(client, follow, { ...state, pending: null });
+  return saved ? ACT : null;
 }
 
 /** The end of the interval a Delayed Event was asked for. */

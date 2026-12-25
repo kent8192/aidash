@@ -27,6 +27,7 @@ interface IndicatorRecords {
   kgis: RecordEntry<KgiData>[];
   kpis: RecordEntry<KpiData>[];
   measurements: RecordEntry<MeasurementData>[];
+  deletedMeasurements: RecordEntry<MeasurementData>[];
   certifications: RecordEntry<CertificationData>[];
   ignoredRecords: IgnoredRecord[];
 }
@@ -45,10 +46,12 @@ export async function readIndicatorRecords(
     kgis: [],
     kpis: [],
     measurements: [],
+    deletedMeasurements: [],
     certifications: [],
     ignoredRecords: [],
   };
   const peopleById = new Map(scope.people.map((p) => [p.id, p]));
+  const { previous } = scope;
 
   /** Keeps what is a Record of `kind`, and says what was left out. */
   function valid<T extends { id: string; data: Record<string, unknown> }>(
@@ -91,7 +94,9 @@ export async function readIndicatorRecords(
         load<KgiData>("kgi"),
         load<KpiData>("kpi"),
         load<CertificationData>("certification"),
-        measured ? readRecords(client, node, measured.id) : [],
+        measured
+          ? readRecords(client, node, measured.id, null, previous !== null)
+          : [],
       ]);
       result.kgis.push(...kgis);
       result.kpis.push(...kpis);
@@ -107,11 +112,34 @@ export async function readIndicatorRecords(
           client,
           node,
           measured.id,
-          valid("measurement", node, rawMeasurements),
+          valid(
+            "measurement",
+            node,
+            rawMeasurements.filter((record) => record.deletedAt === null),
+          ),
           indicators,
           scope,
           peopleById,
         )),
+      );
+      if (previous === null) return;
+      const countedThen = rawMeasurements.filter(
+        ({ data, createdAt, deletedAt }) =>
+          deletedAt !== null &&
+          Date.parse(deletedAt) > previous.getTime() &&
+          Date.parse(createdAt) <= previous.getTime() &&
+          data.recordKind !== MARKER_RECORD_KIND &&
+          data.recordKind !== MEASURING_RECORD_KIND &&
+          recordProblem("measurement", data) === null,
+      );
+      result.deletedMeasurements.push(
+        ...((await withHistories(
+          client,
+          node,
+          measured.id,
+          countedThen,
+          true,
+        )) as unknown as RecordEntry<MeasurementData>[]),
       );
     }),
   );
