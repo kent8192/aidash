@@ -7,6 +7,12 @@ use uuid::Uuid;
 
 #[async_trait]
 pub trait MutationScope: Send {
+	/// Check that this participant stores every row its actions name, and lock
+	/// them all in one order before the first action.
+	async fn hold_targets(
+		&mut self,
+		share: &aidash_domain::transactions::share::Share,
+	) -> Result<()>;
 	async fn replace_thread(&mut self, id: Uuid, revision: i64, title: String) -> Result<Thread>;
 	/// Retain the row lock until the caller settles its transaction.
 	async fn lock_task(&mut self, id: Uuid) -> Result<Task>;

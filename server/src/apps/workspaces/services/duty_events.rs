@@ -1301,17 +1301,22 @@ async fn fire_delayed_event(
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
 			// Read first: the receiving Duties rank before the event (ADR 0256).
-			// Its Node and topic never change.
-			let Some((node, topic)) =
-				repository::delayed_event_topic(&mut **tx, tenant, delayed_id).await?
+			let Some((node, topic, key)) =
+				repository::delayed_event_address(&mut **tx, tenant, delayed_id).await?
 			else {
 				return Ok((false, false));
 			};
 			let subscribers =
 				repository::topic_subscribers(&mut **tx, tenant, &node, &topic).await?;
 			let receivers = repository::lock_receivers(&mut **tx, tenant, subscribers).await?;
-			let Some(delayed) =
-				repository::take_delayed_event(&mut **tx, tenant, delayed_id, now).await?
+			let Some(delayed) = repository::take_delayed_event(
+				&mut **tx,
+				tenant,
+				(&node, &topic, &key),
+				delayed_id,
+				now,
+			)
+			.await?
 			else {
 				return Ok((false, false));
 			};

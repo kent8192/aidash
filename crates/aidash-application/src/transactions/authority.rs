@@ -95,9 +95,11 @@ pub async fn checks(
 		json!({"coordinator":input.coordinator,"participants":input.recipients}),
 	);
 	scope.require(&transaction, action).await?;
+	scope
+		.hold_targets(node, &input.targets, action != "transaction.read")
+		.await?;
 	// Establish every stored origin before evaluating any mutation.
 	for target in &input.targets {
-		scope.require_target_node(node, target).await?;
 		match target.kind.as_str() {
 			"task" => scope.inherit_task(target.id).await?,
 			"run" => {
