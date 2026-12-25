@@ -31,14 +31,20 @@ import {
 import { forbidden, invalid, wordError } from "../domain/refusals.ts";
 import { administers } from "../domain/viewer.ts";
 import { AppApiError } from "../lib/app_api.ts";
-import { joinHtml, SafeHtml } from "../lib/html.ts";
-import { htmlResponse } from "../lib/htmx.ts";
+import { html, joinHtml, SafeHtml } from "../lib/html.ts";
+import { htmlResponse, htmxResponse, oobSwap } from "../lib/htmx.ts";
 import type { RouteContext, RouteHandler } from "../lib/router.ts";
 import {
   renderCollectionsBanner,
   renderRetentionDriftBanner,
 } from "../views/banners.ts";
-import { NOTHING, renderAlertBanner } from "../views/components.ts";
+import {
+  DRAWER_ERROR,
+  NOTHING,
+  renderAlertBanner,
+  renderFailure,
+} from "../views/components.ts";
+import { renderDrawerShell } from "../views/fields.ts";
 import { renderReportHtml } from "../views/report.ts";
 import type { AppDeps } from "./deps.ts";
 
@@ -110,9 +116,14 @@ export class ReportsRequest {
     });
   }
 
-  page(banner: SafeHtml = NOTHING, status = 200): Response {
+  /** The Report, and `said` to a screen reader once it is on the screen. */
+  page(
+    banner: SafeHtml = NOTHING,
+    status = 200,
+    said = this.m.updated,
+  ): Response {
     const { state } = this;
-    return htmlResponse(
+    return htmxResponse(
       renderReportHtml(
         state,
         joinHtml([
@@ -125,7 +136,7 @@ export class ReportsRequest {
           ),
         ]),
       ),
-      status,
+      { status, oob: [oobSwap("app-status", html`${said}`)] },
     );
   }
 
@@ -133,6 +144,8 @@ export class ReportsRequest {
     await this.reload();
     return this.page(
       joinHtml([renderAlertBanner(message, "success"), ...more]),
+      200,
+      message,
     );
   }
 
@@ -229,6 +242,24 @@ function openRequest(
   );
 }
 
+const target = (request: Request) => request.headers.get("hx-target") ?? "";
+
+/** A refusal in the shape of the place it goes to. */
+export function refusalFor(
+  request: Request,
+  banner: SafeHtml,
+  m: Messages,
+): SafeHtml {
+  switch (target(request)) {
+    case "drawer":
+      return renderDrawerShell(m.cannotShow, banner, m);
+    case "app-content":
+      return renderFailure(m, banner);
+    default:
+      return banner;
+  }
+}
+
 /** Words a refusal in the viewer's language, once that is known. */
 function refusal(page: ReportsRequest, err: unknown): [SafeHtml, number] {
   if (!(err instanceof AppApiError)) throw err;
@@ -245,12 +276,17 @@ export function reading(
       const shown = show(page, ctx);
       return shown instanceof Response ? shown : htmlResponse(shown);
     } catch (err) {
-      return htmlResponse(...refusal(page, err));
+      const [banner, status] = refusal(page, err);
+      return htmlResponse(refusalFor(ctx.request, banner, page.m), status);
     }
   };
 }
 
-/** A POST: a refused one leaves the Report on the screen, with the reason above. */
+/**
+ * A POST: a refused one leaves the Report on the screen, with the reason above.
+ * From the drawer the reason goes into the drawer, which stays with what was
+ * typed; what succeeds closes it and shows the Report.
+ */
 export function writing(
   act: (
     page: ReportsRequest,
@@ -262,10 +298,19 @@ export function writing(
   return async (ctx) => {
     const form = await readForm(ctx.request);
     const page = await openRequest(ctx, opening);
+    const fromDrawer = `#${target(ctx.request)}` === DRAWER_ERROR;
     try {
-      return await act(page, form, ctx.params.id ?? "");
+      const response = await act(page, form, ctx.params.id ?? "");
+      if (fromDrawer) {
+        response.headers.set("hx-retarget", "#app-content");
+        response.headers.set("hx-trigger", "aidash:close");
+      }
+      return response;
     } catch (err) {
-      return page.page(...refusal(page, err));
+      const [banner, status] = refusal(page, err);
+      return fromDrawer
+        ? htmlResponse(banner, status)
+        : page.page(banner, status, "");
     }
   };
 }

@@ -14,6 +14,7 @@ import {
 } from "../domain/logic.ts";
 import { effectiveTimeZone, servableKgis } from "../domain/viewer.ts";
 import { html, SafeHtml } from "../lib/html.ts";
+import { DRAWER_ERROR } from "./components.ts";
 import {
   carryOverField,
   countingFields,
@@ -51,12 +52,7 @@ export function renderKgiCreateDrawer(
   }
   return renderDrawerShell(
     m.kgiCreateTitle,
-    html`<form
-      class="rp-form"
-      hx-post="/kgis"
-      hx-target="#app-content"
-      hx-swap="innerHTML"
-    >
+    html`<form class="rp-form" hx-post="/kgis" hx-target="${DRAWER_ERROR}">
       <p class="rp-hint">
         ${m.limitsHint(
           tenantCount,
@@ -76,6 +72,7 @@ export function renderKgiCreateDrawer(
               name="name"
               placeholder="${m.fNamePh}"
               required
+              autofocus
             />`,
           )}
           <div class="rp-field-row">
@@ -105,7 +102,7 @@ export function renderKgiCreateDrawer(
                 ${options(nodes.map((n) => [n, n] as const))}
               </select>`,
               "",
-              ["scope", "node"],
+              "scope-node",
             )}
           </div>`,
       )}
@@ -120,7 +117,7 @@ export function renderKgiCreateDrawer(
             placeholder="2026-12-31T23:59:59Z"
           />`,
           m.fDeadlineHint,
-          ["period", "cumulative"],
+          "period-cumulative",
         )}`,
       )}
       ${group(m.grpMeasure, measurementFields(m, "kgi", NEW_MEASUREMENT))}
@@ -158,13 +155,12 @@ export function renderKgiEditDrawer(
     html`<form
       class="rp-form"
       hx-post="/kgis/${encodeURIComponent(kgi.id)}/edit"
-      hx-target="#app-content"
-      hx-swap="innerHTML"
+      hx-target="${DRAWER_ERROR}"
     >
       <input type="hidden" name="expected_version" value="${kgi.version}" />
       ${group(
         m.grpWhat,
-        html`${targetField(m, kgi.data.target)}
+        html`${targetField(m, kgi.data.target, true)}
         ${paceField(m, kgi.data.paceThreshold ?? defaultThreshold)}
         ${successorField(
           m,
@@ -193,18 +189,13 @@ export function renderKpiCreateDrawer(
   const m = messages(viewer.locale);
   return renderDrawerShell(
     m.kpiCreateTitle,
-    html`<form
-      class="rp-form"
-      hx-post="/kpis"
-      hx-target="#app-content"
-      hx-swap="innerHTML"
-    >
+    html`<form class="rp-form" hx-post="/kpis" hx-target="${DRAWER_ERROR}">
       <p class="rp-hint">${m.kpiCreateHint(settings.limits.duty_kpi)}</p>
       ${group(
         m.grpWhat,
         html`${field(
             m.fDuty,
-            html`<select class="rp-select" name="duty_id" required>
+            html`<select class="rp-select" name="duty_id" required autofocus>
               ${options(
                 duties
                   .filter((d) => !d.reportFollowId)
@@ -255,15 +246,17 @@ export function renderKpiEditDrawer(
     html`<form
       class="rp-form"
       hx-post="/kpis/${encodeURIComponent(kpi.id)}/edit"
-      hx-target="#app-content"
-      hx-swap="innerHTML"
+      hx-target="${DRAWER_ERROR}"
     >
       <input type="hidden" name="expected_version" value="${kpi.version}" />
       <p class="rp-hint rp-hint-warn">${m.kpiEditHint}</p>
       ${group(
         m.grpWhat,
         html`<div class="rp-field-row">
-            ${targetField(m, kpi.data.target)}${unitField(m, kpi.data.unit)}
+            ${targetField(m, kpi.data.target, true)}${unitField(
+              m,
+              kpi.data.unit,
+            )}
           </div>
           ${directionField(m, kpi.data.direction)}
           ${field(
@@ -314,13 +307,12 @@ export function renderMeasurementDrawer({
     html`<form
       class="rp-form"
       hx-post="/measurements"
-      hx-target="#app-content"
-      hx-swap="innerHTML"
+      hx-target="${DRAWER_ERROR}"
     >
       <p class="rp-hint">${m.manualHint}</p>
       ${field(
         m.fIndicator,
-        html`<select class="rp-select" name="indicator_ref" required>
+        html`<select class="rp-select" name="indicator_ref" required autofocus>
           ${options([
             ...report.kgis
               .filter((k) => k.lifecycle !== "ended")

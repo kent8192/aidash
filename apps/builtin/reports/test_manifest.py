@@ -15,7 +15,6 @@ APP_DIR = pathlib.Path(__file__).resolve().parent
 MANIFEST_PATH = APP_DIR / "app.json"
 INDEX_HTML_PATH = APP_DIR / "static" / "index.html"
 STYLES_CSS_PATH = APP_DIR / "static" / "styles.css"
-REPORTS_JS_PATH = APP_DIR / "static" / "reports.js"
 
 ALLOWED_CDN_HOSTS = frozenset(
     {"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com"}
@@ -479,11 +478,11 @@ class ReportsManifestTest(unittest.TestCase):
 
         self.assertIn('href="/_aidash/theme.css"', html)
         self.assertIn('src="/_aidash/bridge.js"', html)
-        self.assertIn('src="/reports.js"', html)
+        # The gateway's bridge, HTML and CSS do what a script of its own did.
+        self.assertEqual(list((APP_DIR / "static").glob("*.js")), [])
         self.assertIn('hx-ext="sse"', html)
         self.assertIn('sse-connect="/_aidash/events"', html)
         self.assertIsNone(INLINE_HANDLER_RE.search(html))
-        self.assertTrue(REPORTS_JS_PATH.is_file())
 
         css = STYLES_CSS_PATH.read_text(encoding="utf-8")
         for token in ("--background", "--foreground", "--surface", "--primary", "--border", "--b1", "--p"):

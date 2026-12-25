@@ -364,7 +364,7 @@ export function renderKgiCard(
           >${kgi.scope === "tenant" ? m.tenantKgi : m.node(kgi.node)}</span
         >
       </div>
-      ${menu(m.actionsFor(kgi.name), items)}
+      ${menu(`menu-${kgi.id}`, m.actionsFor(kgi.name), items)}
     </div>
     <div class="rp-status-line">${status(state.tone, state.label)}</div>
     <div class="rp-metric-row tabular">
@@ -459,7 +459,7 @@ export function renderKpiCard(
           ${m.ofDuty(kpi.dutyName || kpi.dutyId)}</span
         >
       </div>
-      ${menu(m.actionsFor(kpi.name), items)}
+      ${menu(`menu-${kpi.id}`, m.actionsFor(kpi.name), items)}
     </div>
     <div class="rp-metric-row tabular">
       <span class="rp-metric-value"

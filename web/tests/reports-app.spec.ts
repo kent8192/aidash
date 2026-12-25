@@ -1,5 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { expect, test, type FrameLocator, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type FrameLocator,
+  type Page,
+  type Route,
+} from "@playwright/test";
 import { REPORT_SECTION_ORDER } from "../../apps/builtin/reports/domain/logic.ts";
 import { routeReport } from "../../apps/builtin/reports/tools/route_report.ts";
 import { createHandler } from "../../apps/builtin/reports/server.ts";
@@ -18,15 +24,18 @@ import {
   addMeasurement,
   addTask,
   appApi,
+  approveAll,
+  startRun,
 } from "../../apps/builtin/reports/tests/support/harness.ts";
+import { bridgeScript } from "./app-bridge.ts";
 import { installBearerDashboard } from "./auth-fixture";
 import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
 
 /**
  * The built-in Reports app inside the dashboard (#1868, V1-V5).
  *
- * The iframe runs what ships: the handler, the static files, the Report Router
- * and htmx from the CDN the page names. Only Aidash itself is replaced, by an
+ * The iframe runs what ships: the handler, the static files, the Report Router,
+ * the gateway's bridge and htmx from the CDN the page names. Only Aidash itself is replaced, by an
  * App API that keeps versioned Records and parses the app's real queries
  * (`apps/builtin/reports/tests/support/fake_app_api.ts`).
  */
@@ -39,7 +48,6 @@ const STATIC_DIR = new URL(
 const STATIC_FILES: Record<string, [file: string, type: string]> = {
   "/": ["index.html", "text/html"],
   "/_aidash/ticket": ["index.html", "text/html"],
-  "/reports.js": ["reports.js", "text/javascript"],
   "/styles.css": ["styles.css", "text/css"],
 };
 const SANDBOX_VALUE =
@@ -157,7 +165,9 @@ async function openDashboard(page: Page, api: FakeAppApi, subject: string) {
             contentType: pathname.endsWith(".css")
               ? "text/css"
               : "text/javascript",
-            body: "",
+            body: pathname.endsWith("bridge.js")
+              ? await bridgeScript(new URL(page.url()).origin)
+              : "",
           });
     }
     const response = await handler(
@@ -168,13 +178,19 @@ async function openDashboard(page: Page, api: FakeAppApi, subject: string) {
             request.headers()["content-type"] ??
             "application/x-www-form-urlencoded",
           "x-aidash-viewer-token": `viewer-${subject}`,
+          ...Object.fromEntries(
+            ["hx-target", "accept-language"].flatMap((name) => {
+              const value = request.headers()[name];
+              return value ? [[name, value]] : [];
+            }),
+          ),
         },
         body: request.method() === "POST" ? (request.postData() ?? "") : null,
       }),
     );
     return route.fulfill({
       status: response.status,
-      contentType: response.headers.get("content-type") ?? "text/html",
+      headers: Object.fromEntries(response.headers),
       body: await response.text(),
     });
   });
@@ -283,13 +299,20 @@ async function openReports(page: Page, node: string) {
   return frame;
 }
 
+/**
+ * Waits until the form in the drawer has taken the keyboard, a moment after it is
+ * there: what is typed before that lands in two fields.
+ */
+async function drawerReady(frame: FrameLocator) {
+  await expect(frame.locator("#drawer [autofocus]")).toBeFocused();
+}
+
 /** Picks an entry of the page's Manage menu. */
 async function manage(frame: FrameLocator, entry: string) {
-  await frame.locator(".rp-header .rp-menu > summary").click();
-  await frame
-    .locator(".rp-header")
-    .getByRole("button", { name: entry, exact: true })
-    .click();
+  const header = frame.locator(".rp-header");
+  await header.locator("[popovertarget]").click();
+  await header.getByRole("button", { name: entry, exact: true }).click();
+  await drawerReady(frame);
 }
 
 /** Every message an app asked the dashboard to open something with. */
@@ -421,11 +444,12 @@ test("V2: a Certification survives a new target and lapses for good with the KPI
   const edit = frame.getByRole("dialog", { name: "Edit KPI: Review Velocity" });
   const act = async (action: string) => {
     const card = frame.locator(`#kpi-${kpi}`);
-    await card.locator(".rp-menu > summary").click();
+    await card.locator("[popovertarget]").click();
     await card.getByRole("button", { name: action, exact: true }).click();
   };
   const save = async (name: string, value: string) => {
     await act("Edit");
+    await drawerReady(frame);
     await edit.locator(`input[name="${name}"]`).fill(value);
     await edit.getByRole("button", { name: "Save KPI" }).click();
     await expect(edit).toHaveCount(0);
@@ -465,6 +489,7 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
     .getByRole("button", { name: "Notifications", exact: true })
     .click();
   const drawer = frame.getByRole("dialog", { name: "Notifications" });
+  await drawerReady(frame);
   // A refused form stays open with what was typed, and says why.
   await drawer.locator('input[name="batch_minutes"]').fill("45");
   await drawer.locator('input[name="mode"][value="selected"]').check();
@@ -508,6 +533,7 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
 
   addDuty(api, "d-report", "default", "alice", {
     triggers: [
+      { id: "t-done", kind: "duty_completed", topic: null, everySeconds: null },
       {
         id: "t-topic",
         kind: "topic",
@@ -516,22 +542,29 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
       },
     ],
   });
-  const deliver = () =>
+  approveAll(api);
+  const fire = (id: string, kind: string, event: unknown) =>
     routeReport(
-      {
-        event: {},
-        trigger: { id: "t-topic", kind: "topic" },
-        open_tasks: [],
-      },
-      appApi(api, "router-alice"),
+      { event, trigger: { id, kind }, open_tasks: [] },
+      appApi(api, startRun(api, api.callers.get("router-alice")!)),
       new Date(api.now),
     );
+  /** A Duty completes, and the interval it opens ends. */
+  const gather = async () => {
+    expect(await fire("t-done", "duty_completed", {})).toEqual({
+      action: "act",
+    });
+    const sent = api.events[api.events.length - 1];
+    api.now = new Date(sent.deliverAt ?? "");
+    return () => fire("t-topic", "topic", sent.payload);
+  };
   const bell = page.getByRole("button", { name: "Notifications", exact: true });
-  expect(await deliver()).toEqual({ action: "drop" });
+  expect(await (await gather())()).toEqual({ action: "drop" });
   await openReports(page, "default");
   await expect(bell.locator(".bg-brand-mark")).toHaveCount(0);
 
   addMeasurement(api, "default", kgi, 15, script("alice"));
+  const deliver = await gather();
   expect(await deliver()).toEqual({ action: "act" });
   expect(await deliver()).toEqual({ action: "drop" });
   await openReports(page, "default");
@@ -690,4 +723,112 @@ test("V6: a stopped Duty opens in the dashboard's Duty settings", async ({
   await expect(stopped).toContainText("Its time trigger kept failing.");
   await stopped.getByRole("button", { name: "Open Duty" }).click();
   await expect(page).toHaveURL(/\/settings\?.*duty=d-billing/);
+});
+
+test("the page keeps its menus, dialogs and folds without a script of its own", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  addKgi(api, "default", { name: "Shipped PRs" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  const content = frame.locator("#app-content");
+  const manageButton = frame.locator(".rp-header [popovertarget]");
+  const entry = frame
+    .locator(".rp-header")
+    .getByRole("button", { name: "New KGI", exact: true });
+  const dialog = frame.getByRole("dialog", { name: "New KGI" });
+
+  // Escape closes the menu first, then the dialog, and the keyboard stays there.
+  await manageButton.press("Enter");
+  await expect(entry).toBeVisible();
+  await manageButton.press("Escape");
+  await expect(entry).toBeHidden();
+  await expect(manageButton).toBeFocused();
+  await manageButton.press("Enter");
+  await entry.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(entry).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(manageButton).toBeFocused();
+
+  // Only the Tenant's own throughput needs no Node to choose.
+  await manage(frame, "New KGI");
+  const node = dialog.locator('select[name="node"]');
+  await dialog.locator('select[name="scope"]').selectOption("tenant");
+  await expect(node).toBeHidden();
+  await dialog.locator('select[name="scope"]').selectOption("node");
+  await expect(node).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // What the viewer opened stays open when the page is built again.
+  const uncertified = frame.locator('[data-section-id="uncertified_kpis"]');
+  await uncertified.locator("> summary").click();
+  await expect(uncertified).toHaveAttribute("open", "");
+  await manage(frame, "Enter a value by hand");
+  const manual = frame.getByRole("dialog", { name: "Enter a value by hand" });
+  await manual.locator('input[name="value"]').fill("15");
+  await manual.getByRole("button", { name: "Write measurement" }).click();
+  await expect(content).toContainText("15 ");
+  await expect(manual).toBeHidden();
+  await expect(uncertified).toHaveAttribute("open", "");
+  await expect(manageButton).toBeFocused();
+});
+
+test("a request Aidash never answers is said, and the page stays usable", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  await manage(frame, "New KGI");
+  const dialog = frame.getByRole("dialog", { name: "New KGI" });
+  await dialog.locator('input[name="name"]').fill("Shipped PRs");
+  await dialog.locator('input[name="target"]').fill("5");
+
+  const lost = `${REPORTS_ORIGIN}/**`;
+  const abort = (route: Route) => route.abort();
+  await page.route(lost, abort);
+  await dialog.getByRole("button", { name: "Create KGI" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("did not go through");
+  await expect(dialog.locator('input[name="name"]')).toHaveValue("Shipped PRs");
+  await page.keyboard.press("Escape");
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await expect(frame.getByRole("alert")).toContainText("did not go through");
+  await expect(frame.getByRole("dialog")).toHaveCount(0);
+
+  await page.unroute(lost, abort);
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await expect(
+    frame.getByRole("dialog", { name: "Notifications" }),
+  ).toBeVisible();
+  await expect(frame.getByRole("alert")).toHaveCount(0);
+});
+
+test("a narrow screen starts with the long lists folded and scrolls only down", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const api = createFakeTenant();
+  addKgi(api, "default", { name: "Shipped PRs" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  await expect(frame.locator("#app-content")).toContainText("Shipped PRs");
+  const folded = frame.locator('details[data-fold="narrow"]');
+  expect(await folded.count()).toBeGreaterThan(0);
+  expect(
+    await folded.evaluateAll((all) =>
+      all.every((one) => !(one as HTMLDetailsElement).open),
+    ),
+  ).toBe(true);
+  expect(
+    await frame
+      .locator("html")
+      .evaluate((html) => html.scrollWidth - html.clientWidth),
+  ).toBeLessThanOrEqual(0);
 });

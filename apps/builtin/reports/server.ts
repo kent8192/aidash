@@ -17,6 +17,7 @@ import {
 import { Router } from "./lib/router.ts";
 import type { AppDeps } from "./routes/deps.ts";
 import { registerRoutes } from "./routes/index.ts";
+import { refusalFor } from "./routes/request.ts";
 import { renderAlertBanner } from "./views/components.ts";
 
 export interface HandlerOptions extends AppApiClientOptions {
@@ -39,11 +40,18 @@ export function createHandler({
     renderError: (message, _status, code, { request, error }) => {
       // Until the viewer is known, the browser says which language to use.
       const m = messages(request.headers.get("accept-language"));
-      if (error instanceof AppApiError) {
-        return renderAlertBanner(wordError(error, m));
-      }
       const say = error === undefined ? ROUTER_REFUSALS[code] : undefined;
-      return renderAlertBanner(say ? say(m) : message);
+      return refusalFor(
+        request,
+        renderAlertBanner(
+          error instanceof AppApiError
+            ? wordError(error, m)
+            : say
+              ? say(m)
+              : message,
+        ),
+        m,
+      );
     },
   });
   registerRoutes(router);

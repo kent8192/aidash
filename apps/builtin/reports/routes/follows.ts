@@ -166,11 +166,14 @@ async function createFollow(
   );
   await page.reload();
   const created = requireOwnFollow(page, id);
+  const said = page.m.didAddFollow(data.name);
   return page.page(
     joinHtml([
-      renderAlertBanner(page.m.didAddFollow(data.name), "success"),
+      renderAlertBanner(said, "success"),
       renderFollowDutyButton(created, page.state, page.state.viewer.locale),
     ]),
+    200,
+    said,
   );
 }
 
@@ -195,15 +198,18 @@ async function editFollow(
   const duty = page.state.duties.find((d) => d.reportFollowId === id);
   const stale =
     duty && (before.batchMinutes === null) !== (data.batchMinutes === null);
+  const said = page.m.didSaveFollow(data.name);
   return page.page(
     joinHtml([
-      renderAlertBanner(page.m.didSaveFollow(data.name), "success"),
+      renderAlertBanner(said, "success"),
       duty &&
         renderAlertBanner(
           page.m.dutyKeepsOwn(duty.name, Boolean(stale)),
           "warning",
         ),
     ]),
+    200,
+    said,
   );
 }
 

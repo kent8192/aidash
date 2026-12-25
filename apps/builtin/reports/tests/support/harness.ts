@@ -1,5 +1,6 @@
 /** Drives the shipped handler against the in-memory App API. */
 
+import manifest from "../../app.json" with { type: "json" };
 import { type AppApi, createAppApi } from "../../api/client.ts";
 import { AppApiClient } from "../../lib/app_api.ts";
 import { createHandler } from "../../server.ts";
@@ -35,15 +36,17 @@ export function assertIncludes(text: string, part: string): void {
 }
 
 export interface Reply {
+  headers: Headers;
   status: number;
   html: string;
 }
 
 export interface Visitor {
-  get(path: string): Promise<Reply>;
+  get(path: string, headers?: Record<string, string>): Promise<Reply>;
   post(
     path: string,
     fields?: Record<string, string | string[] | number>,
+    headers?: Record<string, string>,
   ): Promise<Reply>;
 }
 
@@ -63,16 +66,6 @@ function compact(html: string): string {
     .replace(/\s*\n\s*/g, " ")
     .replace(/(<\/[a-z0-9]+)\s+>/g, "$1>");
 }
-
-const manifest = JSON.parse(
-  Deno.readTextFileSync(new URL("../../app.json", import.meta.url)),
-) as {
-  version: string;
-  bundled_tools: Array<{
-    name: string;
-    data_flows?: Array<{ read: string[]; to: string; coverage?: string }>;
-  }>;
-};
 
 /**
  * What a Tenant Administrator approves for a bundled tool that runs in `node`:
@@ -137,18 +130,22 @@ export function visit(api: FakeAppApi, subject: string): Visitor {
     const response = await handler(
       new Request(`https://reports.test${path}`, { ...init, headers }),
     );
-    return { status: response.status, html: compact(await response.text()) };
+    return {
+      status: response.status,
+      headers: response.headers,
+      html: compact(await response.text()),
+    };
   };
   return {
-    get: (path) => send(path, {}),
-    post: (path, fields = {}) => {
+    get: (path, headers) => send(path, { headers }),
+    post: (path, fields = {}, headers) => {
       const body = new URLSearchParams();
       for (const [key, value] of Object.entries(fields)) {
         for (const one of Array.isArray(value) ? value : [value]) {
           body.append(key, String(one));
         }
       }
-      return send(path, { method: "POST", body });
+      return send(path, { method: "POST", body, headers });
     },
   };
 }

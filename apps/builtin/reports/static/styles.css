@@ -166,8 +166,34 @@ pre,
   outline-offset: 2px;
 }
 
-[hidden] {
-  display: none !important;
+/* Something to say only once there is something in it. */
+[data-aidash-notice]:empty {
+  display: none;
+}
+
+/* The page that could not load says why instead of looking busy. */
+.rp-frame:has(> #app-notice:not(:empty)) .rp-skeleton {
+  display: none;
+}
+
+/* Fields that apply only to one choice (`When` in views/fields.ts). */
+form:not(:has([name="scope"] [value="node"]:checked)) [data-when="scope-node"],
+form:not(:has([name="period"] [value="cumulative"]:checked))
+  [data-when="period-cumulative"],
+form:not(
+    :has([name="measurement_method"] [value="certified_script"]:checked),
+    :has([name="measurement_method"] [value="aidash_records"]:checked)
+  )
+  [data-when="method-script"],
+form:not(
+    :has([name="measurement_method"] [value="marketplace_measurement"]:checked)
+  )
+  [data-when="method-marketplace"],
+form:not(:has([name="mode"][value="selected"]:checked))
+  [data-when="mode-selected"],
+form:not(:has([name="mode"][value="all_followed"]:checked))
+  [data-when="mode-all"] {
+  display: none;
 }
 
 .rp-frame {
@@ -328,10 +354,13 @@ pre,
 }
 
 /* Sections. The two that never fold are open ground; the rest are rows. */
-.rp-anchor {
-  display: block;
-  height: 0;
+[id^="section-"] {
   scroll-margin-top: 12px;
+}
+
+/* Inside its section, below a header that has to stay in view. */
+.rp-section-body[id] {
+  scroll-margin-top: 64px;
 }
 
 .rp-section {
@@ -569,43 +598,35 @@ details:not([open]) > summary .rp-caret::before {
   min-height: 28px;
 }
 
-.rp-btn[aria-busy="true"] {
-  opacity: 0.7;
-  cursor: progress;
-}
-
 .htmx-request.rp-btn {
   opacity: 0.7;
   cursor: progress;
 }
 
 /* Menus: rare actions behind one control. */
-.rp-menu {
-  position: relative;
-}
-
-.rp-menu > summary {
-  list-style: none;
-}
-
-.rp-menu > summary::-webkit-details-marker {
-  display: none;
-}
-
 .rp-menu-list {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 20;
   min-width: 200px;
-  display: grid;
-  gap: 2px;
   padding: 6px;
   background: var(--popover);
   color: var(--popover-foreground);
   border: 1px solid var(--border-strong);
   border-radius: var(--rounded-btn);
   box-shadow: var(--overlay-shadow);
+}
+
+/* Below the button that opens it; in the middle where that is not supported. */
+@supports (position-area: bottom) {
+  .rp-menu-list {
+    inset: auto;
+    margin: 4px 0;
+    position-area: bottom span-left;
+    position-try-fallbacks: flip-block;
+  }
+}
+
+.rp-menu-list:popover-open {
+  display: grid;
+  gap: 2px;
 }
 
 .rp-menu-item,
@@ -1175,32 +1196,35 @@ details:not([open]) > summary .rp-caret::before {
 }
 
 /* Drawer */
-.rp-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--scrim);
-  display: flex;
-  justify-content: flex-end;
-  z-index: 50;
-}
-
 .rp-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
   width: min(520px, 100vw);
-  height: 100vh;
+  max-width: none;
   height: 100dvh;
+  max-height: none;
   overflow-y: auto;
   background: var(--popover);
   color: var(--popover-foreground);
+  border: 0;
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--overlay-shadow);
   padding: 0 18px 18px;
+}
+
+.rp-drawer::backdrop {
+  background: var(--scrim);
+}
+
+/* What it showed last stays out of sight until the new content is there. */
+.rp-drawer.htmx-request > * {
+  visibility: hidden;
+}
+
+.rp-drawer-content {
   display: grid;
   align-content: start;
   gap: 12px;
-}
-
-.rp-drawer:focus {
-  outline: none;
 }
 
 .rp-drawer-header {
@@ -1255,6 +1279,7 @@ details:not([open]) > summary .rp-caret::before {
 }
 
 .rp-field {
+  align-content: start;
   display: grid;
   gap: 4px;
   min-width: 0;

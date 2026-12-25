@@ -156,17 +156,31 @@ export function postButton(
   path: string,
   version: number,
   extraClass = "",
+  target = "#app-content",
 ): SafeHtml {
   return html`<button
     type="button"
     class="rp-btn rp-btn-sm${extraClass}"
     hx-post="${path}"
     hx-vals="${JSON.stringify({ expected_version: version })}"
-    hx-target="#app-content"
-    hx-swap="innerHTML"
+    hx-target="${target}"
   >
     ${label}
   </button>`;
+}
+
+/** Where a form in the drawer says why it was refused. */
+export const DRAWER_ERROR = "#drawer-error";
+
+/** Attributes of a button that shows the drawer and asks for what fills it. */
+export function opensDrawer(path: string): SafeHtml {
+  return attrs({
+    "hx-get": path,
+    "hx-target": "#drawer",
+    "hx-indicator": "#drawer",
+    command: "show-modal",
+    commandfor: "drawer",
+  });
 }
 
 export function drawerButton(
@@ -177,30 +191,38 @@ export function drawerButton(
   return html`<button
     type="button"
     class="rp-btn rp-btn-sm${extraClass}"
-    hx-get="${path}"
-    hx-target="#drawer-slot"
+    ${opensDrawer(path)}
   >
     ${label}
   </button>`;
 }
 
-/** Rare actions, out of the reading view until asked for. */
+/**
+ * Rare actions, out of the reading view until asked for. htmx leaves the
+ * keyboard on a button it replaces only when the button has an id.
+ */
 export function menu(
+  id: string,
   label: string,
   items: readonly SafeHtml[],
-  align = "",
 ): SafeHtml {
   if (items.length === 0) return NOTHING;
-  return html`<details class="rp-menu${align}">
-    <summary
+  return html`<button
+      type="button"
+      id="${id}-button"
       class="rp-btn rp-btn-ghost rp-btn-icon"
       aria-label="${label}"
       title="${label}"
+      popovertarget="${id}"
     >
       ${icon("more")}
-    </summary>
-    <div class="rp-menu-list">${items}</div>
-  </details>`;
+    </button>
+    ${menuList(id, items)}`;
+}
+
+/** What a `popovertarget` button opens. The browser closes and stacks it. */
+export function menuList(id: string, items: readonly SafeHtml[]): SafeHtml {
+  return html`<div id="${id}" class="rp-menu-list" popover>${items}</div>`;
 }
 
 /** Rows a list shows before the rest folds. */
@@ -222,7 +244,19 @@ export function foldRows(
     </details>`;
 }
 
-/** A foldable section; an empty one is a single closed line. */
+/** Sections that start folded on a narrow screen, where the first screen is for
+ * what waits, the KGIs and what stopped. */
+const NARROW_FOLDS = new Set([
+  "duty_finished_tasks",
+  "goal_judgments",
+  "spend",
+  "duties_without_kgi",
+]);
+
+/**
+ * A foldable section; an empty one is a single closed line. A link to `anchor`
+ * opens it, because the anchor is inside.
+ */
 export function foldSection(
   id: string,
   title: string,
@@ -231,10 +265,12 @@ export function foldSection(
   empty: boolean,
   open: boolean,
   m: Messages,
+  anchor?: string,
 ): SafeHtml {
   return html`<details
     class="rp-section"
     data-section-id="${id}"
+    ${attrs({ "data-fold": NARROW_FOLDS.has(id) ? "narrow" : null })}
     ${open && !empty ? " open" : ""}
   >
     <summary class="rp-section-header${empty ? " is-empty" : ""}">
@@ -243,8 +279,25 @@ export function foldSection(
         ? html`<span class="rp-section-none">${m.none}</span>`
         : html`<span class="rp-badge tabular">${count}</span>`}
     </summary>
-    <div class="rp-section-body">${body}</div>
+    <div class="rp-section-body" ${attrs({ id: anchor })}>${body}</div>
   </details>`;
+}
+
+/** What stands where the Report would, when it could not be built. */
+export function renderFailure(m: Messages, detail: SafeHtml): SafeHtml {
+  return html`<section class="rp-failure">
+    <h2>${m.failedTitle}</h2>
+    ${detail}
+    <p class="rp-note">${m.failedBody}</p>
+    <button
+      type="button"
+      class="rp-btn rp-btn-primary"
+      hx-post="/open"
+      hx-target="#app-content"
+    >
+      ${m.retry}
+    </button>
+  </section>`;
 }
 
 export function glanceTile(

@@ -67,12 +67,12 @@ Deno.test(
       [...html.matchAll(/data-section-id="(\w+)"/g)].map((m) => m[1]),
       [...REPORT_SECTION_ORDER],
     );
-    for (const id of ["pending_decisions", "kgis"]) {
-      assertIncludes(
-        html,
-        `<section class="rp-section" data-section-id="${id}">`,
-      );
-    }
+    assertEquals(
+      [...html.matchAll(/<section [^>]*data-section-id="(\w+)"/g)].map(
+        (m) => m[1],
+      ),
+      ["pending_decisions", "kgis"],
+    );
     assertIncludes(
       html,
       `<details class="rp-section" data-section-id="uncertified_kpis">`,
@@ -1637,11 +1637,56 @@ Deno.test("a Record counts only while it is a measurement", async () => {
   assertIncludes(after, "+10 since the last Report");
 });
 
+Deno.test("a form says in the drawer why it was refused", async () => {
+  const api = createFakeTenant();
+  const alice = visit(api, "alice");
+  const drawer = { "hx-target": "drawer-error" };
+  const refused = await alice.post("/kgis", { name: "" }, drawer);
+  assertEquals(refused.status, 422);
+  assertIncludes(refused.html, 'role="alert"');
+  assert(!refused.html.includes("data-section-id"), "only the reason");
+  assertEquals(refused.headers.get("hx-retarget"), null);
+
+  const saved = await alice.post("/kgis", NEW_KGI, drawer);
+  assertEquals(saved.status, 200);
+  assertEquals(saved.headers.get("hx-retarget"), "#app-content");
+  assertEquals(saved.headers.get("hx-trigger"), "aidash:close");
+  assertIncludes(saved.html, "data-section-id");
+
+  // What could not be loaded fits the place it was meant for.
+  const missing = await alice.get("/forms/kgi/none", { "hx-target": "drawer" });
+  assertIncludes(missing.html, 'id="drawer-title"');
+  const lost = await alice.get("/nowhere", { "hx-target": "app-content" });
+  assertIncludes(lost.html, 'hx-post="/open"');
+});
+
+Deno.test("the style sheet knows every choice a field depends on", async () => {
+  const api = createFakeTenant();
+  addKgi(api, "default", { scope: "tenant" });
+  const css = await Deno.readTextFile(
+    new URL("../static/styles.css", import.meta.url),
+  );
+  const alice = visit(api, "alice");
+  const used = new Set<string>();
+  for (const form of ["kgi", "kpi", "follow"]) {
+    const { html } = await alice.get(`/forms/${form}`);
+    for (const [, when] of html.matchAll(/data-when="([^"]+)"/g)) {
+      used.add(when);
+      assertIncludes(css, `[data-when="${when}"]`);
+    }
+  }
+  assertEquals(used.size, 6);
+});
+
 Deno.test("the app opens as a page that loads its Report", async () => {
-  const { status, html } = await visit(createFakeTenant(), "bob").get("/");
+  const bob = visit(createFakeTenant(), "bob");
+  const ja = await bob.get("/", { "accept-language": "ja,en;q=0.8" });
+  assertIncludes(ja.html, '<html lang="ja"');
+  assertIncludes(ja.html, "レポートを作成しています…");
+  const { status, html } = await bob.get("/");
   assertEquals(status, 200);
   assertIncludes(html, 'id="app-content"');
-  assertIncludes(html, 'id="drawer-slot"');
+  assertIncludes(html, 'id="drawer"');
 });
 
 Deno.test("the previous Report is read again with today's access", async () => {

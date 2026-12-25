@@ -3,6 +3,7 @@
 import { managedCollection } from "../api/collections.ts";
 import { insertRecord, updateRecord } from "../api/records.ts";
 import { OPENED_RECORD_KIND } from "../api/report.ts";
+import { messages } from "../domain/i18n.ts";
 import { AppApiError } from "../lib/app_api.ts";
 import { documentResponse } from "../lib/htmx.ts";
 import type { Router } from "../lib/router.ts";
@@ -47,7 +48,15 @@ async function recordOpening(page: ReportsRequest): Promise<void> {
 
 export function registerViewRoutes(router: Router<AppDeps>): void {
   router
-    .get("/", () => documentResponse())
+    .get("/", ({ request }) => {
+      // Until the dashboard says which language, the browser's is the best guess.
+      const m = messages(request.headers.get("accept-language"));
+      return documentResponse((shell) =>
+        shell
+          .replace('<html lang="en"', `<html lang="${m.lang}"`)
+          .replace(messages("en").loading, m.loading),
+      );
+    })
     .get(
       "/view",
       reading((page) => page.page()),

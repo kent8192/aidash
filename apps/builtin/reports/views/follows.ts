@@ -11,7 +11,14 @@ import {
 import { type Messages, messages } from "../domain/i18n.ts";
 import type { ReportsPlacementSettings } from "../domain/logic.ts";
 import { html, SafeHtml } from "../lib/html.ts";
-import { NOTHING, openButton, postButton, status } from "./components.ts";
+import {
+  DRAWER_ERROR,
+  drawerButton,
+  NOTHING,
+  openButton,
+  postButton,
+  status,
+} from "./components.ts";
 import { field, formActions, radios, renderDrawerShell } from "./fields.ts";
 import { DUTY_IDS_PER_PARAM, MAX_DUTY_ID_PARAMS } from "./indicators.ts";
 
@@ -90,11 +97,7 @@ function checkboxes(
   chosen: readonly string[],
 ): SafeHtml {
   if (entries.length === 0) return NOTHING;
-  return html`<fieldset
-    class="rp-field rp-checks"
-    data-show-field="mode"
-    data-show-values="selected"
-  >
+  return html`<fieldset class="rp-field rp-checks" data-when="mode-selected">
     <legend class="rp-label">${title}</legend>
     ${entries.map(
       ([value, label]) =>
@@ -127,8 +130,7 @@ function followForm(
   return html`<form
     class="rp-form"
     hx-post="${action}"
-    hx-target="#app-content"
-    hx-swap="innerHTML"
+    hx-target="${DRAWER_ERROR}"
   >
     ${editing
       ? html`<input
@@ -145,6 +147,7 @@ function followForm(
         maxlength="80"
         value="${current?.name ?? m.followDefaultName}"
         required
+        autofocus
       />`,
     )}
     ${radios(
@@ -156,9 +159,7 @@ function followForm(
       ],
       current?.mode ?? "all_followed",
     )}
-    <p class="rp-hint" data-show-field="mode" data-show-values="all_followed">
-      ${m.followAllHint}
-    </p>
+    <p class="rp-hint" data-when="mode-all">${m.followAllHint}</p>
     ${checkboxes(
       "node_ids",
       m.fNodes,
@@ -243,15 +244,14 @@ export function renderFollowDrawer(
       </div>
       <div class="rp-header-actions">
         ${duty ? "" : renderFollowDutyButton(f, loaded, locale)}
-        <button
-          type="button"
-          class="rp-btn rp-btn-sm"
-          hx-get="/forms/follow/${id}"
-          hx-target="#drawer-slot"
-        >
-          ${m.edit}
-        </button>
-        ${postButton(m.followEnd, `/follows/${id}/end`, f.record.version)}
+        ${drawerButton(m.edit, `/forms/follow/${id}`)}
+        ${postButton(
+          m.followEnd,
+          `/follows/${id}/end`,
+          f.record.version,
+          "",
+          DRAWER_ERROR,
+        )}
       </div>
     </div>`;
   });

@@ -29,10 +29,12 @@ import {
   glanceTile,
   icon,
   LIST_LIMIT,
+  menuList,
   NOTHING,
   openButton,
   openCard,
   openDuty,
+  opensDrawer,
   renderAlertBanner,
   status,
 } from "./components.ts";
@@ -661,30 +663,34 @@ export function renderReportHtml(
           class="rp-btn rp-btn-sm"
           hx-get="/view"
           hx-target="#app-content"
-          hx-swap="innerHTML"
-          data-busy-label="${m.refreshing}"
         >
           ${icon("refresh")}<span>${m.refresh}</span>
         </button>
         <button
           type="button"
+          id="open-follow"
           class="rp-btn rp-btn-sm"
-          hx-get="/forms/follow"
-          hx-target="#drawer-slot"
+          ${opensDrawer("/forms/follow")}
         >
           ${icon("bell")}<span>${m.notify}</span>
         </button>
-        <details class="rp-menu">
-          <summary class="rp-btn rp-btn-sm">
-            ${m.manage}<span class="rp-caret-down" aria-hidden="true"></span>
-          </summary>
-          <div class="rp-menu-list">${manageItems}</div>
-        </details>
+        <button
+          type="button"
+          id="menu-manage-button"
+          class="rp-btn rp-btn-sm"
+          popovertarget="menu-manage"
+        >
+          ${m.manage}<span class="rp-caret-down" aria-hidden="true"></span>
+        </button>
+        ${menuList("menu-manage", manageItems)}
       </div>
     </header>
     ${banner} ${warningsHtml} ${ignoredHtml} ${glanceHtml}
-    <span class="rp-anchor" id="section-pending"></span>
-    <section class="rp-section" data-section-id="pending_decisions">
+    <section
+      class="rp-section"
+      id="section-pending"
+      data-section-id="pending_decisions"
+    >
       <div class="rp-section-header">
         <h2 class="rp-section-title">${m.secPending}</h2>
         <span class="rp-badge tabular"
@@ -693,8 +699,7 @@ export function renderReportHtml(
       </div>
       <div class="rp-section-body">${pendingHtml}</div>
     </section>
-    <span class="rp-anchor" id="section-kgis"></span>
-    <section class="rp-section" data-section-id="kgis">
+    <section class="rp-section" id="section-kgis" data-section-id="kgis">
       <div class="rp-section-header">
         <h2 class="rp-section-title">${m.secKgis}</h2>
         <span class="rp-badge tabular"
@@ -712,7 +717,6 @@ export function renderReportHtml(
       true,
       m,
     )}
-    <span class="rp-anchor" id="section-stopped"></span>
     ${foldSection(
       "stopped_work",
       m.secStopped,
@@ -721,6 +725,7 @@ export function renderReportHtml(
       report.stoppedWork.length === 0,
       true,
       m,
+      "section-stopped",
     )}
     ${foldSection(
       "duty_finished_tasks",

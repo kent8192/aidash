@@ -11,32 +11,27 @@ import { BUNDLED_MEASUREMENT_TOOL } from "../domain/measurement.ts";
 import { attrs, html, joinHtml, SafeHtml } from "../lib/html.ts";
 import { NOTHING } from "./components.ts";
 
+const CLOSES_DRAWER = attrs({ command: "close", commandfor: "drawer" });
+
+/** What fills the page's `<dialog id="drawer">`. */
 export function renderDrawerShell(
   title: string,
   body: SafeHtml,
   m: Messages,
 ): SafeHtml {
-  return html`<div class="rp-drawer-backdrop" data-drawer-close="backdrop">
-    <aside
-      class="rp-drawer"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="rp-drawer-title"
-      lang="${m.lang}"
-      tabindex="-1"
-    >
-      <div class="rp-drawer-header">
-        <h2 class="rp-title" id="rp-drawer-title">${title}</h2>
-        <button
-          type="button"
-          class="rp-btn rp-btn-ghost rp-btn-sm"
-          data-drawer-close="true"
-        >
-          ${m.close}
-        </button>
-      </div>
-      ${body}
-    </aside>
+  return html`<div class="rp-drawer-content" lang="${m.lang}">
+    <div class="rp-drawer-header">
+      <h2 class="rp-title" id="drawer-title">${title}</h2>
+      <button
+        type="button"
+        class="rp-btn rp-btn-ghost rp-btn-sm"
+        ${CLOSES_DRAWER}
+      >
+        ${m.close}
+      </button>
+    </div>
+    <div id="drawer-error" data-aidash-notice></div>
+    ${body}
   </div>`;
 }
 
@@ -54,18 +49,25 @@ export function options(
   );
 }
 
-/** `showWhen` names a field and the values for which this one applies. */
+/**
+ * The choices some fields depend on. `styles.css` hides an element that names
+ * one until its form has it.
+ */
+export type When =
+  | "scope-node"
+  | "period-cumulative"
+  | "method-script"
+  | "method-marketplace"
+  | "mode-selected"
+  | "mode-all";
+
 export function field(
   label: string,
   control: SafeHtml,
   hint = "",
-  showWhen: readonly [string, string] | null = null,
+  when: When | null = null,
 ): SafeHtml {
-  const show = attrs({
-    "data-show-field": showWhen?.[0],
-    "data-show-values": showWhen?.[1],
-  });
-  return html`<label class="rp-field" ${show}
+  return html`<label class="rp-field" ${attrs({ "data-when": when })}
     ><span class="rp-label">${label}</span>${control}${hint
       ? html`<span class="rp-hint">${hint}</span>`
       : ""}</label
@@ -197,7 +199,7 @@ export function measurementFields(
         value="${current.scriptToolVersion ?? BUNDLED_MEASUREMENT_TOOL}"
       />`,
       "",
-      ["measurement_method", "certified_script,aidash_records"],
+      "method-script",
     ),
     field(
       m.fMarketplace,
@@ -207,7 +209,7 @@ export function measurementFields(
         value="${current.marketplaceVersion ?? ""}"
       />`,
       "",
-      ["measurement_method", "marketplace_measurement"],
+      "method-marketplace",
     ),
   ]);
 }
@@ -224,6 +226,7 @@ export const NEW_MEASUREMENT = { measurementMethod: "certified_script" };
 export function targetField(
   m: Messages,
   value: number | null | undefined,
+  first = false,
 ): SafeHtml {
   return field(
     m.fTarget,
@@ -234,6 +237,7 @@ export function targetField(
       step="any"
       value="${value ?? ""}"
       required
+      ${first ? " autofocus" : ""}
     />`,
   );
 }
@@ -291,7 +295,7 @@ export function successorField(
 export function formActions(m: Messages, submit: string): SafeHtml {
   return html`<div class="rp-form-actions">
     <button type="submit" class="rp-btn rp-btn-primary">${submit}</button
-    ><button type="button" class="rp-btn rp-btn-ghost" data-drawer-close="true">
+    ><button type="button" class="rp-btn rp-btn-ghost" ${CLOSES_DRAWER}>
       ${m.cancel}
     </button>
   </div>`;
@@ -299,10 +303,7 @@ export function formActions(m: Messages, submit: string): SafeHtml {
 
 export function carryOverField(m: Messages, canCertify: boolean): SafeHtml {
   return canCertify
-    ? html`<label
-        class="rp-checkbox-row"
-        data-show-field="measurement_method"
-        data-show-values="marketplace_measurement"
+    ? html`<label class="rp-checkbox-row" data-when="method-marketplace"
         ><input type="checkbox" name="carry_over" value="true" /><span
           >${m.carryOver}</span
         ></label
