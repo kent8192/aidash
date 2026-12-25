@@ -1254,7 +1254,12 @@ impl From<Error> for aidash_application::Error {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::OrchestrationUnavailable => Self::OrchestrationUnavailable,
+			Error::OAuthClientSecretsUnavailable => Self::OAuthClientSecretsUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			// A step's error passes through here when its authority ends, and its
+			// settlement names the Provider only while the refusal keeps its type.
+			Error::ProviderRejected { status, reason } => Self::ProviderRejected { status, reason },
 			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },

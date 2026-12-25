@@ -1333,6 +1333,20 @@ pub async fn start_agent_on_node(
 	goal: Option<&str>,
 	agent: &str,
 ) -> Uuid {
+	start_agent_version_on_node(app, token, tenant, title, request, goal, (agent, "1.0.0")).await
+}
+
+/// [`start_agent_on_node`] for the version of an Agent that a test registered.
+#[allow(dead_code)]
+pub async fn start_agent_version_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	(agent, version): (&str, &str),
+) -> Uuid {
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	let (status, opened) = post(
 		app,
@@ -1351,7 +1365,7 @@ pub async fn start_agent_on_node(
 		app,
 		token,
 		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":version}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");

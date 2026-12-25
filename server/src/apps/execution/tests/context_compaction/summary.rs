@@ -346,27 +346,23 @@ async fn open_provider_outage_does_not_record_dispatch_or_consume_summary_allowa
 
 	// Open a shared Provider Outage on the same `small` model via a second Run A.
 	l.replies.lock().unwrap().push_back(Reply::Limited);
-	let (status, created_a) = common::post(
+	let task_a = common::start_agent_version_on_node(
 		&l.app,
 		&l.token,
-		"/api/threads",
-		json!({
-			"title":"Summary outage opener",
-			"request":"Reply",
-			"target":{"id":"research","version":AGENT_VERSION},
-			"target_kind":"agent"
-		}),
+		"acme",
+		"Summary outage opener",
+		"Reply",
+		None,
+		("research", AGENT_VERSION),
 	)
 	.await;
-	assert_eq!(status, 200, "{created_a}");
-	let thread_a = Uuid::parse_str(created_a["id"].as_str().unwrap()).unwrap();
 	let run_a_id =
 		l.f.store
 			.runs(&TEST_FIXTURE)
 			.await
 			.unwrap()
 			.into_iter()
-			.find(|r| r.thread_id == thread_a)
+			.find(|r| r.task_id == task_a)
 			.unwrap()
 			.id;
 	let worker = Harness {
