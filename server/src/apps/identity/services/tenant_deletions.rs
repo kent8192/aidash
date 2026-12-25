@@ -624,6 +624,9 @@ async fn retire_plan_connections(
 		&& service.retire_tenant(outside, tenant).await.is_err()
 	{
 		tracing::warn!("OAuth Connections of a deleted Tenant were not all retired");
+		if !outside.is_usable() {
+			return;
+		}
 	}
 	let Some(service) = &f.store.plan_connections else {
 		return;

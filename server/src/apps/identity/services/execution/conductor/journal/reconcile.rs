@@ -187,6 +187,9 @@ async fn reconcile_cards(
 		};
 		after = Some(*last);
 		sweep_cards(outside, f, cards).await;
+		outside
+			.require_disposed("the next pass")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 	}
 }
 
@@ -196,6 +199,9 @@ async fn sweep_cards(
 	cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>,
 ) {
 	for (card, tenant, updated_at) in cards {
+		if !outside.is_usable() {
+			break;
+		}
 		let report = chrono::Utc::now() - updated_at
 			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
 		let result = async {

@@ -587,11 +587,15 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 		control.snapshot.release.notify_one();
 		holder
 	};
+	let outbox_task = tokio::spawn({
+		let store = rig.store.clone();
+		async move {
+			test_root(async |outside| outbox::run_layer_now(outside, &store, layer).await).await
+		}
+	});
 	let (holder, result) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(
-			hold,
-			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
-		)
+		let (holder, joined) = tokio::join!(hold, outbox_task);
+		(holder, joined.unwrap())
 	})
 	.await
 	.unwrap();
@@ -642,11 +646,15 @@ async fn sweep_late_snapshot_cannot_acknowledge_a_new_delivery_lease(
 		control.snapshot.release.notify_one();
 		replacement
 	};
+	let outbox_task = tokio::spawn({
+		let store = rig.store.clone();
+		async move {
+			test_root(async |outside| outbox::run_layer_now(outside, &store, layer).await).await
+		}
+	});
 	let (replacement, delivery) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(
-			handover,
-			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
-		)
+		let (replacement, joined) = tokio::join!(handover, outbox_task);
+		(replacement, joined.unwrap())
 	})
 	.await
 	.unwrap();
@@ -741,11 +749,15 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 		control.snapshot.release.notify_one();
 		committed
 	};
+	let outbox_task = tokio::spawn({
+		let store = rig.store.clone();
+		async move {
+			test_root(async |outside| outbox::run_layer_now(outside, &store, layer).await).await
+		}
+	});
 	let (committed, delivery) = timeout(CONCURRENT_TIMEOUT, async {
-		tokio::join!(
-			restart,
-			test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
-		)
+		let (committed, joined) = tokio::join!(restart, outbox_task);
+		(committed, joined.unwrap())
 	})
 	.await
 	.unwrap();
