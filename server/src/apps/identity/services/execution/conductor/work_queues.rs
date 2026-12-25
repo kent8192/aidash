@@ -10089,7 +10089,7 @@ mod tests {
 			authors.map(|author| StartingInput {
 				request: None,
 				author: Some(author),
-				text: "same".into(),
+				text: render_quoted(&[NoticeText::agent("same")]),
 			})
 		);
 		assert!(
@@ -10260,7 +10260,7 @@ mod tests {
 		let ids = |paths: &[&str], pattern: &str| {
 			glob_items(pattern, || paths.iter().copied())
 				.map(|items| items.into_iter().map(|i| i.instruction).collect::<Vec<_>>())
-				.map_err(|error| error.to_string())
+				.map_err(|error| error.words())
 		};
 		let layer = ids(
 			&["shared/b.md", "shared/a.md", "notes.txt"],

@@ -802,8 +802,8 @@ mod tests {
 		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
 		assert!(matches!(refused, Error::ToolRefused(_)), "{refused:?}");
 		assert!(
-			format!("{refused:?}").contains("uncertain_call=\"k1\""),
-			"{refused}"
+			refused.words().contains("uncertain_call=\"k1\""),
+			"{refused:?}"
 		);
 		let confirmed = BTreeMap::from([(
 			"k1".to_owned(),
@@ -831,7 +831,7 @@ mod tests {
 			&confirmed,
 		)
 		.unwrap_err()
-		.to_string();
+		.words();
 		assert!(refused.contains("uncertain_call=\"k2\""), "{refused}");
 		assert!(!refused.contains("k1"), "{refused}");
 	}
