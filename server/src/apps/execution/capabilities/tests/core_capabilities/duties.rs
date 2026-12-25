@@ -7378,14 +7378,12 @@ async fn changes_of_one_delayed_event_wait_at_its_key_and_not_behind_the_quota(
 	intake_fixtures::set_retained_bytes_limit(&c, Some(baseline + 4096)).await;
 	let hold_quota = async || {
 		let mut held = c.f.store.pool.fixture_driver().begin().await.unwrap();
-		sqlx::query("INSERT INTO core_quotas (tenant) VALUES ('acme') ON CONFLICT DO NOTHING")
-			.execute(&mut *held)
-			.await
-			.unwrap();
-		sqlx::query("SELECT tenant FROM core_quotas WHERE tenant = 'acme' FOR UPDATE")
-			.execute(&mut *held)
-			.await
-			.unwrap();
+		sqlx::query(
+			"INSERT INTO core_quotas (tenant) VALUES ('acme') ON CONFLICT (tenant) DO UPDATE SET tenant = EXCLUDED.tenant",
+		)
+		.execute(&mut *held)
+		.await
+		.unwrap();
 		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
 			.fetch_one(&mut *held)
 			.await
