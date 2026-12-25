@@ -9,12 +9,16 @@ pub(super) fn migration() -> Migration {
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "duties".into(),
-			column: ColumnDefinition::new("conductor", FieldType::Boolean).with_not_null(true),
+			column: ColumnDefinition::new("conductor", FieldType::Boolean)
+				.with_not_null(true)
+				.with_default(Some("false".into())),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
 			table: "duty_ticks".into(),
-			column: ColumnDefinition::new("conductor", FieldType::Boolean).with_not_null(true),
+			column: ColumnDefinition::new("conductor", FieldType::Boolean)
+				.with_not_null(true)
+				.with_default(Some("false".into())),
 			mysql_options: None,
 		})
 		.add_operation(Operation::AddColumn {
