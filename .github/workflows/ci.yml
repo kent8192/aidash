@@ -2,15 +2,27 @@ name: CI
 on:
   workflow_call:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  # Release CI reuses these jobs for develop pushes. Keep its development runs
-  # in one slot while application PRs retain their independent groups.
-  group: ci-${{ startsWith(github.ref, 'refs/heads/develop/') && 'develop' || github.ref }}
+  # Always key pull_request runs by PR number, never github.ref, so PR runs can
+  # never enter ci-develop or cancel Release CI. Metadata-only PR edits use an
+  # isolated no-op group and skip every job without publishing CI Success, while
+  # base-branch retargets enter ci-pr-<n> to run replacement validation (ADR 0264).
+  group: >-
+    ${{
+      github.event_name == 'pull_request' &&
+      (
+        (github.event.action == 'edited' && github.event.changes.base == null) &&
+        format('ci-pr-noop-{0}', github.run_id) ||
+        format('ci-pr-{0}', github.event.pull_request.number)
+      ) ||
+      (startsWith(github.ref, 'refs/heads/develop/') && 'ci-develop' || format('ci-{0}', github.ref))
+    }}
   cancel-in-progress: true
 env:
   RUSTC_WRAPPER: ""
@@ -21,6 +33,7 @@ env:
 jobs:
   scope:
     name: CI scope and release verification
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -29,53 +42,94 @@ jobs:
       checks: read
       pull-requests: read
     outputs:
-      mode: ${{ steps.scope.outputs.mode }}
+      mode: ${{ steps.release_check.outputs.release_mode || steps.scope.outputs.mode }}
+      required_jobs: ${{ steps.scope.outputs.required_jobs || '[]' }}
+      rust_partitions: ${{ steps.scope.outputs.rust_partitions || '["foundation"]' }}
+      rust_partitions_csv: ${{ steps.scope.outputs.rust_partitions_csv || '' }}
+      with_coverage: ${{ steps.scope.outputs.with_coverage || 'false' }}
+      run_gcp_infrastructure: ${{ steps.scope.outputs.run_gcp_infrastructure || 'false' }}
+      run_lint: ${{ steps.scope.outputs.run_lint || 'false' }}
+      run_rust_lint: ${{ steps.scope.outputs.run_rust_lint || 'false' }}
+      run_build_server_release: ${{ steps.scope.outputs.run_build_server_release || 'false' }}
+      run_collaboration_ui: ${{ steps.scope.outputs.run_collaboration_ui || 'false' }}
+      run_runner_rust: ${{ steps.scope.outputs.run_runner_rust || 'false' }}
+      run_isolated_runner: ${{ steps.scope.outputs.run_isolated_runner || 'false' }}
+      run_build_rust_tests: ${{ steps.scope.outputs.run_build_rust_tests || 'false' }}
+      run_rust_tests: ${{ steps.scope.outputs.run_rust_tests || 'false' }}
+      run_rust_coverage: ${{ steps.scope.outputs.run_rust_coverage || 'false' }}
+      run_infrastructure_tests: ${{ steps.scope.outputs.run_infrastructure_tests || 'false' }}
+      run_licensing: ${{ steps.scope.outputs.run_licensing || 'false' }}
+      run_enterprise: ${{ steps.scope.outputs.run_enterprise || 'false' }}
+      run_enterprise_web: ${{ steps.scope.outputs.run_enterprise_web || 'false' }}
+      run_marketplace_web: ${{ steps.scope.outputs.run_marketplace_web || 'false' }}
+      run_authentication_web: ${{ steps.scope.outputs.run_authentication_web || 'false' }}
+      run_standalone_services: ${{ steps.scope.outputs.run_standalone_services || 'false' }}
+      run_standalone_containers: ${{ steps.scope.outputs.run_standalone_containers || 'false' }}
+      run_bruno: ${{ steps.scope.outputs.run_bruno || 'false' }}
+      run_acceptance: ${{ steps.scope.outputs.run_acceptance || 'false' }}
+      run_browser: ${{ steps.scope.outputs.run_browser || 'false' }}
     steps:
-      - name: Select full CI or exact release verification
-        id: scope
+      - name: Detect protected main or release verification mode before checkout
+        id: release_check
         env:
-          CI_MODE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) && 'release' || 'full' }}
-        run: printf 'mode=%s\n' "$CI_MODE" >> "$GITHUB_OUTPUT"
+          RELEASE_MODE: ${{ github.ref == 'refs/heads/main' && 'main' || (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) && 'release' || '' }}
+        run: |
+          printf 'release_mode=%s\n' "$RELEASE_MODE" >> "$GITHUB_OUTPUT"
+          printf 'is_release=%s\n' "$([[ -n "$RELEASE_MODE" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Check out the protected verification code
-        if: steps.scope.outputs.mode != 'full'
+        if: steps.release_check.outputs.is_release == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.repository.default_branch || github.sha }}
           persist-credentials: false
       - name: Verify the original CI and unchanged release tree
-        if: steps.scope.outputs.mode != 'full'
+        if: steps.release_check.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_MODE: ${{ steps.scope.outputs.mode }}
+          CI_MODE: ${{ steps.release_check.outputs.release_mode }}
           DEVELOP_BRANCH: ${{ fromJSON(vars.AIDASH_GCP_CONFIG || '{}').develop_branch }}
           RELEASE_APP_BOT_LOGIN: ${{ fromJSON(vars.AIDASH_GCP_CONFIG || '{}').release_app_bot_login }}
         run: python3 enterprise/infra/gcp/control/releases.py verify-ci
       # Every other job waits for this one, so these seconds-long checks stop a
       # broken change before the heavy jobs start (#1200). Keep this job within
       # 3 minutes; a slower check belongs at the end of the Trunk job.
-      - name: Check out the change for the static checks
-        if: steps.scope.outputs.mode == 'full'
+      - name: Check out the change for scope classification and static checks
+        if: steps.release_check.outputs.is_release == 'false'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the static checks
-        if: steps.scope.outputs.mode == 'full'
-        run: python3 -m unittest scripts/test_static_checks.py
+          fetch-depth: 2
+      - name: Compute CI mode, required jobs, and Rust test partitions
+        id: scope
+        if: steps.release_check.outputs.is_release == 'false'
+        env:
+          PR_DRAFT: ${{ github.event.pull_request.draft == true }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_BASE_CHANGED: ${{ github.event.changes.base != null }}
+          PR_BASE_SHA: HEAD^1
+          PR_HEAD_SHA: HEAD
+          DEVELOP_DESKTOP_CI: ${{ startsWith(github.ref, 'refs/heads/develop/') && github.event.repository.private == false }}
+        run: python3 scripts/ci_scope.py
+      - name: Test the static checks and CI scope contracts
+        if: steps.release_check.outputs.is_release == 'false'
+        run: |
+          python3 -m unittest scripts/test_static_checks.py
+          python3 -m unittest scripts/test_ci_scope.py scripts/test_ci_success_aggregate.py
       - name: Verify the offline Native cache protocol
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.release_check.outputs.is_release == 'false'
         run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
       - name: Check the transaction trial decisions and Work Queue fixture
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.release_check.outputs.is_release == 'false'
         run: |
           python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
           python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
       - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
-        if: steps.scope.outputs.mode == 'full'
+        if: steps.release_check.outputs.is_release == 'false'
         run: python3 scripts/static_checks.py all
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_gcp_infrastructure == 'true'
     uses: ./.github/workflows/gcp-check.yml
   desktop:
     name: Development desktop validation
@@ -87,7 +141,7 @@ jobs:
   lint:
     name: Trunk
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped' || needs.scope.outputs.mode == 'lightweight') && needs.scope.outputs.run_lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -107,7 +161,7 @@ jobs:
   rust-lint:
     name: Rust Clippy (${{ matrix.workspace }})
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_rust_lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -138,6 +192,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Free runner disk and add swap for server Clippy
+        if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
+        run: |
+          scripts/free-ci-runner-disk.sh
+          scripts/setup-ci-swap.sh
       - name: Install the native gRPC build prerequisite
         if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
         run: scripts/install-ci-protoc.sh
@@ -147,6 +206,9 @@ jobs:
           shared-key: rust-clippy
           key: ${{ matrix.workspace }}
           workspaces: "${{ matrix.directory }} -> target"
+      - name: Verify swap and disk reserve after cache restore
+        if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
+        run: scripts/setup-ci-swap.sh --verify
       - name: Install existing desktop system dependencies
         if: matrix.workspace == 'desktop'
         run: |
@@ -155,8 +217,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Keep the backend server library and test targets from compiling together.
-          if [[ '${{ matrix.workspace }}' == backend ]]; then
+          # Keep the backend and enterprise server library and test targets from compiling together (ADR 0264).
+          if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
           fi
@@ -164,25 +226,74 @@ jobs:
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
         run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
+  build-server-release:
+    name: Build shared server binaries
+    needs: scope
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_server_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      # Serialize the server build on 16 GiB hosted runners (ADR 0264, #1865).
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/setup-ci-swap.sh
+      - name: Install the native gRPC build prerequisite
+        run: scripts/install-ci-protoc.sh
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: server-release
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
+        run: |
+          scripts/measure-server-rustc.py cargo build --locked --release -p aidash-server --bin aidash --bin manage
+          release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
+          mkdir -p ci-server-release
+          cp "$release/aidash" "$release/manage" ci-server-release/
+          printf '%s\n' '${{ github.sha }}' > ci-server-release/BUILD_SHA
+          (cd ci-server-release && sha256sum aidash manage > SHA256SUMS)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-release-binaries
+          path: ci-server-release/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
   collaboration-ui:
     name: Collaboration browser tests
-    needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    needs: [scope, build-server-release]
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_collaboration_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: server-release-binaries
+          merge-multiple: true
+          path: ci-server-release
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci --prefix web
-      - run: npm run build --prefix web
+      - name: Export OpenAPI contract with shared manage binary and build web assets
+        env:
+          AIDASH_MANAGE_BINARY: ${{ github.workspace }}/ci-server-release/manage
+        run: npm run build --prefix web
       - run: scripts/install-browser.sh
       - run: npm run test:graph --prefix web && npm run test:collaboration --prefix web && npm run test:file-preview --prefix web && npm run test:research --prefix web
       - run: npm run test:ui --prefix web -- --reporter=list,json
@@ -200,7 +311,7 @@ jobs:
   runner-rust:
     name: Runner Rust workspace
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_runner_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -245,7 +356,7 @@ jobs:
   isolated-runner:
     name: Isolated Runner integration tests
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_isolated_runner == 'true'
     runs-on: ubuntu-latest
     # A serial cold build precedes the 140-minute capability run (run 49440555409).
     timeout-minutes: 300
@@ -264,6 +375,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/setup-ci-swap.sh
       - run: scripts/install-ci-protoc.sh
       - name: Repeat concurrent file calls during verification
         if: github.event_name == 'pull_request'
@@ -290,30 +402,281 @@ jobs:
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
-  rust-tests:
+  build-rust-tests:
+    name: Build shared Rust test archives
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
+    runs-on: ubuntu-latest
+    # Compiles aidash_server once and streams per-partition archives to keep
+    # peak disk bounded by a single partition's test binaries (ADR 0264).
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "1"
+      AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+      AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk and add swap for shared Rust test builds
+        run: |
+          scripts/free-ci-runner-disk.sh
+          scripts/setup-ci-swap.sh
+      - name: Install the native gRPC build prerequisite
+        run: scripts/install-ci-protoc.sh
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: rust-tests-shared
+          key: ${{ needs.scope.outputs.with_coverage == 'true' && 'cov' || 'plain' }}
+          workspaces: |
+            . -> target/llvm-cov
+            . -> target/ci-archive
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Install coverage tool when full coverage is enabled
+        if: needs.scope.outputs.with_coverage == 'true'
+        run: |
+          command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
+          cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
+      - name: Verify cross-crate coverage collection
+        if: needs.scope.outputs.with_coverage == 'true' && contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
+        run: python3 scripts/test_rust_test_partitions.py
+      # Stream each selected partition: build -> bundle -> upload -> delete archive
+      # and test executables while keeping aidash_server's compiled rlib cached.
+      - name: Build foundation partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
+          mkdir -p ci-partition-foundation
+          mv rust-tests-foundation.tar.gz ci-partition-foundation/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-foundation/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-foundation/
+            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz cargo-llvm-cov > rust-tests-foundation.sha256)
+          else
+            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz > rust-tests-foundation.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
+        with:
+          name: rust-tests-foundation
+          path: ci-partition-foundation/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean foundation staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
+        run: rm -rf ci-partition-foundation
+
+      - name: Build server-unit partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
+          mkdir -p ci-partition-server-unit
+          mv rust-tests-server-unit.tar.gz ci-partition-server-unit/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-server-unit/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-server-unit/
+            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz cargo-llvm-cov > rust-tests-server-unit.sha256)
+          else
+            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz > rust-tests-server-unit.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
+        with:
+          name: rust-tests-server-unit
+          path: ci-partition-server-unit/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean server-unit staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
+        run: rm -rf ci-partition-server-unit
+
+      - name: Build identity partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-archive --clean-test-binaries
+          mkdir -p ci-partition-identity
+          mv rust-tests-identity.tar.gz ci-partition-identity/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-identity/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-identity/
+            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz cargo-llvm-cov > rust-tests-identity.sha256)
+          else
+            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz > rust-tests-identity.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
+        with:
+          name: rust-tests-identity
+          path: ci-partition-identity/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean identity staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
+        run: rm -rf ci-partition-identity
+
+      - name: Build execution partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
+          mkdir -p ci-partition-execution
+          mv rust-tests-execution.tar.gz ci-partition-execution/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-execution/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-execution/
+            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz cargo-llvm-cov > rust-tests-execution.sha256)
+          else
+            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz > rust-tests-execution.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
+        with:
+          name: rust-tests-execution
+          path: ci-partition-execution/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean execution staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
+        run: rm -rf ci-partition-execution
+
+      - name: Build persistence partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition persistence --build-archive --clean-test-binaries
+          mkdir -p ci-partition-persistence
+          mv rust-tests-persistence.tar.gz ci-partition-persistence/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-persistence/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-persistence/
+            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz cargo-llvm-cov > rust-tests-persistence.sha256)
+          else
+            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz > rust-tests-persistence.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
+        with:
+          name: rust-tests-persistence
+          path: ci-partition-persistence/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean persistence staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
+        run: rm -rf ci-partition-persistence
+
+      - name: Build collaboration partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition collaboration --build-archive --clean-test-binaries
+          mkdir -p ci-partition-collaboration
+          mv rust-tests-collaboration.tar.gz ci-partition-collaboration/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-collaboration/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-collaboration/
+            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz cargo-llvm-cov > rust-tests-collaboration.sha256)
+          else
+            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz > rust-tests-collaboration.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
+        with:
+          name: rust-tests-collaboration
+          path: ci-partition-collaboration/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean collaboration staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
+        run: rm -rf ci-partition-collaboration
+
+      - name: Build federation partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
+          mkdir -p ci-partition-federation
+          mv rust-tests-federation.tar.gz ci-partition-federation/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-federation/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-federation/
+            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz cargo-llvm-cov > rust-tests-federation.sha256)
+          else
+            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz > rust-tests-federation.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
+        with:
+          name: rust-tests-federation
+          path: ci-partition-federation/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean federation staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
+        run: rm -rf ci-partition-federation
+
+      - name: Build knowledge-marketplace partition archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
+        run: |
+          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition knowledge-marketplace --build-archive --clean-test-binaries
+          mkdir -p ci-partition-knowledge-marketplace
+          mv rust-tests-knowledge-marketplace.tar.gz ci-partition-knowledge-marketplace/
+          printf '%s\n' '${{ github.sha }}' > ci-partition-knowledge-marketplace/BUILD_SHA
+          if [[ -x ./cargo-llvm-cov ]]; then
+            cp ./cargo-llvm-cov ci-partition-knowledge-marketplace/
+            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz cargo-llvm-cov > rust-tests-knowledge-marketplace.sha256)
+          else
+            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz > rust-tests-knowledge-marketplace.sha256)
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
+        with:
+          name: rust-tests-knowledge-marketplace
+          path: ci-partition-knowledge-marketplace/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
+      - name: Clean knowledge-marketplace staging archive
+        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
+        run: rm -rf ci-partition-knowledge-marketplace
+  rust-tests:
+    needs: [scope, build-rust-tests]
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_rust_tests == 'true'
     strategy:
       fail-fast: false
       matrix:
-        partition:
-          [
-            foundation,
-            server-unit,
-            identity,
-            execution,
-            persistence,
-            collaboration,
-            federation,
-            knowledge-marketplace,
-          ]
+        partition: ${{ fromJSON(needs.scope.outputs.rust_partitions) }}
     uses: ./.github/workflows/rust-partition.yml
     with:
       partition: ${{ matrix.partition }}
+      coverage: ${{ needs.scope.outputs.with_coverage == 'true' }}
   rust-coverage:
     name: Rust coverage upload
     needs: [scope, rust-tests]
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_rust_coverage == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -359,17 +722,20 @@ jobs:
   enterprise:
     name: Enterprise workspace
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/setup-ci-swap.sh
       - name: Install the native gRPC build prerequisite
         run: scripts/install-ci-protoc.sh
       - run: rustup show active-toolchain
@@ -377,6 +743,8 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       # The GCIP sign-in tests run the Community server's PostgreSQL fixtures,
       # with the environment scripts/test-rust.sh gives Community's.
       - name: Build and test the Enterprise build
@@ -392,16 +760,19 @@ jobs:
   enterprise-web:
     name: Enterprise web
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_enterprise_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/setup-ci-swap.sh
       - name: Install the native gRPC build prerequisite
         run: scripts/install-ci-protoc.sh
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -415,6 +786,8 @@ jobs:
         with:
           shared-key: enterprise
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - name: Export the Enterprise API contract and generate its client
         run: npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
@@ -433,7 +806,7 @@ jobs:
   marketplace-web:
     name: Standalone marketplace Pages contracts
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_marketplace_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -449,10 +822,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: ../../scripts/setup-ci-swap.sh
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: standalone-pages-marketplace
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
       - name: Install Rust Pages build tools
@@ -483,7 +859,7 @@ jobs:
   authentication-web:
     name: Standalone auth Pages contracts
     needs: [scope, marketplace-web]
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_authentication_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -499,10 +875,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: ../../scripts/setup-ci-swap.sh
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: standalone-pages-auth
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
       - name: Install Rust Pages build tools
@@ -537,7 +916,7 @@ jobs:
   standalone-services:
     name: Standalone native service acceptance
     needs: [scope, authentication-web, marketplace-web]
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_services == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -549,11 +928,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: scripts/setup-ci-swap.sh
       - run: scripts/install-ci-protoc.sh
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: standalone-services
           workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: authentication-pages-build
@@ -575,7 +957,7 @@ jobs:
   standalone-containers:
     name: Standalone container acceptance
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_containers == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # Keep Docker's Rust/WASM build storage separate from the native Cargo job.
@@ -588,7 +970,7 @@ jobs:
   infrastructure-tests:
     name: Infrastructure contract tests
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_infrastructure_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -600,7 +982,12 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_core_capability_evidence.py
       - run: python3 -m unittest discover -s scripts -p test_golden_path.py
       - run: python3 -m unittest discover -s scripts -p test_local_k8s_credentials.py
+      - run: python3 -m unittest discover -s scripts -p test_ci_scope.py
       - run: python3 -m unittest discover -s scripts -p test_ci_success_aggregate.py
+      - run: python3 -m unittest discover -s scripts -p test_prune_ci_queue.py
+      - run: python3 -m unittest discover -s scripts -p test_setup_ci_swap.py
+      - run: python3 -m unittest discover -s scripts -p test_admin_merge.py
+      - run: python3 -m unittest discover -s scripts -p test_artifact_restore.py
       - run: python3 -m unittest discover -s scripts -p test_develop_red.py
       - run: python3 -m unittest discover -s scripts -p test_measure_server_rustc.py
       - run: python3 -m unittest discover -s scripts -p test_e2e_coverage_gate.py
@@ -664,7 +1051,7 @@ jobs:
   licensing:
     name: Licensing
     needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_licensing == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -724,27 +1111,30 @@ jobs:
           if-no-files-found: error
   acceptance:
     name: Federation tests
-    needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    needs: [scope, build-server-release]
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_acceptance == 'true'
     runs-on: ubuntu-latest
-    # Cold builds and crash recovery precede the serial golden path scenarios.
+    # Crash recovery and serial golden path scenarios reuse the shared release binaries.
     timeout-minutes: 360
-    env:
-      # Serialize the server build; see the isolated-runner job.
-      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: server-release-binaries
+          merge-multiple: true
+          path: ci-server-release
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: rustup show active-toolchain
       - name: Test scoped and legacy federation, Worker crashes and the Chromium golden path goal
+        env:
+          AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -757,27 +1147,30 @@ jobs:
             web/test-results/
   browser:
     name: Browser tests
-    needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    needs: [scope, build-server-release]
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_browser == 'true'
     runs-on: ubuntu-latest
     # A golden path failure must not hide the browser suite, so it runs against the setup alone.
     timeout-minutes: 360
-    env:
-      # Serialize the server build; see the isolated-runner job.
-      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: server-release-binaries
+          merge-multiple: true
+          path: ci-server-release
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: rustup show active-toolchain
       - name: Test the dashboard in Chromium against freshly set up Nodes
+        env:
+          AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: scripts/test-acceptance.sh --browser-suite
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -790,39 +1183,41 @@ jobs:
             web/test-results/
   bruno:
     name: Bruno API contracts
-    needs: scope
-    if: needs.scope.outputs.mode == 'full'
+    needs: [scope, build-server-release]
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_bruno == 'true'
     env:
       COMPOSE_FILE: tests/fixtures/compose.yaml
       COMPOSE_PROJECT_NAME: aidash-bruno
-      # Serialize the server build; see the isolated-runner job.
-      CARGO_BUILD_JOBS: "1"
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: server-release-binaries
+          merge-multiple: true
+          path: ci-server-release
+      - name: Verify or rebuild shared release binaries for this exact SHA
+        run: scripts/restore-server-release.sh ci-server-release '${{ github.sha }}'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: production-http
       - name: Render and validate every route, scenario and sanitized evidence requirement
         run: |
           python3 scripts/bruno_contracts.py
           python3 scripts/test_bruno_contracts.py
       - name: Start real PostgreSQL and JetStream fixtures
         run: |
-          export AIDASH_TEST_PKI="$(mktemp -d)"
+          AIDASH_TEST_PKI="$(mktemp -d)"
+          export AIDASH_TEST_PKI
           echo "AIDASH_TEST_PKI=$AIDASH_TEST_PKI" >> "$GITHUB_ENV"
           python3 scripts/workload_fixture.py "$AIDASH_TEST_PKI"
           docker compose up --build -d --wait postgres nats
       - name: Run every HTTP scenario through the native management server
+        env:
+          AIDASH_RELEASE_DIR: ${{ github.workspace }}/ci-server-release
         run: npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -835,7 +1230,7 @@ jobs:
         if: always()
         run: docker compose down -v
   success:
-    name: CI Success
+    name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) && 'CI No-op (metadata edit)' || 'CI Success' }}
     needs:
       [
         scope,
@@ -843,9 +1238,11 @@ jobs:
         desktop,
         lint,
         rust-lint,
+        build-server-release,
         collaboration-ui,
         runner-rust,
         isolated-runner,
+        build-rust-tests,
         rust-tests,
         rust-coverage,
         infrastructure-tests,
@@ -862,12 +1259,16 @@ jobs:
       ]
     # `always()` stays true after cancellation, so a run superseded by a newer head
     # kept this job queued. `!cancelled()` still runs after failed or skipped
-    # prerequisites. Only verified releases may skip the full suite below.
-    if: ${{ !cancelled() }}
+    # prerequisites. GitHub treats a skipped required job as passing, so
+    # lightweight runs (Draft/stacked PRs) MUST execute this job and fail
+    # explicitly rather than skipping. Title/body-only PR edits skip under a
+    # distinct non-required job name so they never publish or overwrite the
+    # `CI Success` check context (ADR 0264).
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require full CI or authenticated release verification
+      - name: Require full CI, exact scoped PR CI, or authenticated release verification
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           DEVELOP_DESKTOP_CI: ${{ startsWith(github.ref, 'refs/heads/develop/') && github.event.repository.private == false }}
@@ -877,12 +1278,33 @@ jobs:
           import os
           needs = json.loads(os.environ["NEEDS_JSON"])
           scope = needs.pop("scope", {})
-          mode = scope.get("outputs", {}).get("mode")
-          if scope.get("result") != "success" or mode not in {"full", "release", "main"} or not needs:
+          outputs = scope.get("outputs", {})
+          mode = outputs.get("mode")
+          if scope.get("result") != "success":
               raise SystemExit("CI scope and release verification did not succeed")
+          if mode == "lightweight":
+              raise SystemExit(
+                  "Lightweight PR checks ran, but CI Success requires a ready PR targeting develop/** or main (ADR 0264)."
+              )
+          if mode not in {"full", "scoped", "release", "main"} or not needs:
+              raise SystemExit(f"CI scope mode not merge-eligible: {mode!r}")
+          if mode == "scoped":
+              raw_required = outputs.get("required_jobs")
+              if not raw_required:
+                  raise SystemExit("Scoped CI must declare required_jobs")
+              required_set = set(json.loads(raw_required))
+              if not required_set or not required_set.issubset(needs.keys()):
+                  raise SystemExit(f"Scoped CI required_jobs invalid: {sorted(required_set)}")
+          else:
+              required_set = None
           failed = {}
           for name, job in needs.items():
-              required = mode == "full" and (name != "desktop" or os.environ["DEVELOP_DESKTOP_CI"] == "true")
+              if mode == "full":
+                  required = name != "desktop" or os.environ["DEVELOP_DESKTOP_CI"] == "true"
+              elif mode == "scoped":
+                  required = name in required_set
+              else:
+                  required = False
               if job["result"] != ("success" if required else "skipped"):
                   failed[name] = job["result"]
           if failed:
