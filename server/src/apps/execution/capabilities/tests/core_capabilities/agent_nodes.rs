@@ -1006,7 +1006,11 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 	let budget = over_soft_limit(&c, "total").await;
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	c.f.config.smtp = Some(smtp(listener.local_addr().unwrap().port()));
-	let mut sending = Box::pin(test_root(async |outside| notice_pass(outside, &c.f).await));
+	// Another replica's pass has a root of its own, so it runs on a task of its own.
+	let mut sending = tokio::spawn({
+		let f = c.f.clone();
+		async move { test_root(async |outside| notice_pass(outside, &f).await).await }
+	});
 	// A TCP connection has opened, but the peer has sent no SMTP greeting.
 	let (connection, _) = timeout(Duration::from_secs(10), async {
 		tokio::select! {
@@ -1027,7 +1031,8 @@ async fn a_soft_limit_mail_is_retried_after_the_sending_replica_stops(
 		0,
 		"the claim is still leased"
 	);
-	drop(sending);
+	sending.abort();
+	assert!(sending.await.unwrap_err().is_cancelled());
 	drop(connection);
 	let pool = c.f.store.pool.fixture_driver();
 	let sent = Query::select()
