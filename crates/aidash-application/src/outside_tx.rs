@@ -141,7 +141,6 @@ impl Deadline {
 		let _limit = tracking::Limit::enter(
 			self.owner,
 			tokio::time::Instant::now() + self.limit,
-			held,
 			self.stage.clone(),
 		);
 		let mut work = Box::pin(work);
@@ -177,6 +176,8 @@ impl Deadline {
 /// passed, so that the exchange does not go on to send. The database adapter
 /// calls it after it ended a transaction: work that opened one inside an
 /// exchange goes on in the same poll, before its [`Deadline`] can look again.
+/// A transaction that a sibling task still holds keeps the [`Deadline`] waiting,
+/// but does not let this task send.
 pub async fn exchange_may_continue() {
 	if tracking::exchange_expired(tracking::current()) {
 		std::future::pending::<()>().await;
@@ -216,23 +217,38 @@ impl Drop for OwnerScope {
 /// One database transaction the current owner holds, whichever way its caller
 /// opened it. A credential source or a Secret Store opens its own transaction
 /// inside an exchange, where the loan does not know of it; a [`Deadline`] waits
-/// for this one too. The database adapter holds it from `BEGIN` until the
-/// transaction ended or its cleanup was handed over.
+/// for this one too, also when a child task of its work opened it. The database
+/// adapter holds it from `BEGIN` until the transaction ended or its cleanup was
+/// handed over.
 pub struct OpenTransaction {
-	owner: tracking::Owner,
+	owners: Vec<tracking::Owner>,
 }
 
 impl OpenTransaction {
 	pub fn enter() -> Self {
-		let owner = tracking::current();
-		tracking::open_transaction(owner);
-		Self { owner }
+		Self {
+			owners: tracking::open_transaction(tracking::current()),
+		}
 	}
 }
 
 impl Drop for OpenTransaction {
 	fn drop(&mut self) {
-		tracking::close_transaction(self.owner);
+		tracking::close_transaction(&self.owners);
+	}
+}
+
+/// The deadlines that cover a child about to be spawned. Read on the caller's
+/// task, and entered on the child's.
+pub(crate) struct CallerDeadlines(Vec<tracking::Caller>);
+
+impl CallerDeadlines {
+	pub(crate) fn current() -> Self {
+		Self(tracking::limits_over(tracking::current()))
+	}
+
+	pub(crate) fn enter(self) -> impl Drop + Send {
+		tracking::Child::enter(self.0)
 	}
 }
 
@@ -478,7 +494,8 @@ impl OutsideTx {
 		.await
 	}
 
-	/// Whether a [`Self::deadline`] over the current work has passed. Work that
+	/// Whether a [`Self::deadline`] over the current work, or over the work this
+	/// task does a part of, has passed. Work that
 	/// recorded what it is about to send takes that record back when it has,
 	/// because the exchange will not start.
 	pub fn deadline_passed(&self) -> bool {
@@ -646,7 +663,7 @@ impl OutsideTx {
 mod tracking {
 	use std::{
 		collections::{HashMap, HashSet},
-		sync::{Arc, LazyLock, Mutex},
+		sync::{Arc, LazyLock, Mutex, Weak},
 	};
 	#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 	pub(super) enum Owner {
@@ -674,14 +691,100 @@ mod tracking {
 		active: HashSet<Owner>,
 		owner_scopes: HashMap<Owner, usize>,
 		poisoned: HashMap<Owner, PoisonEntry>,
-		transactions: HashMap<Owner, usize>,
-		limits: HashMap<Owner, Vec<Limited>>,
+		transactions: HashMap<Owner, Transactions>,
+		limits: HashMap<Owner, Vec<Arc<Limited>>>,
+		/// The callers whose deadline covers a child task.
+		callers: HashMap<Owner, Vec<Caller>>,
+	}
+
+	/// The open transactions of one owner.
+	#[derive(Default)]
+	struct Transactions {
+		/// Those the owner opened itself. They decide whether it may send.
+		own: usize,
+		/// Those and the ones of its children. A deadline waits for all of them.
+		all: usize,
+	}
+
+	impl State {
+		/// `owner` and the callers whose deadline still covers it.
+		fn covering(&self, owner: Owner) -> Vec<Owner> {
+			let callers = self.callers.get(&owner).into_iter().flatten();
+			let callers = callers.filter(|caller| caller.limits().next().is_some());
+			std::iter::once(owner)
+				.chain(callers.map(|caller| caller.owner))
+				.collect()
+		}
+
+		/// Whether a deadline over `owner` has passed and `stops` its next exchange.
+		/// `stops` is told whether the deadline is a caller's.
+		fn passed(&self, owner: Owner, stops: impl Fn(&Limited, bool) -> bool) -> bool {
+			let now = tokio::time::Instant::now();
+			let mut own = self.limits.get(&owner).into_iter().flatten();
+			let mut callers = self.callers.get(&owner).into_iter().flatten();
+			own.any(|limit| limit.until <= now && stops(limit, false))
+				|| callers.any(|caller| {
+					caller
+						.limits()
+						.any(|limit| limit.until <= now && stops(&limit, true))
+				})
+		}
+	}
+
+	/// A task that works under deadlines, as one of its children knows it. The
+	/// child is held to those that covered it from the start, while they last.
+	#[derive(Clone)]
+	pub(super) struct Caller {
+		owner: Owner,
+		limits: Vec<Weak<Limited>>,
+	}
+	impl Caller {
+		fn limits(&self) -> impl Iterator<Item = Arc<Limited>> {
+			self.limits.iter().filter_map(Weak::upgrade)
+		}
+	}
+
+	/// Keeps the callers of a child task known while it runs.
+	pub(super) struct Child(Option<Owner>);
+	impl Child {
+		pub(super) fn enter(callers: Vec<Caller>) -> Self {
+			if callers.is_empty() {
+				return Self(None);
+			}
+			let owner = current();
+			lock().callers.insert(owner, callers);
+			Self(Some(owner))
+		}
+	}
+	impl Drop for Child {
+		fn drop(&mut self) {
+			if let Some(owner) = self.0 {
+				lock().callers.remove(&owner);
+			}
+		}
+	}
+
+	/// The deadlines that hold for `owner` now: its own and those of its callers.
+	pub(super) fn limits_over(owner: Owner) -> Vec<Caller> {
+		let state = lock();
+		let own = state.limits.get(&owner).map(|limits| Caller {
+			owner,
+			limits: limits.iter().map(Arc::downgrade).collect(),
+		});
+		let callers = state.callers.get(&owner).into_iter().flatten();
+		own.into_iter()
+			.chain(
+				callers
+					.filter(|caller| caller.limits().next().is_some())
+					.cloned(),
+			)
+			.collect()
 	}
 
 	/// A deadline over the work of one owner.
 	struct Limited {
 		until: tokio::time::Instant,
-		/// The transactions that were open before the work began.
+		/// The transactions that the owner itself held before the work began.
 		held: usize,
 		stage: Arc<super::Stage>,
 	}
@@ -692,11 +795,12 @@ mod tracking {
 		pub(super) fn enter(
 			owner: Owner,
 			until: tokio::time::Instant,
-			held: usize,
 			stage: Arc<super::Stage>,
 		) -> Self {
-			let limited = Limited { until, held, stage };
-			lock().limits.entry(owner).or_default().push(limited);
+			let mut state = lock();
+			let held = state.transactions.get(&owner).map_or(0, |open| open.own);
+			let limited = Arc::new(Limited { until, held, stage });
+			state.limits.entry(owner).or_default().push(limited);
 			Self(owner)
 		}
 	}
@@ -713,23 +817,25 @@ mod tracking {
 	}
 
 	pub(super) fn deadline_passed(owner: Owner) -> bool {
-		let state = lock();
-		state.limits.get(&owner).is_some_and(|limits| {
-			let now = tokio::time::Instant::now();
-			limits.iter().any(|limit| limit.until <= now)
-		})
+		// A caller that confirms a disposal is not dropped before it is done, so
+		// what a child does for it goes on.
+		lock().passed(owner, |limit, caller| !caller || !limit.stage.disposing())
 	}
 
-	/// Whether an exchange of `owner` runs past its deadline and holds no
-	/// transaction that the deadline would wait for.
+	/// Whether an exchange of `owner` runs past its deadline and `owner` itself
+	/// holds no transaction to end first. One that a sibling holds does not count:
+	/// the deadline waits for it, and `owner` still may not send. A caller's
+	/// deadline holds whatever the caller does meanwhile, because it may only wait
+	/// for `owner`, except while it confirms a disposal ([`deadline_passed`]).
 	pub(super) fn exchange_expired(owner: Owner) -> bool {
 		let state = lock();
-		let open = state.transactions.get(&owner).copied().unwrap_or(0);
-		state.limits.get(&owner).is_some_and(|limits| {
-			let now = tokio::time::Instant::now();
-			limits
-				.iter()
-				.any(|limit| limit.until <= now && open <= limit.held && limit.stage.exchanging())
+		let own = state.transactions.get(&owner).map_or(0, |open| open.own);
+		state.passed(owner, |limit, caller| {
+			if caller {
+				own == 0 && !limit.stage.disposing()
+			} else {
+				own <= limit.held && limit.stage.exchanging()
+			}
 		})
 	}
 
@@ -742,19 +848,31 @@ mod tracking {
 	}
 
 	pub(super) fn transactions(owner: Owner) -> usize {
-		lock().transactions.get(&owner).copied().unwrap_or(0)
+		lock().transactions.get(&owner).map_or(0, |open| open.all)
 	}
 
-	pub(super) fn open_transaction(owner: Owner) {
-		*lock().transactions.entry(owner).or_default() += 1;
-	}
-
-	pub(super) fn close_transaction(owner: Owner) {
+	/// Count one transaction for `owner` and the callers it works for, and
+	/// return all of them, `owner` first, for [`close_transaction`].
+	pub(super) fn open_transaction(owner: Owner) -> Vec<Owner> {
 		let mut state = lock();
-		if let Some(count) = state.transactions.get_mut(&owner) {
-			*count -= 1;
-			if *count == 0 {
-				state.transactions.remove(&owner);
+		let owners = state.covering(owner);
+		for (index, owner) in owners.iter().enumerate() {
+			let open = state.transactions.entry(*owner).or_default();
+			open.all += 1;
+			open.own += usize::from(index == 0);
+		}
+		owners
+	}
+
+	pub(super) fn close_transaction(owners: &[Owner]) {
+		let mut state = lock();
+		for (index, owner) in owners.iter().enumerate() {
+			if let Some(open) = state.transactions.get_mut(owner) {
+				open.all -= 1;
+				open.own -= usize::from(index == 0);
+				if open.all == 0 {
+					state.transactions.remove(owner);
+				}
 			}
 		}
 	}
@@ -1294,6 +1412,141 @@ mod tests {
 					assert_eq!(dropped, Err(DeadlineElapsed));
 					assert!(ended.load(Ordering::SeqCst));
 					assert!(token.is_usable());
+
+					// A child task that does part of the exchange opens its own
+					// transaction. The deadline waits for it, and nothing follows it.
+					let ended = Arc::new(AtomicBool::new(false));
+					let sent = Arc::new(AtomicBool::new(false));
+					let dropped = token
+						.deadline(LIMIT)
+						.run(token.exclusive(async || {
+							let (ended, sent) = (ended.clone(), sent.clone());
+							crate::task_group::try_spawn_independent(
+								crate::task_group::CleanupOwner::None,
+								None,
+								async move {
+									let open = OpenTransaction::enter();
+									tokio::time::sleep(LIMIT * 2).await;
+									ended.store(true, Ordering::SeqCst);
+									drop(open);
+									exchange_may_continue().await;
+									sent.store(true, Ordering::SeqCst);
+								},
+							)
+							.unwrap()
+							.join()
+							.await;
+						}))
+						.await;
+					assert_eq!(dropped, Err(DeadlineElapsed));
+					assert!(ended.load(Ordering::SeqCst));
+					assert!(!sent.load(Ordering::SeqCst));
+					assert!(token.is_usable());
+
+					// Two children: the first ends its transaction after the deadline
+					// while the second still holds its own. The deadline waits for
+					// both, and neither sends, at whichever gate it arrives.
+					let ended = Arc::new(AtomicUsize::new(0));
+					let sent = Arc::new(AtomicBool::new(false));
+					let arrived = Arc::new(tokio::sync::Notify::new());
+					let dropped = token
+						.deadline(LIMIT)
+						.run(token.exclusive(async || {
+							let spawn = |work: futures_util::future::BoxFuture<'static, ()>| {
+								crate::task_group::try_spawn_independent(
+									crate::task_group::CleanupOwner::None,
+									None,
+									work,
+								)
+								.unwrap()
+							};
+							let first = {
+								let (ended, sent) = (ended.clone(), sent.clone());
+								let arrived = arrived.clone();
+								spawn(Box::pin(async move {
+									let open = OpenTransaction::enter();
+									tokio::time::sleep(LIMIT * 2).await;
+									drop(open);
+									ended.fetch_add(1, Ordering::SeqCst);
+									OutsideTx::with_root(
+										|_| {},
+										async |child| {
+											arrived.notify_one();
+											if !child.deadline_passed() {
+												sent.store(true, Ordering::SeqCst);
+											}
+											futures_util::future::select(
+												Box::pin(exchange_may_continue()),
+												Box::pin(child.exclusive(async || {})),
+											)
+											.await;
+											sent.store(true, Ordering::SeqCst);
+										},
+									)
+									.await;
+								}))
+							};
+							let second = {
+								let (ended, sent) = (ended.clone(), sent.clone());
+								let arrived = arrived.clone();
+								spawn(Box::pin(async move {
+									let open = OpenTransaction::enter();
+									arrived.notified().await;
+									tokio::time::sleep(LIMIT).await;
+									ended.fetch_add(1, Ordering::SeqCst);
+									drop(open);
+									exchange_may_continue().await;
+									sent.store(true, Ordering::SeqCst);
+								}))
+							};
+							let _ = tokio::join!(first.join(), second.join());
+						}))
+						.await;
+					assert_eq!(dropped, Err(DeadlineElapsed));
+					assert_eq!(ended.load(Ordering::SeqCst), 2);
+					assert!(!sent.load(Ordering::SeqCst));
+					assert!(token.is_usable());
+
+					// The caller itself exchanges nothing: it waits for a child root
+					// that does. The child sends in time, but not after the deadline.
+					for (reads, sends) in [(LIMIT / 10, true), (LIMIT * 2, false)] {
+						let sent = Arc::new(AtomicBool::new(false));
+						let ended = token
+							.deadline(LIMIT)
+							.run(async {
+								let sent = sent.clone();
+								crate::task_group::try_spawn_independent(
+									crate::task_group::CleanupOwner::None,
+									None,
+									async move {
+										OutsideTx::with_root(
+											|_| {},
+											async |child| {
+												child
+													.exclusive(async || {
+														let open = OpenTransaction::enter();
+														tokio::time::sleep(reads).await;
+														drop(open);
+														exchange_may_continue().await;
+														sent.store(true, Ordering::SeqCst);
+													})
+													.await;
+											},
+										)
+										.await;
+									},
+								)
+								.unwrap()
+								.join()
+								.await;
+								std::future::pending::<()>().await;
+							})
+							.await;
+						assert_eq!(ended, Err(DeadlineElapsed));
+						assert_eq!(sent.load(Ordering::SeqCst), sends);
+						assert!(token.is_usable());
+					}
+					assert!(!token.deadline_passed());
 				},
 			)
 			.await;

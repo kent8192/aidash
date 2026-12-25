@@ -110,7 +110,7 @@ impl Queue {
 					.await
 					.map(|_| ())
 				}
-				Dependency::Card => settlement::lock_card(&mut **queue.tx, self.sibling)
+				Dependency::Card => settlement::lock_card(queue.tx.native_mut(), self.sibling)
 					.await
 					.map(|_| ()),
 			};

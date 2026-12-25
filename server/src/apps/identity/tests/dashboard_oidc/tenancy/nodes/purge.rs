@@ -657,7 +657,29 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.await,
 		0
 	);
-	assert!(!blob_path(storage.path(), &tenant, work[0].1).exists());
+	// The failed unlink left its deletion marker, which the ordinary sweep
+	// finishes once no live collector can still own it (ADR 0255).
+	sqlx::query(
+		"UPDATE core_blob_deletions SET started_at = clock_timestamp() - interval '1 hour' WHERE tenant=$1",
+	)
+	.bind(&tenant)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		d.federation.store.clone(),
+		stopping,
+	));
+	let erased = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while blob_path(storage.path(), &tenant, work[0].1).exists() {
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+		}
+	})
+	.await;
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	erased.expect("the ordinary sweep never erased the file");
 	for (index, (thread, file, _)) in work[1..].iter().enumerate() {
 		assert_eq!(
 			d.count(&format!("SELECT count(*) FROM threads WHERE id='{thread}'"))

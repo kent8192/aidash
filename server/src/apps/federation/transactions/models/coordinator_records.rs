@@ -42,21 +42,7 @@ pub(crate) async fn transition_in(
 	change: CoordinatorTransition,
 	detail: &str,
 ) -> Result<bool> {
-	let mut state =
-		crate::database::lock_order::queries::query_optional_model::<AtomicCoordinator>(
-			tx,
-			crate::database::lock_order::LockResource::AtomicCoordinators,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			crate::database::lock_order::LockMode::Update,
-			None,
-			Query::select()
-				.expr(Expr::asterisk())
-				.from(Alias::new(AtomicCoordinator::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("tx".into()))?;
+	let mut state = locked(tx, id).await?;
 	if !change.apply(&mut state)? {
 		return Ok(false);
 	}
@@ -115,6 +101,8 @@ pub(crate) async fn admit_in(
 	manifest: &Manifest,
 	seed: &str,
 ) -> Result<Status> {
+	// A subject's submission comes here after all checks of its targets, so this
+	// lock ranks after their rows (ADR 0256).
 	let admit_key = format!("atomic:admit:{}", manifest.id);
 	crate::database::lock_order::advisory_xact(
 		tx,
@@ -312,12 +300,15 @@ pub(crate) async fn recovery_lease(
 	tx.detach().into_executor().await
 }
 
-async fn locked<E: OrmExecutor + TransactionExecutor>(
-	db: &mut E,
-	id: Uuid,
-) -> Result<AtomicCoordinator> {
+/// Hold the row for a transition later in `tx`, whose checks lock rows that
+/// rank after it (ADR 0256).
+pub(crate) async fn hold_in(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
+	locked(tx, id).await.map(drop)
+}
+
+async fn locked(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<AtomicCoordinator> {
 	crate::database::lock_order::queries::query_optional_model::<AtomicCoordinator>(
-		db,
+		tx,
 		crate::database::lock_order::LockResource::AtomicCoordinators,
 		vec![crate::database::lock_order::LockKey::Uuid(id)],
 		crate::database::lock_order::LockMode::Update,

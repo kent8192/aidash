@@ -261,8 +261,12 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic_with(outside, &administrator.scope()?, async |tx| {
-				administrator.lock(tx, false).await?;
-				crate::apps::execution::models::subnodes::SubnodeLimitRecord::get(tx, &tenant).await
+				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
+				let snapshot = administrator.lock_policy(tx, false).await?;
+				// The Tenant ranks between the policy and the identity (ADR 0256).
+				SubnodeLimitRecord::lock_tenant(tx, &tenant, false).await?;
+				administrator.hold(tx, snapshot).await?;
+				SubnodeLimitRecord::get(tx, &tenant).await
 			})
 			.await;
 		self.finish(&administrator, result).await
@@ -282,23 +286,23 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic_with(outside, &administrator.scope()?, async |tx| {
-				let snapshot = administrator.lock(tx, false).await?;
-				administrator
-					.require(
-						tx,
-						&snapshot,
-						aidash_domain::identity::tenant_administration::SUBNODE_LIMITS_UPDATE,
-						&tenant,
-						serde_json::json!({}),
-					)
-					.await?;
-				crate::apps::execution::models::subnodes::SubnodeLimitRecord::put(
-					tx,
+				use crate::apps::execution::models::subnodes::SubnodeLimitRecord;
+				let snapshot = administrator.lock_policy(tx, false).await?;
+				// The Tenant ranks between the policy and the identity, and the
+				// audit cursor after every row (ADR 0256).
+				SubnodeLimitRecord::lock_tenant(tx, &tenant, true).await?;
+				let snapshot = administrator.hold(tx, snapshot).await?;
+				let audit = administrator.authorize(
+					&snapshot,
+					aidash_domain::identity::tenant_administration::SUBNODE_LIMITS_UPDATE,
 					&tenant,
-					&administrator.identity.subject,
-					input,
-				)
-				.await
+					serde_json::json!({}),
+				)?;
+				let limits =
+					SubnodeLimitRecord::put(tx, &tenant, &administrator.identity.subject, input)
+						.await?;
+				administrator.append(tx, vec![audit]).await?;
+				Ok(limits)
 			})
 			.await;
 		self.finish(&administrator, result).await

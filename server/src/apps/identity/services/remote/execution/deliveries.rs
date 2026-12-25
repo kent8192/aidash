@@ -572,12 +572,11 @@ async fn stage_completion(
 		let mut credit = 0_i64;
 		for (file, parts) in description.files.iter().zip(parts) {
 			let id = Uuid::new_v5(&message, file.path.as_bytes());
-			let saved: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			let saved: Option<Uuid> = crate::database::lock_order::late::scalar_optional(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::ChannelAttachments,
 				vec![crate::database::lock_order::LockKey::Uuid(id)],
 				crate::database::lock_order::LockMode::Update,
-				None,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("channel_attachments"))

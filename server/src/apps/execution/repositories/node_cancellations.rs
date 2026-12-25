@@ -153,7 +153,10 @@ pub(in crate::apps::execution) async fn record(
 			.to_owned(),
 	)
 	.await?;
-	// Lock every end before the first control event takes the event lock.
+	// Lock every end before the first control event takes the event lock. All
+	// Subnodes come first and in one order, so a write in one is waited for.
+	let creators: Vec<_> = runs.iter().map(|raw| raw.metadata.id).collect();
+	crate::apps::execution::repositories::subnodes::lock_active(tx, &creators).await?;
 	for raw in &runs {
 		crate::apps::execution::repositories::subnodes::lock_for_end(tx, raw.metadata.id).await?;
 	}

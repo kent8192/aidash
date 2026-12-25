@@ -78,7 +78,7 @@ pub async fn output_file(
 	id: Uuid,
 ) -> Result<FileEntry> {
 	let row: Option<(String, i64, String)> = scope.output(area, id).await?;
-	let (digest, size, kind) = row.ok_or_else(|| PodFault::FileUnavailable)?;
+	let (digest, size, kind) = row.ok_or(PodFault::FileUnavailable)?;
 	Ok(FileEntry {
 		file_id: id,
 		path: id.to_string(),
@@ -472,7 +472,7 @@ async fn prepare_pod_file(
 				.map_err(|_| PodFault::IdempotencyKeyNotUuid)?;
 			let patch = input["patch"]
 				.as_str()
-				.ok_or_else(|| PodFault::PatchNotText)?
+				.ok_or(PodFault::PatchNotText)?
 				.to_owned();
 			let digest =
 				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
@@ -847,12 +847,9 @@ async fn dispatch(
 				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
-			let pod = scope
-				.pod(run)
-				.await?
-				.ok_or_else(|| PodFault::RuntimeUnavailable {
-					gap: RuntimeGap::NoIsolatedRunner,
-				})?;
+			let pod = scope.pod(run).await?.ok_or(PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoIsolatedRunner,
+			})?;
 			let action = Action::PodCommand {
 				kind,
 				scratch_space_id: pod.scratch_space_id().to_owned(),
@@ -955,7 +952,7 @@ async fn dispatch(
 				let file = files(&references)?
 					.into_iter()
 					.find(|file| file.file_id == selection.file_id)
-					.ok_or_else(|| PodFault::FileUnavailable)?;
+					.ok_or(PodFault::FileUnavailable)?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
 				run_model(scope, run)
 					.await?
@@ -1051,7 +1048,7 @@ async fn page_image(
 	let file = files(area)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
-		.ok_or_else(|| PodFault::FileUnavailable)?;
+		.ok_or(PodFault::FileUnavailable)?;
 	if input
 		.expected_digest
 		.as_ref()
@@ -1172,10 +1169,7 @@ impl MessageFiles {
 		index: usize,
 		offset: u64,
 	) -> Result<Vec<u8>> {
-		let (_, file) = self
-			.files
-			.get(index)
-			.ok_or_else(|| PodFault::MessageFileIndex)?;
+		let (_, file) = self.files.get(index).ok_or(PodFault::MessageFileIndex)?;
 		pod_files::read_part(outside, &self.pod, file, offset).await
 	}
 }
@@ -1195,12 +1189,9 @@ pub async fn prepare_message_files_once(
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
-	let pod = scope
-		.pod(run)
-		.await?
-		.ok_or_else(|| PodFault::RuntimeUnavailable {
-			gap: RuntimeGap::NoExecutionPod,
-		})?;
+	let pod = scope.pod(run).await?.ok_or(PodFault::RuntimeUnavailable {
+		gap: RuntimeGap::NoExecutionPod,
+	})?;
 	Ok(Some(pod))
 }
 

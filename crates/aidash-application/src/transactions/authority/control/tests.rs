@@ -243,10 +243,11 @@ impl Control {
 
 #[async_trait]
 impl TransactionAuthorityScope for Control {
-	async fn require_target_node(
+	async fn hold_targets(
 		&mut self,
 		_: &str,
-		_: &aidash_domain::transactions::authority::Target,
+		_: &[aidash_domain::transactions::authority::Target],
+		_: bool,
 	) -> Result<()> {
 		Ok(())
 	}
@@ -372,6 +373,9 @@ impl ControlScope for Control {
 	async fn pending_attempt(&mut self, _: Uuid, _: &str) -> Result<bool> {
 		self.repository.event("pending-attempt")?;
 		Ok(self.repository.state.lock().unwrap().pending)
+	}
+	async fn hold(&mut self, _: Uuid) -> Result<()> {
+		self.repository.event("hold")
 	}
 	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {
 		self.repository.event("transfer")?;
@@ -1153,6 +1157,10 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 			.as_deref(),
 		Some("ABORT")
 	);
+	let calls = repository.log();
+	let held = calls.iter().position(|call| call == "hold");
+	let checked = calls.iter().position(|call| call.starts_with("require:"));
+	assert!(held.is_some() && held < checked, "{calls:?}");
 	assert_eq!(
 		&repository.log()[repository.log().len() - 5..],
 		[

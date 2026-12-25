@@ -222,6 +222,35 @@ pub(crate) async fn get_locked(
 		.transpose()
 }
 
+/// Holds the registration at `node` for `source`, if there is one, for a write.
+/// It ranks before the rows of whoever asks and before the audit cursor (ADR
+/// 0256), so this refuses nothing: nobody has been authorized yet.
+pub(crate) async fn hold(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	source: &NodeAddress,
+) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	lock_order::query_optional(
+		tx,
+		LockResource::NodeRegistrations,
+		vec![LockKey::Text(format!("{node}:{source}"))],
+		LockMode::Update,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("node_registrations"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("node").eq(Expr::value(node)))
+			.and_where(Expr::col("source_node").eq(Expr::value(source.to_string())))
+			.to_owned(),
+		None,
+	)
+	.await?;
+	Ok(())
+}
+
 /// Creates the registration at revision 1. `None` when one already exists.
 pub(crate) async fn insert(
 	tx: &mut dyn TransactionExecutor,

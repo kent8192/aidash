@@ -554,6 +554,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 			)
 			.await
 			.unwrap();
+	common::deliver_task(&w.f, w.run, child.thread_id, child.id).await;
 	let parent_call = w.script_call(w.run, EPOCH + 1, child.id).await;
 	w.worker().await;
 	let delegation: (String, Option<Value>) =

@@ -251,6 +251,11 @@ impl ControlScope for Control<'_> {
 			.map(|attempt| attempt.is_some())
 			.map_err(Into::into)
 	}
+	async fn hold(&mut self, id: Uuid) -> Result<()> {
+		coordinator_records::hold_in(self.authority.access.tx.native_mut(), id)
+			.await
+			.map_err(Into::into)
+	}
 	fn submission(&mut self) -> Result<&mut dyn SubmissionScope> {
 		Ok(self)
 	}
