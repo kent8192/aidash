@@ -37,6 +37,7 @@ pub async fn refresh_active(
 				tracing::warn!(%error, "OIDC refresh pass failed; retrying after interval")
 			}
 		}
+		outside.require_disposed("the next pass")?;
 		if tokio::time::timeout(Duration::from_secs(60), stopping.changed())
 			.await
 			.is_ok() && *stopping.borrow()

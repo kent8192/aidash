@@ -3287,6 +3287,30 @@ class OutsideDeadlineTests(unittest.TestCase):
         ])
 
 
+class ServiceLoopTests(unittest.TestCase):
+    def test_a_loop_ends_with_its_token_and_a_service_starts_it_over(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/drives/maintenance.rs",
+            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while x { sweep(outside).await; } }\n"
+            "async fn b(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {\n"
+            "    while x { sweep(outside).await; outside.require_disposed(p)?; } }\n"
+            "async fn c(outside: &mut OutsideTx) { let p = Passes::new(n, d); loop { p.run(sweep(outside)).await; } }\n"
+            "async fn d(outside: &mut OutsideTx) { loop { if read(outside).await? { return; } } }\n"
+            "async fn e() { run_owner(run_root(async |outside| a(outside, stopping).await)).await }\n"
+            "async fn f() { run_owner(run_root(async |outside| sweep(outside).await)).await }\n"
+            "async fn g() { run_root(async |outside| run_loop_under_drain_slot(outside, slot, w(stopping))).await }\n"
+            "async fn h() { run_service(n, move |outside| a(outside, stopping)).await }\n"
+            "#[cfg(test)]\nmod tests { async fn i() { run_root(async |outside| a(outside, stopping)).await } }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/drives/maintenance.rs:1",
+            "server/src/apps/drives/maintenance.rs:4",
+            "server/src/apps/drives/maintenance.rs:6",
+        ])
+
+
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):
         tree = Tree()

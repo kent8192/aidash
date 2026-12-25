@@ -39,24 +39,22 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		let references_stopping = stopping.clone();
 		let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
 		loops.extend([
-			Box::pin(async move {
-				let repository =
-					crate::bootstrap::operation_processing_repository(&execution_store);
-				let runner = crate::bootstrap::runner_transport(&execution_store);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
+			Box::pin(crate::database::provider_io::run_service(
+				"capabilities.execution",
+				move |outside| {
+					let (store, stopping) = (execution_store.clone(), execution_stopping.clone());
+					Box::pin(async move {
 						aidash_runtime::capabilities::execution_loop(
 							outside,
-							&repository,
-							&runner,
-							execution_stopping,
+							&crate::bootstrap::operation_processing_repository(&store),
+							&crate::bootstrap::runner_transport(&store),
+							stopping,
 						)
 						.await
 						.map_err(crate::Error::from)
-					},
-				))
-				.await
-			}) as IsolatedLoop,
+					})
+				},
+			)) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
 				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
