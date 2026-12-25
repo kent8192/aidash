@@ -2362,6 +2362,17 @@ async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
 	};
 	let (hers, _) = observe(r#"{"shelf":7,"count":0}"#).await;
 	assert_eq!(hers["outcome"], "started", "{hers}");
+	// Her Router is still deciding about the next event.
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"count":0,"shelf":7}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing", "{receipt}");
+	let (her_router, _) = script_task(&c, id, "router").await;
 	sqlx::query(
 		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
 	)
@@ -2376,8 +2387,20 @@ async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
 			.await;
 		assert_eq!(status, 200, "{change}: {body}");
 	}
-	// Act: the same observation, and then one that says something new.
-	let (his, stdin) = observe(r#"{"count":0,"shelf":7}"#).await;
+	// Act: her Router ends, his decides about the same event, and then about one
+	// that says something new.
+	finish_script(&c, her_router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (his_router, stdin) = script_task(&c, id, "router").await;
+	assert_ne!(his_router, her_router, "her decision is not used for him");
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	finish_script(&c, his_router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let his = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
 	let (next, _) = observe(r#"{"shelf":7,"count":2}"#).await;
 	// Assert
 	assert_eq!(stdin["open_tasks"], json!([]), "{stdin}");

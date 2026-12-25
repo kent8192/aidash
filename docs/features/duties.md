@@ -407,6 +407,8 @@ toasts.
 Only the Requester resumes a Duty. A holder of `duty.administer` may pause and
 delete anyone's Duties and name a successor for one whose Requester left; it
 runs again only when the successor resumes it, and they become its Requester.
+Open work keeps acting for the former Requester and gets no further event; a
+Router that was still deciding is asked again for the successor.
 The Duty's own Thread becomes theirs too, and the departed Requester's Runs
 lose the trigger events they booked.
 
