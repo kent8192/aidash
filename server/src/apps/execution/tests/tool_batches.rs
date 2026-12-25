@@ -881,9 +881,41 @@ async fn batched_reads_share_the_working_area_row(
 	b.close().await;
 }
 
+/// A row lock held by a task of its own: the test's task starts roots while the
+/// lock is held (ADR 0224).
+struct BatchRowHold {
+	release: tokio::sync::oneshot::Sender<()>,
+	holder: tokio::task::JoinHandle<()>,
+}
+
+impl BatchRowHold {
+	async fn release(self) {
+		self.release.send(()).unwrap();
+		self.holder.await.unwrap();
+	}
+}
+
 /// Block a dispatch or its result write. Neither fixture lock touches the
 /// policy row, so only the worker can keep the Authority Change waiting.
 async fn hold_batch_row(
+	store: &Store,
+	table: &'static str,
+	row: reinhardt::query::SimpleExpr,
+) -> (BatchRowHold, i32) {
+	let store = store.clone();
+	let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+	let (release, released) = tokio::sync::oneshot::channel();
+	let holder = tokio::spawn(async move {
+		let (transaction, pid) = lock_batch_row(&store, table, row).await;
+		held_tx.send(pid).unwrap();
+		let _ = released.await;
+		transaction.rollback().await.unwrap();
+	});
+	let pid = held_rx.await.expect("the row must be locked");
+	(BatchRowHold { release, holder }, pid)
+}
+
+async fn lock_batch_row(
 	store: &Store,
 	table: &'static str,
 	row: reinhardt::query::SimpleExpr,
@@ -899,10 +931,11 @@ async fn hold_batch_row(
 		"core_execution_scopes" => {
 			aidash_server::database::lock_order::LockResource::CoreExecutionScopes
 		}
+		"invocations" => aidash_server::database::lock_order::LockResource::Invocations,
 		"tasks" => aidash_server::database::lock_order::LockResource::Tasks,
 		"task_executions" => aidash_server::database::lock_order::LockResource::TaskExecutions,
 		"threads" => aidash_server::database::lock_order::LockResource::Threads,
-		other => panic!("unexpected table in hold_batch_row: {other}"),
+		other => panic!("unexpected table in lock_batch_row: {other}"),
 	};
 	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let pid: i32 = aidash_server::database::lock_order::scalar_one(
@@ -1013,7 +1046,7 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 				Expr::col("idempotency_key").eq(Expr::value(keys[1].as_str())),
 			)
 			.await;
-			holder.rollback().await.unwrap();
+			holder.release().await;
 			common::wait_for_blocked(&store.pool, writer, 1).await;
 			record
 		};
@@ -1045,9 +1078,9 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 				.revision,
 				before.revision
 			);
-			holder.rollback().await.unwrap();
+			holder.release().await;
 		} else {
-			holder.rollback().await.unwrap();
+			holder.release().await;
 			let (status, body) = request.await;
 			assert_eq!(status, 200, "{body}");
 			// Read independently as soon as the change returns, before

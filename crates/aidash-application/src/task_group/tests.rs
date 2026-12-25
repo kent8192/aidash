@@ -1066,3 +1066,43 @@ async fn a_shared_lease_outlasts_a_transaction_that_still_ends_after_the_join() 
 	.await;
 	assert!(current_shared_lease().is_none());
 }
+
+/// A child that takes the lease again must not become its owner: its drain
+/// barrier would stay closed, and the lease would keep itself alive.
+#[tokio::test]
+async fn a_lease_taken_again_by_a_child_belongs_to_the_step() {
+	let supervisor = DrainSupervisor::new(1);
+	let step = TransactionOwner::current();
+	let owner = Arc::new(());
+	let lent = LentLease::new(SharedLease::new(LeaseUse::default(), owner.clone()), ());
+	// What the database adapter keeps for as long as a transaction is open.
+	let transaction = || (current_shared_lease(), current_disposal_hold());
+	let (own, taken) = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new()
+						.abort_under(supervisor.clone())
+						.under_lease(&lent),
+					async move {
+						let own = transaction();
+						(
+							own.0.is_some() && own.1.is_some(),
+							step.open(async move { transaction() }).await,
+						)
+					},
+				)
+				.unwrap();
+			group.join_all_ordered().await.remove(0).value
+		},
+	))
+	.await;
+	assert!(own, "the child's own transactions stay under the lease");
+	assert!(taken.0.is_none(), "the lease must not hold itself");
+	assert!(taken.1.is_none(), "the child must be drained without it");
+	drop(lent);
+	assert!(Arc::try_unwrap(owner).is_ok());
+}

@@ -223,7 +223,7 @@ impl DisposalHold {
 }
 
 tokio::task_local! {
-	static ACTIVE_HOLD: DisposalHold;
+	static ACTIVE_HOLD: Option<DisposalHold>;
 	static ACTIVE_SUPERVISOR: DrainSupervisor;
 }
 
@@ -234,7 +234,7 @@ pub(super) async fn with_active_context<F: std::future::Future>(
 ) -> F::Output {
 	let work = async move {
 		match hold {
-			Some(hold) => ACTIVE_HOLD.scope(hold, work).await,
+			Some(hold) => held_by(Some(hold), work).await,
 			None => work.await,
 		}
 	};
@@ -244,15 +244,23 @@ pub(super) async fn with_active_context<F: std::future::Future>(
 	}
 }
 
+/// Run `work` with `hold` as the current one, or with none.
+pub(super) async fn held_by<F: std::future::Future>(
+	hold: Option<DisposalHold>,
+	work: F,
+) -> F::Output {
+	ACTIVE_HOLD.scope(hold, work).await
+}
+
 /// Returns `true` when the current task runs under a [`DrainSupervisor`] lease.
 pub fn has_disposal_hold() -> bool {
-	ACTIVE_HOLD.try_with(|_| ()).is_ok()
+	current_disposal_hold().is_some()
 }
 
 /// Clone the current child task's [`DisposalHold`] so an in-flight physical
 /// disposal keeps the supervisor barrier held after the child future drops.
 pub fn current_disposal_hold() -> Option<DisposalHold> {
-	ACTIVE_HOLD.try_with(Clone::clone).ok()
+	ACTIVE_HOLD.try_with(Clone::clone).ok().flatten()
 }
 
 /// Return the surviving [`DrainSupervisor`] governing the current task so
