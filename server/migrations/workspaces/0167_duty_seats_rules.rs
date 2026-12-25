@@ -21,7 +21,43 @@ pub(super) fn migration() -> Migration {
 				deferrable: None,
 			},
 		})
-		// Partial indexes and row policies have no typed operation.
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_seats".into(),
+			name: "duty_seats_open_name".into(),
+			columns: vec!["tenant".into(), "thread_id".into(), "name".into()],
+			unique: true,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some("ended_at IS NULL AND settled_at IS NULL".into()),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_seats".into(),
+			name: "duty_seats_unsettled".into(),
+			columns: vec!["created_at".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some("settled_at IS NULL".into()),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "duty_seats".into(),
+			name: "duty_seats_duty".into(),
+			columns: vec!["tenant".into(), "duty_id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
+		// Row policies have no typed operation.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0167_duty_seats_rules.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0167_duty_seats_rules.sql").into()),
