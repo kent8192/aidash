@@ -734,8 +734,13 @@ impl LeaseOwner {
 		}
 	}
 
-	/// Run `work`, whose transactions belong to and count for this owner.
+	/// Run `work`, whose transactions belong to and count for this owner, or for
+	/// the current task once the owner has ended.
 	pub(crate) async fn open<T>(&self, work: impl Future<Output = T>) -> T {
+		#[cfg(any(debug_assertions, test))]
+		if self.task.has_ended() {
+			return work.await;
+		}
 		#[cfg(any(debug_assertions, test))]
 		let work = counted::for_owner(self.key, work);
 		self.task.open(work).await
