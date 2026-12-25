@@ -1919,7 +1919,6 @@
   "playbookImported": "Imported into the editor.",
   "playbookMissingAgents": "Missing recommended Agents",
   "playbookRead": "Read this Playbook",
-  "playbookDutyNone": "None (the Conductor designs the work)",
   "playbookDutyHelp": "A Duty runs its Playbook as written. Playbooks with an Open Seat are not offered.",
   "dutyPlaybook": "Playbook",
   "playbookNewTaskId": "New Task ID",

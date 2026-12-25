@@ -280,7 +280,7 @@ impl AppDutyTemplate {
 		let definition: Definition =
 			serde_json::from_value(substitute(manifest, &blanks, &self.duty)?)
 				.map_err(|error| Error::Invalid(format!("its duty: {error}")))?;
-		if definition.agent.is_some() || definition.playbook.is_some() {
+		if definition.agent.is_some() || definition.playbook.is_some() || definition.conductor {
 			return Err(Error::Invalid(
 				"whoever creates the Duty chooses its Agent, so the template names none".into(),
 			));
@@ -319,7 +319,10 @@ impl AppDutyTemplate {
 						.map_err(|error| Error::Invalid(format!("its trigger: {error}")))?;
 				// A webhook's secret is shown once to the person who makes it, and
 				// a Watcher is part of the Duty.
-				if matches!(trigger.kind, TriggerKind::Webhook | TriggerKind::Watcher) {
+				if matches!(
+					trigger.kind,
+					TriggerKind::Webhook | TriggerKind::Watcher | TriggerKind::ConductorResult
+				) {
 					return Err(Error::Invalid(
 						"a template cannot set up a webhook or a watcher trigger".into(),
 					));

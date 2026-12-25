@@ -37,6 +37,8 @@ pub(crate) struct DutyView {
 	pub goal: Option<String>,
 	pub agent: Option<EntityRef>,
 	pub playbook: Option<EntityRef>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	pub conductor: bool,
 	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.
 	pub trigger: Option<Trigger>,
@@ -113,6 +115,7 @@ impl DutyView {
 			goal: definition.goal,
 			agent: definition.agent,
 			playbook: definition.playbook,
+			conductor: definition.conductor,
 			task_model: definition.task_model,
 			trigger: definition.trigger,
 			approval_mode: definition.approval_mode,

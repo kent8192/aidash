@@ -8,9 +8,9 @@
 //! end: a Router's action for its event, a Watcher's events delivered like a
 //! webhook's.
 use super::access::Lease;
-use super::duties::{requester_refused, start_with};
+use super::duties::{Work, requester_refused, start_with};
 use crate::apps::workspaces::repositories::{
-	duties as duty_repository, duty_events as event_repository, duty_scripts as repository,
+	duties as duty_repository, duty_events as event_repository, duty_scripts as repository, goals,
 };
 use crate::{
 	Error, Result,
@@ -26,6 +26,7 @@ use aidash_domain::{
 	},
 };
 use chrono::{DateTime, Utc};
+use reinhardt::db::backends::TransactionExecutor;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -60,7 +61,7 @@ async fn start_script(
 		duty,
 		(Utc::now(), ""),
 		(title, description.to_owned()),
-		Some(role),
+		Work::Script(role),
 	)
 	.await?;
 	let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
@@ -118,7 +119,7 @@ pub(crate) async fn route(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let tenant = lease.access_mut().identity.tenant.clone();
-	let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
+	let open = repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
 	let input = scripts::router_input(&event.payload, (event.trigger_id, kind.as_str()), &open);
 	start_script(
 		f,
@@ -394,23 +395,57 @@ async fn settle(
 		&requester(tenant, &duty),
 		async |access| {
 			authorized = true;
+			// Asked before the Duty is locked: the Threads a person may read come first.
+			let readable = match script.event {
+				Some(event) => super::duty_events::result_readable(access, event).await?,
+				None => true,
+			};
 			let mut lease = Lease::from_borrowed(access);
-			// The Duty, the event its Router decided about, then the script run
-			// (ADR 0256). Events of one Duty are applied one at a time, as they
-			// are delivered.
-			let duty = duty_repository::load(lease.tx(), tenant, duty.id, true).await?;
-			let decided = match script.event {
-				Some(event) if script.role == Role::Router => {
-					event_repository::find(lease.tx(), tenant, event).await?
-				}
-				_ => None,
+			// Events of one Duty are applied one at a time, as they are delivered.
+			// The Duty and the Router's event are locked before the script's own row.
+			let Some(duty) = duty_repository::load(lease.tx(), tenant, duty.id, true).await? else {
+				return Ok(false);
+			};
+			let event = match script.event {
+				Some(event) => event_repository::find(lease.tx(), tenant, event).await?,
+				None => None,
 			};
 			if !repository::settle(lease.tx(), tenant, script.task, now).await? {
 				return Ok(false);
 			}
-			let Some(duty) = duty else {
-				return Ok(false);
-			};
+			// The script read with the authority of whoever was the Requester when it
+			// started. What it decided or found is never used for a successor.
+			let task = goals::task(lease.tx(), script.task, false).await?;
+			if task.created_by != duty.requester {
+				match script.event {
+					// It waits again, so the successor's own Router decides.
+					Some(event) => {
+						event_repository::conclude(
+							lease.tx(),
+							tenant,
+							event,
+							(EventOutcome::Pending, None),
+							None,
+							(None, None),
+						)
+						.await?;
+					}
+					None => {
+						let reason = "Watcher: the Duty changed hands while it ran".to_owned();
+						let event = script_event(&duty, now, EventOutcome::Failed, reason);
+						event_repository::insert_event(
+							lease.tx(),
+							tenant,
+							duty.thread_id,
+							&event,
+							None,
+							event_repository::StorageCheck::Unchecked,
+						)
+						.await?;
+					}
+				}
+				return Ok(true);
+			}
 			let (stdout, error) = repository::outcome(lease.tx(), tenant, script.task).await?;
 			let output = match script.status {
 				TaskStatus::Completed => Ok(stdout.unwrap_or_default()),
@@ -424,8 +459,25 @@ async fn settle(
 					if script.event.is_none() {
 						return Err(Error::Invalid("a Router run names no event".into()));
 					}
-					if let Some(decided) = decided {
-						decide(f, &mut lease, &duty, decided, output, now).await?;
+					// An event that went with its trigger leaves nothing to decide.
+					match event {
+						// The Requester may have lost it while the Router ran.
+						Some((event, _)) if !readable => {
+							let reason = aidash_domain::duties::skip::RESULT_UNREADABLE.to_owned();
+							event_repository::conclude(
+								lease.tx(),
+								tenant,
+								event.id,
+								(EventOutcome::Failed, Some(reason)),
+								None,
+								(None, None),
+							)
+							.await?;
+						}
+						Some(event) => {
+							decide(f, &mut lease, &duty, event, output, now).await?;
+						}
+						None => {}
 					}
 				}
 				Role::Watcher => match output.and_then(|stdout| scripts::parse_watcher(&stdout)) {
@@ -522,9 +574,15 @@ async fn settle_failed(
 	f.store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			// The event before the script run (ADR 0256).
-			if let (Role::Router, Some(event)) = (script.role, script.event) {
-				event_repository::find(tx, tenant, event).await?;
+			// The same order as `settle`.
+			if duty_repository::load(&mut *tx, tenant, duty.id, true)
+				.await?
+				.is_none()
+			{
+				return Ok(false);
+			}
+			if let Some(event) = script.event {
+				event_repository::find(&mut *tx, tenant, event).await?;
 			}
 			if !repository::settle(tx, tenant, script.task, now).await? {
 				return Ok(false);
@@ -564,6 +622,12 @@ async fn settle_failed(
 		.await
 }
 
+/// Whether `task` ended, holding its row so that it cannot end before the caller
+/// commits what it hands to it.
+async fn ended(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<bool> {
+	Ok(goals::task(tx, task, true).await?.status.is_terminal())
+}
+
 /// Applies a Router's decision about one event, as the Duty's Requester, in
 /// the lease that settles the Router's Task.
 async fn decide(
@@ -592,14 +656,63 @@ async fn decide(
 	let (outcome, reason, task, run) = match &action {
 		RouterAction::Drop {} => (EventOutcome::Dropped, None, None, None),
 		RouterAction::Act {} => (EventOutcome::Acted, None, None, None),
-		RouterAction::Task { .. } if duty.halt.is_some() => (
-			EventOutcome::Skipped,
-			Some(format!("the Duty is {}", duty.status())),
-			None,
-			None,
-		),
-		RouterAction::Task { title, description } => {
-			if let Some(reason) = super::duties::budget_skip(lease, &tenant, duty, now).await? {
+		RouterAction::Task {
+			title,
+			description,
+			key,
+			conductor,
+		} => {
+			let open = match key {
+				Some(key) => {
+					repository::open_work(lease.tx(), &tenant, (duty.id, &duty.requester), key)
+						.await?
+				}
+				None => None,
+			};
+			// Work that ends now settles after this decision, since both hold the
+			// Duty's row: until its result was routed, the key is not free.
+			let ending = match key {
+				Some(key) => {
+					(match &open {
+						Some(open) => ended(lease.tx(), open.task).await?,
+						None => false,
+					}) || repository::unsettled_work(lease.tx(), &tenant, duty.id, key, &event)
+						.await?
+				}
+				None => false,
+			};
+			if ending {
+				return event_repository::conclude(
+					lease.tx(),
+					&tenant,
+					event.id,
+					(EventOutcome::Pending, None),
+					None,
+					(None, None),
+				)
+				.await;
+			}
+			if let Some(open) = open {
+				// One piece of work per key: the event goes to the open Task, and
+				// one that says nothing new costs no model call (#1659).
+				if open.payload == event.payload {
+					let reason = aidash_domain::duties::skip::UNCHANGED.to_owned();
+					(EventOutcome::Skipped, Some(reason), None, None)
+				} else if let Some(run) = repository::active_run(lease.tx(), open.task).await? {
+					(EventOutcome::Delivered, None, Some(open.task), Some(run))
+				} else {
+					let reason = format!(
+						"Router: Task {} is open under this key but no Run works on it",
+						open.task
+					);
+					(EventOutcome::Failed, Some(reason), None, None)
+				}
+			} else if duty.halt.is_some() {
+				let reason = format!("the Duty is {}", duty.status());
+				(EventOutcome::Skipped, Some(reason), None, None)
+			} else if let Some(reason) =
+				super::duties::budget_skip(lease, &tenant, duty, now).await?
+			{
 				(EventOutcome::Skipped, Some(reason), None, None)
 			} else {
 				let description = events::event_task_description(
@@ -614,13 +727,16 @@ async fn decide(
 				// fence. Its title and description stay inside it (ADR 0142).
 				// Several decisions may start Tasks in one pass; each start
 				// keys on its own time.
+				let work = conductor
+					.as_ref()
+					.map_or(Work::Target, |work| Work::Conductor(&work.goal));
 				let task = start_with(
 					f,
 					lease,
 					duty,
 					(Utc::now(), ""),
 					(duty.definition.title.clone(), description),
-					None,
+					work,
 				)
 				.await?;
 				duty_repository::insert_tick(
@@ -636,6 +752,7 @@ async fn decide(
 						reason: Some(format!("event: {} (router)", kind.as_str())),
 						task_id: Some(task),
 						started_by: None,
+						conductor: conductor.is_some() || duty.definition.conductor,
 					},
 				)
 				.await?;
@@ -643,8 +760,11 @@ async fn decide(
 			}
 		}
 		RouterAction::Deliver { task_id, .. } => {
-			let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
-			let run = if open.iter().any(|task| task.task_id == *task_id) {
+			let open =
+				repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
+			let run = if open.iter().any(|task| task.task_id == *task_id)
+				&& !ended(lease.tx(), *task_id).await?
+			{
 				repository::active_run(lease.tx(), *task_id).await?
 			} else {
 				None

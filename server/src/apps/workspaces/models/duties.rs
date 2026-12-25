@@ -113,6 +113,9 @@ pub struct DutyRecord {
 	/// The exact Script tool versions an inline Router or Watcher may call.
 	#[field]
 	pub allowed_script_tools: Json<Value>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
 	/// The app Placement a person created it from, if they did. It may be gone.
 	#[field(null = true)]
 	pub app_placement_id: Option<Uuid>,
@@ -158,6 +161,9 @@ pub struct DutyTickRecord {
 	pub started_by: Option<String>,
 	#[field(null = true)]
 	pub settled_at: Option<DateTime<Utc>>,
+	/// Its Task was handed to the Conductor (#1659).
+	#[field(default = false)]
+	pub conductor: bool,
 }
 
 /// A Duty Trigger other than the clock (#1011): a webhook, another Duty's
@@ -305,6 +311,10 @@ pub struct DutyEventRecord {
 	/// What the Duty's Router decided about it (#1011 D3).
 	#[field(null = true)]
 	pub router: Option<Json<Value>>,
+	/// When it started its Task or was delivered to it. Events do not reach a Task
+	/// in the order of `seq`: results are routed first (#1659).
+	#[field(null = true)]
+	pub delivered_at: Option<DateTime<Utc>>,
 }
 
 /// A Task's booking of the next event of a trigger (#1011): the event wakes

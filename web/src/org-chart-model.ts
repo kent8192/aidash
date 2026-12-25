@@ -1,6 +1,8 @@
 /** The org chart and flow stop of #1012 (ADR 0143). The types follow the
  *  server's `OrgChart` and `FlowStopped`; they are written by hand until the
  *  OpenAPI client is regenerated with these routes. */
+import type { DutyTarget } from "./duties-model";
+
 export type EntityRefLike = { id: string; version: string };
 
 export type Spend = { nanocredits: number; unpriced_calls: number };
@@ -10,11 +12,10 @@ export type NodeCreator =
   | { kind: "deployment" }
   | { kind: "agent"; root_subject: string; task_id: string; run_id: string };
 
-export type ChartDuty = {
+export type ChartDuty = DutyTarget & {
   id: string;
   title: string;
   requester: string;
-  agent: EntityRefLike;
   state: string;
   created_by_task?: string;
   flow?: string;

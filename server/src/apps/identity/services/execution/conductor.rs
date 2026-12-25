@@ -1805,7 +1805,30 @@ pub(super) async fn invoke(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation(access, f, run, &task, call, input, key).await
+	let output = team_operation(access, f, run, &task, call, input, key).await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call

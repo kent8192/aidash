@@ -36,6 +36,8 @@ export type DutyTemplate = {
   allowed_script_tools?: string[];
   triggers: ExpectedTrigger[];
   agent?: { id: string; version: string } | null;
+  /** The Conductor carries it out unless the person picks an Agent (#1659). */
+  conductor?: boolean;
 };
 /** The template version a Duty was installed from. */
 export type TemplateSource = {
@@ -69,6 +71,7 @@ export function templateOf(manifest: {
     allowed_script_tools: config.allowed_script_tools ?? [],
     triggers: Array.isArray(config.triggers) ? config.triggers : [],
     agent: config.agent ?? null,
+    ...(config.conductor ? { conductor: true } : {}),
   };
 }
 

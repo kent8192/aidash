@@ -92,6 +92,12 @@ pub trait DutyScope: Send {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
 	async fn require_playbook(&mut self, reference: &EntityRef) -> Result<()>;
+	/// Refuses a Duty that hands its work to the Conductor when neither the
+	/// Tenant nor the Duty names a model the Conductor can run on (#1659).
+	async fn require_conductor(
+		&mut self,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()>;
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -185,7 +191,7 @@ pub struct Detail {
 pub const HISTORY_LIMIT: u32 = 50;
 
 /// Checks everything a definition names as the person who will be its
-/// Requester: the Thread, the Agent version and the mode.
+/// Requester: the Thread, the Agent version, Playbook or Conductor, and the mode.
 async fn check_definition(
 	scope: &mut dyn DutyScope,
 	thread: Uuid,
@@ -215,6 +221,11 @@ async fn check_definition(
 	}
 	if let Some(reference) = &definition.playbook {
 		scope.require_playbook(reference).await?;
+	}
+	if definition.conductor {
+		scope
+			.require_conductor(definition.task_model.as_ref())
+			.await?;
 	}
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
@@ -251,7 +262,7 @@ pub async fn register_in(
 /// (#1011 D4) from `thread`, as a Duty registered there: it opens its own
 /// Thread beside it (#1008). The person who installs it is its Requester, as
 /// for any Duty they set up, and it is staffed by `agent`, else by the Agent
-/// the template suggests, with `task_model` when that Agent has no model of
+/// the template suggests or by the Conductor when it says so, with `task_model` when that Agent has no model of
 /// its own. Its time trigger is the template's; its other
 /// triggers are the person's to create, since only they may hold a webhook
 /// secret. The template version is recorded so a later one can be offered as
@@ -265,9 +276,12 @@ pub async fn install_template(
 	source: Source,
 ) -> Result<Duty> {
 	template.validate(scope.now())?;
-	let agent = agent
-		.or_else(|| template.agent.as_ref().map(|agent| agent.reference()))
-		.ok_or_else(|| Error::Invalid("choose the Agent that carries the Duty out".into()))?;
+	let agent = agent.or_else(|| template.agent.as_ref().map(|agent| agent.reference()));
+	if agent.is_none() && !template.conductor {
+		return Err(Error::Invalid(
+			"choose the Agent that carries the Duty out".into(),
+		));
+	}
 	register_with(
 		scope,
 		Place::Beside(thread),

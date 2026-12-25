@@ -43,6 +43,9 @@ pub enum TriggerKind {
 	/// events name the Duty's id as their trigger, and the trigger API never
 	/// creates one.
 	Watcher,
+	/// The Conductor finished work the Duty handed to it (#1659). Managed by
+	/// the Duty like [`Self::Watcher`]: the trigger API never creates one.
+	ConductorResult,
 	/// An event another Node sends (#1013): a Node of the same Tenant when
 	/// the Tenant's policy lets its sender use this Duty's Node, a Node of
 	/// another Tenant only when this Tenant registered it. `from_node`, when
@@ -68,6 +71,7 @@ impl TriggerKind {
 			Self::Webhook => "webhook",
 			Self::DutyCompleted { .. } => "duty_completed",
 			Self::Watcher => "watcher",
+			Self::ConductorResult => "conductor_result",
 			Self::NodeEvent { .. } => "node_event",
 			Self::Topic { .. } => "topic",
 			Self::DataChange { .. } => "data_change",
@@ -142,6 +146,7 @@ impl TriggerKind {
 			Self::Webhook
 			| Self::DutyCompleted { .. }
 			| Self::Watcher
+			| Self::ConductorResult
 			| Self::Topic { .. }
 			| Self::DataChange { .. } => false,
 		}
@@ -246,6 +251,8 @@ pub enum EventSource {
 	Topic,
 	Delayed,
 	DataChange,
+	/// What the Conductor reached with work this Duty handed to it (#1659).
+	ConductorResult,
 }
 
 impl EventSource {
@@ -258,6 +265,7 @@ impl EventSource {
 			Self::Topic => "topic",
 			Self::Delayed => "delayed",
 			Self::DataChange => "data_change",
+			Self::ConductorResult => "conductor_result",
 		}
 	}
 
@@ -270,8 +278,25 @@ impl EventSource {
 			"topic" => Self::Topic,
 			"delayed" => Self::Delayed,
 			"data_change" => Self::DataChange,
+			"conductor_result" => Self::ConductorResult,
 			other => return Err(Error::Invalid(format!("unknown event source {other}"))),
 		})
+	}
+
+	/// What work a Duty started or belongs to reached. Its Duty is its trigger, it
+	/// waits for the Duty like an `all` trigger's event, and the Requester reads it
+	/// only while they may read the Thread it comes from (#1659).
+	pub const WORK_RESULTS: [Self; 1] = [Self::ConductorResult];
+
+	pub fn is_work_result(self) -> bool {
+		Self::WORK_RESULTS.contains(&self)
+	}
+
+	/// Whether the Requester may read the payload as it arrives. The others wait
+	/// for a check of the current Requester's `node.read`, each time they wait to
+	/// be handled.
+	pub fn readable_on_arrival(self) -> bool {
+		!matches!(self, Self::Topic | Self::Delayed | Self::DataChange)
 	}
 
 	pub fn from_trigger_kind(kind: &TriggerKind) -> Self {
@@ -279,6 +304,7 @@ impl EventSource {
 			TriggerKind::Webhook => Self::Webhook,
 			TriggerKind::DutyCompleted { .. } => Self::DutyCompleted,
 			TriggerKind::Watcher => Self::Watcher,
+			TriggerKind::ConductorResult => Self::ConductorResult,
 			TriggerKind::NodeEvent { .. } => Self::NodeEvent,
 			TriggerKind::Topic { .. } => Self::Topic,
 			TriggerKind::DataChange { .. } => Self::DataChange,
@@ -395,6 +421,45 @@ pub fn payload_of(body: &[u8]) -> Result<Value> {
 		Err(_) => std::str::from_utf8(body)
 			.map(|text| Value::String(text.to_owned()))
 			.map_err(|_| Error::Invalid("an event body must be UTF-8 text or JSON".into())),
+	}
+}
+
+/// Work the Conductor finished for a Duty, as the event that reports it says it
+/// (#1659).
+#[derive(Debug, Clone, Copy)]
+pub struct ConductorResult<'a> {
+	pub task_id: Uuid,
+	pub thread_id: Uuid,
+	/// The Router's key it was started under.
+	pub key: Option<&'a str>,
+	pub goal: Option<&'a str>,
+	pub status: super::TickStatus,
+	/// The Conductor's final answer.
+	pub result: Option<&'a str>,
+	pub error: Option<&'a str>,
+}
+
+impl ConductorResult<'_> {
+	/// The event's payload. A long answer is cut, and says so; the Thread
+	/// keeps all of it.
+	pub fn payload(&self) -> Value {
+		let limit = super::scripts::MAX_ROUTED_TEXT;
+		let cut =
+			|text: Option<&str>| text.map(|text| text.chars().take(limit).collect::<String>());
+		let truncated = [self.result, self.error]
+			.into_iter()
+			.flatten()
+			.any(|text| text.chars().nth(limit).is_some());
+		serde_json::json!({
+			"task_id": self.task_id,
+			"thread_id": self.thread_id,
+			"key": self.key,
+			"goal": self.goal,
+			"status": self.status.as_str(),
+			"result": cut(self.result),
+			"error": cut(self.error),
+			"truncated": truncated,
+		})
 	}
 }
 

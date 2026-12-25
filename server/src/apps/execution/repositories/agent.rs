@@ -28,14 +28,29 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// What `run_id` was woken for after `after`, read from one snapshot.
+/// Leaves of a Duty event only that it came, without what it says or what its
+/// Router made of it.
+fn withhold(event: &mut serde_json::Value) {
+	if let Some(event) = event.as_object_mut() {
+		event.remove("input");
+		event.remove("router");
+		event.insert("payload".into(), serde_json::Value::Null);
+		event.insert(
+			"unreadable".into(),
+			aidash_domain::duties::skip::RESULT_UNREADABLE.into(),
+		);
+	}
+}
+
+/// What `run_id` was woken for after `after`, read from one snapshot, and which
+/// of its Duty events report work of another Thread.
 async fn read_wait_events(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
 	continuation: Option<&aidash_domain::WaitContinuation>,
 	after: i64,
 	filter: &WaitFilter,
-) -> Result<WaitEvents> {
+) -> Result<(WaitEvents, Vec<Uuid>)> {
 	use reinhardt::db::orm::execution::convert_values;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -92,6 +107,7 @@ async fn read_wait_events(
 		}
 	}
 	let mut events = Vec::new();
+	let mut results = Vec::new();
 	for (generation, reason) in page.entries {
 		if let Some(event) =
 			crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
@@ -102,6 +118,9 @@ async fn read_wait_events(
 			let (event, kind) = delivered.ok_or_else(|| {
 				aidash_application::Error::Conflict("scheduled Duty delivery is unavailable".into())
 			})?;
+			if event.source.is_work_result() {
+				results.push(event.id);
+			}
 			let mut duty_event = serde_json::json!({
 				"kind": "duty_event",
 				"event_id": event.id,
@@ -112,10 +131,19 @@ async fn read_wait_events(
 			});
 			// What the Duty's Router handed this Task, data like the
 			// event itself (#1011 D3).
-			if let Some(aidash_domain::duties::scripts::RouterAction::Deliver { input, .. }) =
-				&event.router
-			{
-				duty_event["input"] = serde_json::json!(input);
+			use aidash_domain::duties::scripts::RouterAction;
+			match &event.router {
+				Some(RouterAction::Deliver { input, .. }) => {
+					duty_event["input"] = serde_json::json!(input);
+				}
+				// An event under the key this Task was started with (#1659).
+				Some(RouterAction::Task {
+					title, description, ..
+				}) => {
+					duty_event["router"] =
+						serde_json::json!({"title": title, "description": description});
+				}
+				Some(RouterAction::Drop {} | RouterAction::Act {}) | None => {}
 			}
 			events.push(ThreadEvent {
 				generation,
@@ -201,12 +229,13 @@ async fn read_wait_events(
 			duty_event: None,
 		});
 	}
-	Ok(WaitEvents {
+	let events = WaitEvents {
 		events,
 		next_cursor,
 		has_more: page.has_more,
 		upper_bound_gen,
-	})
+	};
+	Ok((events, results))
 }
 
 #[async_trait]
@@ -354,20 +383,48 @@ impl ExecutionStore for RunStore {
 		let run_id = run.id;
 		let continuation = run.recovery.wait_continuation.clone();
 		let filter = filter.clone();
-		crate::database::provider_io::try_isolated_task(async move {
+		let (mut events, results) = crate::database::provider_io::try_isolated_task(async move {
 			// Read eligibility, payloads and current completion records from one snapshot.
 			let mut tx = store.pool.begin_serializable(&scope).await?;
 			match read_wait_events(tx.as_mut(), run_id, continuation.as_ref(), after, &filter).await
 			{
 				Ok(events) => {
 					tx.commit().await?;
-					Ok(events)
+					Ok::<_, aidash_application::Error>(events)
 				}
 				Err(error) => Err(tx.abandon(error.into()).await.into()),
 			}
 		})
 		.await
-		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
+		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))??;
+		if results.is_empty() {
+			return Ok(events);
+		}
+		let store = self.store.clone();
+		let reader = run.clone();
+		let refused = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				crate::apps::workspaces::services::duty_events::unreadable_results(
+					outside, &store, &reader, results,
+				)
+				.await
+			})
+		})
+		.await
+		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))??;
+		for event in events
+			.events
+			.iter_mut()
+			.filter_map(|event| event.duty_event.as_mut())
+		{
+			if refused
+				.iter()
+				.any(|id| event["event_id"] == serde_json::json!(id))
+			{
+				withhold(event);
+			}
+		}
+		Ok(events)
 	}
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(

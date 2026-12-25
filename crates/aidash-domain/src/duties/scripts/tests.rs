@@ -106,11 +106,39 @@ fn a_script_choice_sets_or_removes() {
 #[case("  {\"action\":\"act\"}\n", RouterAction::Act {})]
 #[case(
 	r#"{"action":"task","title":"Fix CI","description":"Run 42 failed"}"#,
-	RouterAction::Task { title: "Fix CI".into(), description: "Run 42 failed".into() }
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: "Run 42 failed".into(),
+		key: None,
+		conductor: None,
+	}
 )]
 #[case(
 	r#"{"action":"task","title":"Fix CI"}"#,
-	RouterAction::Task { title: "Fix CI".into(), description: String::new() }
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: None,
+		conductor: None,
+	}
+)]
+#[case(
+	r#"{"action":"task","title":"Fix CI","key":" run-42 ","conductor":{"goal":"CI is green."}}"#,
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: Some("run-42".into()),
+		conductor: Some(ConductorWork { goal: "CI is green.".into() }),
+	}
+)]
+#[case(
+	r#"{"action":"task","title":"Fix CI","key":"  "}"#,
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: None,
+		conductor: None,
+	}
 )]
 #[case(
 	r#"{"action":"deliver","task_id":"00000000-0000-0000-0000-000000000001","input":"CI passed"}"#,
@@ -127,6 +155,9 @@ fn a_router_prints_one_action(#[case] stdout: &str, #[case] expected: RouterActi
 #[case(r#"{"action":"drop","extra":1}"#)]
 #[case(r#"{"action":"task"}"#)]
 #[case(r#"{"action":"task","title":"  "}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":{"goal":" "}}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":{}}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":true}"#)]
 #[case(r#"{"action":"deliver","task_id":"not-a-uuid","input":"x"}"#)]
 #[case(r#"{"action":"deliver","task_id":"00000000-0000-0000-0000-000000000001","input":""}"#)]
 #[case(r#"{"action":"drop"} {"action":"act"}"#)]
@@ -361,4 +392,10 @@ fn an_inline_typescript_script_may_read_what_the_sdk_reads() {
 	for name in allowed {
 		assert!(runner.contains(&format!("    \"{name}\",\n")), "{name}");
 	}
+}
+
+#[rstest]
+fn a_key_longer_than_its_index_allows_is_refused() {
+	let stdout = json!({"action": "task", "title": "Fix CI", "key": "k".repeat(257)}).to_string();
+	assert!(parse_router(&stdout).unwrap_err().contains("256 bytes"));
 }

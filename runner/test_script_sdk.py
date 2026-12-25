@@ -24,6 +24,7 @@ SDK_PYTHON_DIR = RUNNER_DIR / "sdk" / "python"
 SDK_BIN = RUNNER_DIR / "sdk" / "bin" / "aidash"
 SDK_TS_MOD = RUNNER_DIR / "sdk" / "ts" / "aidash" / "mod.ts"
 SDK_TS_MAP = RUNNER_DIR / "sdk" / "ts" / "import_map.json"
+SKILL_CONDITION_MD_NAME = "keeping-a-condition-true.md"
 SKILL_EXAMPLES_MD = (
     REPO_ROOT
     / "crates"
@@ -1709,6 +1710,143 @@ class ScriptSdkTest(unittest.TestCase):
                 self.assertEqual(r6.returncode, 0, r6.stderr)
                 self.assertEqual(json.loads(r6.stdout), expected_live)
                 self.assertTrue(expected_ops.issubset(set(self.api.seen_operations)), self.api.seen_operations)
+
+
+
+class SkillRouterTests(unittest.TestCase):
+    """The Router the Skill teaches starts work three times, then tells a person once."""
+
+    def setUp(self) -> None:
+        [(lang, source)] = _extract_example_blocks(
+            SKILL_EXAMPLES_MD.with_name(SKILL_CONDITION_MD_NAME)
+        )
+        self.assertEqual(lang, "python")
+        self.router: dict[str, Any] = {"__name__": "skill_router"}
+        exec(compile(source, SKILL_CONDITION_MD_NAME, "exec"), self.router)  # noqa: S102
+        self.record = {
+            "id": "r1",
+            "version": 1,
+            "data": {"item": "INV-42", "state": "mismatch", "episode": 1},
+        }
+        self.notices: list[str] = []
+
+        def query(collection: str, **options: Any) -> dict[str, Any]:
+            condition = options["filter"]["condition"]
+            found = condition["value"] == self.record["data"][condition["field"]]
+            return {"records": [self.record] if found else []}
+
+        def update(
+            collection: str, record_id: str, version: int, patch: dict[str, Any], **_: Any
+        ) -> None:
+            self.assertEqual((record_id, version), (self.record["id"], self.record["version"]))
+            self.record = {
+                **self.record,
+                "version": version + 1,
+                "data": {**self.record["data"], **patch},
+            }
+
+        for target, name, stub in (
+            (aidash.data.records, "query", query),
+            (aidash.data.records, "update", update),
+            (aidash, "notify", lambda title, body, **_: self.notices.append(title)),
+        ):
+            patcher = patch.object(target, name, stub)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def decide(self, event: dict[str, Any], kind: str = "watcher") -> dict[str, Any]:
+        return self.router["decide"](event, kind)
+
+    def test_a_fourth_piece_of_work_does_not_start_and_a_person_is_told_once(self) -> None:
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        for attempt in range(3):
+            action = self.decide(mismatch)
+            self.assertEqual(action["action"], "task")
+            self.assertEqual(action["key"], "INV-42")
+            goal = action["conductor"]["goal"]
+            self.assertTrue(goal.startswith(self.router["GOAL"]))
+            # The same result may come again; it is still one try.
+            for _ in range(2):
+                self.decide(
+                    {
+                        "key": "INV-42",
+                        "task_id": f"t{attempt}",
+                        "goal": goal,
+                        "status": "completed",
+                    },
+                    "conductor_result",
+                )
+        self.assertEqual(self.decide(mismatch), {"action": "act"})
+        self.assertEqual(self.decide(mismatch), {"action": "act"})
+        self.assertEqual(len(self.notices), 1)
+
+    def test_an_observation_that_waited_starts_no_work_for_what_changed_since(self) -> None:
+        waited = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        for changed in (
+            {"state": "fine"},
+            {"state": "mismatch", "error": "the source did not answer"},
+            {"state": "mismatch", "error": None, "episode": 2},
+        ):
+            with self.subTest(changed):
+                self.record["data"].update(changed)
+                self.assertEqual(self.decide(waited), {"action": "drop"})
+        self.assertEqual(self.notices, [])
+        self.assertEqual(self.decide({**waited, "episode": 2})["action"], "task")
+
+    def test_a_result_after_the_item_is_fine_counts_no_try(self) -> None:
+        self.record["data"]["state"] = "fine"
+        self.decide({"key": "INV-42", "task_id": "t1", "goal": None}, "conductor_result")
+        self.assertNotIn("tried", self.record["data"])
+
+    def test_a_result_of_an_earlier_episode_counts_no_try(self) -> None:
+        mismatch = {"item": "INV-42", "episode": 1, "expected": 100, "observed": 90}
+        earlier = self.decide(mismatch)["conductor"]["goal"]
+        self.record["data"]["episode"] = 2
+        for attempt in range(3):
+            self.decide(
+                {"key": "INV-42", "task_id": f"t{attempt}", "goal": earlier}, "conductor_result"
+            )
+        self.assertNotIn("tried", self.record["data"])
+        current = self.decide({**mismatch, "episode": 2})
+        self.assertEqual(current["action"], "task")
+        # A Goal somebody edited still counts, so the tries cannot go on for ever.
+        for task, goal in (("t3", current["conductor"]["goal"]), ("t4", "Edited by a person.")):
+            self.decide({"key": "INV-42", "task_id": task, "goal": goal}, "conductor_result")
+        self.assertEqual(self.record["data"]["tried"], {"episode": 2, "tasks": ["t3", "t4"]})
+
+    def test_another_expected_value_starts_with_three_tries_and_a_new_notice(self) -> None:
+        # The item never became fine: the check only counted the episode up.
+        started = 0
+        earlier_goal: str | None = None
+        for episode in (1, 2):
+            self.record["data"]["episode"] = episode
+            if earlier_goal is not None:
+                for stale in range(2):
+                    self.decide(
+                        {"key": "INV-42", "task_id": f"stale-{stale}", "goal": earlier_goal},
+                        "conductor_result",
+                    )
+                self.assertEqual(
+                    self.record["data"]["tried"],
+                    {"episode": 1, "tasks": ["t1", "t2", "t3"]},
+                )
+            mismatch = {"item": "INV-42", "episode": episode, "expected": 100 * episode}
+            for _ in range(3):
+                action = self.decide(mismatch)
+                self.assertEqual(action["action"], "task")
+                started += 1
+                earlier_goal = action["conductor"]["goal"]
+                self.decide(
+                    {
+                        "key": "INV-42",
+                        "task_id": f"t{started}",
+                        "goal": earlier_goal,
+                    },
+                    "conductor_result",
+                )
+            for _ in range(2):
+                self.assertEqual(self.decide(mismatch), {"action": "act"})
+            self.assertEqual(len(self.notices), episode)
 
 
 if __name__ == "__main__":

@@ -585,7 +585,8 @@ test("the Duty history reads its pinned Playbook in full", async ({ page }) => {
     thread_id: "thread-one",
     mission: "Check reports",
     procedure: "Review",
-    agent: { id: "researcher", version: "1.0.0" },
+    // The server names one target, so a Playbook Duty has no Agent.
+    agent: null,
     status: "active",
     requester: "alice",
     mine: true,
@@ -1154,8 +1155,8 @@ test("Duty form offers only Playbooks without Open Seats and sends one", async (
   await form
     .getByLabel("Mission (asked of every Task)")
     .fill("Check the reports");
-  await form.getByLabel("Agent ID").fill("researcher");
-  await form.getByLabel("Version").fill("1.0.0");
+  await form.getByLabel("Who carries out the work").selectOption("playbook");
+  await expect(form.getByLabel("Agent ID")).toHaveCount(0);
   const playbook = form.getByLabel("Playbook", { exact: true });
   await expect(playbook.locator("option")).toHaveCount(2);
   await expect(playbook).not.toContainText("Open Seats");
@@ -1167,6 +1168,44 @@ test("Duty form offers only Playbooks without Open Seats and sends one", async (
       title: "Daily",
       playbook: { id: "books", version: "1.0.0" },
     });
+  expect(body).not.toHaveProperty("agent");
+});
+
+test("Duty form hands the work to the Conductor once it has a Goal", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  let body: Record<string, unknown> | undefined;
+  await page.route("**/api/threads/thread-one/duties", (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: [] });
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { id: "stock" } });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("tab", { name: "Duties" }).click();
+  await page
+    .getByRole("button", { name: "Register a Duty", exact: true })
+    .click();
+  const form = page
+    .locator("form")
+    .filter({ has: page.getByLabel("Mission (asked of every Task)") });
+  await form.getByLabel("Name", { exact: true }).fill("Stock");
+  await form
+    .getByLabel("Mission (asked of every Task)")
+    .fill("Keep the shelves stocked");
+  await form.getByLabel("Who carries out the work").selectOption("conductor");
+  const save = form.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect(
+    form.getByRole("alert").filter({ hasText: "The Conductor needs a Goal" }),
+  ).toBeVisible();
+  await form.getByLabel("Goal", { exact: true }).fill("Every shelf is full.");
+  await save.click();
+  await expect
+    .poll(() => body)
+    .toMatchObject({ conductor: true, goal: "Every shelf is full." });
+  expect(body).not.toHaveProperty("agent");
+  expect(body).not.toHaveProperty("playbook");
 });
 
 test("Playbook editor shows each violation on its Task and refuses to save", async ({

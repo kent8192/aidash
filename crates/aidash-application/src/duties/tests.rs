@@ -108,6 +108,14 @@ impl DutyScope for Fake {
 	async fn require_playbook(&mut self, _: &EntityRef) -> Result<()> {
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
+	async fn require_conductor(
+		&mut self,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()> {
+		selection
+			.map(|_| ())
+			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired.into())
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -268,6 +276,7 @@ fn definition() -> Definition {
 		mission: "List outdated dependencies.".into(),
 		procedure: "1. Check every manifest.".into(),
 		goal: None,
+		conductor: false,
 		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
@@ -691,6 +700,32 @@ async fn a_watcher_runs_at_the_next_pass_once_set_and_never_once_removed() {
 		serde_json::from_value(serde_json::json!({"watcher_tool": "find-invoices@1.1.0"})).unwrap();
 	let switched = update(&mut fake, duty.id, switched).await.unwrap();
 	assert_eq!(switched.watcher_next_at, Some(fake.now));
+}
+
+/// The Conductor needs a model before the first tick, not at it (#1659).
+#[rstest]
+#[tokio::test]
+async fn a_duty_for_the_conductor_needs_a_model_it_can_run_on() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut fake = alice_in(thread);
+	let mut handed = definition();
+	handed.agent = None;
+	handed.conductor = true;
+	handed.goal = Some("Every invoice matches.".into());
+	// Act
+	let refused = register(&mut fake, thread, handed.clone(), Origin::Person).await;
+	handed.task_model = Some(aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	});
+	let duty = register(&mut fake, thread, handed, Origin::Person).await;
+	// Assert
+	assert!(matches!(refused, Err(Error::TaskModel(_))), "{refused:?}");
+	assert!(duty.unwrap().definition.conductor);
 }
 
 mod templates {
