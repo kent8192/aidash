@@ -6853,7 +6853,7 @@ mod tests {
 		// driver's original error through the evidence path after release
 		// distinguishes retry from a persisted provider failure.
 		let mut holder = begin_apart(store, &scope).await;
-		super::super::super::settlement::lock_card_thread(&mut *holder, card)
+		super::super::super::settlement::lock_card_thread(&mut holder, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -7169,7 +7169,7 @@ mod tests {
 		access.finish(Ok(())).await.unwrap();
 
 		let mut holder = begin_apart(&fed.store, &scope).await;
-		super::super::super::settlement::lock_card_thread(&mut *holder, card)
+		super::super::super::settlement::lock_card_thread(&mut holder, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -7233,7 +7233,7 @@ mod tests {
 		access.finish(Ok(())).await.unwrap();
 
 		let mut holder = begin_apart(&fed.store, &scope).await;
-		super::super::super::settlement::lock_card_thread(&mut *holder, card)
+		super::super::super::settlement::lock_card_thread(&mut holder, card)
 			.await
 			.unwrap()
 			.unwrap();

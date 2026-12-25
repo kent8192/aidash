@@ -148,6 +148,24 @@ pub(super) async fn wait_for_blocked_connection(pool: &sqlx::PgPool, blocker: i3
 	.expect("expected a connection waiting for the controlled transaction")
 }
 
+/// Stops a deletion while it publishes its event, the last thing it does, so it
+/// holds the Thread by then. A busy Thread refuses a deletion at once, so the
+/// Thread itself cannot be the barrier (#1673). `LOCK TABLE` has no Query builder.
+pub(super) async fn hold_event_publication(
+	pool: &sqlx::PgPool,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+	let mut blocker = pool.begin().await.unwrap();
+	sqlx::query("LOCK TABLE public.events IN SHARE MODE")
+		.execute(&mut *blocker)
+		.await
+		.unwrap();
+	let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *blocker)
+		.await
+		.unwrap();
+	(blocker, pid)
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
@@ -162,9 +180,9 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 	.unwrap()
 	.thread_id;
 
-	// Hold the Thread row while the delete request queues first. The later
-	// run request must wait behind it, then observe the committed deletion.
-	let (blocker, blocker_pid) = hold_thread_lock(&c.f.store.pool, thread).await;
+	// Hold the deletion with the Thread locked. The later run request must wait
+	// behind it, then observe the committed deletion.
+	let (blocker, blocker_pid) = hold_event_publication(c.f.store.pool.fixture_driver()).await;
 
 	let delete_app = c.app.clone();
 	let delete_token = c.token.clone();

@@ -92,11 +92,22 @@ fn validate_owner(owner: &Owner) -> Result<TenancyScope> {
 	}
 	Ok(TenancyScope::tenant(&owner.tenant)?)
 }
-async fn lock(tx: &mut dyn TransactionExecutor, key: String, namespace: i64) -> Result<()> {
-	let resource = match namespace {
-		554_001 => crate::database::lock_order::LockResource::AdvisoryOauthConnection,
-		554_003 => crate::database::lock_order::LockResource::AdvisoryOauthDynamic,
-		_ => return Err(crate::Error::Invalid("unknown OAuth lock namespace".into()).into()),
+/// What an advisory lock of this module orders.
+#[derive(Clone, Copy)]
+enum Ordered {
+	/// The connections of one person.
+	Connections,
+	/// The authorizations that wait for their callback.
+	PendingAuthorizations,
+	/// The registrations of one server and redirect.
+	Registrations,
+}
+async fn lock(tx: &mut dyn TransactionExecutor, key: String, ordered: Ordered) -> Result<()> {
+	use crate::database::lock_order::LockResource;
+	let (resource, namespace) = match ordered {
+		Ordered::Connections => (LockResource::AdvisoryOauthConnection, 554_001_i64),
+		Ordered::PendingAuthorizations => (LockResource::AdvisoryOauthClient, 554_002),
+		Ordered::Registrations => (LockResource::AdvisoryOauthDynamic, 554_003),
 	};
 	crate::database::lock_order::advisory_xact(
 		tx,
@@ -118,7 +129,7 @@ async fn lock_registrations(
 	redirect_uri: &str,
 ) -> Result<()> {
 	let key = serde_json::json!([tenant, issuer, redirect_uri]).to_string();
-	lock(tx, key, 554_003).await
+	lock(tx, key, Ordered::Registrations).await
 }
 async fn run_scoped<T: Send + 'static>(
 	pool: &crate::database::native::Pool,
@@ -310,11 +321,15 @@ impl NativeRepository {
 		let candidate = candidate.clone();
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
-				// Lock order: AdvisoryOauthConnection (430) -> DashboardIdentities (510) -> OauthConnections (730).
+				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthConnection (430) ->
+				// DashboardIdentities (510) -> OauthConnections (730).
+				if authority.is_some() {
+					crate::authorization::Authorization::hold(tx, &owner.tenant).await?;
+				}
 				lock(
 					tx.as_mut(),
 					serde_json::json!([owner.tenant, owner.subject]).to_string(),
-					554_001,
+					Ordered::Connections,
 				)
 				.await
 				.map_err(crate::Error::from)?;
@@ -520,7 +535,11 @@ impl NativeRepository {
 		let scope = TenancyScope::tenant(&c.tenant)?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
-				// Lock order: AdvisoryOauthDynamic (440) -> DashboardIdentities (510) -> OauthDynamicClients (710).
+				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthDynamic (440) ->
+				// DashboardIdentities (510) -> OauthDynamicClients (710).
+				if authority.is_some() {
+					crate::authorization::Authorization::hold(tx, &c.tenant).await?;
+				}
 				lock_registrations(tx.as_mut(), &c.tenant, &c.issuer, &c.redirect_uri)
 					.await
 					.map_err(crate::Error::from)?;
@@ -1266,7 +1285,7 @@ impl OAuthAuthorization {
 	) -> crate::Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		pool.atomic_with(outside, &scope, async |tx| {
-			lock(tx, "pending".into(), 554_002)
+			lock(tx, "pending".into(), Ordered::PendingAuthorizations)
 				.await
 				.map_err(crate::Error::from)?;
 			let now = super::super::models::database_time(tx).await?;

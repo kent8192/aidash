@@ -1058,7 +1058,7 @@ async fn lock_item_card(tx: &mut Transaction, task: Uuid) -> Result<()> {
 	}
 	if let Some(card) = work_queues::card_of_task_in(&mut **tx, task).await? {
 		// A Card that is gone has nothing to write, which settling finds as well.
-		conductor::settlement::lock_card_thread(&mut **tx, card).await?;
+		conductor::settlement::lock_card_thread(tx, card).await?;
 	}
 	Ok(())
 }

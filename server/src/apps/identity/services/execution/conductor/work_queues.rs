@@ -4415,7 +4415,7 @@ async fn cancel_task_tree_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
-	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+	if super::settlement::lock_card_thread(tx, root_thread_id)
 		.await?
 		.is_none()
 	{
@@ -6861,7 +6861,7 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	};
 	// Capacity return can enter without Store::complete_in's Card guard.
-	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+	if super::settlement::lock_card_thread(tx, root_thread_id)
 		.await?
 		.is_none()
 	{

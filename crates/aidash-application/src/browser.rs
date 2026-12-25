@@ -290,7 +290,7 @@ async fn ensure_started(
 		.host
 		.pod(outside)
 		.await?
-		.ok_or_else(|| PodFault::RuntimeUnavailable {
+		.ok_or(PodFault::RuntimeUnavailable {
 			gap: RuntimeGap::NoExecutionPods,
 		})?;
 	if pod.browser_credential.is_empty() {

@@ -23,6 +23,9 @@ pub trait FailureScope: Send {
 	) -> Result<Task>;
 	async fn finish_authority(&mut self, result: Result<TaskStatus>) -> Result<TaskStatus>;
 	async fn pause_authority(&mut self, failure: &AuthorityFailure) -> Result<()>;
+	/// End a stopped local Run and its Task under the claimed lease, which needs
+	/// no authority.
+	async fn cancel(&mut self) -> Result<()>;
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()>;
 	/// Capture task-local context before entering an isolated keepalive child.
 	fn capture_task_scope(&self) -> Box<dyn TaskScope> {

@@ -235,11 +235,18 @@ impl EndFirst {
 		}
 	}
 
-	/// Cancel the Run in the same transaction, as the end does, and commit.
+	/// Cancel the Run and commit the end. The Run ranks before its Subnode,
+	/// which this transaction holds, so its own transaction locks it (ADR 0256).
 	#[allow(dead_code)]
-	pub async fn commit(mut self) {
+	pub async fn commit(self, f: &Federation) {
+		let mut cancelling = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
 		aidash_server::database::lock_order::execute_update_for_mode(
-			&mut *self.tx,
+			&mut *cancelling,
 			aidash_server::database::lock_order::LockResource::TaskExecutions,
 			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
 			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
@@ -252,6 +259,7 @@ impl EndFirst {
 		)
 		.await
 		.unwrap();
+		cancelling.commit().await.unwrap();
 		self.tx.commit().await.unwrap();
 	}
 }

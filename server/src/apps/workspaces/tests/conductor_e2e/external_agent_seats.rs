@@ -767,7 +767,7 @@ async fn answer(s: &Scenario, request: Uuid, answer: Value) {
 		&s.app,
 		&s.token,
 		&format!("/api/human-requests/{request}/answer"),
-		json!({"answer": answer}),
+		answer,
 	)
 	.await;
 	assert_eq!(status, 200, "{answered}");
@@ -1782,7 +1782,7 @@ async fn an_expired_sign_in_waits_for_a_person_and_a_decline_reaches_every_run(
 		&s.app,
 		&s.token,
 		&format!("/api/human-requests/{request}/answer"),
-		json!({"answer": "decline"}),
+		json!("decline"),
 	)
 	.await;
 	assert_eq!(status, 200, "{answered}");

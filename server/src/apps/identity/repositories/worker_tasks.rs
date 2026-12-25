@@ -265,12 +265,12 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 	async fn insert_origin(&mut self, task: Uuid, source: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
 			// Retain insertion-time source existence, not a perpetual Run lifetime.
-			let source_row = crate::database::lock_order::query_optional(
+			// The Task's creation already took the audience lock, which ranks later.
+			let source_row = crate::database::lock_order::late::query_optional(
 				&mut **self.access.tx,
 				crate::database::lock_order::LockResource::TaskExecutions,
 				vec![crate::database::lock_order::LockKey::Uuid(source)],
 				crate::database::lock_order::LockMode::KeyShare,
-				None,
 				Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
@@ -280,7 +280,6 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 							.eq(crate::database::scope::tenant_of("tasks", "id", task)),
 					)
 					.to_owned(),
-				None,
 			)
 			.await?;
 			if source_row.is_none() {
@@ -319,6 +318,28 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			)
 			.execute(&mut **self.access.tx)
 			.await?;
+			// A repeated call finds the Task it created before, which ranks ahead of
+			// what this transaction holds by now (ADR 0256).
+			let key = crate::database::lock_order::LockKey::Uuid(task);
+			if !crate::database::lock_order::is_created(
+				self.access.tx.native_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				&key,
+			) {
+				crate::database::lock_order::late::query_optional(
+					&mut **self.access.tx,
+					crate::database::lock_order::LockResource::Tasks,
+					vec![key],
+					crate::database::lock_order::LockMode::Update,
+					// orm-query-exception: `lock_order` adds the row lock to this query
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(task)))
+						.to_owned(),
+				)
+				.await?;
+			}
 			// A Task a Duty's Run creates works for that Duty too (#1012).
 			let tenant = self.access.identity.tenant.clone();
 			crate::database::lock_order::execute_update_for_mode(

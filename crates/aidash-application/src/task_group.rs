@@ -366,6 +366,7 @@ struct Inherited {
 	expected: Option<ExpectedVisibilityEpoch>,
 	restriction: Option<restriction::Restriction>,
 	lease: Option<SharedLease>,
+	deadlines: Option<crate::outside_tx::CallerDeadlines>,
 }
 
 impl Inherited {
@@ -374,6 +375,7 @@ impl Inherited {
 			expected,
 			restriction: restriction::inherited(),
 			lease: current_shared_lease(),
+			deadlines: Some(crate::outside_tx::CallerDeadlines::current()),
 		}
 	}
 
@@ -389,6 +391,7 @@ async fn run_child_body<T>(
 	inherited: Inherited,
 	work: impl FnOnce() -> ChildFuture<T> + Send + 'static,
 ) -> IsolatedOutput<T> {
+	let _deadlines = inherited.deadlines.map(|deadlines| deadlines.enter());
 	let run = restriction::under(
 		inherited.restriction,
 		OutsideTx::with_owner(async move { refusal_note::scoped(work()).await }),

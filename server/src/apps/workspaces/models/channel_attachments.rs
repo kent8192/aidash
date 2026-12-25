@@ -196,7 +196,7 @@ impl ChannelAttachment {
 			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.to_owned();
-		let mut files = crate::database::lock_order::queries::query_all_models::<Self>(
+		let mut files = crate::database::lock_order::late::query_all_models::<Self>(
 			&mut *tx,
 			crate::database::lock_order::LockResource::ChannelAttachments,
 			sorted
@@ -205,7 +205,6 @@ impl ChannelAttachment {
 				.map(crate::database::lock_order::LockKey::Uuid)
 				.collect(),
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 			Some("id"),
 		)
@@ -343,7 +342,7 @@ impl ChannelAttachment {
 			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.to_owned();
-		let rows = crate::database::lock_order::queries::query_all_models::<Self>(
+		let rows = crate::database::lock_order::late::query_all_models::<Self>(
 			&mut *tx,
 			crate::database::lock_order::LockResource::ChannelAttachments,
 			sorted
@@ -352,7 +351,6 @@ impl ChannelAttachment {
 				.map(crate::database::lock_order::LockKey::Uuid)
 				.collect(),
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 			Some("id"),
 		)
@@ -411,7 +409,7 @@ impl ChannelAttachment {
 			.and_where(Expr::col("id").is_in(sorted.iter().copied().map(Expr::value)))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.to_owned();
-		let mut records = crate::database::lock_order::queries::query_all_models::<Self>(
+		let mut records = crate::database::lock_order::late::query_all_models::<Self>(
 			tx,
 			crate::database::lock_order::LockResource::ChannelAttachments,
 			sorted
@@ -420,7 +418,6 @@ impl ChannelAttachment {
 				.map(crate::database::lock_order::LockKey::Uuid)
 				.collect(),
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 			Some("id"),
 		)

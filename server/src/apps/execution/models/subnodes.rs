@@ -345,7 +345,9 @@ impl SubnodeRecord {
 }
 
 impl SubnodeLimitRecord {
-	async fn lock_tenant(
+	/// Holds the Tenant whose limits are read or replaced. A caller that also
+	/// checks an administrator's identity calls this before that check.
+	pub(crate) async fn lock_tenant(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		exclusive: bool,

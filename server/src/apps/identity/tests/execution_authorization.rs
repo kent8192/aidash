@@ -5,8 +5,6 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "execution_authorization/issue_781_measure.rs"]
@@ -155,6 +153,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 	.await;
 	assert_eq!(status, 200, "{child}");
 	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	common::deliver_task(&f, run.id, run.thread_id, child_id).await;
 	let destination = if mode == "unreachable" {
 		aidash_domain::nodes::NodeAddress::derived("aidash://unreachable", "other").to_string()
 	} else {
@@ -492,7 +491,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&result["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["text"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -1390,6 +1389,7 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	)
 	.await;
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"child","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -1418,29 +1418,10 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		.await
 	}
 	.unwrap();
-	// Hold the child's approval so the worker has its parent lease before
+	// Pause the worker at the child's approval so it has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
-	let mut approval = f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::lock_order::scalar_one::<bool>(
-		approval.as_mut(),
-		aidash_server::database::lock_order::LockResource::AuthorizationCatalog,
-		vec![aidash_server::database::lock_order::LockKey::Text(format!(
-			"{}:child@1.0.0",
-			aidash_domain::nodes::NodeName::derived("acme")
-		))],
-		aidash_server::database::lock_order::LockMode::Update,
-		None,
-		reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("enabled"))
-			.from(reinhardt::query::Alias::new("authorization_catalog"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("entry_id").eq("child"))
-			.and_where(Expr::col("entry_version").eq("1.0.0"))
-			.to_owned(),
-	)
-	.await
-	.unwrap();
+	let owner = pause_at_child_approval(f.store.pool.fixture_driver()).await;
 	let mut concurrent = tokio::task::JoinSet::new();
 	concurrent.spawn({
 		let f = f.clone();
@@ -1449,11 +1430,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 			Ok::<_, aidash_server::Error>(())
 		}
 	});
-	let holder = aidash_server::database::native::query_scalar(&catalog_wait::pid_query())
-		.scalar_one(&mut *approval)
-		.await
-		.unwrap();
-	catalog_wait::wait(f.store.pool.fixture_driver(), holder).await;
+	wait_for_delegation(
+		&f.store.pool,
+		Expr::col("wait_event").eq("PgSleep"),
+		"aidash_lock_catalog_approval",
+	)
+	.await;
 	let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let writer_pid: i32 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()
@@ -1482,7 +1464,11 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		"pg_advisory_xact_lock",
 	)
 	.await;
-	approval.commit().await.unwrap();
+	sqlx::query("DELETE FROM public.approval_pause")
+		.execute(&owner)
+		.await
+		.unwrap();
+	owner.close().await;
 	tokio::time::timeout(std::time::Duration::from_secs(10), async {
 		while let Some(result) = concurrent.join_next().await {
 			result.unwrap().unwrap();
@@ -1490,6 +1476,28 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	})
 	.await
 	.expect("local delegation and the queued distribution writer must both finish");
+	// The waiting writer makes the delegation give up a lock that it may not wait
+	// for (ADR 0256). The Run then repeats the step.
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while !aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.iter()
+	.any(|run| run.task_id == child_task)
+	{
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the delegation must be repeated"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}
 	let parent_after = aidash_server::database::test_root(async |outside| {
 		f.store.run(outside, &TEST_FIXTURE, parent_run.id).await
 	})
@@ -1758,7 +1766,35 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	cleanup(f, &url, &schema).await;
 }
 
+/// Makes the read of the `child` approval sleep until the row of `approval_pause`
+/// is gone. The worker asks for that approval without waiting, because it holds
+/// later locks by then (ADR 0256), so holding the row would refuse it instead.
+async fn pause_at_child_approval(driver: &sqlx::PgPool) -> sqlx::PgPool {
+	let owner = common::owner_pool(driver).await;
+	for ddl in [
+		"CREATE TABLE public.approval_pause AS SELECT true AS paused",
+		"ALTER FUNCTION public.aidash_lock_catalog_approval(text, text, text) RENAME TO unpaused_catalog_approval",
+		"CREATE FUNCTION public.aidash_lock_catalog_approval(p_node text, p_entry text, p_version text) RETURNS boolean \
+		 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN \
+		 WHILE p_entry = 'child' AND EXISTS (SELECT 1 FROM public.approval_pause) LOOP PERFORM pg_sleep(0.01); END LOOP; \
+		 RETURN public.unpaused_catalog_approval(p_node, p_entry, p_version); END $$",
+		"GRANT EXECUTE ON FUNCTION public.aidash_lock_catalog_approval(text, text, text) TO aidash_dml, aidash_preview",
+	] {
+		sqlx::query(ddl).execute(&owner).await.unwrap();
+	}
+	owner
+}
+
 async fn wait_for_delegation_lock(
+	pool: &aidash_server::database::native::Pool,
+	connection: SimpleExpr,
+	query_fragment: &str,
+) {
+	let waiting = connection.and(Expr::col("wait_event_type").eq("Lock"));
+	wait_for_delegation(pool, waiting, query_fragment).await;
+}
+
+async fn wait_for_delegation(
 	pool: &aidash_server::database::native::Pool,
 	connection: SimpleExpr,
 	query_fragment: &str,
@@ -1769,8 +1805,8 @@ async fn wait_for_delegation_lock(
 				.expr(Expr::cust("1"))
 				.from(reinhardt::query::Alias::new("pg_stat_activity"))
 				.and_where(connection)
-				.and_where(Expr::col("wait_event_type").eq("Lock"))
 				.and_where(Expr::col("query").like(format!("%{query_fragment}%")))
+				.and_where(Expr::cust("pid <> pg_backend_pid()"))
 				.to_owned(),
 		))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
@@ -1787,7 +1823,7 @@ async fn wait_for_delegation_lock(
 		}
 	})
 	.await
-	.unwrap_or_else(|_| panic!("delegation did not reach its {query_fragment} lock wait"));
+	.unwrap_or_else(|_| panic!("delegation did not wait at {query_fragment}"));
 }
 
 #[rstest::rstest]
@@ -6232,6 +6268,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	.await;
 	assert_eq!(status, 200, "{task}");
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
+	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"delegate","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
 	{
 		let query_bind_1 = parent_run.id;
@@ -8484,9 +8521,21 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		recorded_run_read(reviewer, creator).await,
 		"reviewer read creator"
 	);
+	// Observing a Thread records the message it delivered, not its author (ADR 0221).
+	let recorded_message_read = |reader: Uuid, author: Uuid| async move {
+		sqlx::query_scalar::<_, bool>(
+			"SELECT EXISTS (SELECT 1 FROM authorization_run_reads r JOIN messages m ON m.id = r.resource_id \
+			 WHERE r.run_id = $1 AND r.resource_kind = 'message' AND m.run_id = $2)",
+		)
+		.bind(reader)
+		.bind(author)
+		.fetch_one(driver)
+		.await
+		.unwrap()
+	};
 	assert!(
-		recorded_run_read(leader, member).await,
-		"leader read member"
+		recorded_message_read(leader, member).await,
+		"leader read the member's message"
 	);
 	let notes = ["Review started", "Review findings"];
 	for content in notes {
@@ -8594,8 +8643,8 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	)
 	.await;
 	assert!(
-		recorded_run_read(creator, reviewer).await,
-		"creator read reviewer"
+		recorded_message_read(creator, reviewer).await,
+		"creator read the reviewer's message"
 	);
 
 	let authorization = aidash_server::authorization::Authorization {
@@ -10251,25 +10300,8 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 			.all(|query| query.contains("subnodes") && query.contains("FOR SHARE")),
 		"the call must wait at the Subnode check: {waiting:?}"
 	);
-	{
-		use reinhardt::query::{Alias, Expr, ExprTrait as _};
-		aidash_server::database::lock_order::execute_update_for_mode(
-			ending.as_mut(),
-			aidash_server::database::lock_order::LockResource::TaskExecutions,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(
-				files.late.member.id,
-			)],
-			aidash_server::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value(Alias::new("control"), "CANCELLED")
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.member.id)));
-			},
-		)
-		.await
-		.unwrap();
-	}
+	// A Run ranks before its Subnode, which `ending` holds (ADR 0256).
+	rig.set_run_control(files.late.member.id, "CANCELLED").await;
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(
@@ -10643,7 +10675,7 @@ async fn tool_call_approval_after_the_subnode_ended_is_refused(
 	late_subnode::stage(&f, run.id, "plugin_0", json!({"call":1}), "late-call").await;
 	let worker = late_subnode::start_worker(&f);
 	let waiting = end.until_a_call_waits(&f, &worker).await;
-	end.commit().await;
+	end.commit(&f).await;
 	worker.await.unwrap();
 	let cards = approval_cards(app, &token, "").await;
 	assert!(

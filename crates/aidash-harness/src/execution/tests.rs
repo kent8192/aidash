@@ -1572,6 +1572,9 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	async fn pause_authority(&mut self, _: &AuthorityFailure) -> Result<()> {
 		panic!("an unavailable Home is not an authority failure")
 	}
+	async fn cancel(&mut self) -> Result<()> {
+		panic!("an active Run is not stopped")
+	}
 	async fn finish(&mut self, _: Result<aidash_domain::TaskStatus>) -> Result<()> {
 		self.trace.lock().unwrap().push("finish");
 		Ok(())

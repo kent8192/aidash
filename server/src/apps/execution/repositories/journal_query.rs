@@ -513,7 +513,8 @@ async fn attempt(
 		scope.record.data["pending"] = json!(true);
 		core_records::update(&mut access, &mut scope.record).await?;
 	}
-	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
+	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())
+		.map_err(|_| Error::Internal("a journal record has an unreadable operation id".into()))?;
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
 		.ok_or(Error::Internal("a journal record has no epoch".into()))?;
@@ -726,7 +727,8 @@ async fn reset_failed(
 	core_records::update(&mut access, &mut failed).await?;
 	access.finish(Ok(())).await?;
 	*admitted = failed;
-	let session = serde_json::from_value(admitted.data["session_id"].clone())?;
+	let session = serde_json::from_value(admitted.data["session_id"].clone())
+		.map_err(|_| Error::Internal("a journal record has an unreadable session id".into()))?;
 	if !stop_session(outside, transport, admitted, session).await? {
 		return Ok(false);
 	}
@@ -797,8 +799,8 @@ pub(crate) async fn acknowledge(
 /// Retry discarded outputs and reclaim terminal Runs without relying on their
 /// former Subject's authority.
 pub(crate) async fn reap(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	cursor: &mut Uuid,
 ) -> Result<()> {
 	use reinhardt::query::{
@@ -844,6 +846,7 @@ pub(crate) async fn reap(
 		.await;
 		if let Err(error) = result {
 			tracing::warn!(%error, record = %snapshot.id, "Journal kernel cleanup pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

@@ -39,9 +39,7 @@ async fn open_task(
 	handover: Handover,
 ) -> OpenTask {
 	let rig = SubnodeRig::new(f, app, &MEMBERS, true).await;
-	let mut tools = SUBNODE_TOOLS.to_vec();
-	tools.push("task_create");
-	let (subnode, thread, parent, leader) = rig.subnode_with_tools(&tools).await;
+	let (subnode, thread, parent, leader) = rig.subnode_with_task().await;
 	let subnode: Uuid = subnode.as_str().unwrap().parse().unwrap();
 	// A child also locks its parent Task while the leader holds the Subnode.
 	let created = rig

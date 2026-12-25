@@ -811,10 +811,28 @@ pub(crate) async fn set_task_model(
 pub(crate) async fn hold_for_delegation(access: &mut Access, task: Uuid) -> Result<()> {
 	crate::marketplace::lock_catalog(&mut access.tx, false).await?;
 	if let Some(thread) = access.task_thread(task).await? {
-		crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **access.tx, thread)
-			.await?;
+		hold_thread(access, thread).await?;
 	}
 	Ok(())
+}
+
+/// Waits for the Thread of an admission before its owner is locked. A caller
+/// that created the Task in this transaction holds the Thread already, which is
+/// all the admission needs. Asking for the stronger mode of
+/// [`Thread::lock_for_authorization`] would raise a lock that others share.
+///
+/// [`Thread::lock_for_authorization`]: crate::apps::workspaces::models::Thread::lock_for_authorization
+async fn hold_thread(access: &mut Access, thread: Uuid) -> Result<()> {
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, is_held};
+	if is_held(
+		&mut access.tx,
+		LockResource::Threads,
+		&LockKey::Uuid(thread),
+		LockMode::KeyShare,
+	) {
+		return Ok(());
+	}
+	crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **access.tx, thread).await
 }
 
 /// The Task's Thread, and whether handing the Task to `agent` closes that Card
@@ -855,7 +873,7 @@ async fn hold_before_admission(access: &mut Access, task: Uuid, agent: &EntityRe
 	if card {
 		crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, thread).await?;
 	}
-	crate::apps::workspaces::models::Thread::lock_for_authorization(&mut **access.tx, thread).await
+	hold_thread(access, thread).await
 }
 
 pub(crate) async fn delegate_in(
@@ -3742,6 +3760,29 @@ impl WorkerAuthority {
 		)
 		.await?;
 		crate::capabilities::service::invoke(store, access, run, name, input, key, drawn).await
+	}
+
+	/// The host's own look at an operation a call of this Run started. The Run
+	/// need not hold a tool for it, so no call has read its definition under the
+	/// lease, and work under a lease may use only what the lease itself read.
+	pub(crate) async fn host_poll(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		run: &Run,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		let remembered = {
+			let mut call = self.call(outside).await?;
+			let remembered = Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await;
+			call.end(remembered).await
+		};
+		if let Err(error) = remembered {
+			return blocked("", error);
+		}
+		self.core_tool(outside, store, run, name, input, "", false)
+			.await
 	}
 
 	/// A refreshed outer lease must remember the current Catalog entries before
