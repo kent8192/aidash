@@ -169,7 +169,8 @@ impl Erasable for NoticeText {
 			Self::Words(said) => said.text.remove_quotes(results),
 			Self::Aidash(_) => false,
 			Self::Work { words, .. } => words.iter_mut().fold(false, |changed, said| {
-				said.text.remove_quotes(results) || changed
+				// Every quote must be visited, so this must not short-circuit.
+				said.text.remove_quotes(results) | changed
 			}),
 		};
 		// A notice of Aidash that holds a result in a field of its own goes as a whole.

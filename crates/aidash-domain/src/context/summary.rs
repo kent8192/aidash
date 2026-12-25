@@ -458,7 +458,8 @@ impl SummaryContent {
 			};
 			let data = payload(result);
 			if failed_result(result)
-				|| (!holds(data, &verification.outcome) && data.to_string() != verification.outcome)
+				|| (!holds(data, &verification.outcome)
+					&& data.to_string().as_str() != verification.outcome)
 			{
 				return Err(Rejection::UnprovenOutcome(verification.reference.clone()));
 			}
