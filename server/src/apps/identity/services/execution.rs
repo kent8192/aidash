@@ -1443,6 +1443,9 @@ impl WorkerAuthority {
 		let result = work.await;
 		if was_active {
 			restore_outer(&mut outer, store, run, Ok(())).await?;
+			Self::lend_own_agent(outer.active_mut()?, run)
+				.await
+				.map_err(authority_gone_after_effect)?;
 		}
 		result
 	}
@@ -1913,33 +1916,44 @@ impl WorkerAuthority {
 		let Some(pod) = pod else {
 			return Ok(None);
 		};
-		let snapshots =
-			aidash_application::capabilities::files::snapshot_message_files(outside, pod, paths)
-				.await?;
-		if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
-			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
-		}) {
-			return Err(Error::Invalid(format!(
-				"{} is an image: give it an Image Description in image_descriptions",
-				file.path
-			)));
-		}
-		let attached = descriptions
-			.iter()
-			.filter(|(path, _)| paths.contains(*path))
-			.map(|(path, text)| (path.clone(), text.clone()))
-			.collect();
-		let receipt = home
-			.deliver(
-				&format!("message:{key}"),
-				&aidash_domain::federation::delivery::Purpose::Message {
-					content: content.to_owned(),
-					descriptions: attached,
-				},
-				&snapshots,
+		// The Runner and the Home are called with the lease given up (ADR 0224).
+		let receipt = self
+			.with_lease_released(
+				store,
+				run,
+				Box::pin(async {
+					let snapshots =
+						aidash_application::capabilities::files::snapshot_message_files(
+							outside, pod, paths,
+						)
+						.await?;
+					if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
+						file.media_type.starts_with("image/")
+							&& !descriptions.contains_key(&file.path)
+					}) {
+						return Err(Error::Invalid(format!(
+							"{} is an image: give it an Image Description in image_descriptions",
+							file.path
+						)));
+					}
+					let attached = descriptions
+						.iter()
+						.filter(|(path, _)| paths.contains(*path))
+						.map(|(path, text)| (path.clone(), text.clone()))
+						.collect();
+					home.deliver(
+						&format!("message:{key}"),
+						&aidash_domain::federation::delivery::Purpose::Message {
+							content: content.to_owned(),
+							descriptions: attached,
+						},
+						&snapshots,
+					)
+					.await
+					.map_err(after_effect)
+				}),
 			)
-			.await
-			.map_err(after_effect)?;
+			.await?;
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let cached = crate::apps::execution::capabilities::sessions::cache(
@@ -3794,6 +3808,15 @@ impl WorkerAuthority {
 		}
 		self.core_tool(outside, store, run, name, input, "", false)
 			.await
+	}
+
+	/// Let the transactions a call opens under this lease use the Run's own Agent.
+	/// A refusal is left to the call, because not every tool needs it.
+	async fn lend_own_agent(outer: &mut Access, run: &Run) -> Result<()> {
+		match Self::remember_file_catalog(outer, run, None).await {
+			Err(Error::ForbiddenBecause(_)) => Ok(()),
+			remembered => remembered,
+		}
 	}
 
 	/// A refreshed outer lease must remember the current Catalog entries before
@@ -6479,7 +6502,15 @@ impl Guard {
 			contract,
 		)
 		.await
-		.map_err(Into::into)
+		.map_err(Error::from)?;
+		// The call works under this lease, which lends only the definitions it read
+		// itself. One that was taken again after a wait has not read the Run's own
+		// Agent.
+		let mut slot = self.access.write().await;
+		let Ok(access) = slot.active_mut() else {
+			return Ok(());
+		};
+		WorkerAuthority::lend_own_agent(access, &self.run).await
 	}
 
 	pub async fn finish(self, result: Result<()>) -> Result<()> {

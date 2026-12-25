@@ -5,9 +5,11 @@
 #
 # Admission contract:
 # - Target usable swap:  AIDASH_CI_SWAP_GIB (default 16 GiB)
-# - Minimum usable swap: AIDASH_CI_SWAP_MIN_GIB (default 8 GiB, plus 1 page header)
-# - Root disk reserve:   AIDASH_CI_SWAP_RESERVE_GIB (default 12 GiB free after allocation)
+# - Minimum usable swap: AIDASH_CI_SWAP_MIN_GIB (default 8 GiB; fails closed below minimum)
+# - Disk reserve:        AIDASH_CI_SWAP_RESERVE_GIB (default 12 GiB kept free on /)
 # - `--verify` re-checks active swap and the root disk reserve after cache restore.
+# - Idempotent path verifies active swap size meets the minimum and recreates
+#   any undersized swapfile instead of silently accepting it.
 set -euo pipefail
 
 verify_only=false
@@ -47,6 +49,8 @@ gib_bytes=$((1024 * 1024 * 1024))
 min_bytes=$((min_gib * gib_bytes))
 reserve_bytes=$((reserve_gib * gib_bytes))
 page_bytes=$(getconf PAGESIZE)
+# Linux reserves the first page for the swap header. All admission sizing
+# is in bytes so df's GiB rounding cannot consume the disk reserve.
 if [[ ! "$page_bytes" =~ ^[0-9]+$ ]] || (( page_bytes <= 0 )); then
   echo "Could not determine the Linux page size" >&2
   exit 1

@@ -1,6 +1,14 @@
-name: Rust tests
+name: Rust partition
 on:
   workflow_call:
+    inputs:
+      partition:
+        type: string
+        required: true
+      coverage:
+        type: boolean
+        required: false
+        default: true
 permissions:
   contents: read
 env:
@@ -12,230 +20,19 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "1"
   AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+  AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
+  AIDASH_TEST_POSTGRES_PREBUILT: "1"
 jobs:
-  build-foundation:
-    name: Build foundation
+  test:
+    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk for instrumented builds
-        run: scripts/free-ci-runner-disk.sh
-      - name: Activate runner swap space
-        run: scripts/setup-ci-swap.sh
-      - name: Install native gRPC prerequisite and mold linker
-        run: |
-          scripts/install-ci-protoc.sh
-          scripts/configure-ci-apt.sh
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-coverage-foundation
-          workspaces: ". -> target/llvm-cov"
-      - name: Verify swap and disk reserve after cache restore
-        run: scripts/setup-ci-swap.sh --verify
-      - name: Install coverage tool
-        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-      - name: Verify cross-crate coverage collection
-        run: python3 scripts/test_rust_test_partitions.py
-      - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Build instrumented foundation tests once for both shards
-        run: mold -run scripts/test-rust.sh --coverage --partition foundation --build-archive
-      - name: Write build provenance and checksums for foundation
-        run: |
-          printf '%s\n' '${{ github.sha }}' > BUILD_SHA
-          sha256sum rust-tests-foundation.tar.gz cargo-llvm-cov > rust-tests-foundation.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-foundation
-          path: |
-            BUILD_SHA
-            rust-tests-foundation.sha256
-            rust-tests-foundation.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-
-  build-server:
-    name: Build server partitions
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      # Compile aidash_server once for all seven server partitions (ADR 0263).
-      CARGO_BUILD_JOBS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk for instrumented builds
-        run: scripts/free-ci-runner-disk.sh
-      - name: Activate runner swap space
-        run: scripts/setup-ci-swap.sh
-      - name: Install native gRPC prerequisite and mold linker
-        run: |
-          scripts/install-ci-protoc.sh
-          scripts/configure-ci-apt.sh
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-coverage-server
-          workspaces: ". -> target/llvm-cov"
-      - name: Verify swap and disk reserve after cache restore
-        run: scripts/setup-ci-swap.sh --verify
-      - name: Install coverage tool
-        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-      - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Build aidash_server and all 10 integration binaries once
-        # The peak memory of the server's compiler is printed as it grows (#1865).
-        run: |
-          export CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR"
-          export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
-          eval "$(cargo llvm-cov show-env --sh)"
-          mold -run scripts/measure-server-rustc.py \
-            python3 scripts/rust-test-archive.py build-server-shared server-build-index.json
-      - name: Write shared server build provenance
-        run: printf '%s\n' '${{ github.sha }}' > BUILD_SHA
-      - name: Pack server-unit archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json server-unit rust-tests-server-unit.tar.gz
-          sha256sum rust-tests-server-unit.tar.gz cargo-llvm-cov > rust-tests-server-unit.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-server-unit
-          path: |
-            BUILD_SHA
-            rust-tests-server-unit.sha256
-            rust-tests-server-unit.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-server-unit.tar.gz rust-tests-server-unit.sha256
-      - name: Pack identity archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json identity rust-tests-identity.tar.gz
-          sha256sum rust-tests-identity.tar.gz cargo-llvm-cov > rust-tests-identity.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-identity
-          path: |
-            BUILD_SHA
-            rust-tests-identity.sha256
-            rust-tests-identity.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-identity.tar.gz rust-tests-identity.sha256
-      - name: Pack execution archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json execution rust-tests-execution.tar.gz
-          sha256sum rust-tests-execution.tar.gz cargo-llvm-cov > rust-tests-execution.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-execution
-          path: |
-            BUILD_SHA
-            rust-tests-execution.sha256
-            rust-tests-execution.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-execution.tar.gz rust-tests-execution.sha256
-      - name: Pack persistence archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json persistence rust-tests-persistence.tar.gz
-          sha256sum rust-tests-persistence.tar.gz cargo-llvm-cov > rust-tests-persistence.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-persistence
-          path: |
-            BUILD_SHA
-            rust-tests-persistence.sha256
-            rust-tests-persistence.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-persistence.tar.gz rust-tests-persistence.sha256
-      - name: Pack collaboration archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json collaboration rust-tests-collaboration.tar.gz
-          sha256sum rust-tests-collaboration.tar.gz cargo-llvm-cov > rust-tests-collaboration.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-collaboration
-          path: |
-            BUILD_SHA
-            rust-tests-collaboration.sha256
-            rust-tests-collaboration.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-collaboration.tar.gz rust-tests-collaboration.sha256
-      - name: Pack federation archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json federation rust-tests-federation.tar.gz
-          sha256sum rust-tests-federation.tar.gz cargo-llvm-cov > rust-tests-federation.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-federation
-          path: |
-            BUILD_SHA
-            rust-tests-federation.sha256
-            rust-tests-federation.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-federation.tar.gz rust-tests-federation.sha256
-      - name: Pack knowledge-marketplace archive
-        run: |
-          CARGO_TARGET_DIR="$AIDASH_COVERAGE_TARGET_DIR" \
-            python3 scripts/rust-test-archive.py pack-partition server-build-index.json knowledge-marketplace rust-tests-knowledge-marketplace.tar.gz
-          sha256sum rust-tests-knowledge-marketplace.tar.gz cargo-llvm-cov > rust-tests-knowledge-marketplace.sha256
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-tests-knowledge-marketplace
-          path: |
-            BUILD_SHA
-            rust-tests-knowledge-marketplace.sha256
-            rust-tests-knowledge-marketplace.tar.gz
-            cargo-llvm-cov
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - run: rm -f rust-tests-knowledge-marketplace.tar.gz rust-tests-knowledge-marketplace.sha256
-
-  test-foundation:
-    name: Rust tests (foundation, ${{ matrix.shard }}/2)
-    needs: build-foundation
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
+    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
+    # with every reported case passing, after #1789 serialized the two-node
+    # conducted_scenarios fixtures. Allow both the same budget.
+    timeout-minutes: ${{ (inputs.partition == 'identity' || inputs.partition == 'collaboration') && 270 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -244,63 +41,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Free runner disk
-        run: scripts/free-ci-runner-disk.sh
-      - name: Add runner swap for fallback rebuilds and test spikes
-        run: scripts/setup-ci-swap.sh
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          # An exact pattern permits zero matches after expiry. A named download
-          # fails before the shard can recover. Transfer errors remain fatal.
-          pattern: rust-tests-foundation
-          merge-multiple: true
-          path: ${{ runner.temp }}/rust-partition
-      - name: Restore the matching coverage tool and test archive
-        run: |
-          scripts/restore-rust-partition.sh \
-            "$RUNNER_TEMP/rust-partition" \
-            foundation \
-            '${{ github.sha }}' \
-            true
-      - name: Test foundation shard and collect LCOV
-        run: scripts/test-rust.sh --coverage --run-archive --partition foundation --shard '${{ matrix.shard }}'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-coverage-foundation-${{ matrix.shard }}
-          path: coverage/rust-foundation-${{ matrix.shard }}.lcov
-          if-no-files-found: error
-
-  test-server:
-    name: Rust tests (${{ matrix.partition }}, ${{ matrix.shard }}/2)
-    needs: build-server
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      AIDASH_TEST_POSTGRES_PREBUILT: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        partition:
-          [
-            server-unit,
-            identity,
-            execution,
-            persistence,
-            collaboration,
-            federation,
-            knowledge-marketplace,
-          ]
-        shard: [1, 2]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk for test databases
+      - name: Free runner disk for test archives and test databases
         run: scripts/free-ci-runner-disk.sh
       - name: Add runner swap for fallback rebuilds and test spikes
         run: scripts/setup-ci-swap.sh
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: inputs.partition != 'foundation'
       - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        if: inputs.partition != 'foundation'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -314,20 +62,28 @@ jobs:
         with:
           # An exact pattern permits zero matches after expiry. A named download
           # fails before the shard can recover. Transfer errors remain fatal.
-          pattern: rust-tests-${{ matrix.partition }}
+          pattern: rust-tests-${{ inputs.partition }}
           merge-multiple: true
           path: ${{ runner.temp }}/rust-partition
-      - name: Restore the matching coverage tool and test archive
+      - name: Restore the matching test archive and optional coverage tool
         run: |
           scripts/restore-rust-partition.sh \
             "$RUNNER_TEMP/rust-partition" \
-            '${{ matrix.partition }}' \
+            '${{ inputs.partition }}' \
             '${{ github.sha }}' \
-            true
-      - name: Test the selected partition with shared disposable services and collect LCOV
-        run: scripts/measure-server-rustc.py scripts/test-rust.sh --coverage --run-archive --partition '${{ matrix.partition }}' --shard '${{ matrix.shard }}'
+            '${{ inputs.coverage }}'
+      - name: Test the selected partition with shared disposable services
+        # A retry whose archive expired builds here.
+        run: |
+          cov_flag=()
+          if [[ "${{ inputs.coverage }}" == true ]]; then
+            cov_flag=(--coverage)
+          fi
+          scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --run-archive \
+            --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.coverage
         with:
-          name: rust-coverage-${{ matrix.partition }}-${{ matrix.shard }}
-          path: coverage/rust-${{ matrix.partition }}-${{ matrix.shard }}.lcov
+          name: rust-coverage-${{ inputs.partition }}-${{ matrix.shard }}
+          path: coverage/rust-${{ inputs.partition }}-${{ matrix.shard }}.lcov
           if-no-files-found: error

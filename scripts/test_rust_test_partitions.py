@@ -637,10 +637,18 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
             self.assertEqual(compilation[0][0], "test")
             index = json.loads(index_file.read_text())
             self.assertTrue({"aidash", "manage"}.issubset({Path(binary).name for binary in index["helper_bins"]}))
-            subprocess.run(
-                ["python3", scripts / "rust-test-archive.py", "pack-partition", str(index_file), "identity", str(root / "rust-tests-identity.tar.gz")],
-                cwd=root, env=build_env, check=True,
-            )
+
+            # Also verify streaming `--build-archive --clean-test-binaries` removes
+            # linked test binaries while keeping shared rlibs and `fresh: true`
+            # CARGO_BIN_EXE_* helpers across consecutive streamed partition builds.
+            shutil.rmtree(shared)
+            command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
+            subprocess.run([*command, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
+            (root / "rust-tests-identity.tar.gz").unlink()
+            subprocess.run([*command, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
+            self.assertTrue(list((shared / "llvm-cov-target" / "debug" / "deps").glob("libaidash_server*.rlib"))
+                            or list((shared / "debug" / "deps").glob("libaidash_server*.rlib")))
+
             executed = []
             for attempt, shard in [(1, number) for number in PARTITIONS.SHARDS] + [(2, 1)]:
                 shutil.rmtree(shared)
@@ -666,6 +674,24 @@ os.execv(os.environ["AIDASH_REAL_CARGO"], [os.environ["AIDASH_REAL_CARGO"], *sys
                 for case in cases
             ])
             self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
+
+            # Plain (uninstrumented) shared archive mode for partial-partition PRs (ADR 0264).
+            plain_shared = root / "plain-shared"
+            env.pop("CARGO_TARGET_DIR", None)
+            env.pop("CARGO_BUILD_BUILD_DIR", None)
+            env["AIDASH_ARCHIVE_TARGET_DIR"] = str(plain_shared)
+            env["GITHUB_RUN_ATTEMPT"] = "1"
+            (root / "rust-tests-identity.tar.gz").unlink(missing_ok=True)
+            plain_cmd = [scripts / "test-rust.sh", "--partition", "identity"]
+            subprocess.run([*plain_cmd, "--build-archive", "--clean-test-binaries"], cwd=root, env=env, check=True)
+            self.assertTrue(list((plain_shared / "debug" / "deps").glob("libaidash_server*.rlib")))
+            for shard in PARTITIONS.SHARDS:
+                shutil.rmtree(plain_shared)
+                trace = root / f"plain-{shard}.log"
+                env["AIDASH_SHARD_TRACE"] = str(trace)
+                subprocess.run([*plain_cmd, "--run-archive", "--shard", str(shard)],
+                               cwd=root, env=env, check=True)
+                self.assertCountEqual(trace.read_text().splitlines(), executed[shard - 1])
 
 
 if __name__ == "__main__":

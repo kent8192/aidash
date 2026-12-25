@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Restore a streamed Rust test partition archive, verifying BUILD_SHA and
-# SHA-256 checksums strictly (ADR 0263, ADR 0264).
+# SHA-256 checksums strictly without buffering the archive into RAM
+# (ADR 0263, ADR 0264).
 #
 # - Partial downloads, truncated/malformed manifests, checksum corruption, or
 #   SHA mismatches are always fatal.
-# - Only a completely absent/empty download directory (expired artifact)
-#   authorizes exact-tree rebuild fallback via AIDASH_ALLOW_ARCHIVE_REBUILD=1
-#   after verifying `git rev-parse HEAD`.
+# - Only a completely absent/empty download directory (expired artifact on
+#   attempt 1 or retry) authorizes exact-tree rebuild fallback via
+#   AIDASH_ALLOW_ARCHIVE_REBUILD=1 after verifying `git rev-parse HEAD`.
 #
 # Usage: scripts/restore-rust-partition.sh <download-dir> <partition> <expected-sha> <coverage:true|false>
 set -euo pipefail

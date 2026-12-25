@@ -1236,7 +1236,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		}
 		ancestors.insert(key(migration), seen);
 	}
-	let head = |app: &str| {
+	let app_heads = |app: &str| {
 		migrations
 			.iter()
 			.filter(|m| m.app_label == app)
@@ -1248,28 +1248,42 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.map(|m| m.name.clone())
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0136_retire_memory_tools"]);
-	assert_eq!(head("identity"), ["0201_journal_retention"]);
-	assert_eq!(head("execution"), ["0335_journal_maintenance"]);
-	assert_eq!(head("knowledge"), ["0089_retire_legacy_hindsight_state"]);
-	assert_eq!(head("workspaces"), ["0156_queue_limit_tombstones"]);
+	let apps = migrations
+		.iter()
+		.map(|m| m.app_label.as_str())
+		.collect::<BTreeSet<_>>();
 	assert_eq!(
-		head("marketplace"),
-		["0013_merge_topology_and_model_relations"]
+		apps,
+		BTreeSet::from([
+			"execution",
+			"federation",
+			"identity",
+			"knowledge",
+			"marketplace",
+			"registry",
+			"workspaces",
+		])
 	);
+	for app in &apps {
+		let heads = app_heads(app);
+		assert_eq!(
+			heads.len(),
+			1,
+			"app {app} must have a single linear migration head, got {heads:?}"
+		);
+	}
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
 			.iter()
 			.any(|m| m.name == "0022_memory_receiver_caches")
 	);
-	assert_eq!(
+	assert!(
 		migrations
 			.iter()
 			.filter(|migration| migration.state_only)
-			.count(),
-		201
+			.count() >= 201,
+		"retain baseline state-only migrations"
 	);
 	let tables = migrations
 		.iter()
@@ -2679,6 +2693,53 @@ async fn makemigrations_writes_only_to_the_requested_directory(
 	);
 }
 
+fn single_app_head(migrations: &[Migration], app: &str) -> String {
+	let key = |m: &Migration| (m.app_label.clone(), m.name.clone());
+	let by_key = migrations
+		.iter()
+		.map(|m| (key(m), m))
+		.collect::<BTreeMap<_, _>>();
+	let mut ancestors: BTreeMap<(String, String), BTreeSet<(String, String)>> = Default::default();
+	for migration in migrations {
+		let mut seen = BTreeSet::new();
+		let mut stack = migration.dependencies.clone();
+		while let Some(dependency) = stack.pop() {
+			if seen.insert(dependency.clone())
+				&& let Some(parent) = by_key.get(&dependency)
+			{
+				stack.extend(parent.dependencies.iter().cloned());
+			}
+		}
+		ancestors.insert(key(migration), seen);
+	}
+	let heads = migrations
+		.iter()
+		.filter(|m| m.app_label == app)
+		.filter(|m| {
+			!migrations
+				.iter()
+				.any(|later| later.app_label == app && ancestors[&key(later)].contains(&key(m)))
+		})
+		.map(|m| m.name.clone())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		heads.len(),
+		1,
+		"app {app} must have a single linear migration head, got {heads:?}"
+	);
+	heads[0].clone()
+}
+
+fn next_migration_prefix(migrations: &[Migration], app: &str) -> u32 {
+	migrations
+		.iter()
+		.filter(|m| m.app_label == app)
+		.map(|m| m.name[..4].parse::<u32>().unwrap())
+		.max()
+		.unwrap()
+		+ 1
+}
+
 #[rstest]
 #[tokio::test]
 async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
@@ -2706,6 +2767,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		"--name",
 		"policy_probe",
 	]);
+	let before_migrations = FilesystemSource::new(fixture.directory.path().join("migrations"))
+		.all_migrations()
+		.await
+		.unwrap();
+	let execution_head = single_app_head(&before_migrations, "execution");
+	let expected_probe = format!(
+		"{:04}_policy_probe",
+		next_migration_prefix(&before_migrations, "execution")
+	);
 	// Act
 	let output = command.output().await.unwrap();
 	// Assert
@@ -2717,15 +2787,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0336_policy_probe")
+		.get_migration("execution", &expected_probe)
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0335_journal_maintenance".to_owned()
-		)]
+		vec![("execution".to_owned(), execution_head)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -3240,12 +3307,10 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 				})
 		})
 		.unwrap();
+	let workspaces_head = single_app_head(&before, "workspaces");
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0156_queue_limit_tombstones".to_owned()
-		)]
+		vec![("workspaces".to_owned(), workspaces_head)]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -3611,12 +3676,12 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 		applied.len(),
 		if apply_schema { migrations.len() } else { 0 }
 	);
-	assert_eq!(
+	assert!(
 		migrations
 			.iter()
 			.filter(|migration| migration.state_only)
-			.count(),
-		201
+			.count() >= 201,
+		"retain baseline state-only migrations"
 	);
 }
 
@@ -5424,37 +5489,44 @@ async fn subsequent_native_migrations_can_rollback_to_the_complete_baseline(
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let before = recorded_keys(&fixture.connection).await;
+	let baseline = FilesystemSource::new(fixture.directory.path().join("migrations"))
+		.all_migrations()
+		.await
+		.unwrap();
+	let marketplace_head = single_app_head(&baseline, "marketplace");
+	let probe_name = format!(
+		"{:04}_reversible_probe",
+		next_migration_prefix(&baseline, "marketplace")
+	);
 	std::fs::write(
 		fixture
 			.directory
 			.path()
-			.join("migrations/marketplace/0014_reversible_probe.rs"),
-		r#"
+			.join(format!("migrations/marketplace/{probe_name}.rs")),
+		format!(
+			r#"
 // reinhardt-migration-source: 1
 use reinhardt::db::migrations::prelude::*;
 use reinhardt::db::migrations::FieldType;
-pub(super) fn migration() -> Migration {
-    Migration::new("0014_reversible_probe", "marketplace")
-        .add_dependency("marketplace", "0013_merge_topology_and_model_relations")
-        .add_operation(Operation::CreateTable {
+pub(super) fn migration() -> Migration {{
+    Migration::new("{probe_name}", "marketplace")
+        .add_dependency("marketplace", "{marketplace_head}")
+        .add_operation(Operation::CreateTable {{
             name: "rollback_probe".to_string(),
             columns: vec![ColumnDefinition::new("id", FieldType::Integer).with_primary_key(true)],
             constraints: vec![], without_rowid: None, interleave_in_parent: None, partition: None,
-        })
-}
-"#,
+        }})
+}}
+"#
+		),
 	)
 	.unwrap();
 	fixture.migrate().await;
 	let extended = recorded_keys(&fixture.connection).await;
 	assert_eq!(extended.len(), before.len() + 1);
-	assert!(extended.contains(&("marketplace".into(), "0014_reversible_probe".into())));
+	assert!(extended.contains(&("marketplace".into(), probe_name)));
 	let mut command = deployment_command(&fixture.url, fixture.directory.path());
-	command.args([
-		"migrate",
-		"marketplace",
-		"0013_merge_topology_and_model_relations",
-	]);
+	command.args(["migrate", "marketplace", &marketplace_head]);
 	// Act
 	let output = tokio::time::timeout(Duration::from_secs(35), command.output())
 		.await

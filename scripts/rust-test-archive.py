@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Build, pack, extract, and execute instrumented Rust test archives (ADR 0263)."""
+"""Build, pack, extract, and execute Rust test archives (instrumented or plain; ADR 0263, ADR 0264)."""
 
+import argparse
 import importlib.util
 import json
 import os
@@ -49,9 +50,10 @@ def collect_cargo_executables(command):
     return sorted(helper_bins), test_items
 
 
-def write_archive(archive, helper_bins, tests, test_env_bin=None):
+def write_archive(archive, helper_bins, tests, test_env_bin=None, *, clean_test_binaries=False):
     executables = {Path(b) for b in helper_bins}
-    executables.update(Path(binary) for _, binary in tests)
+    test_executables = {Path(binary) for _, binary in tests}
+    executables.update(test_executables)
     if test_env_bin:
         executables.add(Path(test_env_bin))
     manifest_data = dict(
@@ -65,20 +67,12 @@ def write_archive(archive, helper_bins, tests, test_env_bin=None):
     with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:
         for path in sorted(executables | {Path("tests.json")}):
             bundle.add(TARGET / path, arcname=str(path))
-
-
-def build(archive, arguments):
-    """Build one partition's instrumented test executables into an archive."""
-    helper_bins, test_items = collect_cargo_executables([
-        "cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-        *arguments,
-    ])
-    tests = [[item["directory"], item["binary"]] for item in test_items]
-    if not tests:
-        raise SystemExit("Cargo produced no test executables")
-    # Also bundle aidash-test-env if the workspace defines aidash-test-infra.
-    test_env_bin = build_test_env_if_present()
-    write_archive(archive, helper_bins, tests, test_env_bin=test_env_bin)
+    manifest.unlink(missing_ok=True)
+    if clean_test_binaries:
+        # Remove only this partition's linked test executables so shared .rlib/.rmeta
+        # artifacts, CARGO_BIN_EXE_* binaries, and aidash-test-env remain cached.
+        for binary in sorted(test_executables):
+            (TARGET / binary).unlink(missing_ok=True)
 
 
 def build_test_env_if_present():
@@ -96,6 +90,32 @@ def build_test_env_if_present():
         if Path(binary).name == "aidash-test-env":
             return binary
     return None
+
+
+def _is_foundation_only_args(arguments):
+    for idx, arg in enumerate(arguments[:-1]):
+        if arg == "--exclude" and arguments[idx + 1] == "aidash-server":
+            return True
+    return False
+
+
+def build(archive, arguments, *, clean_test_binaries=False):
+    """Build one partition's test executables (instrumented or plain) into an archive."""
+    helper_bins, test_items = collect_cargo_executables([
+        "cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
+        *arguments,
+    ])
+    tests = [[item["directory"], item["binary"]] for item in test_items]
+    if not tests:
+        raise SystemExit("Cargo produced no test executables")
+    test_env_bin = None if _is_foundation_only_args(arguments) else build_test_env_if_present()
+    write_archive(
+        archive,
+        helper_bins,
+        tests,
+        test_env_bin=test_env_bin,
+        clean_test_binaries=clean_test_binaries,
+    )
 
 
 def build_server_shared(index_path):
@@ -163,10 +183,10 @@ def pack_partition(index_path, partition, archive):
 
 
 def extract(archive):
-    """Extract an archive into an empty coverage target directory."""
+    """Extract an archive into an empty target directory."""
     TARGET.mkdir(parents=True, exist_ok=True)
     if any(TARGET.iterdir()):
-        raise SystemExit("Shared test execution requires an empty coverage target")
+        raise SystemExit("Shared test execution requires an empty target directory")
     with tarfile.open(archive, "r:gz") as bundle:
         bundle.extractall(TARGET, filter="data")
     manifest = json.loads((TARGET / "tests.json").read_text())
@@ -188,19 +208,46 @@ def run(archive):
     run_extracted()
 
 
-if __name__ == "__main__":
-    action = sys.argv[1]
-    if action == "build":
-        build(sys.argv[2], sys.argv[3:])
-    elif action == "build-server-shared":
-        build_server_shared(sys.argv[2])
-    elif action == "pack-partition":
-        pack_partition(sys.argv[2], sys.argv[3], sys.argv[4])
-    elif action == "extract":
-        extract(sys.argv[2])
-    elif action == "run-extracted":
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    build_cmd = sub.add_parser("build")
+    build_cmd.add_argument("--clean-test-binaries", action="store_true")
+    build_cmd.add_argument("archive")
+    build_cmd.add_argument("arguments", nargs=argparse.REMAINDER)
+
+    shared_cmd = sub.add_parser("build-server-shared")
+    shared_cmd.add_argument("index_path")
+
+    pack_cmd = sub.add_parser("pack-partition")
+    pack_cmd.add_argument("index_path")
+    pack_cmd.add_argument("partition")
+    pack_cmd.add_argument("archive")
+
+    extract_cmd = sub.add_parser("extract")
+    extract_cmd.add_argument("archive")
+
+    sub.add_parser("run-extracted")
+
+    run_cmd = sub.add_parser("run")
+    run_cmd.add_argument("archive")
+
+    args = parser.parse_args(argv)
+    if args.command == "build":
+        cargo_args = args.arguments[1:] if args.arguments and args.arguments[0] == "--" else args.arguments
+        build(args.archive, cargo_args, clean_test_binaries=args.clean_test_binaries)
+    elif args.command == "build-server-shared":
+        build_server_shared(args.index_path)
+    elif args.command == "pack-partition":
+        pack_partition(args.index_path, args.partition, args.archive)
+    elif args.command == "extract":
+        extract(args.archive)
+    elif args.command == "run-extracted":
         run_extracted()
-    elif action == "run":
-        run(sys.argv[2])
-    else:
-        raise SystemExit(f"Unexpected action: {action}")
+    elif args.command == "run":
+        run(args.archive)
+
+
+if __name__ == "__main__":
+    main()

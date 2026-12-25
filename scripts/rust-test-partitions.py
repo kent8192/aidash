@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Partition the actual Cargo test targets without omitting new targets (ADR 0263)."""
+"""Partition the actual Cargo test targets without omitting new targets (ADR 0263, ADR 0264)."""
 
 import argparse
 from collections import deque
@@ -57,7 +57,7 @@ ISOLATED_SERVER_TESTS = {
 EXPLICIT_SERVER_TESTS = {**CONSOLIDATED_SERVER_TESTS, **ISOLATED_SERVER_TESTS}
 
 # Non-test support crates that depend on `aidash-server` and must stay out of
-# `foundation` builds so `build-foundation` never compiles `aidash-server`.
+# `foundation` builds so `foundation` never compiles `aidash-server`.
 FOUNDATION_EXCLUDED_PACKAGES = ("aidash-server", "aidash-server-test-support")
 
 _CONSOLIDATED_MOD_RE = re.compile(
