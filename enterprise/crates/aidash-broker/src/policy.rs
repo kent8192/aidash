@@ -99,19 +99,21 @@ fn count_breakpoint_keys(value: &Value) -> usize {
 	}
 }
 
-/// Admits a text part's breakpoint if it has one: exactly `marker` under `key`,
-/// with the signed authority, at most [`MAX_CACHE_BREAKPOINTS`] times a request.
-/// Neither spelling may name a lifetime, which would raise the cost.
+/// Admits a text part's breakpoint if it has one: `marker` (or `extended_marker`
+/// when signed for 1-hour explicit TTL) under `key`, with the signed authority,
+/// at most [`MAX_CACHE_BREAKPOINTS`] times a request (ADR 0019, ADR 0267).
 fn breakpoint(
 	part: &Value,
 	key: &str,
 	marker: &Value,
+	extended_marker: Option<&Value>,
 	cache_breakpoints: bool,
 	breakpoints: &mut usize,
 ) -> Result<(), Failure> {
 	if let Some(value) = part.get(key) {
 		*breakpoints += 1;
-		if !cache_breakpoints || *breakpoints > MAX_CACHE_BREAKPOINTS || value != marker {
+		let allowed = value == marker || extended_marker.is_some_and(|extended| value == extended);
+		if !cache_breakpoints || *breakpoints > MAX_CACHE_BREAKPOINTS || !allowed {
 			return Err(Failure::ClaimViolation);
 		}
 	}
@@ -223,16 +225,26 @@ pub(crate) fn embedding_input(input: Option<&Value>) -> Result<(), Failure> {
 	Ok(())
 }
 
-/// `cache_breakpoints` is the signed authority for explicit prompt-cache writes. Only
-/// exactly `{"type":"ephemeral"}` on a `messages[*].content[*]` text part is allowed,
-/// at most four times; every other `cache_control` key is rejected.
-pub(crate) fn chat_input(value: &Value, cache_breakpoints: bool) -> Result<(), Failure> {
+/// `cache_breakpoints` is the signed authority for explicit prompt-cache writes.
+/// `{"type":"ephemeral"}` (and `{"type":"ephemeral","ttl":"1h"}` when
+/// `extended_cache_ttl` is signed) on `messages[*].content[*]` text parts is
+/// allowed, at most four times; every other `cache_control` key is rejected.
+pub(crate) fn chat_input(
+	value: &Value,
+	cache_breakpoints: bool,
+	extended_cache_ttl: bool,
+) -> Result<(), Failure> {
 	routing_fields(value)?;
 	// Each admitted breakpoint is counted below; any breakpoint key left over
 	// sits somewhere else (tools, message level, non-text part, nested) and is rejected.
 	// JSON parsing bounds nesting; inspect keys, not ordinary message text.
 	let mut breakpoints = 0;
-	chat_messages(value, cache_breakpoints, &mut breakpoints)?;
+	chat_messages(
+		value,
+		cache_breakpoints,
+		extended_cache_ttl,
+		&mut breakpoints,
+	)?;
 	if count_breakpoint_keys(value) != breakpoints {
 		return Err(Failure::ClaimViolation);
 	}
@@ -242,11 +254,13 @@ pub(crate) fn chat_input(value: &Value, cache_breakpoints: bool) -> Result<(), F
 fn chat_messages(
 	value: &Value,
 	cache_breakpoints: bool,
+	extended_cache_ttl: bool,
 	breakpoints: &mut usize,
 ) -> Result<(), Failure> {
 	let Some(messages) = value.get("messages") else {
 		return Ok(());
 	};
+	let extended = extended_cache_ttl.then(|| json!({"type": "ephemeral", "ttl": "1h"}));
 	let messages = messages.as_array().ok_or(Failure::ClaimViolation)?;
 	for message in messages {
 		match message.get("content") {
@@ -261,6 +275,7 @@ fn chat_messages(
 							part,
 							"cache_control",
 							&json!({"type": "ephemeral"}),
+							extended.as_ref(),
 							cache_breakpoints,
 							breakpoints,
 						)?;
@@ -322,6 +337,7 @@ fn response_audio(part: &Value) -> Result<ContentPart, Failure> {
 pub(crate) fn responses_input(
 	value: &Value,
 	cache_breakpoints: bool,
+	extended_cache_ttl: bool,
 	container: Option<&str>,
 ) -> Result<(), Failure> {
 	if value.get("messages").is_some() {
@@ -346,7 +362,12 @@ pub(crate) fn responses_input(
 						if item.get("call_id").and_then(Value::as_str).is_none() {
 							return Err(Failure::ClaimViolation);
 						}
-						response_output(item.get("output"), cache_breakpoints, &mut breakpoints)?;
+						response_output(
+							item.get("output"),
+							cache_breakpoints,
+							extended_cache_ttl,
+							&mut breakpoints,
+						)?;
 					}
 					// Each turn's reasoning is sent back with it (#942).
 					Some("reasoning")
@@ -358,9 +379,12 @@ pub(crate) fn responses_input(
 							&& aidash_domain::tool::provider_tools::replay_item_is_closed(
 								item, container,
 							) => {}
-					Some("message") | None if item.get("role").is_some() => {
-						response_message(item, cache_breakpoints, &mut breakpoints)?
-					}
+					Some("message") | None if item.get("role").is_some() => response_message(
+						item,
+						cache_breakpoints,
+						extended_cache_ttl,
+						&mut breakpoints,
+					)?,
 					_ => return Err(Failure::ClaimViolation),
 				}
 			}
@@ -378,6 +402,7 @@ pub(crate) fn responses_input(
 fn response_output(
 	output: Option<&Value>,
 	cache_breakpoints: bool,
+	extended_cache_ttl: bool,
 	breakpoints: &mut usize,
 ) -> Result<(), Failure> {
 	match output {
@@ -398,10 +423,12 @@ fn response_output(
 			{
 				return Err(Failure::ClaimViolation);
 			}
+			let extended = extended_cache_ttl.then(|| json!({"mode": "explicit", "ttl": "1h"}));
 			breakpoint(
 				part,
 				responses::CACHE_BREAKPOINT_KEY,
 				&responses::cache_breakpoint(),
+				extended.as_ref(),
 				cache_breakpoints,
 				breakpoints,
 			)
@@ -413,8 +440,11 @@ fn response_output(
 fn response_message(
 	item: &Value,
 	cache_breakpoints: bool,
+	extended_cache_ttl: bool,
 	breakpoints: &mut usize,
 ) -> Result<(), Failure> {
+	let extended_chat = extended_cache_ttl.then(|| json!({"type": "ephemeral", "ttl": "1h"}));
+	let extended_responses = extended_cache_ttl.then(|| json!({"mode": "explicit", "ttl": "1h"}));
 	match item.get("content") {
 		None | Some(Value::Null | Value::String(_)) => Ok(()),
 		Some(Value::Array(content)) => {
@@ -428,6 +458,7 @@ fn response_message(
 							part,
 							"cache_control",
 							&json!({"type": "ephemeral"}),
+							extended_chat.as_ref(),
 							cache_breakpoints,
 							breakpoints,
 						)?;
@@ -437,6 +468,7 @@ fn response_message(
 								part,
 								responses::CACHE_BREAKPOINT_KEY,
 								&responses::cache_breakpoint(),
+								extended_responses.as_ref(),
 								cache_breakpoints,
 								breakpoints,
 							)?;

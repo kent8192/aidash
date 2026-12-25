@@ -950,9 +950,13 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 			.await
 			.unwrap();
 		assert_eq!(diagnostics.len(), 1, "{context}");
+		let expected = if markers {
+			json!({"resolution":resolution,"breakpoints":markers,"cache_ttl":"5m"})
+		} else {
+			json!({"resolution":resolution,"breakpoints":markers})
+		};
 		assert_eq!(
-			diagnostics[0]["evidence"]["prompt_cache"],
-			json!({"resolution":resolution,"breakpoints":markers}),
+			diagnostics[0]["evidence"]["prompt_cache"], expected,
 			"{context}"
 		);
 	}

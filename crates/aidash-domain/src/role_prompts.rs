@@ -11,12 +11,16 @@ pub enum Requester {
 	AnotherNode,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Participant {
 	pub entry: bool,
 	pub exit: bool,
 	pub moderator: bool,
 	pub board: bool,
+	/// Whether this Participant holds declared `ask` waits in its Topology
+	/// (ADR 0267).
+	#[serde(default)]
+	pub asks: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +68,10 @@ pub struct Pinned {
 	shared: Template,
 	origin: Template,
 	position: Vec<Template>,
+	/// Whether this Participant holds declared `ask` waits in its Topology
+	/// (ADR 0267). Absent on non-asking seats and pre-ADR-0267 snapshots.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	asks: bool,
 }
 
 impl Pinned {
@@ -123,11 +131,25 @@ impl Pinned {
 			},
 			origin: Template::v1(id, text),
 			position: sections,
+			asks: matches!(position, Position::Participant(seat) if seat.asks),
 		}
 	}
 
 	pub fn requester(&self) -> Requester {
 		self.requester
+	}
+
+	/// Whether this Run's Topology placement expects cross-Stint waits: a board
+	/// participant, a board moderator, or a participant holding declared `ask`
+	/// waits (ADR 0267).
+	pub fn expects_cross_stint_waits(&self) -> bool {
+		self.asks
+			|| self.position.iter().any(|section| {
+				matches!(
+					section.id.as_str(),
+					"aidash.role.board-moderator" | "aidash.role.board-participant"
+				)
+			})
 	}
 
 	pub fn text(&self) -> String {
@@ -162,6 +184,7 @@ mod tests {
 					exit: true,
 					moderator: true,
 					board: true,
+					asks: true,
 				}),
 			] {
 				let role = Pinned::new(requester, position);
@@ -231,5 +254,53 @@ mod tests {
 		let role = restored.role_prompt.unwrap();
 		assert_eq!(role.text(), format!("{shared}\n\n{origin}"));
 		assert_eq!(serde_json::to_value(role).unwrap(), saved["role_prompt"]);
+		assert!(!role.expects_cross_stint_waits());
+	}
+
+	#[test]
+	fn participant_wait_placement_detects_board_moderator_and_asks() {
+		let board = Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				board: true,
+				..Default::default()
+			}),
+		);
+		assert!(board.expects_cross_stint_waits());
+
+		let moderator = Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				moderator: true,
+				..Default::default()
+			}),
+		);
+		assert!(moderator.expects_cross_stint_waits());
+
+		let asker = Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				asks: true,
+				..Default::default()
+			}),
+		);
+		assert!(asker.expects_cross_stint_waits());
+		assert_eq!(serde_json::to_value(&asker).unwrap()["asks"], true);
+
+		let plain_worker = Pinned::new(
+			Requester::PersonThroughConductor,
+			Position::Participant(Participant {
+				entry: true,
+				exit: true,
+				..Default::default()
+			}),
+		);
+		assert!(!plain_worker.expects_cross_stint_waits());
+		assert!(
+			serde_json::to_value(&plain_worker)
+				.unwrap()
+				.get("asks")
+				.is_none()
+		);
 	}
 }

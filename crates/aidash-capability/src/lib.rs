@@ -142,6 +142,10 @@ pub struct Claims {
 	/// authority keep their shape and older brokers still read them.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cache_breakpoints: bool,
+	/// Authorizes `"ttl":"1h"` on explicit prompt-cache breakpoints (ADR 0267).
+	/// Omitted from the wire when unset so 5-minute and legacy tokens keep their bytes.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub extended_cache_ttl: bool,
 	/// The OpenRouter hosts of the Decider Route a Decisions API request must
 	/// name, in order, as `provider.only` (ADR 0066). Empty for every other
 	/// token, including a System One Decision Attempt's, and then omitted.
@@ -380,6 +384,9 @@ impl PublicKeys {
 			}
 		}
 		if !claims.valid_output_authority() {
+			return Err(Failure::ClaimViolation);
+		}
+		if claims.extended_cache_ttl && !claims.cache_breakpoints {
 			return Err(Failure::ClaimViolation);
 		}
 		// A Decision Attempt returns probabilities, not completion tokens (ADR 0041).

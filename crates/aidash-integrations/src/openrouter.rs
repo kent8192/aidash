@@ -26,6 +26,7 @@ pub async fn structured_output_available(
 		operations: vec![Operation::Discovery],
 		max_output_tokens: Some(1),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		provider_tools: Vec::new(),
 		call: None,
 		hosts: Vec::new(),

@@ -4081,6 +4081,7 @@ async fn prepare_judge_call(
 						&tenant,
 					)?,
 					cache_breakpoints: false,
+					cache_ttl: None,
 					tool_choice_none: false,
 					in_history_exposure: false,
 				};

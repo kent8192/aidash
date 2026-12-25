@@ -311,6 +311,7 @@ impl Fixture {
 			output_limit: None,
 			max_output_tokens: Some(10),
 			cache_breakpoints: false,
+			extended_cache_ttl: false,
 			hosts: vec![],
 		}
 	}
@@ -944,7 +945,7 @@ fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &
 	};
 	let body = aidash_integrations::inference::chat_request_body(&config, &request);
 	assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
-	policy::chat_input(&body, true).unwrap();
+	policy::chat_input(&body, true, false).unwrap();
 	let messages = body["messages"].as_array().unwrap();
 	let last = messages
 		.iter()
@@ -2666,6 +2667,29 @@ async fn responses_admits_signed_prompt_cache_breakpoints_on_input_text_only() {
 		chat_with_messages(json!([{"role":"user","content":[
 			{"type":"text","text":"x","prompt_cache_breakpoint":marker}
 		]}])),
+	)
+	.await;
+
+	let mut extended = granted.clone();
+	extended.extended_cache_ttl = true;
+	f.admits(
+		&extended,
+		"/api/v1/chat/completions",
+		"Chat 1h breakpoint with signed extended_cache_ttl",
+		chat_with_messages(json!([{"role":"user","content":[
+			{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"1h"}}
+		]}])),
+	)
+	.await;
+	f.admits(
+		&extended,
+		PATH,
+		"Responses 1h breakpoint with signed extended_cache_ttl",
+		responses_with(json!([
+			{"role":"developer","content":[{"type":"input_text","text":"head","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]},
+			{"type":"function_call","call_id":"call-1","name":"search","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call-1","output":[{"type":"input_text","text":"result","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]}
+		])),
 	)
 	.await;
 }

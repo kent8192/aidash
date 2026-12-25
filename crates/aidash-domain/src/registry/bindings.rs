@@ -240,6 +240,11 @@ pub struct AgentBindings {
 	/// `projection_version`. New definitions may only write `off` (ADR 0115).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub prompt_cache: Option<crate::projection::PromptCache>,
+	/// Explicit prompt-cache TTL preference for this Agent's Runs (ADR 0267).
+	/// Omitted means `auto` and is not serialized, so existing definitions,
+	/// their digests and Binding snapshots stay byte-identical.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prompt_cache_ttl: Option<crate::projection::PromptCacheTtl>,
 	/// The Agent Plugin copies this Agent version takes in (ADR 0072). Omitted when empty, so
 	/// definitions without plugins keep their bytes and digests.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]

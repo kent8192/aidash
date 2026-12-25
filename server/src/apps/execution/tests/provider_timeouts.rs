@@ -64,6 +64,7 @@ async fn infer_after(
 								content_parts: vec![],
 								cache_scope: None,
 								cache_breakpoints: false,
+								cache_ttl: None,
 								tool_choice_none: false,
 								in_history_exposure: false,
 								routing_run: None,

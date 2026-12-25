@@ -5,7 +5,9 @@
 //! media slots, so `Content-Length` and the streamed HTTP body are always
 //! derived from the exact same serializer rules without materializing a
 //! full `serde_json::Value` DOM or base64 payload in memory.
-use super::{ContentPart, ModelContext, ModelRequest, cache_control, reasoning, responses};
+use super::{
+	ContentPart, ModelContext, ModelRequest, cache, cache_control_for, reasoning, responses,
+};
 use crate::{
 	Error, Result,
 	digest::{write_canonical_value, write_json_str},
@@ -213,8 +215,8 @@ impl FramedMessage {
 		!matches!(self.content, FramedContent::Null) || self.tool_calls.is_some()
 	}
 
-	fn mark_last_text(&mut self) -> bool {
-		self.content.mark_last_text()
+	fn mark_last_text(&mut self, ttl: Option<cache::ResolvedCacheTtl>) -> bool {
+		self.content.mark_last_text(ttl)
 	}
 }
 
@@ -237,7 +239,7 @@ impl FramedContent {
 		}
 	}
 
-	fn mark_last_text(&mut self) -> bool {
+	fn mark_last_text(&mut self, ttl: Option<cache::ResolvedCacheTtl>) -> bool {
 		match self {
 			FramedContent::Parts(parts) => {
 				if let Some(FramedPart::Json(val)) = parts
@@ -245,7 +247,7 @@ impl FramedContent {
 					.rev()
 					.find(|part| matches!(part, FramedPart::Json(v) if v["type"] == "text"))
 				{
-					val["cache_control"] = cache_control();
+					val["cache_control"] = cache_control_for(ttl);
 					return true;
 				}
 				false
@@ -255,7 +257,7 @@ impl FramedContent {
 				*self = FramedContent::Parts(vec![FramedPart::Json(json!({
 					"type": "text",
 					"text": text,
-					"cache_control": cache_control(),
+					"cache_control": cache_control_for(ttl),
 				}))]);
 				true
 			}
@@ -264,9 +266,9 @@ impl FramedContent {
 	}
 }
 
-fn mark_last_text_in(messages: &mut [FramedMessage]) {
+fn mark_last_text_in(messages: &mut [FramedMessage], ttl: Option<cache::ResolvedCacheTtl>) {
 	for message in messages.iter_mut().rev() {
-		if message.mark_last_text() {
+		if message.mark_last_text(ttl) {
 			return;
 		}
 	}
@@ -290,6 +292,7 @@ fn chat_messages_framed(
 	anchors: &std::collections::BTreeMap<crate::media::MediaKey, std::ops::Range<usize>>,
 	breakpoint: bool,
 	inline_tool_media: bool,
+	ttl: Option<cache::ResolvedCacheTtl>,
 ) -> Vec<FramedMessage> {
 	let mut messages = Vec::with_capacity(
 		native.history.len() + 2 + usize::from(native.run_message_summary.is_some()),
@@ -382,7 +385,7 @@ fn chat_messages_framed(
 		}
 	}
 	if breakpoint {
-		mark_last_text_in(&mut messages);
+		mark_last_text_in(&mut messages, ttl);
 	}
 	if let Some(summary) = &native.run_message_summary {
 		let parts = summary
@@ -531,6 +534,7 @@ fn write_framed_content_responses(
 	writer: &mut SegmentWriter,
 	content: &FramedContent,
 	parts_src: &[ContentPart],
+	ttl: Option<cache::ResolvedCacheTtl>,
 ) -> Result<()> {
 	match content {
 		FramedContent::Text(s) => {
@@ -551,7 +555,7 @@ fn write_framed_content_responses(
 							if v.get("cache_control").is_some() {
 								writer.push_json_str(responses::CACHE_BREAKPOINT_KEY)?;
 								writer.push_raw(b":");
-								writer.push_json_value(&responses::cache_breakpoint())?;
+								writer.push_json_value(&responses::cache_breakpoint_for(ttl))?;
 								writer.push_raw(b",");
 							}
 							writer.push_raw(br#""text":"#);
@@ -652,7 +656,7 @@ pub fn build_chat_wire_body(
 			content: FramedContent::Parts(vec![FramedPart::Json(json!({
 				"type": "text",
 				"text": system_text,
-				"cache_control": cache_control(),
+				"cache_control": cache_control_for(request.cache_ttl),
 			}))]),
 			tool_call_id: None,
 			tool_calls: None,
@@ -676,6 +680,7 @@ pub fn build_chat_wire_body(
 				&request.media_anchors,
 				breakpoints,
 				false,
+				request.cache_ttl,
 			));
 		}
 		ModelContext::Sampling(sample) => {
@@ -699,7 +704,7 @@ pub fn build_chat_wire_body(
 		&& request.cache_breakpoints
 		&& let Some(assistant) = messages.iter().rposition(|m| m.role == "assistant")
 	{
-		mark_last_text_in(&mut messages[1..assistant]);
+		mark_last_text_in(&mut messages[1..assistant], request.cache_ttl);
 	}
 
 	let mut envelope = Map::new();
@@ -828,13 +833,13 @@ enum ResponsesItem {
 }
 
 impl ResponsesItem {
-	fn mark_last_text(&mut self) -> bool {
+	fn mark_last_text(&mut self, ttl: Option<cache::ResolvedCacheTtl>) -> bool {
 		match self {
 			Self::Json(_) => false,
 			Self::Message { content, .. }
 			| Self::FunctionCallOutput {
 				output: content, ..
-			} => content.mark_last_text(),
+			} => content.mark_last_text(ttl),
 		}
 	}
 }
@@ -868,6 +873,7 @@ pub fn build_responses_wire_body(
 				&request.media_anchors,
 				breakpoints,
 				inline_tool_media,
+				request.cache_ttl,
 			));
 		}
 		ModelContext::Sampling(sample) => {
@@ -891,7 +897,7 @@ pub fn build_responses_wire_body(
 			.iter()
 			.rposition(|m| m.role == "assistant" && m.says_something())
 	{
-		mark_last_text_in(&mut messages[..assistant]);
+		mark_last_text_in(&mut messages[..assistant], request.cache_ttl);
 	}
 
 	let mut input: Vec<ResponsesItem> = Vec::new();
@@ -903,7 +909,7 @@ pub fn build_responses_wire_body(
 	if !instructions_text.is_empty() {
 		input.push(ResponsesItem::Json(json!({
 			"role": "developer",
-			"content": [responses::input_text(json!(instructions_text), breakpoints)],
+			"content": [responses::input_text_with_ttl(json!(instructions_text), breakpoints, request.cache_ttl)],
 		})));
 	}
 	if request.in_history_exposure && !request.tools.is_empty() {
@@ -930,11 +936,14 @@ pub fn build_responses_wire_body(
 			if !notices.is_empty() {
 				input.push(ResponsesItem::Json(json!({
 					"role": "developer",
-					"content": [responses::input_text(json!(notices), marked)],
+					"content": [responses::input_text_with_ttl(json!(notices), marked, request.cache_ttl)],
 				})));
 			} else if marked {
 				// An entry that only adds tools has no text of its own to mark.
-				input.iter_mut().rev().any(ResponsesItem::mark_last_text);
+				input
+					.iter_mut()
+					.rev()
+					.any(|item| item.mark_last_text(request.cache_ttl));
 			}
 			continue;
 		}
@@ -1105,6 +1114,7 @@ pub fn build_responses_wire_body(
 							&mut writer,
 							content,
 							&request.content_parts,
+							request.cache_ttl,
 						)?;
 						writer.push_raw(br#","role":"#);
 						writer.push_json_str(role)?;
@@ -1121,6 +1131,7 @@ pub fn build_responses_wire_body(
 									&mut writer,
 									output,
 									&request.content_parts,
+									request.cache_ttl,
 								)?;
 							}
 							FramedContent::Null => writer.push_raw(b"null"),
@@ -1605,5 +1616,75 @@ mod tests {
 			"tools": request.tools,
 		}));
 		assert_eq!(request.cache_identity().unwrap(), expected_cache);
+	}
+
+	#[test]
+	fn explicit_ttl_wire_markers_emit_1h_and_omit_ttl_for_5m() {
+		let mut req_5m = tool_steps(1);
+		req_5m.cache_ttl = Some(cache::ResolvedCacheTtl::FiveMinutes);
+		let chat_5m = build_chat_wire_body(
+			&req_5m,
+			&ChatWireControls {
+				model: "anthropic/claude-haiku-5.5",
+				salt: None,
+				is_openrouter: true,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only: false,
+				streaming: false,
+			},
+		)
+		.unwrap();
+		let chat_5m_json: Value =
+			serde_json::from_slice(&chat_5m.into_json_bytes().unwrap()).unwrap();
+		assert_eq!(
+			chat_5m_json["messages"][0]["content"][0]["cache_control"],
+			json!({"type":"ephemeral"})
+		);
+		assert!(!chat_5m_json.to_string().contains(r#""ttl""#));
+
+		let mut req_1h = tool_steps(1);
+		req_1h.cache_ttl = Some(cache::ResolvedCacheTtl::OneHour);
+		let chat_1h = build_chat_wire_body(
+			&req_1h,
+			&ChatWireControls {
+				model: "anthropic/claude-haiku-5.5",
+				salt: None,
+				is_openrouter: true,
+				reasoning_effort: None,
+				provider_preferences: None,
+				session_id: None,
+				explicit_cache_only: false,
+				streaming: false,
+			},
+		)
+		.unwrap();
+		let chat_1h_json: Value =
+			serde_json::from_slice(&chat_1h.into_json_bytes().unwrap()).unwrap();
+		assert_eq!(
+			chat_1h_json["messages"][0]["content"][0]["cache_control"],
+			json!({"type":"ephemeral","ttl":"1h"})
+		);
+		assert_eq!(
+			req_1h.input_body()["messages"][0]["content"][0]["cache_control"],
+			json!({"type":"ephemeral","ttl":"1h"})
+		);
+
+		let resp_1h = openrouter_body(&req_1h, false);
+		assert_eq!(
+			resp_1h["input"][0]["content"][0]["prompt_cache_breakpoint"],
+			json!({"mode":"explicit","ttl":"1h"})
+		);
+		assert_eq!(
+			resp_1h["input"][3]["output"][0]["prompt_cache_breakpoint"],
+			json!({"mode":"explicit","ttl":"1h"})
+		);
+		let resp_5m = openrouter_body(&req_5m, false);
+		assert_eq!(
+			resp_5m["input"][0]["content"][0]["prompt_cache_breakpoint"],
+			json!({"mode":"explicit"})
+		);
+		assert!(!resp_5m.to_string().contains(r#""ttl""#));
 	}
 }

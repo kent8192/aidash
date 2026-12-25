@@ -234,6 +234,7 @@ fn media_frames_do_not_count_base64_as_projection_text() {
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		cache_ttl: None,
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
@@ -1300,6 +1301,7 @@ mod cache_salt {
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
+			cache_ttl: None,
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
@@ -1888,6 +1890,41 @@ mod cache_salt {
 			actual.get("prompt_cache_options"),
 			plain.get("prompt_cache_options")
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::anthropic("anthropic/claude-fixture", true)]
+	#[case::openai_gpt6("openai/gpt-6.1-terra", false)]
+	fn a_closing_replay_admits_1h_ttl_only_when_route_supports_extended_ttl(
+		#[case] model_id: &str,
+		#[case] expected_replay: bool,
+		#[values(
+			aidash_domain::model::WireApi::Chat,
+			aidash_domain::model::WireApi::Responses
+		)]
+		wire: aidash_domain::model::WireApi,
+	) {
+		let config: ModelConfig = serde_json::from_value(json!({
+			"provider": "openrouter",
+			"model_id": model_id,
+			"endpoint": "https://openrouter.ai/api/v1",
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+			"wire_api": wire,
+		}))
+		.unwrap();
+		let stored = match wire {
+			aidash_domain::model::WireApi::Chat => json!({
+				"messages": [{"role":"system","content":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]
+			}),
+			aidash_domain::model::WireApi::Responses => json!({
+				"input": [{"role":"developer","content":[{"type":"input_text","text":"sys","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]}]
+			}),
+		};
+		assert_eq!(caches_as_declared(&config, wire, &stored), expected_replay);
 	}
 
 	#[rstest::rstest]
