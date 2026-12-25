@@ -396,7 +396,7 @@ pub(crate) async fn add_trigger(
 }
 
 /// A Duty Seat keeps the triggers its document writes: what a person sets up
-/// would end with the Thread (#1659, ADR 0264).
+/// would end with the Thread (#1659, ADR 0266).
 async fn refuse_seat_trigger(scope: &mut Adapter<'_>, duty: Uuid) -> Result<()> {
 	let tenant = scope.access.identity.tenant.clone();
 	if crate::apps::workspaces::repositories::duty_seats::created(
@@ -1612,7 +1612,7 @@ pub(super) async fn enqueue_conductor_result(
 	.await
 }
 
-/// Brings a standing Duty what a team that names it reached (#1659, ADR 0264).
+/// Brings a standing Duty what a team that names it reached (#1659, ADR 0266).
 /// The caller holds the Duty's row.
 pub(super) async fn enqueue_thread_result(
 	tx: &mut dyn TransactionExecutor,

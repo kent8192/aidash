@@ -1,4 +1,4 @@
-//! Persistence of the Duties a Topology document holds (#1659, ADR 0264).
+//! Persistence of the Duties a Topology document holds (#1659, ADR 0266).
 //!
 //! The transaction that applies a document holds its Task already, so it never
 //! takes a Duty's row: it only marks a seat as ended, and the scheduler ends the

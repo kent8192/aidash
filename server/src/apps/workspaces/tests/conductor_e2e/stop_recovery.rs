@@ -1845,7 +1845,7 @@ async fn cancelling_a_holder_records_orphaned_work_without_host_return(
 }
 
 /// A team Aidash stops because its holder ended lets go of its Duties as one the
-/// Conductor stops does, while the Root Task goes on (#1659, ADR 0264).
+/// Conductor stops does, while the Root Task goes on (#1659, ADR 0266).
 #[rstest::rstest]
 #[tokio::test]
 async fn a_team_that_loses_its_holder_ends_its_duty_seats(

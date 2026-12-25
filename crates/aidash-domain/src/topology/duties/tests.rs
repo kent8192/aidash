@@ -1,4 +1,4 @@
-//! Which Duties a document may hold (#1659, ADR 0264).
+//! Which Duties a document may hold (#1659, ADR 0266).
 use super::*;
 use crate::topology::{ALL_PARTICIPANTS, Support, Violation, decode, validate};
 use serde_json::{Value, json};

@@ -258,7 +258,7 @@ pub enum EventSource {
 	DataChange,
 	/// What the Conductor reached with work this Duty handed to it (#1659).
 	ConductorResult,
-	/// What a team that names this Duty reached (#1659, ADR 0264).
+	/// What a team that names this Duty reached (#1659, ADR 0266).
 	ThreadResult,
 }
 

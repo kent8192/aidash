@@ -2692,7 +2692,7 @@ async fn a_router_reads_no_result_the_requester_may_not_read(
 }
 
 /// What a Topology document holds of `duty`, for the Card whose Root Task is `task`
-/// (#1659, ADR 0264).
+/// (#1659, ADR 0266).
 async fn hold(c: &CoreFixture, duty: Uuid, task: Uuid, standing: bool, ended: bool) {
 	sqlx::query(
 		"INSERT INTO duty_seats (id, tenant, thread_id, task_id, root_task_id, name, duty_id, standing, send_result, created_at, ended_at)
@@ -2911,7 +2911,7 @@ impl aidash_application::ports::nodes::TierLimits for DutyCap {
 
 /// From the moment its Card lets it go, a Duty Seat starts nothing and leaves its
 /// place in the Tenant's plan, before the scheduler ended it. Seats that keep
-/// failing to end hold back no other (#1659, ADR 0264).
+/// failing to end hold back no other (#1659, ADR 0266).
 #[rstest::rstest]
 #[case::dropped_by_the_document(true)]
 #[case::of_a_finished_card(false)]

@@ -4637,7 +4637,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	assert!(mark["snapshot"]["task_plan"]["plan"]["entries"]["verification"].is_null());
 }
 
-/// #1659, ADR 0264: Aidash creates a Duty Seat's Duty as the requester when the
+/// #1659, ADR 0266: Aidash creates a Duty Seat's Duty as the requester when the
 /// team starts, keeps it while the document does, and ends it for good after.
 #[rstest::rstest]
 #[tokio::test]

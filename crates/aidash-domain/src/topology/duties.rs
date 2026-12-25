@@ -1,4 +1,4 @@
-//! Duties written in a Topology document (#1659, ADR 0264).
+//! Duties written in a Topology document (#1659, ADR 0266).
 //!
 //! A Task Plan entry and a Playbook Task each hold a Topology, so a Duty
 //! written here reaches all three documents.

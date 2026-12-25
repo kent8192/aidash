@@ -321,7 +321,7 @@ that arrived through Federation books none.
 ## Duties in a Topology
 
 A team may work with Duties, listed in `duties` of its Topology
-([ADR 0264](../adr/0264-a-topology-may-hold-duties.md)). A Task of a Task Plan
+([ADR 0266](../adr/0266-a-topology-may-hold-duties.md)). A Task of a Task Plan
 and of a Playbook hold them the same way:
 
 ```json

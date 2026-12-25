@@ -703,7 +703,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				},
 				true,
 			),
-			// A Topology holds Duties (ADR 0264).
+			// A Topology holds Duties (ADR 0266).
 			(conductor::VERSION, "1.5.0", true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];

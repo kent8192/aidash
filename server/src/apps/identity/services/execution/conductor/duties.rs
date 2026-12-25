@@ -1,4 +1,4 @@
-//! The Duties a Topology document holds (#1659, ADR 0264). Applying a document
+//! The Duties a Topology document holds (#1659, ADR 0266). Applying a document
 //! creates its Duty Seats as the person the Thread works for, waits for the
 //! events it names, and lets go of what it no longer holds. The scheduler ends
 //! the Duties themselves (`workspaces::services::duty_seats`).

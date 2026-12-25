@@ -827,7 +827,7 @@ mod tests {
 				include_str!("conducting-requests.md")
 			)
 		);
-		// The current release writes Duties in a Topology (ADR 0264).
+		// The current release writes Duties in a Topology (ADR 0266).
 		let mut expected = requests_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(VERSION);
 		for binding in expected["bindings"].as_array_mut().unwrap() {

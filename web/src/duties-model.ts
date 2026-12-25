@@ -20,7 +20,7 @@ export type EventSource =
   | "delayed"
   /** What a Task handed to the Conductor reached (#1659). */
   | "conductor_result"
-  /** What a team that names this Duty reached (#1659, ADR 0264). */
+  /** What a team that names this Duty reached (#1659, ADR 0266). */
   | "thread_result";
 /** A Router's or Watcher's code (#1011): it runs without a model. */
 export type ScriptLanguage = "python" | "shell" | "typescript";
