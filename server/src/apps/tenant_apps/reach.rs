@@ -26,6 +26,7 @@ use aidash_domain::{
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 /// The Nodes one person may use an app in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
