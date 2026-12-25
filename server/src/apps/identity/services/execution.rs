@@ -1832,9 +1832,17 @@ impl WorkerAuthority {
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
-		let remote_attachment = home
-			.download_confirmed_attachment(outside, attachment_id)
-			.await?;
+		let remote_attachment = {
+			// It reads the confirmed input in transactions of its own.
+			let home = home.clone();
+			crate::apps::execution::repositories::agent::output_beside_step(move |outside| {
+				Box::pin(async move {
+					home.download_confirmed_attachment(outside, attachment_id)
+						.await
+				})
+			})
+			.await??
+		};
 		let mut call = self.call(outside).await?;
 		let result = async {
 			let mut visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;

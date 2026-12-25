@@ -1134,23 +1134,33 @@ pub(super) async fn beside_step<T: Send + 'static>(
 	+ Send
 	+ 'static,
 ) -> Result<T> {
+	output_beside_step(work).await?.map_err(Into::into)
+}
+
+/// [`beside_step`] for a caller that maps the error of `work` itself.
+pub(in crate::apps) async fn output_beside_step<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> futures_util::future::BoxFuture<'a, T>
+	+ Send
+	+ 'static,
+) -> Result<T> {
 	let output = crate::database::provider_io::try_isolated_root_scoped(work)
 		.await
 		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
 	output.apply_refusal_note();
-	output.value.map_err(Into::into)
+	Ok(output.value)
 }
 
 struct NativeHome(Arc<Home>);
 
 impl NativeHome {
-	/// Reach the Run's Home. A local Run reads its Home under the step's own
-	/// authority. The Home of a Run that executes for another Node is asked
-	/// [beside the step](beside_step), because what this Node reads for the
-	/// request opens a transaction of its own.
+	/// Reach the Run's Home [beside the step](beside_step). What a local Run
+	/// reads under its authority goes through the lease itself; a request to
+	/// another Home, and some checks of this Node, open transactions of their own.
 	async fn ask<T: Send + 'static>(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		work: impl for<'a> FnOnce(
 			Arc<Home>,
 			&'a mut aidash_application::OutsideTx,
@@ -1159,11 +1169,7 @@ impl NativeHome {
 		+ 'static,
 	) -> Result<T> {
 		let home = self.0.clone();
-		if home.local() {
-			work(home, outside).await.map_err(Into::into)
-		} else {
-			beside_step(move |outside| work(home, outside)).await
-		}
+		beside_step(move |outside| work(home, outside)).await
 	}
 }
 
@@ -1468,6 +1474,14 @@ impl ExecutionHome for NativeHome {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
+		if self.0.local() {
+			// A local completion gives the step's lease up itself where it has to.
+			return self
+				.0
+				.complete(outside, key, completion, abandon)
+				.await
+				.map_err(Into::into);
+		}
 		let (key, completion, abandon) = (key.to_owned(), completion.clone(), abandon.to_vec());
 		self.ask(outside, move |home, outside| {
 			Box::pin(async move { home.complete(outside, &key, &completion, &abandon).await })
