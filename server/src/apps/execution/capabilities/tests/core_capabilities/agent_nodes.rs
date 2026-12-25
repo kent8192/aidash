@@ -389,9 +389,14 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	let pool = c.f.store.pool.fixture_driver();
 	let (thread_lock, blocker) =
 		super::lifecycle_tests::hold_thread_lock(&c.f.store.pool, thread).await;
-	let scheduler = test_root(async |outside| {
-		aidash_server::apps::workspaces::services::duties::pass(outside, &c.f, chrono::Utc::now())
-			.await
+	// The pass gets a task of its own: this one serves the stop request (ADR 0224).
+	let f = c.f.clone();
+	let scheduler = tokio::spawn(async move {
+		test_root(async |outside| {
+			aidash_server::apps::workspaces::services::duties::pass(outside, &f, chrono::Utc::now())
+				.await
+		})
+		.await
 	});
 	let stop = async {
 		// The tick holds the Duty and is waiting to start work in its Thread.
@@ -405,7 +410,7 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	};
 
 	let (pass, (status, stopped)) = tokio::join!(scheduler, stop);
-	let pass = pass.unwrap();
+	let pass = pass.unwrap().unwrap();
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(pass.started.len(), 1, "{pass:?}");
 	let run = aidash_server::database::test_root(async |outside| {
