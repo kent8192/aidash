@@ -147,7 +147,15 @@ async fn losing_thread_event_access_hides_only_runs_with_that_read_in_their_prov
 ) {
 	let w = world(fixture).await;
 	// This is the historical read the Journal adapter records for a workspace event page.
-	record_delivered_read(&w.f, w.planner, w.thread, "workspace_events", w.thread).await;
+	sqlx::query(
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
+		 VALUES ($1, 'acme', $2, 'workspace_events', $2)",
+	)
+	.bind(w.planner)
+	.bind(w.thread)
+	.execute(w.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	for run in [w.planner, w.reviewer, w.upgrader] {
 		let (status, before) = w.get(&w.alice, run).await;
 		assert_eq!(status, 200, "{before}");
