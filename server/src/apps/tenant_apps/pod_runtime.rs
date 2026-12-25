@@ -15,6 +15,7 @@ use aidash_application::{
 		},
 		capabilities::execution_pod::EgressCredential,
 	},
+	script_tools::protocol::ScriptArtifact,
 	tenancy::TenancyScope,
 };
 use aidash_runtime::app_pods::LocalAppPods;
@@ -290,6 +291,7 @@ pub async fn call_tool(
 	package: &AppPackage,
 	(tool, input): (&str, &Value),
 	(token, node): (String, &str),
+	dependencies: Vec<ScriptArtifact>,
 ) -> Result<AppToolReply> {
 	let call = CallAppTool {
 		key: package.key(),
@@ -297,6 +299,7 @@ pub async fn call_tool(
 		input: input.clone(),
 		token: EgressCredential(token),
 		node: Some(node.to_owned()),
+		dependencies,
 		seconds: TOOL_SECONDS,
 	};
 	Ok(backend(store)?.call_tool(outside, &call).await?)

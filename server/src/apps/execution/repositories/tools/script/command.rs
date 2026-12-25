@@ -5,7 +5,7 @@ use crate::apps::execution::repositories::stored_files::StoredBlob;
 use crate::apps::registry::repositories::script_tools::{
 	self, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
 };
-use crate::apps::registry::services::script_deps::open_bundle;
+use crate::apps::registry::services::script_deps::{ValidatedDependencyLock, open_bundle};
 use crate::apps::registry::services::script_tests::COMMAND_SECONDS;
 use crate::authorization::execution::{
 	WorkerAuthority,
@@ -97,7 +97,8 @@ pub(crate) async fn execute(
 		let reason = format!("the input does not match the tool's input schema: {reason}");
 		return refuse(outside, store, &record, Error::Invalid(reason)).await;
 	}
-	let artifacts = match bundles(outside, store, &record.tenant, &admitted).await {
+	let artifacts = match dependency_files(outside, store, &record.tenant, &admitted.bundles).await
+	{
 		Ok(artifacts) => artifacts,
 		Err(error) => return refuse(outside, store, &record, error).await,
 	};
@@ -141,14 +142,15 @@ async fn refuse(
 	.await
 }
 
-async fn bundles(
+/// The files of the stored `bundles` that `runnable` found for a tool.
+pub(crate) async fn dependency_files(
 	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
-	admitted: &Admitted,
+	bundles: &[(ValidatedDependencyLock, String)],
 ) -> Result<Vec<ScriptArtifact>> {
 	let mut artifacts = Vec::new();
-	for (lock, digest) in &admitted.bundles {
+	for (lock, digest) in bundles {
 		let gone = || {
 			Error::Invalid(format!(
 				"the stored {} dependencies are gone",

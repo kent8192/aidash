@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import io
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_POD_DIR = pathlib.Path(__file__).resolve().parent
@@ -330,6 +332,7 @@ export default { fetch(): Response {
         tools = [
             {"name": "ask", "runtime": "python", "entry": "ask.py", "declared_effects": ["records:read"]},
             {"name": "double", "runtime": "deno", "entry": "double.ts", "declared_effects": []},
+            {"name": "where", "runtime": "python", "entry": "where.py", "declared_effects": ["records:read"]},
             {"name": "leak", "runtime": "python", "entry": "leak.py", "declared_effects": ["records:read"]},
         ]
         _write_test_app_pkg(self.package, tools)
@@ -342,6 +345,9 @@ export default { fetch(): Response {
             "urllib.request.urlopen(request).read()\n"
             "print(json.dumps([asked, os.environ['AIDASH_NODE']]))\n"
         )
+        (self.package / "where.py").write_text(
+            "import json, os\nimport tiny\nprint(json.dumps([tiny.NAME, os.environ.get('AIDASH_API_URL')]))\n"
+        )
         (self.package / "leak.py").write_text(
             "import os, sys\nsys.exit('token ' + os.environ['AIDASH_APP_TOKEN'])\n"
         )
@@ -350,8 +356,10 @@ export default { fetch(): Response {
         )
         env = {**os.environ, "HTTP_PROXY": self.proxy, "AIDASH_APP_PKG_DIR": str(self.package)}
 
-        def run(tool: str, value: object) -> dict:
-            request = {"tool": tool, "input": value, "token": "viewer-secret", "node": "able-oak-abcd1234", "seconds": 30}
+        def run(tool: str, value: object, **more: object) -> dict:
+            request = {
+                "tool": tool, "input": value, "token": "viewer-secret", "node": "able-oak-abcd1234", "seconds": 30, **more,
+            }
             done = subprocess.run(
                 [sys.executable, "-I", str(APP_POD_DIR / "call_tool.py")],
                 input=json.dumps(request).encode(), env=env, capture_output=True, check=True, timeout=60,
@@ -361,6 +369,20 @@ export default { fetch(): Response {
         self.assertEqual(run("ask", {"q": 1}), {"outcome": "succeeded", "output": [{"q": 1}, "able-oak-abcd1234"]})
         self.assertEqual(_Gateway.seen, [("http://api.aidash.internal/graphql", "Bearer viewer-secret")])
         self.assertEqual(run("double", 21), {"outcome": "succeeded", "output": 42})
+        # A tool imports the packages it declares, and calls the App API where the
+        # app's own server does.
+        env["AIDASH_API_URL"] = "http://127.0.0.1:8000/"
+        wheel = io.BytesIO()
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("tiny.py", "NAME = 'tiny'\n")
+        tiny = {
+            "ecosystem": "pypi", "name": "tiny", "version": "1.0.0", "filename": "tiny-1.0.0-py3-none-any.whl",
+            "size": len(wheel.getvalue()), "digest": hashlib.sha256(wheel.getvalue()).hexdigest(),
+            "data": base64.b64encode(wheel.getvalue()).decode(),
+        }
+        self.assertEqual(run("where", {}, dependencies=[tiny])["output"], ["tiny", "http://127.0.0.1:8000/"])
+        self.assertEqual(run("where", {}, dependencies=[{**tiny, "digest": "0" * 64}])["code"], "tool_failed")
+        self.assertEqual(run("where", {})["code"], "tool_failed")
         leaked = run("leak", {})
         self.assertEqual(leaked["code"], "tool_failed")
         self.assertNotIn("viewer-secret", leaked["message"])
