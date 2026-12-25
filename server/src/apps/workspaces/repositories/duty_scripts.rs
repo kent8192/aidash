@@ -460,12 +460,21 @@ pub(crate) async fn outcome(
 
 /// The open model Tasks of a Duty, as its Router sees them: Tasks its ticks
 /// and events started that have not ended. Script Tasks are never among them.
+/// With `requester`, only the Tasks that act for that person: a Task started for
+/// somebody else, such as a Requester the Duty was taken over from, gets none of
+/// its events.
 pub(crate) async fn open_tasks(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	requester: Option<&str>,
 ) -> Result<Vec<OpenTask>> {
 	let ticks = Alias::new("duty_ticks");
+	let mut acting = Condition::all();
+	if let Some(requester) = requester {
+		acting = acting
+			.add(Expr::col((Alias::new("t"), Alias::new("created_by"))).eq(requester.to_owned()));
+	}
 	let rows: Vec<(Uuid, String)> = native::query_as(
 		&Query::select()
 			.column((Alias::new("t"), Alias::new("id")))
@@ -488,6 +497,7 @@ pub(crate) async fn open_tasks(
 			.and_where(Expr::col((ticks.clone(), Alias::new("duty_id"))).eq(Expr::value(duty)))
 			.and_where(Expr::col((ticks.clone(), Alias::new("status"))).eq("started"))
 			.and_where(Expr::col((Alias::new("t"), Alias::new("status"))).is_in(OPEN))
+			.cond_where(acting)
 			.order_by((ticks, Alias::new("recorded_at")), Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -508,14 +518,15 @@ pub(crate) struct OpenWork {
 }
 
 /// The open Task of the Duty its Router started under `key`, if there is one
-/// (#1659). The caller holds the Duty's row, so no second one starts beside it.
+/// (#1659) and it acts for the Duty's Requester. The caller holds the Duty's row,
+/// so no second one starts beside it.
 pub(crate) async fn open_work(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	duty: Uuid,
+	(duty, requester): (Uuid, &str),
 	key: &str,
 ) -> Result<Option<OpenWork>> {
-	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty)
+	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty, Some(requester))
 		.await?
 		.into_iter()
 		.map(|task| task.task_id)
@@ -574,7 +585,7 @@ pub(crate) async fn unsettled_work(
 	key: &str,
 	event: Uuid,
 ) -> Result<bool> {
-	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty)
+	let open: Vec<Uuid> = open_tasks(&mut *tx, tenant, duty, None)
 		.await?
 		.into_iter()
 		.map(|task| task.task_id)

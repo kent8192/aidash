@@ -2324,6 +2324,72 @@ async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
 	c.close().await;
 }
 
+/// A successor who takes a Duty over gets work of their own: the open work of the
+/// Requester who left keeps acting for that person, so no event reaches it, though
+/// the key is the same (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work open under a key for alice, who then left.
+	let c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let observe = async |body: &str| {
+		let (status, receipt) = send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			body.as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing", "{receipt}");
+		let (router, stdin) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		(event, serde_json::from_str::<Value>(&stdin).unwrap())
+	};
+	let (hers, _) = observe(r#"{"shelf":7,"count":0}"#).await;
+	assert_eq!(hers["outcome"], "started", "{hers}");
+	sqlx::query(
+		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	for change in ["take-over", "resume"] {
+		let (status, body) = bob
+			.send("POST", &format!("/api/duties/{id}/{change}"), Value::Null)
+			.await;
+		assert_eq!(status, 200, "{change}: {body}");
+	}
+	// Act: the same observation, and then one that says something new.
+	let (his, stdin) = observe(r#"{"count":0,"shelf":7}"#).await;
+	let (next, _) = observe(r#"{"shelf":7,"count":2}"#).await;
+	// Assert
+	assert_eq!(stdin["open_tasks"], json!([]), "{stdin}");
+	assert_eq!(his["outcome"], "started", "{his}");
+	assert_ne!(his["task_id"], hers["task_id"], "{his}");
+	assert_eq!(next["outcome"], "delivered", "{next}");
+	assert_eq!(next["task_id"], his["task_id"], "{next}");
+	let left: Uuid = serde_json::from_value(hers["task_id"].clone()).unwrap();
+	assert_eq!(duty_event_wakes(&c, left).await, 0);
+	c.close().await;
+}
+
 /// The Router of a Duty that names an Agent hands one case to the Conductor with
 /// its own Goal; the Duty's other work keeps its Agent (#1659 decision 1).
 #[rstest::rstest]

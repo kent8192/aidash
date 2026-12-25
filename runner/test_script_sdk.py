@@ -1737,10 +1737,12 @@ class SkillRouterTests(unittest.TestCase):
             self.assertEqual(action["action"], "task")
             self.assertEqual(action["key"], "INV-42")
             self.assertEqual(action["conductor"]["goal"], self.router["GOAL"])
-            self.decide(
-                {"key": "INV-42", "task_id": f"t{attempt}", "status": "completed"},
-                "conductor_result",
-            )
+            # The same result may come again; it is still one try.
+            for _ in range(2):
+                self.decide(
+                    {"key": "INV-42", "task_id": f"t{attempt}", "status": "completed"},
+                    "conductor_result",
+                )
         self.assertEqual(self.decide(mismatch), {"action": "act"})
         self.assertEqual(self.decide(mismatch), {"action": "act"})
         self.assertEqual(len(self.notices), 1)
@@ -1748,7 +1750,7 @@ class SkillRouterTests(unittest.TestCase):
     def test_a_result_after_the_item_is_fine_counts_no_try(self) -> None:
         self.record["data"]["state"] = "fine"
         self.decide({"key": "INV-42", "task_id": "t1"}, "conductor_result")
-        self.assertNotIn("tries", self.record["data"])
+        self.assertNotIn("tried", self.record["data"])
 
 
 if __name__ == "__main__":

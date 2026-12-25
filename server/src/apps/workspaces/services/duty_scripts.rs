@@ -119,7 +119,7 @@ pub(crate) async fn route(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let tenant = lease.access_mut().identity.tenant.clone();
-	let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
+	let open = repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
 	let input = scripts::router_input(&event.payload, (event.trigger_id, kind.as_str()), &open);
 	start_script(
 		f,
@@ -604,7 +604,10 @@ async fn decide(
 			conductor,
 		} => {
 			let open = match key {
-				Some(key) => repository::open_work(lease.tx(), &tenant, duty.id, key).await?,
+				Some(key) => {
+					repository::open_work(lease.tx(), &tenant, (duty.id, &duty.requester), key)
+						.await?
+				}
 				None => None,
 			};
 			// Work that ends now settles after this decision, since both hold the
@@ -698,7 +701,8 @@ async fn decide(
 			}
 		}
 		RouterAction::Deliver { task_id, .. } => {
-			let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
+			let open =
+				repository::open_tasks(lease.tx(), &tenant, duty.id, Some(&duty.requester)).await?;
 			let run = if open.iter().any(|task| task.task_id == *task_id)
 				&& !ended(lease.tx(), *task_id).await?
 			{

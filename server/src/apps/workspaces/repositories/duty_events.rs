@@ -1036,31 +1036,57 @@ pub(crate) struct Delivered {
 	pub wake: Vec<Uuid>,
 }
 
-/// Records `event` for every Duty that listens. A Duty gets no event it caused
-/// itself unless its trigger allows that, and a chain that grew too long is
-/// recorded as skipped. The sender's authority is checked before this.
+/// The live Duties that receive a topic event, each with the trigger that takes it.
+pub(crate) type TopicReceivers = Vec<(TopicSubscriber, aidash_domain::duties::Duty)>;
+
+/// Locks the live Duties that listen to a topic, in `duty_id` order, so that
+/// `seq` follows the commit order per Duty and `latest_per_key` cannot race.
+/// Every other row a delivery locks comes after them (ADR 0256): a Delayed
+/// Event, the events themselves and the Tenant's quota.
+pub(crate) async fn lock_receivers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	topic: &str,
+) -> Result<TopicReceivers> {
+	let subscribers = topic_subscribers(tx, tenant, node, topic).await?;
+	let mut receivers = Vec::with_capacity(subscribers.len());
+	for sub in subscribers {
+		if let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? {
+			receivers.push((sub, duty));
+		}
+	}
+	Ok(receivers)
+}
+
+/// Records `event` for every Duty that listens. The sender's authority is
+/// checked before this.
 pub(crate) async fn deliver_topic(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	event: &TopicEvent<'_>,
 	cause: &EventCause,
 ) -> Result<Delivered> {
+	let receivers = lock_receivers(tx, tenant, event.node, event.topic).await?;
+	deliver_to(tx, tenant, receivers, event, cause).await
+}
+
+/// Records `event` for Duties the caller locked with [`lock_receivers`]. A Duty
+/// gets no event it caused itself unless its trigger allows that, and a chain
+/// that grew too long is recorded as skipped.
+pub(crate) async fn deliver_to(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	receivers: TopicReceivers,
+	event: &TopicEvent<'_>,
+	cause: &EventCause,
+) -> Result<Delivered> {
 	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let mut delivered = Delivered::default();
-	let subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
-	// Lock receiving Duties in duty_id order so seq follows commit order per
-	// Duty and latest_per_key cannot race. All of them come before the first
-	// event, whose storage check locks the Tenant's quota.
-	let mut receiving = Vec::new();
-	for sub in subscribers {
+	for (sub, duty) in receivers {
 		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 			continue;
 		}
-		if let Some(duty) = super::duties::load(tx, tenant, sub.duty_id, true).await? {
-			receiving.push((sub.trigger_id, duty));
-		}
-	}
-	for (trigger_id, duty) in receiving {
 		delivered.receivers += 1;
 		if has_event_id(tx, tenant, duty.id, event.event_id).await? {
 			continue;
@@ -1068,7 +1094,7 @@ pub(crate) async fn deliver_topic(
 		let row = DutyEvent {
 			id: Uuid::now_v7(),
 			duty_id: duty.id,
-			trigger_id,
+			trigger_id: sub.trigger_id,
 			seq: 0,
 			source: event.source,
 			topic: Some(event.topic.to_owned()),
@@ -1536,7 +1562,8 @@ pub(crate) async fn head_pending_event(
 
 /// Ids of `duty`'s due `pending` events whose trigger is one of `triggers`, in
 /// `seq` order (`LIMIT limit`, unlocked). Finds the `skip` events queued behind
-/// a held head (#1656 decision 22).
+/// a held head (#1656 decision 22). A work result names its Duty as its trigger,
+/// as a Watcher's event does, but it always waits (#1659).
 pub(crate) async fn due_pending_for_triggers(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1556,6 +1583,9 @@ pub(crate) async fn due_pending_for_triggers(
 			.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
 			.and_where(Expr::col("trigger_id").is_in(triggers.iter().copied().map(Expr::value)))
 			.and_where(Expr::col("outcome").eq("pending"))
+			.and_where(
+				Expr::col("source").is_not_in(EventSource::WORK_RESULTS.map(EventSource::as_str)),
+			)
 			.and_where(
 				Condition::any()
 					.add(Expr::col("next_retry_at").is_null())
@@ -1592,22 +1622,8 @@ pub(crate) async fn upsert_delayed_event(
 	)
 	.await?;
 	if limits.retained_bytes.is_some() {
-		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
-			tx, tenant,
-		)
-		.await?;
-	}
-	let mut existing_query = Query::select();
-	existing_query
-		.column(Alias::new("payload_bytes"))
-		.from(Alias::new("duty_delayed_events"))
-		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("node").eq(node.to_owned()))
-		.and_where(Expr::col("topic").eq(topic.to_owned()))
-		.and_where(Expr::col("event_key").eq(event_key.to_owned()))
-		.limit(1);
-	let existing_bytes: i64 = if limits.retained_bytes.is_some() {
-		crate::database::lock_order::scalar_optional(
+		// The event ranks before the quota (ADR 0256).
+		crate::database::lock_order::scalar_optional::<i64>(
 			&mut *tx,
 			crate::database::lock_order::LockResource::DutyDelayedEvents,
 			vec![crate::database::lock_order::LockKey::Text(format!(
@@ -1615,15 +1631,35 @@ pub(crate) async fn upsert_delayed_event(
 			))],
 			crate::database::lock_order::LockMode::Update,
 			None,
-			existing_query,
+			// orm-query-exception: the row is locked, which Model::objects() cannot do.
+			Query::select()
+				.column(Alias::new("payload_bytes"))
+				.from(Alias::new("duty_delayed_events"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(node.to_owned()))
+				.and_where(Expr::col("topic").eq(topic.to_owned()))
+				.and_where(Expr::col("event_key").eq(event_key.to_owned()))
+				.limit(1)
+				.to_owned(),
 		)
-		.await?
-	} else {
-		native::query_scalar::<i64>(&existing_query.to_string(PostgresQueryBuilder))
-			.scalar_optional(&mut *tx)
-			.await?
+		.await?;
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
 	}
-	.unwrap_or(0);
+	// Read under the quota lock: a first event of this key may have been written
+	// while this one waited for it.
+	let existing_bytes = DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_node().eq(node.to_owned()))
+		.filter(DutyDelayedEventRecord::field_topic().eq(topic.to_owned()))
+		.filter(DutyDelayedEventRecord::field_event_key().eq(event_key.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map_or(0, |row| row.payload_bytes);
 	let delta = new_bytes - existing_bytes;
 	if let Some(limit) = limits.retained_bytes
 		&& delta > 0
@@ -1756,6 +1792,22 @@ pub(crate) async fn due_delayed_events(
 		.columns(&["tenant", "id", "deliver_at"])
 		.fetch_all(pool.in_scope(&scope))
 		.await
+}
+
+/// The Node and topic of one Delayed Event, read without a lock.
+pub(crate) async fn delayed_event_topic(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<(String, String)>> {
+	Ok(DutyDelayedEventRecord::objects()
+		.filter(DutyDelayedEventRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyDelayedEventRecord::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| (row.node, row.topic)))
 }
 
 /// Claims and removes one due `DutyDelayedEventRecord` inside its Tenant tx so
@@ -2684,12 +2736,21 @@ pub(crate) async fn fanout_observation(
 		.order_by(Alias::new("run_id"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.to_owned();
+	// Delivering the event may have started work already, which ranks later
+	// (ADR 0256). A busy wait then undoes this pass, and the next one tries again.
+	let all = [crate::database::lock_order::LockKey::All];
+	let behavior = crate::database::lock_order::late_in(
+		&mut *tx,
+		crate::database::lock_order::LockResource::DutyPlanWaits,
+		&all,
+	)
+	.await?;
 	let waits = crate::database::lock_order::query_all(
 		&mut *tx,
 		crate::database::lock_order::LockResource::DutyPlanWaits,
-		vec![crate::database::lock_order::LockKey::All],
+		all.into(),
 		crate::database::lock_order::LockMode::Update,
-		None,
+		behavior,
 		query,
 		None,
 		None,
