@@ -1384,6 +1384,29 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	})
 	.await
 	.expect("local delegation and the queued distribution writer must both finish");
+	// The waiting writer makes the delegation give up a lock that it may not wait
+	// for (ADR 0256). The Run then repeats the step.
+	let harness = Harness {
+		federation: f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while !f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.iter()
+		.any(|run| run.task_id == child_task)
+	{
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the delegation must be repeated: {:?}",
+			f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}
 	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
 	assert_ne!(
 		parent_after.control.as_str(),
@@ -8111,16 +8134,21 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 		"reviewer read creator"
 	);
 	// Observing a Thread records the message it delivered, not its author (ADR 0221).
-	let read_member_message: bool = sqlx::query_scalar(
-		"SELECT EXISTS (SELECT 1 FROM authorization_run_reads r JOIN messages m ON m.id = r.resource_id \
-		 WHERE r.run_id = $1 AND r.resource_kind = 'message' AND m.run_id = $2)",
-	)
-	.bind(leader)
-	.bind(member)
-	.fetch_one(driver)
-	.await
-	.unwrap();
-	assert!(read_member_message, "leader read the member's message");
+	let recorded_message_read = |reader: Uuid, author: Uuid| async move {
+		sqlx::query_scalar::<_, bool>(
+			"SELECT EXISTS (SELECT 1 FROM authorization_run_reads r JOIN messages m ON m.id = r.resource_id \
+			 WHERE r.run_id = $1 AND r.resource_kind = 'message' AND m.run_id = $2)",
+		)
+		.bind(reader)
+		.bind(author)
+		.fetch_one(driver)
+		.await
+		.unwrap()
+	};
+	assert!(
+		recorded_message_read(leader, member).await,
+		"leader read the member's message"
+	);
 	let notes = ["Review started", "Review findings"];
 	for content in notes {
 		rig.call(
@@ -8223,8 +8251,8 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	)
 	.await;
 	assert!(
-		recorded_run_read(creator, reviewer).await,
-		"creator read reviewer"
+		recorded_message_read(creator, reviewer).await,
+		"creator read the reviewer's message"
 	);
 
 	let authorization = aidash_server::authorization::Authorization {
