@@ -316,23 +316,69 @@ async fn promptly<T>(call: impl Future<Output = Reply<T>>) -> T {
 #[tokio::test]
 async fn a_legacy_document_is_neither_absent_nor_available_for_resubmission() {
 	let root = tempfile::tempdir().unwrap();
-	let controller = admitted(&RaceKube::default(), root.path()).await;
 	let op = Uuid::new_v4();
 	let path = root.path().join(format!("{op}.json"));
 	let previous = json!({"operation_id":op,"status":"running","termination_confirmed":false});
+	// Seed legacy evidence BEFORE Controller::initialize() / admission so
+	// startup recovery is exercised against preexisting old records (#2222).
 	save(&path, &previous).unwrap();
+	let raw_before = std::fs::read(&path).unwrap();
+
+	let kube = RaceKube::default();
+	let config = json!({
+		"runtime_class": "runsc",
+		"image": "runner",
+		"resolved_image_source": "imageVolume",
+		"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
+		"cpu": 2,
+		"host_tasks": 512,
+		"processes": 128,
+		"memory_bytes": 2147483648_u64,
+		"working_bytes": 4096,
+		"temporary_bytes": 4096,
+		"output_bytes": 4096,
+		"disk_limit_percent": 100,
+	});
+	let controller = Arc::new(Controller::new(
+		Arc::new(kube),
+		root.path().to_path_buf(),
+		config,
+	));
+	controller.initialize().await.unwrap();
+	assert!(controller.admitted(), "admission closed");
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
+
 	for result in [
-		controller.document(op).await,
-		controller.cancel_document(op, None).await,
+		controller.document(op).await.map(|_| ()),
+		controller.cancel_document(op, None).await.map(|_| ()),
 		controller
 			.submit_document(extraction(op, b"hello", 5))
-			.await,
+			.await
+			.map(|_| ()),
+		controller
+			.acknowledge_document(
+				op,
+				DocumentAck {
+					result_digest: "proof".into(),
+				},
+			)
+			.await
+			.map(|_| ()),
+		controller
+			.document_output(
+				op,
+				OutputName::try_from("extracted.txt".to_owned()).unwrap(),
+				0,
+			)
+			.await
+			.map(|_| ()),
 	] {
 		assert_eq!(
 			result.unwrap_err().code(),
 			&ExecutionPodErrorCode::PodUnavailable
 		);
 	}
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
 	assert_eq!(read(&path).unwrap(), previous);
 	assert!(
 		!controller
@@ -340,6 +386,16 @@ async fn a_legacy_document_is_neither_absent_nor_available_for_resubmission() {
 			.join(format!("document-{op}.json"))
 			.exists()
 	);
+
+	// An unrelated new Document starts and settles normally alongside legacy evidence.
+	let fresh = Uuid::new_v4();
+	let started = controller
+		.submit_document(extraction(fresh, b"hello", 5))
+		.await
+		.unwrap();
+	assert_eq!(started.operation_id, fresh);
+	assert_eq!(started.status, "completed");
+	assert_eq!(std::fs::read(&path).unwrap(), raw_before);
 }
 
 #[tokio::test]
