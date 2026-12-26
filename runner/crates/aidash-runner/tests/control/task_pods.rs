@@ -235,6 +235,178 @@ async fn task_pod_observations_report_a_helper_this_runner_cannot_drive() {
 }
 
 #[tokio::test]
+async fn lost_pod_preserves_old_uid_guard_proof_across_replacement_outage_and_restart() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+
+	// 1. Admit an old Pod UID and accept two live background commands on it.
+	let ensure = request("pod_ensure");
+	let ensured = accepted(&server, &ensure).await;
+	let name = ensured["pod"].as_str().unwrap().to_owned();
+	let old_pod = cluster.pod(&name).unwrap();
+	let old_uid = old_pod.metadata.uid.clone().expect("old Pod UID");
+
+	let submit_bg = |op: &str| {
+		let mut cmd = request("command_submit");
+		cmd["body"]["operation_id"] = json!(op);
+		cmd["body"]["background"] = json!(true);
+		cmd["body"]["timeout_seconds"] = json!(600);
+		cmd
+	};
+	let op_old_1 = Uuid::new_v4().to_string();
+	let op_old_2 = Uuid::new_v4().to_string();
+	let bg1 = submit_bg(&op_old_1);
+	let bg2 = submit_bg(&op_old_2);
+	let run_id = bg1["body"]["run_id"].as_str().unwrap().to_owned();
+	let task_id = ensure["body"]["placement"]["task_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let space_id = ensure["body"]["scratch_space_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	assert_eq!(accepted(&server, &bg1).await["status"], "running");
+	assert_eq!(accepted(&server, &bg2).await["status"], "running");
+
+	let bg_ended_req = |op: &str| {
+		let mut req = request("command_result");
+		req["path"] = json!(format!("/v3/tasks/{task_id}/background/ended"));
+		req["body"] = json!({
+			"placement": ensure["body"]["placement"],
+			"lease_expires_at": req["body"]["lease_expires_at"],
+			"operation_id": op,
+			"scratch_space_id": space_id,
+			"run_id": run_id,
+			"pod_uid": null,
+		});
+		req
+	};
+	let cmd_result_req = |op: &str| {
+		let mut req = request("command_result");
+		req["body"]["operation_id"] = json!(op);
+		req
+	};
+
+	// 2. Lose the API Pod and create a same-name replacement Pod with a new UID.
+	cluster.evict(&name);
+	let replacement = cluster.create(&old_pod).await.unwrap();
+	let new_uid = replacement.metadata.uid.clone().expect("replacement UID");
+	assert_ne!(new_uid, old_uid);
+
+	// A stale ensure against the replaced Pod is refused without deleting it.
+	refused_as_stale(&server, &ensure).await;
+	assert_eq!(
+		cluster.pod(&name).unwrap().metadata.uid.as_deref(),
+		Some(new_uid.as_str())
+	);
+
+	// 3. While the old node guard is unavailable, neither command_result,
+	//    background_ended, nor lifecycle pod_stop may settle old commands.
+	//    Stopping through the actual lifecycle deletes the replacement Pod and
+	//    overwrites the space state for `new_uid`, yet MUST preserve `old_uid`'s
+	//    guard binding on disk and fail with `pod_unavailable` when the guard
+	//    cannot be reached.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+	assert!(cluster.pod(&name).is_none());
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+
+	// 4. Restart the Runner over the same journal while the guard is still down:
+	//    old commands still cannot settle without guard proof.
+	server.shutdown().await;
+	let server = Server::start(&cluster, root.path()).await;
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		false
+	);
+	let (status, outage) = send(&server, &request("pod_stop")).await;
+	assert_eq!(status, 503, "{outage}");
+	assert_eq!(outage["code"], "pod_unavailable", "{outage}");
+
+	// 5. Restore the node guard and query `background_ended` for `op_old_1`:
+	//    `look()` must ask the exact recorded old guard (`pod_uid == old_uid`),
+	//    persist the per-UID termination proof durably, and settle `op_old_1`.
+	cluster.guard_requests.lock().unwrap().clear();
+	cluster.lose_guard.store(false, Ordering::SeqCst);
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_1)).await["ended"],
+		true
+	);
+	let terminated_uids: Vec<String> = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|req| req["action"] == "terminate")
+		.filter_map(|req| req["pod_uid"].as_str().map(str::to_owned))
+		.collect();
+	assert_eq!(terminated_uids, vec![old_uid.clone()]);
+	assert_ne!(
+		accepted(&server, &cmd_result_req(&op_old_1)).await["status"],
+		"running"
+	);
+
+	// 6. Restart again with the guard unavailable: the durable per-UID proof
+	//    for `old_uid` survives restart and settles `op_old_2`, while a command
+	//    attributed to `new_uid` (which has no proof of its own) is NEVER
+	//    settled by `old_uid`'s proof.
+	cluster.lose_guard.store(true, Ordering::SeqCst);
+	server.shutdown().await;
+	let server = Server::start(&cluster, root.path()).await;
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_old_2)).await["ended"],
+		true
+	);
+
+	let pod_id = ensure["body"]["placement"]["pod_id"].as_str().unwrap();
+	let op_new = Uuid::new_v4().to_string();
+	let op_new_path = root.path().join(format!(
+		"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{op_new}.json"
+	));
+	let mut new_record: Value = serde_json::from_slice(
+		&fs::read(root.path().join(format!(
+			"task-pods/{pod_id}/task-{pod_id}-1/execution-v2/{op_old_1}.json"
+		)))
+		.unwrap(),
+	)
+	.unwrap();
+	new_record["operation_id"] = json!(op_new);
+	new_record["pod_uid"] = json!(new_uid);
+	new_record["status"] = json!("running");
+	new_record.as_object_mut().unwrap().remove("terminal_at");
+	fs::write(&op_new_path, new_record.to_string()).unwrap();
+
+	assert_eq!(
+		accepted(&server, &bg_ended_req(&op_new)).await["ended"],
+		false
+	);
+	refused(&server, &request("pod_stop"), "termination_unconfirmed").await;
+	assert_eq!(
+		accepted(&server, &cmd_result_req(&op_new)).await["status"],
+		"running"
+	);
+}
+
+#[tokio::test]
 async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	let cluster = Cluster::default();
 	let elsewhere = tempfile::tempdir().unwrap();

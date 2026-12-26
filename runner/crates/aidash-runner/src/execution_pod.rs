@@ -120,6 +120,7 @@ fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
 	Ok(())
 }
 /// Whether the journal still proves the admission of the Pod `uid`.
+#[cfg(test)]
 fn guard_matches_command(state: &Value, record: &Value) -> bool {
 	record["pod_uid"].as_str().is_some_and(|uid| {
 		!uid.is_empty() && state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid
@@ -410,6 +411,70 @@ impl Controller {
 			.join("execution-v2-spaces")
 			.join(format!("{pod}.json"))
 	}
+	fn guard_file(&self, uid: &str) -> PathBuf {
+		let key = hex::encode(Sha256::digest(uid.as_bytes()));
+		self.root
+			.join("execution-v2-guards")
+			.join(format!("{key}.json"))
+	}
+	/// Record the node-guard binding and monotonic termination-proof flag for one
+	/// exact Pod UID so same-name replacements and restarts cannot erase it.
+	fn save_pod_guard(&self, uid: &str, guard: &Value, terminated: bool) -> Reply<()> {
+		if uid.is_empty() || guard["pod_uid"] != uid {
+			return Ok(());
+		}
+		let path = self.guard_file(uid);
+		let already = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path)
+				.ok()
+				.is_some_and(|saved| saved["pod_uid"] == uid && saved["terminated"] == true)
+		} else {
+			false
+		};
+		save(
+			&path,
+			&json!({
+				"pod_uid": uid,
+				"guard": guard,
+				"terminated": terminated || already,
+			}),
+		)
+		.map_err(unwritten)
+	}
+	fn preserve_space_guard(&self, state: &Value) -> Reply<()> {
+		if let Some(uid) = state["pod_uid"].as_str().filter(|u| !u.is_empty())
+			&& state["guard"]["pod_uid"] == uid
+		{
+			self.save_pod_guard(uid, &state["guard"], state["guard_terminated"] == true)?;
+		}
+		Ok(())
+	}
+	/// Look up the guard binding and durable stop proof for an exact Pod UID,
+	/// preferring the per-UID journal and falling back to `space_file(pod)` only
+	/// when both its `pod_uid` and `guard.pod_uid` match `uid`.
+	fn read_pod_guard(&self, pod: &str, uid: &str) -> Reply<Option<(Value, bool)>> {
+		if uid.is_empty() {
+			return Ok(None);
+		}
+		let path = self.guard_file(uid);
+		if path.try_exists().map_err(|_| unavailable())? {
+			let entry = read(&path).map_err(|_| unavailable())?;
+			if entry["pod_uid"] == uid && entry["guard"]["pod_uid"] == uid {
+				return Ok(Some((entry["guard"].clone(), entry["terminated"] == true)));
+			}
+		}
+		let space_path = self.space_file(pod);
+		if space_path.try_exists().map_err(|_| unavailable())? {
+			let state = read(&space_path).map_err(|_| unavailable())?;
+			if state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid {
+				return Ok(Some((
+					state["guard"].clone(),
+					state["guard_terminated"] == true,
+				)));
+			}
+		}
+		Ok(None)
+	}
 	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
 		if !dir.try_exists().map_err(|_| unavailable())? {
@@ -562,20 +627,15 @@ impl Controller {
 		let uid = field(&record, "pod_uid")?.to_owned();
 		let running = self.pod(&pod).await?.and_then(|p| p.metadata.uid);
 		if running.as_ref() != Some(&uid) {
-			// API deletion does not prove the sandbox ended. Ask only
-			// the recorded node guard about this exact Pod incarnation.
-			let Ok(state) = read(&self.space_file(&pod)) else {
-				return Ok(Look::Unconfirmed(record));
-			};
-			if !guard_matches_command(&state, &record)
-				|| (state["guard_terminated"] != true
-					&& self.confirm_guard_stop(&state).await.is_err())
-			{
+			// API deletion or same-name replacement does not prove the old
+			// sandbox ended. Confirm with the recorded node guard for this exact
+			// Pod UID and persist the proof per-UID before settling.
+			if self.confirm_uid_stopped(&pod, &uid, None).await.is_err() {
 				return Ok(Look::Unconfirmed(record));
 			}
 			let lost = self
 				.amend(id, |r| {
-					if !guard_matches_command(&state, r) {
+					if r["pod_uid"] != uid {
 						return Err(fail("termination_unconfirmed"));
 					}
 					self.settle_lost(r)
@@ -1446,6 +1506,7 @@ impl Controller {
 						self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
 							.await?;
 						state["guard"] = self.guarded(&pod, b, true).await?.1;
+						self.save_pod_guard(&uid, &state["guard"], false)?;
 						save(&path, &state).map_err(unwritten)?;
 						prepared = true
 					}
@@ -1460,6 +1521,7 @@ impl Controller {
 		let (guard, proof) = self.guarded(&pod, b, false).await?;
 		state["guard"] = proof;
 		state["guard_terminated"] = json!(false);
+		self.save_pod_guard(&uid, &state["guard"], false)?;
 		save(&path, &state).map_err(unwritten)?;
 		// This Runner may not have seen the init container wait.
 		self.confirm_mount(b, claim, mounted.metadata.uid.as_deref())
@@ -1619,15 +1681,49 @@ impl Controller {
 		};
 		tokio::time::timeout(wait, gone).await.is_ok()
 	}
-	async fn confirm_guard_stop(&self, state: &Value) -> Reply<()> {
-		let mut proof = state["guard"].clone();
-		if proof["pod_uid"] != state["pod_uid"] {
+	async fn confirm_guard_proof(&self, uid: &str, guard_binding: &Value) -> Reply<()> {
+		let mut proof = guard_binding.clone();
+		if uid.is_empty() || proof["pod_uid"] != uid {
 			return Err(fail("termination_unconfirmed"));
 		}
 		let guard = self.guard_name(field(&proof, "cluster_node")?).await?;
 		proof["action"] = json!("terminate");
 		if self.guard_call(&guard, &proof).await?["termination_confirmed"] != true {
 			return Err(fail("termination_unconfirmed"));
+		}
+		Ok(())
+	}
+
+	/// Confirm physical termination of exact Pod `uid` with its recorded node
+	/// guard and persist the per-UID proof so restarts and same-name
+	/// replacements retain it without ever applying it to another UID.
+	async fn confirm_uid_stopped(
+		&self,
+		pod: &str,
+		uid: &str,
+		mut current_state: Option<&mut Value>,
+	) -> Reply<()> {
+		let Some((guard_binding, already_terminated)) = self.read_pod_guard(pod, uid)? else {
+			return Err(fail("termination_unconfirmed"));
+		};
+		if !already_terminated {
+			self.confirm_guard_proof(uid, &guard_binding).await?;
+			self.save_pod_guard(uid, &guard_binding, true)?;
+		}
+		if let Some(state) = current_state.as_deref_mut() {
+			if state["pod_uid"] == uid {
+				state["guard_terminated"] = json!(true);
+			}
+		} else {
+			let _lock = self.execution_lock.lock().await;
+			let path = self.space_file(pod);
+			if path.try_exists().map_err(|_| unavailable())? {
+				let mut state = read(&path).map_err(|_| unavailable())?;
+				if state["pod_uid"] == uid && state["guard_terminated"] != true {
+					state["guard_terminated"] = json!(true);
+					save(&path, &state).map_err(unwritten)?;
+				}
+			}
 		}
 		Ok(())
 	}
@@ -1654,16 +1750,30 @@ impl Controller {
 				if b["placement"].is_null() {
 					return Err(fail("stale_generation"));
 				}
+				// Preserve the previous Pod's guard binding before switching
+				// the space record to the replacement Pod occupying `name`.
+				self.preserve_space_guard(&state)?;
 				// Kubernetes, not this journal, says which Pod a placement
-				// names (ADR 0217). No guard record proves anything about it.
+				// names (ADR 0217). No guard record of an older UID proves
+				// anything about this replacement.
 				let task = &b["placement"]["task_generation"];
 				state = json!({"scratch_space_id":allocation(b)?,"pod":name.as_str(),"pod_uid":uid,"task_generation":task});
+				if let Some((guard_binding, terminated)) = self.read_pod_guard(&name, uid)? {
+					state["guard"] = guard_binding;
+					state["guard_terminated"] = json!(terminated);
+				}
 			}
 		}
 		if !state["guard"].is_null() && state["guard_terminated"] != true {
 			self.closing(&path, &mut state, b)?;
-			self.confirm_guard_stop(&state).await?;
-			state["guard_terminated"] = json!(true);
+			let state_uid = state["pod_uid"]
+				.as_str()
+				.filter(|u| !u.is_empty())
+				.ok_or_else(|| fail("termination_unconfirmed"))?
+				.to_owned();
+			self.preserve_space_guard(&state)?;
+			self.confirm_uid_stopped(&name, &state_uid, Some(&mut state))
+				.await?;
 			save(&path, &state).map_err(unwritten)?;
 		}
 		if let Some(uid) = uid {
@@ -1674,14 +1784,17 @@ impl Controller {
 				.map_err(|_| fail("termination_unconfirmed"))?;
 		}
 		// Its generation never starts again. A Pod that already took over the name
-		// keeps its own commands.
+		// keeps its own commands; any older Pod's active commands settle only once
+		// that exact older UID's physical stop is proven by its own node guard.
 		let holder = json!(self.pod(&name).await?.and_then(|p| p.metadata.uid));
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) && (holder.is_null() || r["pod_uid"] != holder) {
-				if state["guard_terminated"] != true || !guard_matches_command(&state, &r) {
+				let Some(record_uid) = r["pod_uid"].as_str().filter(|u| !u.is_empty()) else {
 					return Err(fail("termination_unconfirmed"));
-				}
-				self.settle_lost(&mut r)?
+				};
+				self.confirm_uid_stopped(&name, record_uid, Some(&mut state))
+					.await?;
+				self.settle_lost(&mut r)?;
 			}
 		}
 		state["unconfirmed_stop"] = json!(false);
