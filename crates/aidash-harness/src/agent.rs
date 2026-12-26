@@ -5515,10 +5515,10 @@ impl<'a> Executor<'a> {
 							}
 						}
 					}
-					anchor = Some(
-						Box::new(media_history::reference(
+					anchor = Some(Box::new(media_history::tool_reference(
 						selected_item.clone(),
 						&new_parts,
+						outcome.data(),
 					)));
 					tool_step!(Phase::AfterEffect, *call, async {
 						validate_selected_media(new_parts, &model)?;

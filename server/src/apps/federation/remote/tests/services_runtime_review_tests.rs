@@ -31,6 +31,25 @@ fn remote_attachment_joins_its_parts_and_checks_the_whole() {
 }
 
 #[test]
+fn an_attachment_availability_check_reads_an_empty_final_part() {
+	let message = Uuid::from_u128(7);
+	let whole = b"immutable";
+	let end = whole.len();
+	let reply = part(message, whole, end, end);
+	let probe = decode_attachment_part(reply.clone(), message, end as u64).unwrap();
+	assert!(probe.bytes.is_empty());
+	assert_eq!(probe.next_offset, None);
+	assert_eq!(probe.size, end as u64);
+	let mut invalid = reply;
+	invalid["offset"] = json!(u64::MAX);
+	invalid["content_base64"] = json!("eA==");
+	assert!(matches!(
+		decode_attachment_part(invalid, message, u64::MAX),
+		Err(Error::Conflict(_))
+	));
+}
+
+#[test]
 fn a_short_part_before_the_last_is_refused() {
 	// Tiny parts would turn one attachment into unbounded requests.
 	let message = Uuid::from_u128(7);

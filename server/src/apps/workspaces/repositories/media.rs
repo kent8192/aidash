@@ -688,6 +688,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
 					}
+					if !home
+						.thread_attachment_available(att_sel, media_type, size)
+						.await?
+					{
+						return Ok(HandleResolution::Unavailable);
+					}
 					return Ok(HandleResolution::handle(
 						format!("Selected Thread Attachment: {filename}"),
 						MediaHandle {

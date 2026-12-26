@@ -596,6 +596,7 @@ impl Error {
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
 			|| source.is::<ports::cache::PrefixViolation>())
 	}
 

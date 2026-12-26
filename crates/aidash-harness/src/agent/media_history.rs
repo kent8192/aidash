@@ -18,6 +18,28 @@ use aidash_domain::{
 
 use super::ResolvedMedia;
 
+/// An attachment can be visible to the tool even when the Home refuses
+/// the bytes. Name the omission from the tool's authorized metadata, since
+/// a text-only resolution has neither a media label nor a modality.
+pub(super) fn tool_reference(
+	selection: ModelMedia,
+	parts: &[ContentPart],
+	result: Option<&serde_json::Value>,
+) -> MediaReference {
+	let mut reference = reference(selection, parts);
+	if reference.unavailable
+		&& let ModelMedia::ThreadAttachment(attachment) = &reference.selection
+		&& let Some(metadata) = result.and_then(|data| data.get("metadata"))
+		&& let Ok(file) =
+			serde_json::from_value::<aidash_domain::media::ThreadAttachment>(metadata.clone())
+		&& file.id == attachment.attachment_id
+	{
+		reference.name = file.filename;
+		reference.audio = file.media_type.starts_with("audio/");
+	}
+	reference
+}
+
 pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaReference {
 	let name = match &selection {
 		ModelMedia::PageImage(page) => {
@@ -426,6 +448,22 @@ mod reference_tests {
 			expected_digest: "digest".into(),
 			wav: false,
 		})
+	}
+
+	#[test]
+	fn an_unavailable_recording_keeps_its_name_and_modality_without_a_handle() {
+		let result = serde_json::json!({"metadata": {
+			"id": uuid::Uuid::nil(), "filename": "note.wav",
+			"media_type": "audio/wav", "size_bytes": 100
+		}});
+		let omitted = tool_reference(
+			attachment(),
+			&[ContentPart::Text("Thread Attachment unavailable".into())],
+			Some(&result),
+		);
+		assert!(omitted.unavailable && omitted.audio);
+		assert_eq!(omitted.name, "note.wav");
+		assert!(omitted.format.is_none());
 	}
 
 	/// An unavailable Thread Attachment resolves to its omission text only and

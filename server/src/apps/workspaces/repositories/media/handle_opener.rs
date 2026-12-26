@@ -22,7 +22,7 @@ use aidash_application::{
 	ports::{
 		blob_store::BlobReader,
 		capabilities::{execution_pod::ManifestFile, pod_operations::PodContext},
-		execution::media::{MediaOpener, OpenedMedia},
+		execution::media::{MediaOpener, OpenedMedia, RemoteAttachmentChanged},
 	},
 	tenancy::TenancyScope,
 	worker_budget::{SpoolFile, SpoolReservation},
@@ -227,7 +227,9 @@ impl StoreMediaOpener {
 		.ok_or_else(|| Error::NotFound(missing.into()))
 	}
 
-	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<BlobReader> {
+	/// A missing reader means the direct Home withdrew access after resolution.
+	/// Corruption and I/O errors still fail the read.
+	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<Option<BlobReader>> {
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => {
 				let digest = match selection {
@@ -241,7 +243,9 @@ impl StoreMediaOpener {
 				if digest != handle.sha256 {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
-				self.stored_reader(handle, "media object unavailable").await
+				self.stored_reader(handle, "media object unavailable")
+					.await
+					.map(Some)
 			}
 			MediaSource::LegacyInlineAttachment {
 				attachment_id,
@@ -269,11 +273,12 @@ impl StoreMediaOpener {
 				if sha != handle.sha256 || u64::try_from(size).ok() != Some(handle.size_bytes) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
-				Ok(Box::pin(std::io::Cursor::new(bytes)))
+				Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
 			}
 			MediaSource::TranscodedAudio { .. } => {
 				self.stored_reader(handle, "transcoded audio unavailable")
 					.await
+					.map(Some)
 			}
 			MediaSource::ScratchSpace { .. } => {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
@@ -290,13 +295,13 @@ impl StoreMediaOpener {
 					)
 					.await?
 				else {
-					return Err(Error::NotFound("attachment unavailable".into()));
+					return Ok(None);
 				};
 				if fetched_media_type != handle.media_type {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
 				aidash_domain::provider::validate_media_header(&handle.media_type, &bytes)?;
-				Ok(Box::pin(std::io::Cursor::new(bytes)))
+				Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
 			}
 		}
 	}
@@ -683,9 +688,21 @@ impl MediaOpener for StoreMediaOpener {
 			MediaSource::TranscodedAudio { selection, .. }
 			| MediaSource::RemoteAttachment { selection } => {
 				if let Some(home) = &self.home {
-					let metadata = home
+					let metadata = match home
 						.read_record("attachment", &selection.attachment_id.to_string())
-						.await?;
+						.await
+					{
+						Ok(metadata) => metadata,
+						Err(error)
+							if matches!(&handle.source, MediaSource::RemoteAttachment { .. })
+								&& super::attachment_unavailable(&error) =>
+						{
+							return Err(aidash_application::Error::Port(Box::new(
+								RemoteAttachmentChanged,
+							)));
+						}
+						Err(error) => return Err(error.into()),
+					};
 					if metadata["message_id"] != serde_json::json!(selection.message_id) {
 						return Err(aidash_application::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotVisible,
@@ -794,7 +811,11 @@ impl StoreMediaOpener {
 				.await
 				.map_err(Into::into);
 		}
-		let reader = self.open_raw_reader(handle).await?;
+		let Some(reader) = self.open_raw_reader(handle).await? else {
+			return Err(aidash_application::Error::Port(Box::new(
+				RemoteAttachmentChanged,
+			)));
+		};
 		if handle.requires_pre_egress_spool() {
 			let purpose = match &handle.source {
 				MediaSource::ScratchSpace { .. } => unreachable!(),
